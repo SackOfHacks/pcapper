@@ -55,7 +55,18 @@ _MITRE_TACTIC_ACTION: dict[str, str] = {
 }
 
 
-def _mitre_tactic_action(tactic: str) -> str:
+# A technique whose own report is the next step, ahead of its tactic's
+# generic one (T1219 is TA0011, but --beacon says nothing about a VNC link).
+_MITRE_TECHNIQUE_ACTION: dict[str, str] = {
+    "T1219": "--vnc -v / --teamviewer / --rdp; confirm the remote-access tool and its peer are sanctioned",
+    "T1021.005": "--vnc -v; confirm the VNC session and its viewer are sanctioned",
+}
+
+
+def _mitre_tactic_action(tactic: str, technique: str = "") -> str:
+    for tid, action in _MITRE_TECHNIQUE_ACTION.items():
+        if f"({tid})" in technique:
+            return action
     return _MITRE_TACTIC_ACTION.get(
         tactic, "scope the host/flow and corroborate with endpoint/IDS telemetry"
     )
@@ -147,7 +158,7 @@ def render_mitre_summary(summary: MitreSummary, verbose: bool = False) -> str:
         hit_text = st.plural(int(r["count"]), "hit")
         lines.append(f"  {idx}. {_tactic(r)}  {top}  {st.dim(f'[{hit_text}]')}")
         lines.append(f"     {st.dim('hosts:')} {st.listing(sorted(r['hosts']), 4) or 'no host attributed'}")
-        lines.append(f"     {st.dim('next:')}  pcapper <capture> {_mitre_tactic_action(str(r['tactic']))}")
+        lines.append(f"     {st.dim('next:')}  pcapper <capture> {_mitre_tactic_action(str(r['tactic']), str(top))}")
     rep.section("Focus", lines)
     heat = list(getattr(summary, "technique_heat", None) or [])
     rep.section("Techniques", st.table(

@@ -287,6 +287,9 @@ def _overview_lead_lookfor(finding: str) -> str:
         return "Identify whether the source is an approved vuln scanner/asset-discovery tool; if not, scope it as recon."
     if "boundary" in lowered or "cross-zone" in lowered:
         return "Validate segmentation/jump-host policy; OT should not speak directly across the IT/OT or public boundary."
+    if "reverse vnc" in lowered:
+        return ("Confirm the repeater/listening viewer and the desktop's VNC config are sanctioned; "
+                "find which viewers present the repeater ID (repeater logs / its viewer port).")
     if "low-and-slow" in lowered or "persistent flow" in lowered:
         return "Rule out a legitimate keepalive/monitoring session before treating as covert C2."
     if "control" in lowered or "write" in lowered or "modbus" in lowered or "dnp3" in lowered:
@@ -323,6 +326,7 @@ def _posture(summary: OverviewSummary) -> tuple[object, str, list[str]]:
     modules = {r.module: r for r in summary.module_results or []}
     threats = modules.get("threats")
     high_sev = int(threats.metrics.get("high_severity", 0) or 0) if threats else 0
+    medium_threat_leads = len(list(threats.metrics.get("medium_leads", []) or [])) if threats else 0
     ot_risk = int(threats.metrics.get("ot_risk_score", 0) or 0) if threats else 0
     scanners = int(modules["scan"].metrics.get("scanners", 0) or 0) if "scan" in modules else 0
     leads = list(summary.hunt_leads or [])
@@ -332,13 +336,14 @@ def _posture(summary: OverviewSummary) -> tuple[object, str, list[str]]:
     reasons = [text for cond, text in (
         (high_sev, f"{st.plural(high_sev, 'critical/high threat detection')}"),
         (high_leads, f"{st.plural(len(high_leads), 'high-priority lead')}"),
+        (medium_threat_leads, f"{st.plural(medium_threat_leads, 'attributed medium threat detection')}"),
         (scanners, f"{st.plural(scanners, 'scanning source')}"),
         (cross_zone_ot, f"{st.plural(cross_zone_ot, 'OT/IoT cross-boundary flow')}"),
         (ot_risk >= 60, f"OT risk posture {ot_risk}/100"),
     ) if cond]
     if high_sev >= 2 or (high_sev >= 1 and high_leads):
         return "high", "active threat indicators: prioritize investigation now", reasons
-    if high_sev >= 1 or high_leads:
+    if high_sev >= 1 or high_leads or medium_threat_leads:
         return "medium", "suspicious: corroborate the leads before escalating", reasons
     if scanners or cross_zone_ot or medium_leads:
         return "medium", "elevated exposure or reconnaissance: review boundary and scan activity", reasons
@@ -413,7 +418,7 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
             lead_lines.append(pad + st.dim(st.cut("evidence: " + evidence, 140)))
         if when != "-":
             lead_lines.append(pad + st.dim(f"when: {when}"))
-        command = _overview_next_command(entity)
+        command = str(lead.get("next", "") or "") or _overview_next_command(entity)
         if command:
             lead_lines.append(pad + st.dim(f"next: pcapper <capture> {command}"))
         lead_lines.append(pad + st.dim(f"check: {_overview_lead_lookfor(finding)}"))

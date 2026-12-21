@@ -2236,6 +2236,9 @@ _NOISY_DETECTION_SUMMARIES = {
 
 _HIGH_VALUE_SUMMARY_TOKENS = (
     "critical",
+    # A desktop dialling out to a listening viewer / repeater: the shape of
+    # backconnect remote-control malware, so never curated away as noise.
+    "reverse vnc",
     "brute-force",
     "multi-stage",
     "correlation",

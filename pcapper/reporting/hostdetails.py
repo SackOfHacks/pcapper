@@ -9,6 +9,7 @@ assessment and the traffic counters are -v detail."""
 from __future__ import annotations
 
 from collections import Counter
+from typing import Optional
 
 from ..hostdetails import HostDetailsSummary
 from ..ipmac import mac_manufacturer
@@ -100,7 +101,23 @@ _HD_REMOTE_ACCESS_PORTS = {
 }
 
 
-def _hd_remote_access_flag(port: object, byte_count: int, peer_external: bool):
+_HD_REMOTE_ACCESS_NAMES = frozenset(_HD_REMOTE_ACCESS_PORTS.values())
+
+
+def _hd_service_name(port: object, names: Optional[dict] = None) -> str:
+    """The service on ``port``: what --services proved from the payload
+    (``names``), else the port table, else "-"."""
+    name = str((names or {}).get(str(port), "") or "")
+    if name and not name.startswith(("TCP/", "UDP/")):
+        return name
+    try:
+        p = int(port)
+    except Exception:
+        return "-"
+    return _HD_REMOTE_ACCESS_PORTS.get(p) or COMMON_PORTS.get(p) or "-"
+
+
+def _hd_remote_access_flag(port: object, byte_count: int, peer_external: bool, service: str = ""):
     """Classify an outbound service the host reached: interactive/admin remote
     access (RDP/SSH/VNC/...), or a suspected C2/reverse-shell (a sustained
     session to a non-standard high port). Returns (flag_text, paint_fn)."""
@@ -108,6 +125,8 @@ def _hd_remote_access_flag(port: object, byte_count: int, peer_external: bool):
         p = int(port)
     except Exception:
         return "-", (lambda t: t)
+    if service in _HD_REMOTE_ACCESS_NAMES:
+        return f"REMOTE-ACCESS ({service})", st.caution
     if p in _HD_REMOTE_ACCESS_PORTS:
         return f"REMOTE-ACCESS ({_HD_REMOTE_ACCESS_PORTS[p]})", st.caution
     # Non-standard high port with sustained traffic = suspected C2 / reverse shell.
@@ -229,10 +248,14 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
         if not peer or peer == target:
             continue
         proto = str(conv.get("protocol", "-") or "-")
-        for store, ports in ((inbound, [p for p in (conv.get("local_service_ports") or []) if int(p) in _HD_REMOTE_ACCESS_PORTS]),
-                             (outbound, conv.get("remote_service_ports") or [])):
+        names = conv.get("service_names") or {}
+        inbound_ports = [p for p in (conv.get("local_service_ports") or [])
+                         if int(p) in _HD_REMOTE_ACCESS_PORTS or names.get(str(p)) in _HD_REMOTE_ACCESS_NAMES]
+        for store, ports in ((inbound, inbound_ports), (outbound, conv.get("remote_service_ports") or [])):
             for port in ports:
                 row = store.setdefault((peer, str(int(port)), proto), {"packets": 0, "bytes": 0, "first": None, "last": None})
+                if names.get(str(port)):
+                    row["service"] = names[str(port)]
                 row["packets"] += int(conv.get("packets", 0) or 0)
                 row["bytes"] += int(conv.get("bytes", 0) or 0)
                 for name, field_name, pick in (("first", "first_seen", min), ("last", "last_seen", max)):
@@ -242,18 +265,21 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
     rep.section("Remote access into this host", st.table(
         ["Peer", "Scope", "Port", "Service", "Proto", "Packets", "Bytes", "First", "Last"],
         [[st.bad(peer) if _is_public_ip(peer) else peer, st.bad("EXTERNAL") if _is_public_ip(peer) else "internal", port,
-          _HD_REMOTE_ACCESS_PORTS.get(int(port), "-"), proto, st.count(d["packets"]), st.size(d["bytes"]), st.ts(d["first"]), st.ts(d["last"])]
+          _hd_service_name(port, {port: d.get("service", "")}), proto, st.count(d["packets"]), st.size(d["bytes"]), st.ts(d["first"]), st.ts(d["last"])]
          for (peer, port, proto), d in sorted(inbound.items(), key=lambda kv: -kv[1]["bytes"])],
         align="llrllrrll", max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, noun="session",
     ) + ([st.dim("  confirm each is authorized (jump box / admin session) vs. lateral movement or unauthorized access")] if inbound else []))
 
-    def _access(peer: str, port: str, nbytes: int) -> str:
-        flag, paint = _hd_remote_access_flag(port, nbytes, _is_public_ip(peer))
+    def _access(peer: str, port: str, nbytes: int, service: str) -> str:
+        flag, paint = _hd_remote_access_flag(port, nbytes, _is_public_ip(peer), service)
         return paint(flag) if flag != "-" else "-"
+
+    def _service(port: str, d: dict) -> str:
+        return _hd_service_name(port, {port: d.get("service", "")}) if port.isdigit() else "-"
 
     rep.section("Services reached", st.table(
         ["Remote host", "Port", "Service", "Access", "Proto", "Packets", "Bytes", "First", "Last"],
-        [[peer, port, COMMON_PORTS.get(int(port), "-") if port.isdigit() else "-", _access(peer, port, d["bytes"]), proto,
+        [[peer, port, _service(port, d), _access(peer, port, d["bytes"], _service(port, d)), proto,
           st.count(d["packets"]), st.size(d["bytes"]), st.ts(d["first"]), st.ts(d["last"])]
          for (peer, port, proto), d in sorted(outbound.items(), key=lambda kv: -kv[1]["bytes"])],
         align="lrlllrrll", max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, noun="service",
