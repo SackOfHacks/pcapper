@@ -1251,3 +1251,43 @@ def test_suricata_reads_its_file_unless_asked(tmp_path: Path, monkeypatch: pytes
     monkeypatch.delenv("PCAPPER_SURICATA_FEED", raising=False)
     _run(path, ["--suricata"], monkeypatch, PCAPPER_SURICATA_BIN=str(_fake_suricata(tmp_path)), FAKE_SURICATA_LOG=str(log))
     assert log.read_text().split() == [str(path)]
+
+
+def test_bpf_filter_that_cannot_be_applied_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A BPF filter that fails to apply falls back to the whole capture; the
+    run says so on stderr instead of reporting every packet as if filtered."""
+    path = _mixed(tmp_path)
+
+    def _broken(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("tcpdump: unknown file format")
+        yield  # pragma: no cover
+
+    import pcapper
+
+    monkeypatch.setattr(pcap_cache, "_bpf_filtered", _broken)
+    # cli.main() puts back the stderr pcapper saw at import (--quiet parks
+    # it while scapy imports); keep it on this test's captured one.
+    monkeypatch.setattr(pcapper, "_PCAPPER_REAL_STDERR", None, raising=False)
+    _run(path, ["--bpf", "udp", "--dns"], monkeypatch)
+    err = capsys.readouterr().err
+    assert "BPF filter 'udp' could not be applied" in err and "unknown file format" in err
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the macOS in-process filter")
+def test_macos_bpf_keeps_nanosecond_timestamps(tmp_path: Path) -> None:
+    """Apple's tcpdump rewrote a nanosecond pcapng without its timestamp
+    resolution (times 1000x late); the in-process filter keeps scapy's."""
+    from scapy.all import IP, TCP, UDP, Ether, wrpcapng  # type: ignore
+
+    packets = []
+    for i, layer in enumerate((TCP(sport=1, dport=502), UDP(sport=2, dport=53), TCP(sport=3, dport=502))):
+        pkt = Ether() / IP(src="10.0.0.1", dst="10.0.0.2") / layer
+        pkt.time = 1_797_578_588 + i + 0.123456789
+        packets.append(pkt)
+    path = tmp_path / "ns.pcapng"
+    wrpcapng(str(path), packets)
+    kept = list(pcap_cache._bpf_filtered(path, "tcp port 502"))
+    assert [int(p[TCP].sport) for p in kept] == [1, 3]
+    assert [float(p.time) for p in kept] == pytest.approx([1_797_578_588.123456789, 1_797_578_590.123456789])

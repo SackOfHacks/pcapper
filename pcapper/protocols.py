@@ -18,6 +18,7 @@ except ImportError:
     IP = TCP = UDP = Ether = IPv6 = ARP = ICMP = DNS = Raw = FlagValue = None
 
 from .analyzer import _lite_layer_chain
+from .confirmed_services import confirmed_tcp_endpoints
 from .ot_ports import OT_PORT_PROTOCOLS
 from .lite import LitePacket
 from .pcap_cache import PcapMeta, iter_packets
@@ -556,6 +557,84 @@ def _get_proto_name(
         return "Unknown"
 
 
+MAX_TRACKED_TCP_FLOWS = 200_000
+
+
+def _relabel_confirmed_flows(
+    confirmed: dict[tuple[str, int], str],
+    tcp_flows: dict[tuple, list],
+    convs: dict,
+    eps: dict,
+    port_protocol_counts: Counter,
+) -> None:
+    """Move each TCP flow whose server endpoint a protocol analysis proved
+    from payload onto that protocol's label: its packets in the port-protocol
+    counts, the L4 child it was counted under in the hierarchy, and its
+    conversation. The port table's label stays for every other flow."""
+    if not confirmed:
+        return
+    by_pair: dict[tuple[str, str], list[tuple[tuple, list]]] = defaultdict(list)
+    for flow_key, flow in tcp_flows.items():
+        by_pair[tuple(sorted([flow[5], flow[6]]))].append((flow_key, flow))
+    touched: set[str] = set()
+    for (a, b), flow in tcp_flows.items():
+        new = confirmed.get(a) or confirmed.get(b)
+        old = flow[0]
+        if not new or new == old:
+            continue
+        n, nbytes, first, last, src, dst, slots = flow[1], flow[2], flow[3], flow[4], flow[5], flow[6], flow[7]
+        port_protocol_counts[old] -= n
+        if port_protocol_counts[old] <= 0:
+            del port_protocol_counts[old]
+        port_protocol_counts[new] += n
+        for node, child_label, sn, sb in slots.values():
+            if child_label:
+                child = node.sub_protocols.get(child_label)
+                if child is not None:
+                    child.packets -= sn
+                    child.bytes -= sb
+                    if child.packets <= 0:
+                        del node.sub_protocols[child_label]
+            target = node.sub_protocols.get(new)
+            if target is None:
+                target = node.sub_protocols[new] = ProtocolStat(new)
+            target.packets += sn
+            target.bytes += sb
+        old_key = tuple(sorted([src, dst])) + (old,)
+        conv = convs.get(old_key)
+        if conv is not None:
+            conv.packets -= n
+            conv.bytes -= nbytes
+            if conv.packets <= 0:
+                del convs[old_key]
+            else:
+                still_used = {
+                    port
+                    for (fa, fb), other in by_pair[tuple(sorted([src, dst]))]
+                    if other is not flow and other[0] == old
+                    for port in (fa[1], fb[1])
+                }
+                conv.ports -= {a[1], b[1]} - still_used
+        new_key = tuple(sorted([src, dst])) + (new,)
+        target_conv = convs.get(new_key)
+        if target_conv is None:
+            target_conv = convs[new_key] = Conversation(
+                src=src, dst=dst, protocol=new, packets=0, bytes=0, start_ts=first, end_ts=last, ports=set(),
+            )
+        target_conv.packets += n
+        target_conv.bytes += nbytes
+        target_conv.start_ts = min(target_conv.start_ts, first) if target_conv.start_ts is not None else first
+        target_conv.end_ts = max(target_conv.end_ts, last) if target_conv.end_ts is not None else last
+        target_conv.ports.update({a[1], b[1]})
+        flow[0] = new
+        touched.update({src, dst})
+    # An endpoint's protocols are those of its conversations (both are
+    # recorded together in the loop), so recompute them for the moved ones.
+    for ip_text in touched:
+        if ip_text in eps:
+            eps[ip_text].protocols = {c.protocol for c in convs.values() if ip_text in (c.src, c.dst)}
+
+
 @memoize_analysis
 def analyze_protocols(
     path: Path,
@@ -603,6 +682,33 @@ def analyze_protocols(
     ethertype_protocol_counts: Counter[str] = Counter()
 
     errors = []
+    # Every TCP flow's tallies, so a flow a protocol analysis proves from its
+    # payload (VNC on 5500 ...) is relabelled after the loop. Asked for after
+    # the loop, not before: inside a shared pass a dependency taken first
+    # would move this analysis to a read round of its own.
+    tcp_flows: dict[tuple, list] = {}
+    flows_capped = False
+
+    def _note_tcp(src, sport, dst, dport, proto, l4_node, child_label, pkt_len, ts) -> None:
+        nonlocal flows_capped
+        a, b = (src, int(sport)), (dst, int(dport))
+        key = (a, b) if a <= b else (b, a)
+        flow = tcp_flows.get(key)
+        if flow is None:
+            if len(tcp_flows) >= MAX_TRACKED_TCP_FLOWS:
+                flows_capped = True
+                return
+            # [label, packets, bytes, first, last, conv src, conv dst, {(node id, child): [node, child, n, bytes]}]
+            flow = tcp_flows[key] = [proto, 0, 0, ts, ts, src, dst, {}]
+        flow[1] += 1
+        flow[2] += pkt_len
+        flow[4] = ts
+        if l4_node is not None:
+            slot = flow[7].get((id(l4_node), child_label))
+            if slot is None:
+                slot = flow[7][(id(l4_node), child_label)] = [l4_node, child_label, 0, 0]
+            slot[2] += 1
+            slot[3] += pkt_len
 
     try:
         for pkt in iter_packets(
@@ -683,7 +789,8 @@ def analyze_protocols(
                             l4_node = current_node
                         prev_effective_layer = lname
                         effective_path_layers.append(lname)
-                    if l4_node is not None and known and known not in effective_path_layers:
+                    lite_child = known if (l4_node is not None and known and known not in effective_path_layers) else None
+                    if lite_child:
                         child = l4_node.sub_protocols.get(known)
                         if child is None:
                             child = ProtocolStat(known)
@@ -728,6 +835,8 @@ def analyze_protocols(
                         c.bytes += pkt_len
                         c.end_ts = ts
                         c.ports.update(ports)
+                        if is_tcp:
+                            _note_tcp(src, sport, dst, dport, proto, l4_node, lite_child, pkt_len, ts)
 
                     if ipv4:
                         flags_frag = (data[l3 + 6] << 8) | data[l3 + 7]
@@ -874,11 +983,13 @@ def analyze_protocols(
                     ) or KNOWN_PORTS.get(int(udp_layer.dport))
                 except Exception:
                     port_label = None
+            scapy_child = None
             if (
                 l4_node is not None
                 and port_label
                 and port_label not in effective_path_layers
             ):
+                scapy_child = port_label
                 child = l4_node.sub_protocols.get(port_label)
                 if child is None:
                     child = ProtocolStat(port_label)
@@ -994,6 +1105,9 @@ def analyze_protocols(
                 c.bytes += pkt_len
                 c.end_ts = ts
                 c.ports.update(ports)
+                if tcp_layer is not None and (ip_layer is not None or ipv6_layer is not None):
+                    _note_tcp(src, int(tcp_layer.sport), dst, int(tcp_layer.dport), proto, l4_node,
+                              scapy_child, pkt_len, ts)
 
             # 3. Anomaly Detection (Basic)
             if ip_layer is not None:
@@ -1294,6 +1408,15 @@ def analyze_protocols(
                 src,
                 dst,
             )
+        )
+
+    _relabel_confirmed_flows(
+        confirmed_tcp_endpoints(path, packets=packets, meta=meta),
+        tcp_flows, convs, eps, port_protocol_counts,
+    )
+    if flows_capped:
+        errors.append(
+            f"Payload-confirmed protocol labels applied to the first {MAX_TRACKED_TCP_FLOWS:,} TCP flows only."
         )
 
     # Calculate Top Protocols

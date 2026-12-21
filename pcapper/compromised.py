@@ -292,7 +292,7 @@ _STAGE_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "credential",
         ("credential", "creds", "password", "kerberos", "ntlm", "authentication", "login", "logon", "brute"),
     ),
-    ("c2", ("beacon", "c2", "command and control", "check-in")),
+    ("c2", ("beacon", "c2", "command and control", "check-in", "reverse vnc", "backconnect")),
     ("exfil", ("exfil", "tunnel", "http post", "file exfil", "outbound", "data transfer", "large outbound")),
     ("lateral", ("smb", "rdp", "winrm", "ssh", "lateral")),
     ("secrets", ("secret", "token", "api key")),
@@ -302,8 +302,10 @@ _STAGE_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # .amazonaws.com" peer a C2-stage one (via "c2"). Stages feed the multi-stage
 # bonus and the "multi-stage compromise sequencing" verdict reason, so a
 # mis-tokenised stage inflates the compromise verdict.
+# "recon" must not match "reconnect" (an auto-reconnecting VNC/VPN link is
+# not reconnaissance).
 _STAGE_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
-    (stage, re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in tokens) + ")"))
+    (stage, re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in tokens) + ")(?!nect)"))
     for stage, tokens in _STAGE_TOKENS
 )
 

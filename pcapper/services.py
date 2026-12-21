@@ -567,7 +567,26 @@ def _get_banner(payload: bytes, port: int) -> Optional[str]:
     return None
 
 
+# VNC is named by its own handshake, on any port: the RFB ProtocolVersion
+# either side sends first, or the 250-byte "ID:<n>" block an UltraVNC server
+# registers with a repeater / listening viewer (reverse VNC, often on 5500).
+_RFB_VERSION_RE = re.compile(rb"^RFB \d{3}\.\d{3}\n")
+_ULTRAVNC_HELLO_RE = re.compile(rb"^ID:(\d{1,12})\x00")
+
+
+def _guess_vnc(payload: bytes) -> tuple[Optional[str], Optional[str]]:
+    if _RFB_VERSION_RE.match(payload):
+        return "VNC", payload[:11].decode("ascii")
+    hello = _ULTRAVNC_HELLO_RE.match(payload)
+    if hello:
+        return "VNC", f"UltraVNC repeater ID {hello.group(1).decode('ascii')}"
+    return None, None
+
+
 def _guess_service(payload: bytes, port: int) -> tuple[Optional[str], Optional[str]]:
+    vnc = _guess_vnc(payload)
+    if vnc[0]:
+        return vnc
     try:
         text = payload.decode("utf-8", errors="ignore")
     except Exception:

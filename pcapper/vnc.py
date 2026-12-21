@@ -12,6 +12,7 @@ from .utils import beacon_score as _beaconing_score
 from .utils import (
     env_int,
     extract_packet_endpoints,
+    format_duration,
     is_public_ip,
     memoize_analysis,
     packet_length,
@@ -47,6 +48,18 @@ VNC_BANNER_RE = re.compile(r"(RFB\s+\d+\.\d+)")
 # repeater / listening viewer with "ID:<number>" NUL-padded to 250 bytes.
 REVERSE_VNC_PORTS = {5500}
 ULTRAVNC_ID_RE = re.compile(rb"^ID:(\d{1,12})\x00")
+# UltraVNC repeater "Mode II": the server registers by dialling the repeater's
+# server port (5500) and sending a fixed 250-byte block "ID:<n>" + NUL padding;
+# a viewer later dials the repeater's viewer port (5901 by default) with the
+# same ID and the repeater splices the two. The ID is the only thing that
+# pairs them. Windows builds send the block from an uninitialised stack
+# buffer, so the padding leaks process memory (pointers, "WinSock 2.0" ...).
+ULTRAVNC_HELLO_LEN = 250
+ULTRAVNC_REPEATER_VIEWER_PORT = 5901
+# A frame copied by more than one SPAN/tap point arrives again within
+# microseconds with the same IP id, sequence, ack and flags.
+DUPLICATE_WINDOW_SECONDS = 0.05
+MAX_KEEPALIVE_TIMES = 5000
 PENDING_FLOW_PACKETS = 16
 MAX_PENDING_FLOWS = env_int("PCAPPER_MAX_VNC_PENDING_FLOWS", 200000, minimum=1)
 # RFB security types are BINARY bytes negotiated in the handshake (NOT text), so
@@ -130,6 +143,21 @@ class VncConversation:
     handshake: str = ""  # how far the RFB handshake got
     hello_strings: tuple[str, ...] = ()  # strings in the UltraVNC hello buffer
     security: str = ""  # the security type the session settled on
+    # What the listening side is: "UltraVNC repeater" when the desktop
+    # registered an ID with it, "listening viewer" for a plain reverse
+    # connection, "" for a normal (viewer -> desktop) session.
+    peer_role: str = ""
+    id_strength: str = ""  # why the repeater ID is guessable, "" when not
+    hello_leak_bytes: int = 0  # non-NUL bytes in the hello block's padding
+    mid_stream: bool = False  # the connection began before the capture
+    duplicate_frames: int = 0  # copies of a frame already counted
+    keepalives: int = 0  # TCP keepalive probes (counted, not VNC data)
+    keepalive_interval: Optional[float] = None  # median probe interval, seconds
+    keepalive_sender: str = ""  # the side sending most probes
+    data_bytes: int = 0  # TCP payload that is not a keepalive probe
+    standby: bool = False  # no viewer ever attached: no remote control
+    closed_by: str = ""  # the IP whose FIN came first ("" = still open)
+    closed_at: Optional[float] = None  # when that first FIN was seen
 
 
 @dataclass(frozen=True)
@@ -165,6 +193,8 @@ class VncSummary:
     first_seen: Optional[float]
     last_seen: Optional[float]
     duration_seconds: Optional[float]
+    duplicate_frames: int = 0  # frames dropped as copies (multi-tap capture)
+    keepalives: int = 0  # TCP keepalive probes inside VNC sessions
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -209,9 +239,27 @@ class VncSummary:
                     "last_seen": conv.last_seen,
                     "client_banner": conv.client_banner,
                     "server_banner": conv.server_banner,
+                    "reverse": conv.reverse,
+                    "repeater_id": conv.repeater_id,
+                    "handshake": conv.handshake,
+                    "security": conv.security,
+                    "peer_role": conv.peer_role,
+                    "id_strength": conv.id_strength,
+                    "hello_leak_bytes": conv.hello_leak_bytes,
+                    "mid_stream": conv.mid_stream,
+                    "duplicate_frames": conv.duplicate_frames,
+                    "keepalives": conv.keepalives,
+                    "keepalive_interval": conv.keepalive_interval,
+                    "keepalive_sender": conv.keepalive_sender,
+                    "data_bytes": conv.data_bytes,
+                    "standby": conv.standby,
+                    "closed_by": conv.closed_by,
+                    "closed_at": conv.closed_at,
                 }
                 for conv in self.conversations
             ],
+            "duplicate_frames": self.duplicate_frames,
+            "keepalives": self.keepalives,
             "detections": list(self.detections),
             "anomalies": list(self.anomalies),
             "artifacts": list(self.artifacts),
@@ -250,7 +298,22 @@ class _SessionState:
     reverse: bool = False
     repeater_id: str = ""
     hello_strings: tuple[str, ...] = ()
+    hello_leak_bytes: int = 0
     side_macs: dict = field(default_factory=dict)
+    ip_macs: dict = field(default_factory=lambda: defaultdict(set))
+    # A flow on the reverse-VNC port that has shown no RFB/hello yet: kept
+    # only if it does, or if it joins a confirmed session's endpoints (a
+    # standby link that was already open when the capture started).
+    provisional: bool = False
+    duplicate_frames: int = 0
+    recent_frames: dict = field(default_factory=dict)
+    next_seq: dict = field(default_factory=dict)  # side -> next expected seq
+    keepalives: Counter = field(default_factory=Counter)  # side -> probes
+    keepalive_times: dict = field(default_factory=lambda: defaultdict(list))
+    data_bytes: Counter = field(default_factory=Counter)  # side -> payload bytes
+    first_fin: Optional[tuple[str, int]] = None
+    first_fin_ts: Optional[float] = None
+    sibling_id: str = ""  # the repeater ID a mid-stream link's successor registered
 
     def swap_roles(self) -> None:
         self.client_ip, self.server_ip = self.server_ip, self.client_ip
@@ -267,6 +330,70 @@ class _SessionState:
         if self.rfb_stage == 1:
             return "viewer never answered"
         return "repeater hello only" if self.repeater_id else "no RFB handshake seen"
+
+
+def _guessable_id(value: str) -> str:
+    """Why an UltraVNC repeater ID is guessable ("" when it is not). The ID is
+    the only thing pairing a viewer with the desktop at the repeater."""
+    if not value:
+        return ""
+    if len(set(value)) == 1:
+        return "one repeated digit"
+    digits = [int(ch) for ch in value]
+    steps = {b - a for a, b in zip(digits, digits[1:])}
+    if len(value) >= 3 and steps in ({1}, {-1}):
+        return "sequential digits"
+    if len(value) <= 4:
+        return f"only {len(value)} digits"
+    return ""
+
+
+def _handshake_text(session: _SessionState) -> str:
+    if session.initiator is None and session.rfb_stage == 0 and not session.repeater_id:
+        return "began before the capture"
+    return session.handshake()
+
+
+def _conversation_extras(session: _SessionState) -> dict[str, object]:
+    """The VncConversation fields that describe a standby / repeater link."""
+    repeater_id = session.repeater_id or session.sibling_id
+    sender, probes = ("", 0)
+    if session.keepalives:
+        (sender_ip, _sender_port), probes = session.keepalives.most_common(1)[0]
+        sender = sender_ip
+        times = sorted(session.keepalive_times.get((sender_ip, _sender_port), []))
+        interval = _median([b - a for a, b in zip(times, times[1:]) if b > a])
+    else:
+        interval = None
+    viewer_side = (session.client_ip, session.client_port)
+    standby = (
+        session.reverse
+        and session.rfb_stage <= 1
+        and not session.vnc_security
+        and session.data_bytes.get(viewer_side, 0) == 0
+    )
+    return {
+        "peer_role": ("UltraVNC repeater" if repeater_id else "listening viewer") if session.reverse else "",
+        "id_strength": _guessable_id(repeater_id),
+        "hello_leak_bytes": session.hello_leak_bytes,
+        "mid_stream": session.initiator is None,
+        "duplicate_frames": session.duplicate_frames,
+        "keepalives": sum(session.keepalives.values()),
+        "keepalive_interval": interval,
+        "keepalive_sender": sender if probes else "",
+        "data_bytes": sum(session.data_bytes.values()),
+        "standby": bool(standby),
+        "closed_by": session.first_fin[0] if session.first_fin else "",
+        "closed_at": session.first_fin_ts,
+    }
+
+
+def _median(values: list[float]) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
 def _scan_plaintext(
@@ -319,6 +446,14 @@ def _tcp_payload_bytes(pkt: object, tcp: object) -> bytes:
     return raw if length is None else raw[:length]
 
 
+def _reverse_port_flow(sport: int, dport: int) -> bool:
+    """A flow between an ephemeral port and the reverse-VNC (listening
+    viewer / repeater) port: tracked provisionally until it proves VNC."""
+    return (dport in REVERSE_VNC_PORTS and sport >= _EPHEMERAL_MIN) or (
+        sport in REVERSE_VNC_PORTS and dport >= _EPHEMERAL_MIN
+    )
+
+
 def _direction(
     src_ip: str, dst_ip: str, sport: int, dport: int
 ) -> tuple[str, str, int, int]:
@@ -331,6 +466,135 @@ def _direction(
     if sport < 1024 and dport >= 1024:
         return dst_ip, src_ip, dport, sport
     return src_ip, dst_ip, sport, dport
+
+
+def _reverse_link_detection(
+    desktop: str, peer: str, peer_port: int, convs: list[VncConversation]
+) -> dict[str, object]:
+    """One finding per reverse link (desktop -> listening viewer / repeater),
+    however many times it re-registered: what registered, whether a viewer
+    ever attached, and how the link was kept alive and re-established."""
+    convs = sorted(convs, key=lambda c: c.first_seen or 0.0)
+    public = is_public_ip(peer)
+    repeater_id = next((c.repeater_id for c in convs if c.repeater_id), "")
+    role = "UltraVNC repeater" if repeater_id else "listening viewer"
+    strength = _guessable_id(repeater_id)
+    starts = [c.first_seen for c in convs if c.first_seen is not None]
+    ends = [c.last_seen for c in convs if c.last_seen is not None]
+    span = (max(ends) - min(starts)) if starts and ends else None
+    standby = all(c.standby for c in convs)
+    attached = [c for c in convs if not c.standby]
+    leak = max((c.hello_leak_bytes for c in convs), default=0)
+    hello_strings = sorted({item for c in convs for item in c.hello_strings})
+    probes = sum(c.keepalives for c in convs)
+    intervals = [c.keepalive_interval for c in convs if c.keepalive_interval]
+    interval = _median(intervals)
+    prober = Counter(c.keepalive_sender for c in convs if c.keepalive_sender).most_common(1)
+    duplicates = sum(c.duplicate_frames for c in convs)
+
+    # Lifecycle: who closed each link, and how soon the desktop re-dialled.
+    closes = Counter(c.closed_by for c in convs if c.closed_by)
+    # Measured from the first FIN (the side that ended the link), not the
+    # last packet: the other side may take a while to finish the close.
+    gaps = [
+        nxt.first_seen - cur.closed_at
+        for cur, nxt in zip(convs, convs[1:])
+        if nxt.first_seen is not None and cur.closed_at is not None and not nxt.mid_stream
+    ]
+    lived = [
+        (c.closed_at - c.first_seen)
+        for c in convs
+        if c.closed_at is not None and not c.mid_stream and c.first_seen is not None
+    ]
+
+    evidence: list[str] = [f"{len(convs)} registration(s) of {desktop} with {peer}:{peer_port}"]
+    if repeater_id:
+        evidence.append(f"repeater ID {repeater_id}" + (f" (guessable: {strength})" if strength else ""))
+    if standby:
+        evidence.append("no viewer ever attached: RFB stopped at the desktop's version")
+    elif attached:
+        evidence.append(f"a viewer attached in {len(attached)} session(s): {attached[0].handshake}")
+    if probes:
+        evidence.append(
+            f"{probes:,} TCP keepalives"
+            + (f" from {prober[0][0]}" if prober else "")
+            + (f" every ~{interval:.0f}s" if interval else "")
+        )
+    if gaps:
+        evidence.append(f"re-dialled {len(gaps)}x, within {format_duration(max(gaps))} of each close")
+    if leak:
+        evidence.append(
+            f"hello block leaks {leak} bytes of uninitialised memory"
+            + (f" ({', '.join(hello_strings[:3])})" if hello_strings else "")
+        )
+    if any(c.mid_stream for c in convs):
+        evidence.append("first link already open when the capture started")
+    if duplicates:
+        evidence.append(f"{duplicates:,} duplicate frames (multi-tap capture) not counted")
+
+    parts = [
+        f"{desktop} (the VNC server / desktop) dialled {'external' if public else 'internal'} "
+        f"{role} {peer}:{peer_port}"
+        + (f" and registered UltraVNC repeater ID {repeater_id}" if repeater_id else "")
+        + (f" - a guessable ID ({strength})" if strength else ""),
+        f"{len(convs)} registration(s)" + (f" over {format_duration(span)}" if span else ""),
+    ]
+    if standby:
+        parts.append(
+            "handshake: viewer never answered - no viewer attached, so no screen/keyboard "
+            "control happened in this window; the desktop sits on standby for whoever "
+            + (f"presents ID {repeater_id} to the repeater" if repeater_id else "the viewer side lets in")
+        )
+    else:
+        parts.append(f"a viewer attached: {attached[0].handshake}")
+    if probes and interval:
+        parts.append(
+            f"link held open by TCP keepalives every ~{interval:.0f}s"
+            + (f" from {prober[0][0]}" if prober else "")
+        )
+    if closes:
+        closer, n_closed = closes.most_common(1)[0]
+        text = f"{closer} closed the link {n_closed}x"
+        if lived:
+            text += f" (after ~{format_duration(_median(lived) or 0)})"
+        if gaps:
+            text += f"; {desktop} re-dialled within {format_duration(max(gaps))} each time (auto-reconnect)"
+        parts.append(text)
+    if leak:
+        parts.append(
+            "hello padding is uninitialised memory - a Windows UltraVNC server build"
+            + (f" ({', '.join(hello_strings[:3])})" if hello_strings else "")
+        )
+    if repeater_id:
+        parts.append(
+            f"Next: find who connects to {peer} on its viewer port "
+            f"({ULTRAVNC_REPEATER_VIEWER_PORT} by default) presenting ID {repeater_id}, and confirm "
+            f"the repeater and {desktop}'s UltraVNC repeater setting are sanctioned"
+        )
+    parts.append(
+        "Remote-control malware (hVNC / UltraVNC backconnect) connects out like this to pass firewalls"
+    )
+    return {
+        "severity": "high" if public else "warning",
+        "summary": (
+            "Reverse VNC: desktop registered with an UltraVNC repeater"
+            if repeater_id
+            else "Reverse VNC: a VNC server connected out to a listening viewer"
+        ),
+        "details": "; ".join(parts) + ".",
+        "source": "VNC",
+        "mitre": "T1219",
+        "attack": "T1219",
+        "src": desktop,
+        "dst": peer,
+        "dst_port": peer_port,
+        "ts": min(starts) if starts else None,
+        "top_sources": [(desktop, len(convs))],
+        "top_destinations": [(peer, len(convs))],
+        "evidence": evidence,
+        "repeater_id": repeater_id,
+        "standby": standby,
+    }
 
 
 @memoize_analysis
@@ -456,6 +720,7 @@ def analyze_vnc(
                             or (sport in VNC_PORTS and dport >= _EPHEMERAL_MIN)
                             or head[:4] == b"RFB "
                             or ULTRAVNC_ID_RE.match(head) is not None
+                            or _reverse_port_flow(sport, dport)
                         ):
                             ts = safe_float(getattr(pkt, "time", None))
                             state = pending.get(flow)
@@ -507,7 +772,8 @@ def analyze_vnc(
                     or payload[:4] == b"RFB "
                     or hello is not None
                 )
-                if not is_vnc:
+                provisional = not is_vnc and _reverse_port_flow(sport, dport)
+                if not is_vnc and not provisional:
                     state = pending.get(flow)
                     if state is None:
                         if len(pending) >= MAX_PENDING_FLOWS:
@@ -535,10 +801,18 @@ def analyze_vnc(
                         )
                         session_cap_reached = True
                     continue
-                client_ip, server_ip, client_port, server_port = _direction(src_ip, dst_ip, sport, dport)
+                if provisional:
+                    # The listening side (5500) is the viewer / repeater: the
+                    # "client" here; the side that dialled it is the desktop.
+                    if dport in REVERSE_VNC_PORTS:
+                        client_ip, server_ip, client_port, server_port = dst_ip, src_ip, dport, sport
+                    else:
+                        client_ip, server_ip, client_port, server_port = src_ip, dst_ip, sport, dport
+                else:
+                    client_ip, server_ip, client_port, server_port = _direction(src_ip, dst_ip, sport, dport)
                 session = _SessionState(
                     client_ip=client_ip, server_ip=server_ip, client_port=client_port, server_port=server_port,
-                    first_seen=ts, last_seen=ts,
+                    first_seen=ts, last_seen=ts, provisional=provisional,
                 )
                 prior = pending.pop(flow, None)
                 if prior and not prior.get("done"):
@@ -546,7 +820,6 @@ def analyze_vnc(
                         nbytes = prior["bytes"][side]
                         session.packets += n
                         session.bytes += nbytes
-                        vnc_packets += n
                         if side == (client_ip, client_port):
                             session.client_packets += n
                             session.client_bytes += nbytes
@@ -557,18 +830,53 @@ def analyze_vnc(
                     for value in (prior["first"], prior["last"]):
                         if value is not None:
                             session.first_seen = value if session.first_seen is None else min(session.first_seen, value)
-                            first_seen = value if first_seen is None else min(first_seen, value)
-                            last_seen = value if last_seen is None else max(last_seen, value)
+                            session.last_seen = value if session.last_seen is None else max(session.last_seen, value)
                 sessions[flow] = session
+
+            # A copy of a frame already counted (the same segment seen by
+            # more than one tap/SPAN source): counted apart, never twice.
+            ip_layer = pkt.getlayer(IP) if IP is not None else None  # type: ignore[attr-defined]
+            ip_id = int(getattr(ip_layer, "id", 0) or 0) if ip_layer is not None else 0
+            seq = int(getattr(tcp, "seq", 0) or 0)
+            frame_key = (src_ip, sport, seq, int(getattr(tcp, "ack", 0) or 0), tcp_flags, len(payload), ip_id)
+            previous = session.recent_frames.get(frame_key)
+            if previous is not None and (ts is None or ts - previous <= DUPLICATE_WINDOW_SECONDS):
+                session.duplicate_frames += 1
+                continue
+            if len(session.recent_frames) >= 64:
+                session.recent_frames.clear()
+            session.recent_frames[frame_key] = ts if ts is not None else 0.0
+
             if is_syn and session.initiator is None:
                 session.initiator = (src_ip, sport)
+            side = (src_ip, sport)
+            if tcp_flags & 0x01 and session.first_fin is None:
+                session.first_fin = side
+                session.first_fin_ts = ts
 
-            vnc_packets += 1
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
+            # TCP keepalive probe: no data, one sequence number behind (the
+            # Windows form carries one garbage byte). A capture that starts
+            # mid-connection has no expected sequence yet: a lone NUL byte on
+            # a bare ACK is then the probe.
+            expected = session.next_seq.get(side)
+            plain_ack = not tcp_flags & 0x0F  # no FIN/SYN/RST/PSH
+            is_keepalive = plain_ack and len(payload) <= 1 and (
+                ((seq + 1) & 0xFFFFFFFF) == expected
+                if expected is not None
+                else payload == b"\x00"
+            )
+            end = (seq + len(payload) + (1 if tcp_flags & 0x03 else 0)) & 0xFFFFFFFF
+            if expected is None or 0 < ((end - expected) & 0xFFFFFFFF) < 0x80000000:
+                session.next_seq[side] = end
+            if is_keepalive:
+                session.keepalives[side] += 1
+                times = session.keepalive_times[side]
+                if ts is not None and len(times) < MAX_KEEPALIVE_TIMES:
+                    times.append(ts)
+                payload = b""
+                hello = None
+            else:
+                session.data_bytes[side] += len(payload)
 
             # Roles follow the protocol, not the ports: the VNC server speaks
             # first (its ProtocolVersion, or UltraVNC's "ID:" hello to a
@@ -577,6 +885,7 @@ def analyze_vnc(
             ver = _parse_rfb_version(payload)
             if (hello is not None or ver is not None) and not session.roles_fixed:
                 session.roles_fixed = True
+                session.provisional = False
                 if (src_ip, sport) != (session.server_ip, session.server_port):
                     session.swap_roles()
                 if session.initiator is not None:
@@ -587,8 +896,10 @@ def analyze_vnc(
                     )
             if hello is not None and not session.repeater_id:
                 session.repeater_id = hello.group(1).decode("ascii", "replace")
+                padding = payload[len(hello.group(0)):ULTRAVNC_HELLO_LEN]
+                session.hello_leak_bytes = sum(1 for byte in padding if byte)
                 session.hello_strings = tuple(
-                    item for item in _extract_ascii_strings(payload[len(hello.group(0)):], min_len=4)[:8]
+                    item for item in _extract_ascii_strings(padding, min_len=4)[:8]
                     if any(ch.isalpha() for ch in item)
                 )
 
@@ -601,8 +912,9 @@ def analyze_vnc(
                 except Exception:
                     eth_src = eth_dst = None
                 for ip_value, mac in ((src_ip, eth_src), (dst_ip, eth_dst)):
-                    if mac and (len(ip_to_macs[ip_value]) < MAX_VNC_MACS_PER_IP or mac.lower() in ip_to_macs[ip_value]):
-                        ip_to_macs[ip_value].add(mac.lower())
+                    known = session.ip_macs[ip_value]
+                    if mac and (len(known) < MAX_VNC_MACS_PER_IP or mac.lower() in known):
+                        known.add(mac.lower())
             if eth_src:
                 session.side_macs.setdefault((src_ip, sport), eth_src.lower())
 
@@ -622,7 +934,7 @@ def analyze_vnc(
                     session.last_seen = ts
 
             text = ""
-            if payload:
+            if payload and not session.provisional:
                 try:
                     text = payload.decode("latin-1", errors="ignore")
                 except Exception:
@@ -686,17 +998,52 @@ def analyze_vnc(
     except Exception as exc:
         errors.append(str(exc))
 
+    # A provisional reverse-port flow is VNC once it spoke RFB / the hello
+    # (then no longer provisional), or when it was already open as the
+    # capture began and joins the endpoints of a confirmed reverse session:
+    # the earlier registration of the same standby link.
+    confirmed = [s for s in sessions.values() if not s.provisional]
+    reverse_links: dict[tuple[str, int, str], _SessionState] = {
+        (s.client_ip, s.client_port, s.server_ip): s for s in confirmed if s.reverse
+    }
+    kept: list[_SessionState] = []
+    for session in sessions.values():
+        if session.provisional:
+            sibling = reverse_links.get((session.client_ip, session.client_port, session.server_ip))
+            if sibling is None or session.initiator is not None:
+                continue
+            session.reverse = True
+            session.provisional = False
+            session.sibling_id = sibling.repeater_id
+        kept.append(session)
+
+    for session in kept:
+        vnc_packets += session.packets
+        for ip_value, macs in session.ip_macs.items():
+            for mac in macs:
+                if len(ip_to_macs[ip_value]) < MAX_VNC_MACS_PER_IP or mac in ip_to_macs[ip_value]:
+                    ip_to_macs[ip_value].add(mac)
+        for value in (session.first_seen, session.last_seen):
+            if value is not None:
+                first_seen = value if first_seen is None else min(first_seen, value)
+                last_seen = value if last_seen is None else max(last_seen, value)
+
     duration_seconds = None
     if first_seen is not None and last_seen is not None:
         duration_seconds = max(0.0, last_seen - first_seen)
 
+    duplicate_frames = sum(s.duplicate_frames for s in kept)
+    keepalive_total = sum(sum(s.keepalives.values()) for s in kept)
+
     conversations: list[VncConversation] = []
-    for session in sessions.values():
+    for session in kept:
         session.client_mac = session.side_macs.get((session.client_ip, session.client_port))
         session.server_mac = session.side_macs.get((session.server_ip, session.server_port))
         client_counts[session.client_ip] += session.packets
         server_counts[session.server_ip] += session.packets
-        server_ports[session.server_port] += session.packets
+        # The service port of a reverse session is the one the viewer /
+        # repeater listens on, not the desktop's ephemeral source port.
+        server_ports[session.client_port if session.reverse else session.server_port] += session.packets
         client_packets += session.client_packets
         server_packets += session.server_packets
         client_bytes += session.client_bytes
@@ -725,9 +1072,10 @@ def analyze_vnc(
                 server_banner=session.server_banner,
                 reverse=session.reverse,
                 repeater_id=session.repeater_id,
-                handshake=session.handshake(),
+                handshake=_handshake_text(session),
                 hello_strings=session.hello_strings,
                 security=session.vnc_security,
+                **_conversation_extras(session),
             )
         )
         if session.packets <= 6 and session.bytes < 2000:
@@ -743,32 +1091,15 @@ def analyze_vnc(
     anomalies: list[dict[str, object]] = []
 
     reverse = [c for c in conversations if c.reverse]
-    for conv in sorted(reverse, key=lambda c: (-c.packets, c.server_ip))[:5]:
-        viewer_public = is_public_ip(conv.client_ip)
-        duration = (conv.last_seen - conv.first_seen) if conv.first_seen is not None and conv.last_seen is not None else None
-        detections.append(
-            {
-                "severity": "high" if viewer_public else "warning",
-                "summary": "Reverse VNC: a VNC server connected out to a listening viewer",
-                "details": (
-                    f"{conv.server_ip} (the desktop) dialled {conv.client_ip}:{conv.client_port} "
-                    f"({'external' if viewer_public else 'internal'} viewer)"
-                    + (f", UltraVNC repeater ID {conv.repeater_id}" if conv.repeater_id else "")
-                    + f"; handshake: {conv.handshake}; {conv.packets} packets"
-                    + (f" over {duration:.0f}s" if duration else "")
-                    + (f"; hello buffer strings: {', '.join(conv.hello_strings)}" if conv.hello_strings else "")
-                    + ". Remote-control malware (hVNC / UltraVNC backconnect) connects out like this to pass firewalls."
-                ),
-                "source": "VNC",
-                "mitre": "T1219",
-                "src": conv.server_ip,
-                "dst": f"{conv.client_ip}:{conv.client_port}",
-                "ts": conv.first_seen,
-            }
-        )
+    links: dict[tuple[str, str, int], list[VncConversation]] = defaultdict(list)
+    for conv in reverse:
+        links[(conv.server_ip, conv.client_ip, conv.client_port)].append(conv)
+    ranked_links = sorted(links.items(), key=lambda kv: (-sum(c.packets for c in kv[1]), kv[0]))
+    for (desktop, peer, peer_port), convs in ranked_links[:5]:
+        detections.append(_reverse_link_detection(desktop, peer, peer_port, convs))
 
     non_standard_ports = [port for port in server_ports if port not in VNC_PORTS
-                          and not any(c.reverse and c.server_port == port for c in conversations)]
+                          and not any(c.reverse and c.client_port == port for c in conversations)]
     if non_standard_ports:
         detections.append(
             {
@@ -834,6 +1165,8 @@ def analyze_vnc(
             )
 
     for (client_ip, server_ip), times in pair_first_seen.items():
+        if any(c.reverse and (c.client_ip, c.server_ip) == (client_ip, server_ip) for c in conversations):
+            continue  # re-registrations of a standby link are its lifecycle, above
         score = _beaconing_score(times)
         if score:
             detections.append(
@@ -859,13 +1192,16 @@ def analyze_vnc(
                     ),
                 }
             )
-        if session.last_seen is not None and session.first_seen is not None:
+        # A reverse link's lifetime is reported with its registration (the
+        # finding above): its length is the standby, not an active session.
+        if session.last_seen is not None and session.first_seen is not None and not session.reverse:
             duration = session.last_seen - session.first_seen
             if duration >= 4 * 3600:
                 anomalies.append(
                     {
                         "title": "Long-lived VNC session",
-                        "details": f"{session.client_ip} -> {session.server_ip} duration {duration:.0f}s",
+                        "details": f"viewer {session.client_ip} -> desktop {session.server_ip}:{session.server_port} "
+                        f"for {format_duration(duration)}",
                     }
                 )
 
@@ -903,6 +1239,8 @@ def analyze_vnc(
         first_seen=first_seen,
         last_seen=last_seen,
         duration_seconds=duration_seconds,
+        duplicate_frames=duplicate_frames,
+        keepalives=keepalive_total,
     )
 
 
@@ -1022,6 +1360,8 @@ def merge_vnc_summaries(
         duration_seconds = max(0.0, last_seen - first_seen)
 
     return VncSummary(
+        duplicate_frames=sum(getattr(item, "duplicate_frames", 0) for item in summary_list),
+        keepalives=sum(getattr(item, "keepalives", 0) for item in summary_list),
         path=Path("ALL_PCAPS"),
         total_packets=total_packets,
         vnc_packets=vnc_packets,

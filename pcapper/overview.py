@@ -51,6 +51,19 @@ from .utils import call_with_packet_view, fan_out
 from .rollup import merge_benign_claims, merge_undirected, record_digests, rollup_numeric_kind, union_count
 
 
+# The dedicated report behind a medium lead, by the detection's source.
+_MEDIUM_LEAD_COMMANDS = {
+    "vnc": "--vnc -v   (sessions, repeater ID, keepalive/reconnect lifecycle)",
+    "socks": "--socks -v",
+    "vpn": "--vpn -v",
+    "rdp": "--rdp -v",
+    "ssh": "--ssh -v",
+    "teamviewer": "--teamviewer -v",
+    "telnet": "--telnet -v",
+    "winrm": "--winrm -v",
+}
+
+
 @dataclass(frozen=True)
 class OverviewModuleResult:
     module: str
@@ -1576,23 +1589,25 @@ def _build_hunt_leads(
         evidence: str,
         first_seen: float | None = None,
         last_seen: float | None = None,
+        next_cmd: str = "",
     ) -> None:
         key = (entity.strip(), finding.strip())
         if not key[0] or not key[1] or key in seen:
             return
         seen.add(key)
         priority = "high" if score >= 85 else "medium" if score >= 70 else "low"
-        rows.append(
-            {
-                "score": int(score),
-                "priority": priority,
-                "entity": entity.strip(),
-                "finding": finding.strip(),
-                "evidence": evidence.strip(),
-                "first_seen": first_seen,
-                "last_seen": last_seen,
-            }
-        )
+        row: dict[str, object] = {
+            "score": int(score),
+            "priority": priority,
+            "entity": entity.strip(),
+            "finding": finding.strip(),
+            "evidence": evidence.strip(),
+            "first_seen": first_seen,
+            "last_seen": last_seen,
+        }
+        if next_cmd:
+            row["next"] = next_cmd
+        rows.append(row)
 
     for item in ip_activity:
         if not isinstance(item, dict):
@@ -1760,6 +1775,25 @@ def _build_hunt_leads(
                     entity="threat-correlation",
                     finding=f"Critical/high detections observed ({high_sev})",
                     evidence=result.highlights[0] if result.highlights else _module_metric_text(result.metrics),
+                )
+            # An attributed, ATT&CK-tagged medium detection (reverse VNC to a
+            # repeater, a SOCKS tunnel ...) is a lead of its own: without
+            # this a capture whose only finding is medium fell back to "top
+            # talker" leads that never named what was found.
+            for item in list(result.metrics.get("medium_leads", []) or [])[:3]:
+                if not isinstance(item, dict):
+                    continue
+                src = str(item.get("src", "") or "").strip()
+                dst = str(item.get("dst", "") or "").strip()
+                if not src:
+                    continue
+                add_lead(
+                    score=78,
+                    entity=f"{src} -> {dst}" if dst else src,
+                    finding=str(item.get("finding", "") or "").strip(),
+                    evidence=str(item.get("evidence", "") or "").strip(),
+                    first_seen=_coerce_ts(item.get("first_seen")),
+                    next_cmd=str(item.get("next", "") or ""),
                 )
         elif result.module == "scan":
             scanner_count = int(result.metrics.get("scanners", 0) or 0)
@@ -1938,6 +1972,30 @@ def _build_module_result(module: str, reason: str, summary: object) -> OverviewM
         ot_risk_score = getattr(summary, "ot_risk_score", None)
         if isinstance(ot_risk_score, int):
             metrics["ot_risk_score"] = ot_risk_score
+        metrics["medium_severity"] = int(sev_counts.get("warning", 0) + sev_counts.get("medium", 0))
+        medium_leads: list[dict[str, object]] = []
+        for item in detections:
+            if not isinstance(item, dict) or str(item.get("severity") or "").lower() not in {"warning", "medium"}:
+                continue
+            tag = str(item.get("attack") or item.get("mitre") or item.get("technique") or "").strip()
+            src = str(item.get("src") or "").strip()
+            if not tag or not src:
+                continue
+            source = str(item.get("source") or "").strip()
+            evidence = item.get("evidence")
+            evidence_text = "; ".join(str(v) for v in evidence[:3]) if isinstance(evidence, list) else str(evidence or "")
+            medium_leads.append({
+                "src": src,
+                "dst": str(item.get("dst") or "").strip(),
+                "finding": f"{item.get('summary')} [{tag}]",
+                "evidence": evidence_text or _truncate(str(item.get("details") or ""), 160),
+                "first_seen": item.get("ts"),
+                "next": _MEDIUM_LEAD_COMMANDS.get(source.lower(), ""),
+            })
+            if len(medium_leads) >= 3:
+                break
+        if medium_leads:
+            metrics["medium_leads"] = medium_leads
         if detections:
             highlights.append(
                 f"Detections: {len(detections)} (critical/high: {high_count})."

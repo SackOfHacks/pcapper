@@ -1068,12 +1068,22 @@ def _bpf_filtered(path: Path, bpf: str) -> Iterator[object]:
     from scapy.sendrecv import _offline_pcap_reader  # type: ignore
 
     prog = conf.prog.tcpdump
-    if DARWIN or not prog:
+    if not prog:
         reader = _offline_pcap_reader(str(path), bpf, True)
         try:
             yield from reader
         finally:
             reader.close()
+        return
+    if DARWIN:
+        if _in_process_bpf_available():
+            yield from _bpf_filtered_in_process(path, bpf)
+        else:
+            reader = _offline_pcap_reader(str(path), bpf, True)
+            try:
+                yield from reader
+            finally:
+                reader.close()
         return
     linktype = None
     if is_gzip_file(path):
@@ -1146,6 +1156,65 @@ def _bpf_filtered(path: Path, bpf: str) -> Iterator[object]:
             proc.kill()
         proc.wait()
         feeder.join()
+
+
+def _bpf_filtered_in_process(path: Path, bpf: str) -> Iterator[object]:
+    """macOS: Apple's tcpdump cannot read a capture from a pipe ("unknown
+    file format"), and handed the file instead it writes pcapng without the
+    interface's timestamp resolution (a nanosecond capture came back 1000x
+    late) and cannot open a ``.pcap.gz`` at all (the run then went
+    unfiltered). So the records of this process's own read -- hashing the
+    file, collecting a pcapng's details and inflating a compressed capture on
+    the way, as any read does -- are tested against the filter with libpcap's
+    ``pcap_offline_filter``, compiled once per link type exactly as tcpdump
+    compiles it, and only the ones that pass are dissected."""
+    import ctypes
+
+    from scapy.arch.common import compile_filter  # type: ignore
+    from scapy.libs import winpcapy  # type: ignore
+
+    from .rawcap import _open_reader
+
+    offline_filter = winpcapy._lib.pcap_offline_filter
+    offline_filter.argtypes = [
+        ctypes.POINTER(winpcapy.bpf_program),
+        ctypes.POINTER(winpcapy.pcap_pkthdr),
+        ctypes.c_char_p,
+    ]
+    offline_filter.restype = ctypes.c_int
+    programs: dict[int, object] = {}
+    header = winpcapy.pcap_pkthdr()
+    reader = _open_reader(str(path))
+    try:
+        for record in reader.records(None):
+            linktype = int(record.linktype)
+            program = programs.get(linktype)
+            if program is None:
+                program = programs[linktype] = compile_filter(bpf, linktype=linktype)
+            data = record.original
+            header.caplen = len(data)
+            header.len = int(record.wirelen or len(data))
+            if offline_filter(ctypes.byref(program), ctypes.byref(header), data):
+                yield record.materialize()
+    finally:
+        try:
+            reader.f.close()
+        except Exception:  # noqa: BLE001
+            pass
+        for program in programs.values():
+            try:
+                winpcapy.pcap_freecode(ctypes.byref(program))
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _in_process_bpf_available() -> bool:
+    try:
+        from scapy.libs import winpcapy  # type: ignore
+
+        return hasattr(winpcapy._lib, "pcap_offline_filter")
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def load_filtered_packets(

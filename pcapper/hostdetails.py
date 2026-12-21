@@ -1183,6 +1183,15 @@ def analyze_hostdetails(
         ).items()
     }
 
+    # What --services proved each endpoint runs (banner/handshake first, the
+    # port table only as its fallback): the renderer names a service from
+    # this, so VNC on 5500 or SSH on 2222 is named as --services names it.
+    service_names: dict[tuple[str, int], str] = {
+        (str(asset.ip), int(asset.port)): str(asset.service_name)
+        for asset in getattr(services_summary, "assets", []) or []
+        if str(asset.protocol).upper() == "TCP" and asset.service_name
+    }
+
     conversations: list[dict[str, object]] = []
     relevant_packets = 0
     for conv in ips_summary.conversations:
@@ -1228,6 +1237,12 @@ def analyze_hostdetails(
                 else "-",
                 "remote_service_ports": peer_service_ports,
                 "local_service_ports": local_service_ports,
+                "service_names": {
+                    str(port): service_names[(owner, int(port))]
+                    for owner, ports in ((peer, peer_service_ports), (target_ip, local_service_ports))
+                    for port in ports
+                    if (owner, int(port)) in service_names
+                },
             }
         )
 

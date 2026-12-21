@@ -3667,13 +3667,23 @@ def _analyze_paths(
             )
             progress.capture_plan(weights=weights, expected=expected)
         if _has_packet_filters(effective_bpf, time_start, time_end):
+            bpf_status: dict[str, object] = {}
             packets, meta = load_filtered_packets(
                 path,
                 show_status=show_status,
                 bpf=effective_bpf,
                 time_start=time_start,
                 time_end=time_end,
+                bpf_status=bpf_status,
             )
+            if effective_bpf and bpf_status.get("used_bpf") is False:
+                # load_filtered_packets falls back to the whole capture: say
+                # so, or a "--bpf udp" report silently covers every packet.
+                print(
+                    f"[pcapper] WARNING: BPF filter {effective_bpf!r} could not be applied to {path.name} "
+                    f"({bpf_status.get('error', 'unknown error')}); the analysis below covers the whole capture.",
+                    file=sys.stderr,
+                )
             if ip_scope_requested and timeline_ip:
                 ip_scope_enabled_for_path = True
         elif multi and not (lite_only and _streams_lite_plan(path, multi)):
