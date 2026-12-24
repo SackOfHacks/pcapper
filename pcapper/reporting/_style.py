@@ -431,6 +431,10 @@ def gap(hidden: int, tail: int, noun: str = "row", *, kept: bool = True, reveal:
 
 
 TOP_ROWS = 10  # a ranked table's default view: the top and the bottom this many
+# A column is padded no wider than this; a longer cell is still shown whole and
+# only its own row leaves the grid. Padded to a 54 KB option value, the -v
+# table of a 7 MB CoAP capture was 474 MB of spaces.
+_MAX_PAD_WIDTH = 300
 NEXT_STEPS = 3  # chained commands a report's default view suggests (-v: all)
 
 
@@ -479,7 +483,8 @@ def table(
         cells.append(row)
     head = list(header) + [""] * (ncols - len(header))
     col_w = [
-        max([visible_len(head[i])] + [visible_len(row[i]) for row in cells]) for i in range(ncols)
+        min(max([visible_len(head[i])] + [visible_len(row[i]) for row in cells]), _MAX_PAD_WIDTH)
+        for i in range(ncols)
     ]
     pad = " " * indent
 

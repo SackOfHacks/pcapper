@@ -104,7 +104,7 @@ def _extract_domains(text: str) -> list[str]:
     if not text:
         return []
     hits = re.findall(
-        r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}\b",
+        r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.){1,127}[a-zA-Z]{2,63}\b",
         text,
     )
     ordered: list[str] = []

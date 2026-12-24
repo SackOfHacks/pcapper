@@ -6,6 +6,43 @@ Every change adds its entry under **Unreleased**. A release adds its `## X.Y.Z �
 
 ## Unreleased
 
+## 3.7.0 — 2026-12-24
+
+### Security, performance and portability audit
+
+Every report was run over 49 synthetic hostile captures (one repeated token on every common port, as text and as protocol headers), every regular expression was timed on repeats of its own prefix, and mutated copies of the test captures went through every report. What hung, filled memory, crashed or wrote somewhere unexpected is fixed; `tests/test_hostile_input.py` holds an example of each.
+
+#### Security
+
+- **One HTTP response could hang `--files` for ever**, and every report built on it. A chunk size of `-6` was read as a number and moved the parser back onto its own line. A chunk size is now hex digits only, and a chunked body's end comes from its chunks instead of a text search that data containing `0\r\n\r\n` could fool.
+- **Quadratic text searches.** About fifty regular expressions took time proportional to the square of the text: `--netbios` and `--email` ran past 20 s on a 7 MB capture holding runs of the letter "a", and now take 0.2 s. File and host names are matched in linear time with the same results; the other searches have limits real values do not reach (an address is at most 254 characters, a flag's content 512).
+- **SMB captured from the middle of a transfer** copied the rest of the stream for every record in it, half a gigabyte for one 64 KB frame of magics. The copies are now limited, and `--files` scans such a stream for file names once instead of once per record.
+- **One LDAP segment could end a run.** scapy re-encoded a chain of ASN.1 messages for each message in it: minutes in every report, or a `RecursionError`. pcapper now takes the bytes that were on the wire.
+- **Extracted file names.** The expression that cleaned artifact names was mistyped and cleaned nothing, so terminal escapes and `<>:"|?*` reached reports and disk. On Windows `evil.exe:hidden` wrote the payload to an alternate data stream behind an empty `evil.exe`. Control characters, text-direction overrides and characters Windows reserves are now `_`, every Windows device name is defused (`CONIN$`, `COM¹`, `con .txt`), and long names are shortened with their extension kept.
+- **Extraction no longer overwrites evidence** after 9,999 files of the same name, and a file that cannot be written is reported instead of skipped.
+- **API keys stay with their service.** The VirusTotal, AbuseIPDB and OTX keys were sent on to whatever host a redirect named. Answers are limited to 8 MB, and a lookup that times out mid-answer or returns something unexpected fails alone instead of ending `--ips`.
+- **`--suricata` stops inflating a compressed capture** before the temporary disk is full.
+- **Output directories are private on older Linux systems.** Where the C library cannot change a mode without following links (glibc before 2.32, musl), new output directories silently kept the default mode. `--baseline` directories are now private too.
+
+#### Fixed
+
+- **`--kerberos` crashed on captures with Kerberos traffic to report**, and **`--streams -v` on any capture with a TCP stream** (`TypeError`). Both came in with the report review below, after 3.6.0, so no release had them.
+- **`--webrequests` gave each response to the wrong request.** On a kept-alive connection the status of `/admin` was shown on the request after it. Requests and responses are now paired in order; HEAD answers, interim (1xx) responses and pipelined requests are handled.
+- **A CoAP option longer than any integer** no longer drops its packet from the analysis.
+
+#### Performance
+
+- **`--webrequests` on a download** re-read everything received so far for each packet: 16 MB took 20 s and now takes 1.6 s, and time grows in step with size. At most 1 MB of a request's body is kept (`PCAPPER_MAX_WEB_REQUEST_BODY`).
+- **One long value no longer pads a whole table.** The `--coap -v` report of a 7 MB capture was 474 MB, nearly all spaces; it is 3 MB. The value is still shown whole.
+- **The packet cache is sized to the memory of a Windows machine**, as on Linux, instead of a fixed million packets.
+
+#### Portability
+
+- **Reports can be redirected on Windows.** `pcapper capture.pcap --overview > report.txt` ended in a `UnicodeEncodeError` unless Python was in UTF-8 mode. Redirected output there is now UTF-8 (`PYTHONIOENCODING` still decides when set); in a C or other non-UTF-8 locale elsewhere, a character the locale lacks becomes `?`.
+- **tshark and Suricata output is read as UTF-8** on every system. On Windows one unexpected byte lost all of it.
+- **No false "world-writable" warnings on Windows**, where every directory reports the same mode bits.
+- **Artifact names are the same on every system** for the same capture: a Windows path in a name used to be shortened to its file name on Windows only.
+
 ### Every report answers its own question and chains to the rest
 
 A function-by-function review against what an incident responder, SOC triager or threat hunter needs from each analysis. A report's default view now answers that analysis's question; what another analysis owns is that analysis's, and the report says where in a closing **Next** section (`pcapper <capture> --dnsqueries -ip 10.0.0.5   every lookup the host made`), at most three steps (`-v` lists all; a `-summarize` report suggests `-summarize` runs). A report without steps of its own points to the host its findings name most (`--hostdetails -ip`, `--timeline -ip`).

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .textscan import SuffixedRun
 from .utils import is_public_ip as _is_public_ip, packet_length, extract_ascii_strings as _extract_ascii_strings
 import re
 from collections import Counter
@@ -123,8 +124,8 @@ SUSPICIOUS_PATTERNS = [
     ),
     (
         re.compile(
-            r"auditd.*(halt|stopp|exiting)|stopping\s+(rsyslog|systemd-journald|auditd)|"
-            r"audit.*daemon.*(stop|disabl)",
+            r"auditd.{0,256}(halt|stopp|exiting)|stopping\s+(rsyslog|systemd-journald|auditd)|"
+            r"audit.{0,256}daemon.{0,256}(stop|disabl)",
             re.IGNORECASE,
         ),
         "Logging daemon stopped (anti-forensics)",
@@ -135,8 +136,9 @@ SUSPICIOUS_PATTERNS = [
     ),
 ]
 
-FILE_NAME_RE = re.compile(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
+FILE_NAME_RE = SuffixedRun(
+    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
     re.IGNORECASE,
 )
 

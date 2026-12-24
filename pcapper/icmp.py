@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .textscan import SuffixedRun
 from .utils import is_private_ip as _is_private_ip, packet_length
 from .utils import is_public_ip as _is_public_ip
 import re
@@ -25,8 +26,9 @@ _IPV6_NH_ICMPV6 = 58
 
 # Filenames worth surfacing from an ICMP payload (covert-channel carriers and
 # staged tooling). Compiled once; this runs inside the per-packet loop.
-_PAYLOAD_FILENAME_RE = re.compile(
-    r"[\w\-.()\[\] ]+\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|jpg|jpeg|png|gif|bmp|tiff)",
+_PAYLOAD_FILENAME_RE = SuffixedRun(
+    r"[\w\-.()\[\] ]+",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|jpg|jpeg|png|gif|bmp|tiff)",
     re.IGNORECASE,
 )
 

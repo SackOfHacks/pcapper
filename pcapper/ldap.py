@@ -15,7 +15,7 @@ from .files import analyze_files
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
 from .progress import run_with_busy_status
-from .utils import counter_inc, decode_payload, extract_packet_endpoints, memoize_analysis, safe_float, set_add_cap
+from .utils import counter_inc, decode_payload, extract_packet_endpoints, memoize_analysis, safe_float, set_add_cap, transport_payload
 
 try:
     from scapy.layers.inet import IP, TCP, UDP  # type: ignore
@@ -438,7 +438,7 @@ def analyze_ldap(
                 if _is_public_ip(dst_ip):
                     counter_inc(public_endpoints, dst_ip)
 
-            payload = bytes(getattr(tcp_layer, "payload", b""))
+            payload = transport_payload(tcp_layer)
             if payload and payload.startswith(_HTTP_REQUEST_STARTS):
                 url, ua, method = _parse_http_request(payload)
                 if url:

@@ -10,6 +10,7 @@ from typing import Iterable, Optional
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import iter_packets
+from .textscan import SuffixedRun
 from .utils import is_private_ip as _is_private_ipv4, memoize_analysis, safe_float
 
 try:
@@ -18,8 +19,9 @@ except Exception:
     ARP = None  # type: ignore
 
 
-_FILENAME_RE = re.compile(
-    r"[\w\-.()\[\] ]+\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|jpg|jpeg|png|gif|iso|img|tar|gz|7z|rar)",
+_FILENAME_RE = SuffixedRun(
+    r"[\w\-.()\[\] ]+",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|jpg|jpeg|png|gif|iso|img|tar|gz|7z|rar)",
     re.IGNORECASE,
 )
 _PRINTABLE_RUN_RE = re.compile(r"[ -~]{6,}")

@@ -8,6 +8,7 @@ from typing import Optional
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
+from .textscan import SuffixedRun
 from .utils import beacon_score as _beaconing_score
 from .utils import (
     env_int,
@@ -113,8 +114,9 @@ SUSPICIOUS_PLAINTEXT = [
     (re.compile(r"wget\s+|curl\s+|tftp\s+", re.IGNORECASE), "File transfer tooling"),
 ]
 
-FILE_NAME_RE = re.compile(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*\.(?:exe|bin|elf|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
+FILE_NAME_RE = SuffixedRun(
+    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
+    r"\.(?:exe|bin|elf|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
     re.IGNORECASE,
 )
 

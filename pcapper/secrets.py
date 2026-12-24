@@ -46,7 +46,7 @@ _WORD_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z][a-z]{3,}|[a-z]{4,}|[A-Z]{4,})(?![a
 _VOWELS = set("aeiouAEIOU")
 # A name in CamelCase ("MaxTempTableSize", "ContentEncoding") is an
 # identifier that happens to use the Base64 alphabet, not Base64.
-_IDENTIFIER_RE = re.compile(r"(?:[A-Z][a-z]+){2,}|[a-z]+(?:[A-Z][a-z]+)+")
+_IDENTIFIER_RE = re.compile(r"(?:[A-Z][a-z]+){2,}|(?<![a-z])[a-z]+(?:[A-Z][a-z]+)+")
 
 BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
 BASE64URL_RE = re.compile(
@@ -54,7 +54,7 @@ BASE64URL_RE = re.compile(
 )
 HEX_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{16,}(?![0-9A-Fa-f])")
 URLENC_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){4,}")
-JWT_RE = re.compile(r"[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]{8,})?")
+JWT_RE = re.compile(r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]{8,})?")
 
 PRINTABLE_BYTES = set(range(32, 127)) | {9, 10, 13}
 

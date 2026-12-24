@@ -81,7 +81,11 @@ def _run_tshark(
     ``threats.py`` already handles its own subprocess calls.
     """
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        # tshark writes UTF-8 whatever the locale; decoded as a Windows code
+        # page, one byte it does not define lost the whole output.
+        return subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
+        )
     except subprocess.TimeoutExpired:
         return None
 

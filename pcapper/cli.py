@@ -2988,7 +2988,7 @@ def _finish_baselines(
                 if target.is_dir() or len(groups) > 1 or not target.suffix:
                     target = target / name
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
+                restrict_dir_permissions(target.parent)
                 _warn_output_path(target.parent)
                 write_baseline(snapshot, target)
                 saved_to = target
@@ -5586,7 +5586,27 @@ def _analyze_paths(
     return 0
 
 
+def _make_output_encodable() -> None:
+    """Let every report be written to whatever stdout and stderr are.
+
+    Redirected on Windows they take the ANSI code page, in a C locale ASCII,
+    and neither has the rules a report is drawn with: ``pcapper x.pcap --dns >
+    report.txt`` ended in a UnicodeEncodeError. A redirected stream on Windows
+    is UTF-8 unless PYTHONIOENCODING says otherwise; elsewhere the locale is
+    kept and what it lacks becomes "?".
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if os.name == "nt" and not os.environ.get("PYTHONIOENCODING") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+            else:
+                stream.reconfigure(errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError, ValueError):
+            continue  # replaced by something that takes any text, or closed
+
+
 def main() -> int:
+    _make_output_encodable()
     # At exit the interpreter's last collection walks every object still
     # alive -- millions with a capture's packets in memory: 3.6 s of a run's
     # end for 250,000 packets, ~16 s with their analyses' results. Frozen,

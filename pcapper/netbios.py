@@ -23,6 +23,7 @@ except ImportError:
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
+from .textscan import SuffixedRun
 from .utils import extract_packet_endpoints, memoize_analysis, safe_float, packet_length
 from .utils import is_public_ip as _is_public_ip
 
@@ -593,17 +594,23 @@ def _extract_node_status_entries(layer_obj: object) -> List[Tuple[str, int, str,
     return entries
 
 
+_PAYLOAD_FILENAME_RE = SuffixedRun(
+    r"[\w\-.()\[\] ]+",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|mkv|mp4|avi|mov|wmv|flv|webm|jpg|jpeg|png|gif|bmp|tiff|iso|img|tar|gz|7z|rar)",
+    re.IGNORECASE,
+)
+
+
 def _scan_filenames(data: bytes) -> List[str]:
     found = set()
-    pattern = r"[\w\-.()\[\] ]+\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|mkv|mp4|avi|mov|wmv|flv|webm|jpg|jpeg|png|gif|bmp|tiff|iso|img|tar|gz|7z|rar)"
     try:
         text = data.decode("utf-16-le", errors="ignore")
-        found.update(re.findall(pattern, text, re.IGNORECASE))
+        found.update(_PAYLOAD_FILENAME_RE.findall(text))
     except Exception:
         pass
     try:
         text = data.decode("latin-1", errors="ignore")
-        found.update(re.findall(pattern, text, re.IGNORECASE))
+        found.update(_PAYLOAD_FILENAME_RE.findall(text))
     except Exception:
         pass
     return list(found)

@@ -13,6 +13,7 @@ from typing import Optional
 
 from .ioc import analyze_iocs
 from .threats import analyze_threats
+from .textscan import SuffixedRun
 from .utils import fan_out
 
 _TECHNIQUE_ID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
@@ -641,7 +642,7 @@ def _extract_iocs(evidence: list[str]) -> list[str]:
             parsed = _parse_ip(token)
             if parsed:
                 iocs.add(parsed)
-        for token in re.findall(r"\b[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", entry):
+        for token in _HOST_TOKEN_RE.findall(entry):
             lowered = token.lower()
             if _looks_like_domain(lowered):
                 iocs.add(lowered)
@@ -651,14 +652,18 @@ def _extract_iocs(evidence: list[str]) -> list[str]:
     return sorted(iocs)
 
 
+_ARTIFACT_RE = SuffixedRun(
+    r"\b[\w.-]+",
+    r"\.(?:exe|dll|ps1|bat|zip|7z|rar|docm|xlsm|csv|bin|pcap)\b",
+    re.IGNORECASE,
+)
+_HOST_TOKEN_RE = SuffixedRun(r"\b[a-zA-Z0-9.-]+", r"\.[a-zA-Z]{2,}\b")
+
+
 def _extract_artifacts(summary_text: str, details: str) -> list[str]:
     artifacts: set[str] = set()
     blob = f"{summary_text} {details}"
-    for match in re.findall(
-        r"\b[\w.-]+\.(?:exe|dll|ps1|bat|zip|7z|rar|docm|xlsm|csv|bin|pcap)\b",
-        blob,
-        re.IGNORECASE,
-    ):
+    for match in _ARTIFACT_RE.findall(blob):
         artifacts.add(match)
     return sorted(artifacts)
 
@@ -669,7 +674,7 @@ def _extract_hosts_from_text(text: str) -> set[str]:
         parsed = _parse_ip(ip_token)
         if parsed:
             hosts.add(parsed)
-    for token in re.findall(r"\b[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", text):
+    for token in _HOST_TOKEN_RE.findall(text):
         lowered = token.lower()
         if _looks_like_domain(lowered):
             hosts.add(lowered)

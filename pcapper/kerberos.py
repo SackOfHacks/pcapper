@@ -39,9 +39,9 @@ def _kerberos_roles(
         return dst_ip, src_ip, sport
     return None
 
-UPN_RE = re.compile(r"\b([A-Za-z0-9._$-]{3,})@([A-Za-z0-9.-]{3,})\b")
+UPN_RE = re.compile(r"\b([A-Za-z0-9._$-]{3,255})@([A-Za-z0-9.-]{3,255})\b")
 SPN_RE = re.compile(
-    r"\b([A-Za-z0-9._-]{3,}/[A-Za-z0-9._:-]{3,})(?:@([A-Za-z0-9.-]{3,}))?\b"
+    r"\b([A-Za-z0-9._-]{3,255}/[A-Za-z0-9._:-]{3,255})(?:@([A-Za-z0-9.-]{3,255}))?\b"
 )
 ERR_RE = re.compile(r"\bKDC_ERR_[A-Z0-9_]+\b")
 REQ_RE = re.compile(
@@ -1614,9 +1614,9 @@ def analyze_kerberos(
         technique = _ATTACK_TECHNIQUES.get(str(item.get("attack", "")))
         if technique:
             detection["attack"] = technique
-        clients = item.get("clients")
-        if isinstance(clients, list) and clients:
-            detection["top_sources"] = [(str(ip), int(n)) for ip, n in clients]
+        top_clients = item.get("clients")
+        if isinstance(top_clients, list) and top_clients:
+            detection["top_sources"] = [(str(ip), int(n)) for ip, n in top_clients]
         detections.append(detection)
 
     return KerberosAnalysis(

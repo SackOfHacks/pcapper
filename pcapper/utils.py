@@ -332,7 +332,10 @@ def restrict_permissions(path: Path) -> None:
             return
         try:
             os.chmod(path, mode, follow_symlinks=False)
-        except TypeError:  # pragma: no cover - older/platform-specific Python
+        except (TypeError, NotImplementedError):
+            # glibc before 2.32 and musl cannot chmod without following links
+            # (a symlink was ruled out above); swallowed, that left every output
+            # directory there at the umask's mode.
             path.chmod(mode)
     except Exception:
         pass
@@ -347,7 +350,7 @@ def restrict_dir_permissions(path: Path) -> None:
     propagate exactly as a bare ``mkdir`` would — only the chmod is best effort.
     """
     created = not path.exists()
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if created:
         restrict_permissions(path)
 
@@ -437,9 +440,16 @@ def safe_write_bytes(path: Path, data: bytes) -> None:
         handle.write(data)
 
 
+# Windows reports 0777 for every directory and executable, whatever the ACL
+# says: warnings read from it called C:\\Program Files world-writable.
+_HAVE_MODE_BITS = os.name == "posix"
+
+
 def output_path_warnings(path: Path) -> list[str]:
     """Security notes for output locations that may leak names or allow races."""
     warnings: list[str] = []
+    if not _HAVE_MODE_BITS:
+        return warnings
     try:
         path_obj = Path(path)
         check = path_obj if path_obj.exists() else path_obj.parent
@@ -469,6 +479,8 @@ def executable_path_warnings(path: Path) -> list[str]:
         p = Path(path)
         if not p.is_absolute():
             warnings.append(f"Executable path is not absolute: {p}")
+        if not _HAVE_MODE_BITS:
+            return warnings
         for candidate in (p, p.parent):
             try:
                 st = candidate.stat()

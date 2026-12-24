@@ -77,7 +77,7 @@ def test_llmnr_reaches_the_dns_analyzer(tmp_path: Path) -> None:
 
 def _run(*args: str) -> str:
     out = subprocess.run([sys.executable, "-m", "pcapper", *args, "--no-color", "--no-status"],
-                         capture_output=True, text=True, timeout=300, cwd=Path(__file__).resolve().parents[1])
+                         capture_output=True, text=True, encoding="utf-8", timeout=300, cwd=Path(__file__).resolve().parents[1])
     assert out.returncode == 0, out.stderr[-1500:]
     return re.sub(r"\x1b\[[0-9;]*m", "", out.stdout)
 
@@ -108,6 +108,6 @@ def test_cli_scopes_to_one_host_and_merges_captures(tmp_path: Path) -> None:
 def test_json_export_carries_every_lookup(tmp_path: Path) -> None:
     out = tmp_path / "out.json"
     _run(str(_capture(tmp_path)), "--dnsqueries", "--json", str(out))
-    data = json.loads(out.read_text())
+    data = json.loads(out.read_text(encoding="utf-8"))
     records = data["summaries"]["dnsqueries"]["queries"]
     assert len(records) == 7 and {r["status"] for r in records} == {"answered", "no response", "response only"}

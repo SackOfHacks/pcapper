@@ -31,10 +31,10 @@ except Exception:  # pragma: no cover
 
 
 FLAG_PATTERNS = [
-    re.compile(r"(flag\{[^}]{4,}\})", re.IGNORECASE),
-    re.compile(r"(ctf\{[^}]{4,}\})", re.IGNORECASE),
-    re.compile(r"(htb\{[^}]{4,}\})", re.IGNORECASE),
-    re.compile(r"(picoCTF\{[^}]{4,}\})", re.IGNORECASE),
+    re.compile(r"(flag\{[^}]{4,512}\})", re.IGNORECASE),
+    re.compile(r"(ctf\{[^}]{4,512}\})", re.IGNORECASE),
+    re.compile(r"(htb\{[^}]{4,512}\})", re.IGNORECASE),
+    re.compile(r"(picoCTF\{[^}]{4,512}\})", re.IGNORECASE),
 ]
 
 FILE_HINT_PATTERNS = [
@@ -47,7 +47,7 @@ FILE_HINT_PATTERNS = [
 ]
 
 SECRETISH_PATTERNS = [
-    re.compile(r"\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
 ]

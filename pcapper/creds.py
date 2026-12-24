@@ -150,7 +150,7 @@ HTTP_TOKEN_AUTH_RE = re.compile(
     r"(?i)authorization:\s*(?:token|api[_-]?key)\s+([A-Za-z0-9._~+/=-]{6,})"
 )
 HTTP_DIGEST_USER_RE = re.compile(
-    r"(?i)authorization:\s*digest[^\r\n]*\busername=\"([^\"]+)\""
+    r"(?i)authorization:\s*digest[^\r\n]{0,2048}?\busername=\"([^\"]+)\""
 )
 HTTP_COOKIE_RE = re.compile(r"(?i)\bcookie:\s*([^\r\n]+)")
 HTTP_NTLM_RE = re.compile(r"(?i)authorization:\s*ntlm\s+([A-Za-z0-9+/=]+)")

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from .utils import shannon_entropy as _shannon_entropy
 import ipaddress
-import json
 import re
 import time
 import urllib.error
@@ -14,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .lite import UNSUPPORTED, LitePacket
+from .lookups import api_request, read_json, vt_attributes
 from .pcap_cache import PcapMeta, iter_packets
 from .progress import build_statusbar
 from .utils import (
@@ -414,13 +414,12 @@ def _vt_lookup_domain(
     # The name came off the wire; percent-encode it so a "/" or "?" in a
     # hostile qname cannot rewrite the request path or query.
     url = "https://www.virustotal.com/api/v3/domains/" + urllib.parse.quote(domain, safe="")
-    headers = {"x-apikey": api_key}
-    req = urllib.request.Request(url, headers=headers)
+    req = api_request(url, secrets={"x-apikey": api_key})
     try:
         with urllib.request.urlopen(req, timeout=VT_TIMEOUT) as resp:
             if resp.status != 200:
                 return None, f"VT lookup failed for {domain}: HTTP {resp.status}"
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            payload = read_json(resp)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None, None
@@ -430,7 +429,7 @@ def _vt_lookup_domain(
     except Exception as exc:
         return None, f"VT lookup failed for {domain}: {type(exc).__name__}: {exc}"
 
-    attrs = payload.get("data", {}).get("attributes", {})
+    attrs = vt_attributes(payload)
     stats = attrs.get("last_analysis_stats", {}) or {}
     result = {
         "domain": domain,

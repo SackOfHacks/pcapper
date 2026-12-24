@@ -31,8 +31,8 @@ except Exception:  # pragma: no cover
 # Every parsed request is kept as a WebRequestEntry (the report and the JSON
 # export list them); a proxy log of a busy segment can hold millions.
 MAX_WEB_REQUESTS = env_int("PCAPPER_MAX_WEB_REQUESTS", 50000, minimum=1)
-# Responses waiting to be paired with their request, per conversation.
-_MAX_PENDING_RESPONSES = 256
+# Requests waiting for their response, per conversation.
+_MAX_UNANSWERED = 256
 
 
 HTTP_REQUEST_LINE_RE = re.compile(
@@ -350,128 +350,151 @@ def _extract_request_from_block(
     }
 
 
-def _consume_http_requests(buffer: str) -> tuple[list[dict[str, object]], str]:
-    if not buffer or "HTTP/" not in buffer:
-        if len(buffer) > 262144:
-            return [], buffer[-131072:]
-        return [], buffer
+# Header bytes read before a message without an end to them is given up on.
+_MAX_HEADER_CHARS = 65536
+# What is kept of a request's body (an upload's rest is skipped, not held).
+MAX_REQUEST_BODY = env_int("PCAPPER_MAX_WEB_REQUEST_BODY", 1024 * 1024, minimum=1)
+# Text held back over all streams, waiting for the rest of its message.
+_MAX_HELD_CHARS = 256 * 1024 * 1024
 
+
+# A segment that opens a message, as nearly every message does.
+_MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n")
+
+
+class _HttpDirection:
+    """The text of one direction of a connection not parsed yet.
+
+    A message is parsed when all of it that is needed is there, not tried
+    again with every segment: a download was joined and searched from its
+    start for each of its packets, 20 s for 16 MB and four times that for
+    twice the size.
+    """
+
+    __slots__ = ("parts", "size", "need", "skip")
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.size = 0
+        self.need = 0  # characters the message at the start is known to take
+        self.skip = 0  # characters of a body nobody reads, still to come
+
+    def add(self, text: str) -> Optional[str]:
+        """The held text with ``text``, once there is something to parse."""
+        if self.skip and _MESSAGE_START_RE.match(text):
+            # The body ended early: an answer to HEAD declares a length and has
+            # none, and segments missing from the capture are not counted.
+            self.skip = 0
+        if self.skip:
+            dropped = min(self.skip, len(text))
+            self.skip -= dropped
+            text = text[dropped:]
+            if not text:
+                return None
+        self.parts.append(text)
+        self.size += len(text)
+        if self.size < self.need:
+            return None
+        return self.parts[0] if len(self.parts) == 1 else "".join(self.parts)
+
+    def hold(self, text: str, need: int, skip: int) -> None:
+        self.parts = [text] if text else []
+        self.size = len(text)
+        self.need = need
+        self.skip = skip
+
+
+def _unfinished_line(text: str) -> str:
+    """The end of ``text`` a message could still start in: a start line is one
+    line, so its last one."""
+    return text[text.rfind("\n") + 1 :][-_MAX_HEADER_CHARS // 4 :]
+
+
+def _header_block(buffer: str, start: int) -> Optional[tuple[int, dict[str, str]]]:
+    """(end of the header block of the message at ``start``, its headers);
+    None while the block is incomplete."""
+    line_end = buffer.find("\n", start)
+    if line_end == -1:
+        return None
+    header_end = buffer.find("\r\n\r\n", line_end - 1 if buffer[line_end - 1] == "\r" else line_end)
+    term_len = 4
+    if header_end == -1:
+        header_end = buffer.find("\n\n", line_end)
+        term_len = 2
+    if header_end == -1:
+        return None
+    end = header_end + term_len
+    headers, _body_start = _parse_headers(buffer[start:end].splitlines()[1:])
+    return end, headers
+
+
+def _content_length(headers: dict[str, str]) -> int:
+    text = str(headers.get("content-length", "") or "").strip()
+    if not (text.isascii() and text.isdigit()) or len(text) > 18:
+        return 0
+    return int(text)
+
+
+def _consume_http_requests(buffer: str) -> tuple[list[dict[str, object]], str, int, int]:
+    """(the complete requests in ``buffer``, the text to hold for the next
+    segment, the length that text must reach, the characters to skip)."""
     out: list[dict[str, object]] = []
     cursor = 0
-    while True:
+    while "HTTP/" in buffer:
         match = HTTP_REQUEST_LINE_RE.search(buffer, cursor)
         if not match:
             break
-        start = int(match.start())
-        method = str(match.group(1) or "").upper()
-        uri = str(match.group(2) or "").strip()
-        http_version = str(match.group(3) or "").strip()
-
-        line_end = buffer.find("\n", start)
-        if line_end == -1:
-            break
-
-        header_end = buffer.find("\r\n\r\n", line_end)
-        term_len = 4
-        if header_end == -1:
-            header_end = buffer.find("\n\n", line_end)
-            term_len = 2
-        if header_end == -1:
-            # Incomplete request headers; keep from this request start.
-            return out, buffer[start:]
-
-        header_block_end = header_end + term_len
-        header_block = buffer[start:header_block_end]
-        header_lines = header_block.splitlines()
-        headers, _body_start = _parse_headers(
-            header_lines[1:] if len(header_lines) > 1 else []
-        )
-
-        content_length = 0
-        cl_text = str(headers.get("content-length", "") or "").strip()
-        if cl_text.isdigit():
-            try:
-                content_length = max(0, int(cl_text))
-            except Exception:
-                content_length = 0
-
-        block_end = header_block_end + content_length
-        if block_end > len(buffer):
-            return out, buffer[start:]
-
-        body_text = buffer[header_block_end:block_end] if content_length > 0 else ""
+        start = match.start()
+        block = _header_block(buffer, start)
+        if block is None:
+            held = buffer[start:]
+            return out, held if len(held) <= _MAX_HEADER_CHARS else "", 0, 0
+        header_end, headers = block
+        content_length = _content_length(headers)
+        kept = min(content_length, MAX_REQUEST_BODY)
+        if header_end + kept > len(buffer):
+            return out, buffer[start:], header_end + kept - start, 0
         out.append(
             _extract_request_from_block(
-                method, uri, http_version, header_block, body_text
+                str(match.group(1) or "").upper(),
+                str(match.group(2) or "").strip(),
+                str(match.group(3) or "").strip(),
+                buffer[start:header_end],
+                buffer[header_end : header_end + kept],
             )
         )
-        cursor = block_end
-
-    remaining = buffer[cursor:]
-    if len(remaining) > 262144:
-        remaining = remaining[-131072:]
-    return out, remaining
+        cursor = header_end + content_length
+        if cursor > len(buffer):
+            return out, "", 0, cursor - len(buffer)
+    return out, _unfinished_line(buffer[cursor:]), 0, 0
 
 
-def _consume_http_responses(buffer: str) -> tuple[list[tuple[int, str, str]], str]:
-    if not buffer or "HTTP/" not in buffer:
-        if len(buffer) > 262144:
-            return [], buffer[-131072:]
-        return [], buffer
-
+def _consume_http_responses(buffer: str) -> tuple[list[tuple[int, str, str]], str, int, int]:
+    """As :func:`_consume_http_requests`, for (code, reason, location) of the
+    final responses. A response counts once its headers are read; its body is
+    skipped, not held."""
     out: list[tuple[int, str, str]] = []
     cursor = 0
-    while True:
+    while "HTTP/" in buffer:
         match = HTTP_RESPONSE_LINE_RE.search(buffer, cursor)
         if not match:
             break
-        start = int(match.start())
-        line_end = buffer.find("\n", start)
-        if line_end == -1:
-            break
-        header_end = buffer.find("\r\n\r\n", line_end)
-        term_len = 4
-        if header_end == -1:
-            header_end = buffer.find("\n\n", line_end)
-            term_len = 2
-        if header_end == -1:
-            return out, buffer[start:]
-
-        header_block_end = header_end + term_len
-        header_block = buffer[start:header_block_end]
-        header_lines = header_block.splitlines()
-        headers, _body_start = _parse_headers(
-            header_lines[1:] if len(header_lines) > 1 else []
-        )
-
-        code_text = str(match.group(2) or "").strip()
-        reason_text = str(match.group(3) or "").strip()
-        location_text = str(headers.get("location", "") or "").strip()
-        try:
-            code_value = int(code_text)
-        except Exception:
-            code_value = 0
-
-        content_length = 0
-        cl_text = str(headers.get("content-length", "") or "").strip()
-        if cl_text.isdigit():
-            try:
-                content_length = max(0, int(cl_text))
-            except Exception:
-                content_length = 0
-
-        block_end = header_block_end + content_length
-        if block_end > len(buffer):
-            return out, buffer[start:]
-
-        if code_value > 0:
-            out.append((code_value, reason_text, location_text))
-        cursor = block_end
-
-    remaining = buffer[cursor:]
-    if len(remaining) > 262144:
-        remaining = remaining[-131072:]
-    return out, remaining
+        start = match.start()
+        block = _header_block(buffer, start)
+        if block is None:
+            held = buffer[start:]
+            return out, held if len(held) <= _MAX_HEADER_CHARS else "", 0, 0
+        header_end, headers = block
+        code = int(match.group(2))
+        if code >= 200:  # 1xx: the final response is still to come
+            out.append(
+                (code, str(match.group(3) or "").strip(), str(headers.get("location", "") or "").strip())
+            )
+        # RFC 9112 section 6.3: these have no body, whatever their headers say.
+        cursor = header_end + (0 if code < 200 or code in (204, 304) else _content_length(headers))
+        if cursor > len(buffer):
+            return out, "", 0, cursor - len(buffer)
+    return out, _unfinished_line(buffer[cursor:]), 0, 0
 
 
 @memoize_analysis
@@ -579,12 +602,71 @@ def analyze_webrequests(
     server_counts: Counter[str] = Counter()
     risk_level_counts: Counter[str] = Counter()
     requests: list[WebRequestEntry] = []
-    stream_buffers: dict[tuple[str, str, int, int], str] = {}
-    response_stream_buffers: dict[tuple[str, str, int, int], str] = {}
-    response_queues: dict[tuple[str, str, int, int], deque[tuple[int, str, str]]] = {}
+    Flow = tuple[str, str, int, int]
+    request_streams: dict[Flow, _HttpDirection] = {}
+    response_streams: dict[Flow, _HttpDirection] = {}
+    # Requests in the order sent; HTTP/1.1 answers in that order.
+    unanswered: dict[Flow, deque[dict[str, object]]] = {}
+    held_chars = 0
     dropped_requests = 0
     skipped_packets = 0
     first_skip_error: str | None = None
+
+    def _parse_segment(streams, key, text, consume):  # type: ignore[no-untyped-def]
+        """The messages ``text`` completes in its direction's stream."""
+        nonlocal held_chars
+        stream = streams.get(key) or _HttpDirection()
+        held_chars -= stream.size
+        joined = stream.add(text)
+        found: list = []
+        if joined is not None:
+            found, rest, need, skip = consume(joined)
+            stream.hold(rest, need, skip)
+        streams.pop(key, None)  # re-inserted last: the first one is the longest idle
+        if stream.size or stream.skip:
+            streams[key] = stream
+            held_chars += stream.size
+        while held_chars > _MAX_HELD_CHARS and streams:
+            held_chars -= streams.pop(next(iter(streams))).size
+        return found
+
+    def _record(entry: dict[str, object], answer: Optional[tuple[int, str, str]]) -> None:
+        """Count and list a request whose response is known, or known not to come."""
+        nonlocal dropped_requests
+        code, reason, location = answer or (None, "", "")
+        entry.update(response_code=code, response_name=reason or "-", response_location=location)
+        if not _matches_search(
+            **{
+                name: entry[name]
+                for name in (
+                    "method", "host", "uri", "request_line", "headers", "params", "body",
+                    "response_code", "response_name", "response_location",
+                )
+            }  # type: ignore[arg-type]
+        ):
+            return
+        method, host, uri = str(entry["method"]), str(entry["host"]), str(entry["uri"])
+        if post_filter_enabled and method.upper() != "POST":
+            return
+        if high_filter_enabled and str(entry["risk_level"]).lower() == "low":
+            return
+        risk_level_counts[str(entry["risk_level"])] += 1
+        method_counts[method] += 1
+        port = int(entry["dst_port"] or 0)  # type: ignore[call-overload]
+        if port > 0:
+            request_port_counts[port] += 1
+            if port in COMMON_HTTP_PROXY_PORTS:
+                proxy_port_counts[port] += 1
+        if host and host != "-":
+            host_counts[host] += 1
+        if uri and uri != "-":
+            uri_counts[uri] += 1
+        client_counts[str(entry["src_ip"])] += 1
+        server_counts[str(entry["dst_ip"])] += 1
+        if len(requests) >= MAX_WEB_REQUESTS:
+            dropped_requests += 1
+            return
+        requests.append(WebRequestEntry(**entry))  # type: ignore[arg-type]
 
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
         total_packets += 1
@@ -605,19 +687,14 @@ def analyze_webrequests(
             s_port, d_port = src_port, dst_port
             stream_key = (src_ip, dst_ip, s_port, d_port)
 
-            existing_resp = response_stream_buffers.get(stream_key, "")
-            combined_resp = existing_resp + text
-            parsed_responses, remaining_resp = _consume_http_responses(combined_resp)
-            response_stream_buffers[stream_key] = remaining_resp
-            if parsed_responses and s_port > 0 and d_port > 0:
-                conv_key = (dst_ip, src_ip, d_port, s_port)
-                queue = response_queues.setdefault(conv_key, deque(maxlen=_MAX_PENDING_RESPONSES))
-                queue.extend(parsed_responses)
+            answers = _parse_segment(response_streams, stream_key, text, _consume_http_responses)
+            waiting = unanswered.get((dst_ip, src_ip, d_port, s_port)) if answers else None
+            for answer in answers:
+                if not waiting:
+                    break  # its request is not in the capture
+                _record(waiting.popleft(), answer)
 
-            existing = stream_buffers.get(stream_key, "")
-            combined = existing + text
-            parsed_requests, remaining = _consume_http_requests(combined)
-            stream_buffers[stream_key] = remaining
+            parsed_requests = _parse_segment(request_streams, stream_key, text, _consume_http_requests)
             if not parsed_requests:
                 continue
             http_packets += 1
@@ -637,80 +714,39 @@ def analyze_webrequests(
                 risk_score, risk_level, risk_reasons = _score_request(
                     method, dst_ip, uri, headers, params, body
                 )
-                response_code: Optional[int] = None
-                response_name = "-"
-                response_location = ""
-                if s_port > 0 and d_port > 0:
-                    conv_key = (src_ip, dst_ip, s_port, d_port)
-                    queue = response_queues.get(conv_key)
-                    if queue:
-                        code_value, reason_value, location_value = queue.popleft()
-                        response_code = int(code_value)
-                        response_name = str(reason_value or "").strip() or "-"
-                        response_location = str(location_value or "").strip()
-                request_line = str(item.get("request_line", "") or "")
-                if not _matches_search(
-                    method=method,
-                    host=host,
-                    uri=uri,
-                    request_line=request_line,
-                    headers=headers,
-                    params=params,
-                    body=body,
-                    response_code=response_code,
-                    response_name=response_name,
-                    response_location=response_location,
-                ):
-                    continue
-                if post_filter_enabled and method.upper() != "POST":
-                    continue
-                if high_filter_enabled and str(risk_level).lower() == "low":
-                    continue
-                risk_level_counts[risk_level] += 1
-                method_counts[method] += 1
-                request_port = int(dst_port or 0)
-                if request_port > 0:
-                    request_port_counts[request_port] += 1
-                    if request_port in COMMON_HTTP_PROXY_PORTS:
-                        proxy_port_counts[request_port] += 1
-                if host and host != "-":
-                    host_counts[host] += 1
-                if uri and uri != "-":
-                    uri_counts[uri] += 1
-                client_counts[src_ip] += 1
-                server_counts[dst_ip] += 1
-                if len(requests) >= MAX_WEB_REQUESTS:
-                    dropped_requests += 1
-                    continue
-                requests.append(
-                    WebRequestEntry(
-                        packet_number=total_packets,
-                        ts=ts,
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                        src_port=src_port,
-                        dst_port=dst_port,
-                        target_role=target_role,
-                        method=method,
-                        host=host,
-                        uri=uri,
-                        http_version=str(item.get("http_version", "") or "-"),
-                        params=params,
-                        headers=headers,
-                        request_line=request_line,
-                        body=body,
-                        response_code=response_code,
-                        response_name=response_name,
-                        response_location=response_location,
-                        risk_score=risk_score,
-                        risk_level=risk_level,
-                        risk_reasons=risk_reasons,
-                    )
+                queue = unanswered.setdefault(stream_key, deque())
+                if len(queue) >= _MAX_UNANSWERED:
+                    _record(queue.popleft(), None)
+                queue.append(
+                    {
+                        "packet_number": total_packets,
+                        "ts": ts,
+                        "src_ip": src_ip,
+                        "dst_ip": dst_ip,
+                        "src_port": src_port,
+                        "dst_port": dst_port,
+                        "target_role": target_role,
+                        "method": method,
+                        "host": host,
+                        "uri": uri,
+                        "http_version": str(item.get("http_version", "") or "-"),
+                        "params": params,
+                        "headers": headers,
+                        "request_line": str(item.get("request_line", "") or ""),
+                        "body": body,
+                        "risk_score": risk_score,
+                        "risk_level": risk_level,
+                        "risk_reasons": risk_reasons,
+                    }
                 )
         except Exception as exc:  # noqa: BLE001 — one malformed segment must not end the pass
             skipped_packets += 1
             if first_skip_error is None:
                 first_skip_error = f"{type(exc).__name__}: {exc}"
+
+    for queue in unanswered.values():
+        for entry in queue:
+            _record(entry, None)
 
     if skipped_packets:
         errors.append(

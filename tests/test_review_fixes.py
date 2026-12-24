@@ -413,7 +413,7 @@ class TestDnsVirusTotalHygiene:
             def __exit__(self, *a):
                 return False
 
-            def read(self):
+            def read(self, _size=-1):
                 return b'{"data": {"attributes": {"last_analysis_stats": {}}}}'
 
         def fake_urlopen(req, timeout):
@@ -511,7 +511,7 @@ class TestHttpVirusTotalHygiene:
             def __exit__(self, *a):
                 return False
 
-            def read(self):
+            def read(self, _size=-1):
                 return b'{"data": {"attributes": {"last_analysis_stats": {}}}}'
 
         def fake_urlopen(req, timeout):

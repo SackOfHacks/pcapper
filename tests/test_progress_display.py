@@ -182,7 +182,7 @@ def test_dry_run_roots_are_what_the_shared_pass_already_dry_runs(pcap) -> None:
     run in production (never Suricata, a lookup or an export)."""
     from pcapper import cli, sharedpass
 
-    src = Path(cli.__file__).read_text()
+    src = Path(cli.__file__).read_text(encoding="utf-8")
     loop = src[src.index("        for step in ordered_steps:"):src.index("        if forced_view_for_path:")]
     orchestrators = {name for names in cli._DRY_RUN_STEP_ROOTS.values() for name in names
                      if getattr(getattr(cli, name), "_pcapper_fan_out", False)}

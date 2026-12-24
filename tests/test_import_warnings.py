@@ -16,7 +16,7 @@ def test_cli_import_emits_no_cryptography_deprecation_warning() -> None:
     result = subprocess.run(
         [sys.executable, "-W", "default", "-c", "import pcapper.cli"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=True,
     )
     assert "CryptographyDeprecationWarning" not in result.stderr, result.stderr

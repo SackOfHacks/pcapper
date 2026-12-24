@@ -60,10 +60,10 @@ def clean_url(url: str) -> str:
     return url if "." in host and not host.endswith(".") else ""
 
 URL_PATTERN = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
-EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]{1,254}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}")
 # Non-capturing: with a group, findall() returns the group's last repetition
 # ("www.adobe.com" -> "adobe."), which was every domain this listed.
-DOMAIN_PATTERN = re.compile(r"\b(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}\b")
+DOMAIN_PATTERN = re.compile(r"\b(?:[A-Za-z0-9-]{1,63}\.){1,127}[A-Za-z]{2,63}\b")
 FLAG_PATTERN = re.compile(r"\b(?:flag|ctf|picoctf)\{[^}]{1,220}\}", re.IGNORECASE)
 BASE64_LONG_PATTERN = re.compile(r"\b(?:[A-Za-z0-9+/]{40,}={0,2})\b")
 HEX_BLOB_PATTERN = re.compile(r"\b(?:0x)?[A-Fa-f0-9]{32,}\b")

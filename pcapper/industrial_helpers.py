@@ -449,28 +449,32 @@ class TPKTTCPReassembler:
         return b"".join(frames)
 
     def _complete_frames(self, data: bytes) -> tuple[list[bytes], bytes]:
+        # A cursor, not ``data = data[n:]``: that copied the rest once per
+        # frame, a gigabyte for one 64 KB segment of two-byte headers.
         frames: list[bytes] = []
-        while data:
-            start = data.find(b"\x03\x00")
+        pos = 0
+        end = len(data)
+        while pos < end:
+            start = data.find(b"\x03\x00", pos)
             if start < 0:
                 remainder = b"\x03" if data.endswith(b"\x03") else b""
-                if len(data) > len(remainder):
+                if end - pos > len(remainder):
                     self._report_framing()
                 return frames, remainder
-            if start:
+            if start > pos:
                 self._report_framing()
-                data = data[start:]
-            if len(data) < 4:
-                return frames, data
-            frame_length = int.from_bytes(data[2:4], "big")
+                pos = start
+            if end - pos < 4:
+                return frames, data[pos:]
+            frame_length = int.from_bytes(data[pos + 2 : pos + 4], "big")
             if frame_length < 7:
                 self._report_framing()
-                data = data[2:]
+                pos += 2
                 continue
-            if len(data) < frame_length:
-                return frames, data
-            frames.append(data[:frame_length])
-            data = data[frame_length:]
+            if end - pos < frame_length:
+                return frames, data[pos:]
+            frames.append(data[pos : pos + frame_length])
+            pos += frame_length
         return frames, b""
 
     def _report(self, message: str) -> None:

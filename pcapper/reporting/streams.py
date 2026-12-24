@@ -94,7 +94,7 @@ def render_streams_summary(summary: StreamSummary, verbose: bool = False) -> str
     rep.section("Selected stream" if selected else "Streams", st.table(
         ["Stream"] + (["Stream ID"] if wide else []) + ["Flow", "Start"] + (["Stop"] if wide else [])
         + ["Duration", "Traffic", "Service", "State"] + (["Reassembly"] if wide else []),
-        [_row(r) for r in shown], align="r" + "l" * 20, widths=None if wide else (None, 38, None, None, None, 10, 22),
+        [_row(r) for r in shown], align="r" + "l" * 20, widths=() if wide else (None, 38, None, None, None, 10, 22),
         max_rows=20, noun="stream",
     ) + ([st.dim("  largest first; Stream is Wireshark's tcp.stream number (-v lists every stream in time order)")]
          if not selected and not wide and len(shown) > 1 else []))
