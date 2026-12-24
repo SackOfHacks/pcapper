@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from .quic_initial import CryptoStream, client_initials, crypto_fragments
+from .tls import _parse_raw_client_hello
+from .utils import extract_packet_endpoints, is_public_ip, memoize_analysis, safe_float, transport_payload
 from .utils import env_int
 
 try:
@@ -23,6 +25,10 @@ MAX_QUIC_FLOWS = env_int("PCAPPER_MAX_QUIC_FLOWS", 50000, minimum=1)
 # happens to be 443/784 and whose payload passes the header check is reported
 # as a QUIC server.
 _EPHEMERAL_PORT_MIN = 1024
+# Connections whose ClientHello is still arriving (it can span several
+# Initial packets); one that never completes stops holding memory here.
+_MAX_PENDING_HELLOS = 4096
+_VERSION_NAMES = {0x00000001: "v1", 0x6B3343CF: "v2", 0x00000000: "version negotiation"}
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,9 @@ class QuicSummary:
     first_seen: Optional[float]
     last_seen: Optional[float]
     duration_seconds: Optional[float]
+    # One record per connection whose ClientHello was read: ts, client,
+    # client_port, server, server_port, version, sni, alpn, ja4, ech.
+    connections: list[dict[str, object]] = field(default_factory=list)
 
 
 def _looks_like_quic(payload: bytes) -> bool:
@@ -71,6 +80,33 @@ def _parse_version(payload: bytes) -> Optional[str]:
         return None
     version = int.from_bytes(payload[1:5], "big")
     return f"0x{version:08x}"
+
+
+def quic_version_name(version: object) -> str:
+    """A version as the RFCs name it: "v1", "v2", "draft-29" ..."""
+    try:
+        value = int(str(version), 16)
+    except ValueError:
+        return str(version)
+    if value in _VERSION_NAMES:
+        return _VERSION_NAMES[value]
+    if value >> 8 == 0xFF0000:
+        return f"draft-{value & 0xFF}"
+    if value & 0x0F0F0F0F == 0x0A0A0A0A:
+        return "grease"
+    return str(version)
+
+
+def _client_hello_fields(message: bytes) -> Optional[tuple[str, tuple[str, ...], str, bool]]:
+    """(server name, ALPN, JA4, ECH offered) of a ClientHello handshake
+    message, read with the TLS analyzer's parser. JA4 opens with "q" for
+    QUIC where TLS over TCP has "t" (FoxIO JA4 spec)."""
+    if len(message) > 0x4000:
+        return None
+    hello = _parse_raw_client_hello(b"\x16\x03\x01" + len(message).to_bytes(2, "big") + message)
+    if hello is None:
+        return None
+    return hello.sni or "", tuple(hello.alpn), "q" + hello.ja4[1:], bool(hello.ech_present)
 
 
 def _quic_roles(
@@ -109,6 +145,9 @@ def analyze_quic(
         )
 
     total_packets = 0
+    connections: list[dict[str, object]] = []
+    hello_streams: dict[tuple[object, ...], CryptoStream] = {}
+    hellos_read: set[tuple[str, int, str, int]] = set()
     quic_packets = 0
     clients: Counter[str] = Counter()
     servers: Counter[str] = Counter()
@@ -184,18 +223,106 @@ def analyze_quic(
         else:
             flow_cap_reached = True
 
+        # The ClientHello, from the client's Initial packets: their keys come
+        # from the connection ID the client picked (RFC 9001 section 5.2), so
+        # the server name, ALPN and JA4 are as readable as in TLS over TCP.
+        conn_key = (client, sport, server, server_port)
+        if src_ip == client and payload[0] & 0x80 and conn_key not in hellos_read:
+            # The bytes as captured: a dissector's rebuild could re-encode
+            # the header the packet protection is computed over.
+            for dcid, plain in client_initials(transport_payload(udp) or payload):
+                stream_key = conn_key + (dcid,)
+                stream = hello_streams.get(stream_key)
+                if stream is None:
+                    if len(hello_streams) >= _MAX_PENDING_HELLOS:
+                        continue
+                    stream = hello_streams[stream_key] = CryptoStream()
+                for offset, data in crypto_fragments(plain):
+                    stream.add(offset, data)
+                message = stream.client_hello()
+                if message is None:
+                    continue
+                del hello_streams[stream_key]
+                if len(hellos_read) < MAX_QUIC_FLOWS:
+                    hellos_read.add(conn_key)
+                fields = _client_hello_fields(message)
+                if fields is not None and len(connections) < MAX_QUIC_FLOWS:
+                    sni, alpn, ja4, ech = fields
+                    connections.append({
+                        "ts": ts, "client": client, "client_port": sport, "server": server,
+                        "server_port": server_port, "version": quic_version_name(version or ""),
+                        "sni": sni, "alpn": list(alpn), "ja4": ja4, "ech": ech,
+                    })
+                break
+
     if flow_cap_reached:
         errors.append(
             f"QUIC flow tracking capped at {MAX_QUIC_FLOWS}; additional flows "
             "were omitted from flow counts."
         )
 
-    if quic_packets:
+    # A browser names the site in every QUIC handshake: HTTP/3 is only tried
+    # after that name advertised it (Alt-Svc or an HTTPS record). A client
+    # that dials a bare IP over QUIC -- Merlin's HTTP/3 agent, a custom
+    # implant -- names nothing.
+    unnamed: dict[tuple[str, str, int], list[dict[str, object]]] = {}
+    for conn in connections:
+        if not conn["sni"] and is_public_ip(str(conn["server"])):
+            key = (str(conn["client"]), str(conn["server"]), int(conn["server_port"]))  # type: ignore[call-overload]
+            unnamed.setdefault(key, []).append(conn)
+    if unnamed:
+        ranked = sorted(unnamed.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        (client, server, port), conns = ranked[0]
+        total = sum(len(v) for v in unnamed.values())
+        ja4s = sorted({str(c["ja4"]) for c in conns})
+        more = len(ranked) - 1
+        # The title names the pair; the JA4 is the pivot, so it comes before
+        # anything a narrow terminal could cut.
+        # The evidence and ranked peers are what --threats keeps a finding by.
+        client_counts: Counter[str] = Counter()
+        server_counts: Counter[str] = Counter()
+        for (c_ip, s_ip, _port), items in ranked:
+            client_counts[c_ip] += len(items)
+            server_counts[s_ip] += len(items)
         detections.append(
             {
-                "severity": "info",
-                "summary": "QUIC traffic observed",
-                "details": f"{quic_packets} QUIC-like packets detected; check for HTTP/3 usage.",
+                "severity": "warning",
+                "summary": "QUIC to a bare IP, no server name: C2 or tunnel tooling",
+                # The JA4 first: --threats prefixes the source and confidence,
+                # and a fingerprint cut short pivots nowhere.
+                "details": (
+                    f"JA4 {ja4s[0]}" + (f" +{len(ja4s) - 1}" if len(ja4s) > 1 else "")
+                    + f"; {len(conns)} handshake{'s' if len(conns) != 1 else ''} to :{port} named no site"
+                    + " (browsers always do)"
+                    + (f"; {more} more pair{'s' if more != 1 else ''}, {total} handshakes in all" if more else "")
+                ),
+                "src": client,
+                "dst": server,
+                "evidence": [f"{c_ip} -> {s_ip}:{s_port} handshakes={len(items)} ja4={items[0]['ja4']}"
+                             for (c_ip, s_ip, s_port), items in ranked[:5]],
+                "top_clients": client_counts.most_common(8),
+                "top_servers": server_counts.most_common(8),
+            }
+        )
+
+    # SMB over QUIC (ALPN "smb") is Windows file sharing on UDP 443, sealed
+    # end to end: --smb sees none of it, and an internet server is a file
+    # transfer out of the network to review.
+    smb_out = [c for c in connections if "smb" in (c["alpn"] or []) and is_public_ip(str(c["server"]))]
+    if smb_out:
+        first = smb_out[0]
+        servers_named = sorted({f"{c['server']} ({c['sni'] or 'no SNI'})" for c in smb_out})
+        detections.append(
+            {
+                "severity": "warning",
+                "summary": "SMB over QUIC to an internet server",
+                "details": (
+                    f"{len(smb_out)} SMB-over-QUIC connection(s) to {', '.join(servers_named[:2])}"
+                    + (f" +{len(servers_named) - 2}" if len(servers_named) > 2 else "")
+                    + "; the file traffic is sealed, so --smb cannot see it."
+                ),
+                "src": first["client"],
+                "dst": first["server"],
             }
         )
 
@@ -217,4 +344,5 @@ def analyze_quic(
         first_seen=first_seen,
         last_seen=last_seen,
         duration_seconds=duration,
+        connections=connections,
     )

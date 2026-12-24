@@ -16,8 +16,8 @@ _PROCONOS_CPU_MODE_SERVICE = 0x400E
 # ProConOS / ProConOS eCLR is the IEC 61131 runtime on Phoenix Contact (and many
 # OEM) PLCs. Messages start with marker byte 0xcc. The Redpoint proconos-info
 # probe (`cc01000b4002000047ee`) reads the ladder-logic runtime, PLC type,
-# project name, boot project and PROJECT SOURCE CODE — i.e. it uploads the
-# control logic, which is both reconnaissance and logic theft.
+# project name, boot project and a project-source status ("Project Source
+# Code: Exist" in its example output): device fingerprinting, not the logic.
 
 
 def _parse_commands(payload: bytes) -> list[str]:
@@ -50,18 +50,18 @@ def _detect_anomalies(
     if any("Read Project/Program Info" in c and "Request" in c for c in commands):
         anomalies.append(
             IndustrialAnomaly(
-                severity="HIGH",
-                title="ProConOS Program/Project Disclosure",
+                severity="MEDIUM",
+                title="ProConOS Project Information Read",
                 description=(
-                    "ProConOS read-project request — discloses the ladder-logic "
-                    "runtime, PLC type and PROJECT SOURCE CODE (control-logic "
-                    "upload / theft + device fingerprinting). Confirm it is an "
-                    "authorized engineering station."
+                    "ProConOS read-project request (the Redpoint proconos-info probe): returns the "
+                    "runtime version, PLC type, project and boot-project names and whether the project "
+                    "source is stored on the PLC. Device fingerprinting; confirm an authorized "
+                    "engineering station."
                 ),
                 src=src_ip,
                 dst=dst_ip,
                 ts=ts,
-                attack="T0845 Program Upload; T0888 Remote System Information Discovery",
+                attack="T0888 Remote System Information Discovery",
                 evidence=[c for c in commands if c],
             )
         )

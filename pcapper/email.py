@@ -2161,8 +2161,17 @@ def analyze_email(
             {
                 "severity": "high" if logins else "medium",
                 "summary": "Email credential exposure detected" if logins else "Token or secret in email content",
-                "details": f"Observed {sum(password_counts.values())} password and {sum(secret_counts.values())} secret artifacts.",
+                # Whose, and where: the counts alone ("1 password and 1 secret
+                # artifacts") named neither. The values are --creds'.
+                "details": (
+                    (f"Cleartext mail login for {', '.join(u for u, _ in username_counts.most_common(3))}"
+                     if username_counts else f"{sum(password_counts.values())} password(s) in the clear")
+                    + (", accepted by the server" if auth_success_by_client else "")
+                    + (f"; {sum(secret_counts.values())} token(s) in content" if secret_counts else "")
+                    + " (T1040; --creds shows the secrets and whether they worked)."
+                ) if logins else f"Observed {sum(secret_counts.values())} token or secret artifact(s) in message content.",
                 "source": "EMAIL",
+                "mitre": "T1040" if logins else "",
             }
         )
 

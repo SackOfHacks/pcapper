@@ -4,6 +4,8 @@ the URLs, emails and domains they contain."""
 
 from __future__ import annotations
 
+import re
+
 from ..strings import StringsSummary
 from . import _style as st
 from ._common import _render_deterministic_checks
@@ -12,6 +14,11 @@ from ._common import _render_deterministic_checks
 def _checks(summary: StringsSummary, key: str) -> list[str]:
     dc = summary.deterministic_checks or {}
     return [str(v) for v in (dc.get(key, []) or []) if str(v).strip()]
+
+
+# A URL a certificate names (revocation lists, OCSP responders, issuer
+# certificates, policy statements): --certificates' to show.
+_PKI_URL_RE = re.compile(r"(?i)//(?:crl\d*|ocsp|cacerts?|aia|pki)\.|/pki(?:ops)?/|/cps$|\.(?:crl|crt|cer|p7c)$|/repository")
 
 
 def _values(items: list, label_text: str, total: int | None = None) -> list[str]:
@@ -54,18 +61,31 @@ def render_strings_summary(summary: StringsSummary) -> str:
     def _pairs(pairs: list) -> str:
         return ", ".join(f"{ip} ({n})" for ip, n in pairs) or "-"
 
+    def _flow(d: dict) -> str:
+        src = (d.get("top_sources") or [("-", 0)])[0][0]
+        dst = (d.get("top_destinations") or [("-", 0)])[0][0]
+        return f"{src} -> {dst}"
+
     if summary.suspicious_details:
-        rows = [[d.get("value", "-"), st.count(d.get("count", 0)), ", ".join(d.get("reasons", [])) or "-",
-                 _pairs(d.get("top_sources", [])), _pairs(d.get("top_destinations", []))] for d in summary.suspicious_details]
+        rows = [[d.get("value", "-"), st.count(d.get("count", 0)), ", ".join(d.get("reasons", [])) or "-", _flow(d)]
+                for d in summary.suspicious_details]
     else:
-        rows = [[i.value, st.count(i.count), "-", "-", "-"] for i in summary.suspicious_strings]
-    rep.section("Suspicious strings", st.table(["String", "Count", "Reason", "Sources", "Destinations"], rows,
-                                               align="lrlll", widths=(64, None, 40, 40, 40), noun="string"))
-    rep.section("Anomalies", st.bullets([str(a) for a in (summary.anomalies or [])], max_items=None))
+        rows = [[i.value, st.count(i.count), "-", "-"] for i in summary.suspicious_strings]
+    rep.section("Suspicious strings", st.table(["String", "Count", "Reason", "Top flow"], rows,
+                                               align="lrll", widths=(52, None, 22, 33), noun="string"))
+    # The table says each suspicious string once; the anomaly list said it again.
+    rep.section("Anomalies", st.bullets([str(a) for a in (summary.anomalies or [])
+                                         if not str(a).startswith(("Suspicious string:", "Suspicious string indicators"))],
+                                        max_items=None))
     totals = getattr(summary, "ranking_totals", None) or {}
-    rep.section("URLs", _values(summary.urls, "URL", totals.get("urls")))
+    tls_urls = set(getattr(summary, "tls_urls", None) or [])
+    pki = [i for i in summary.urls if i.value in tls_urls or _PKI_URL_RE.search(str(i.value))]
+    urls = [i for i in summary.urls if not (i.value in tls_urls or _PKI_URL_RE.search(str(i.value)))]
+    rep.section("URLs", _values(urls, "URL", None) + ([st.dim(f"  + {st.plural(len(pki), 'certificate URL')} "
+                                                               "(CRL, OCSP, CA): -v lists them")] if pki and not st.verbose() else []))
+    rep.section("Certificate URLs", _values(pki, "URL", None), detail=True)
     rep.section("Emails", _values(summary.emails, "Email", totals.get("emails")))
-    rep.section("Domains", _values(summary.domains, "Domain", totals.get("domains")))
+    rep.section("Domains", _values(summary.domains, "Domain", totals.get("domains")), detail=True)
     rep.section("OT/ICS markers", st.bullets([str(i) for i in (summary.ot_findings or [])], max_items=15, noun="marker"))
     rep.section("CTF markers", st.bullets([str(i) for i in (summary.ctf_indicators or [])], max_items=15, noun="marker"))
     # The analyzer keeps the 20 most and the 20 least common strings: the
@@ -76,7 +96,7 @@ def render_strings_summary(summary: StringsSummary) -> str:
         ["String", "Count"], [[i.value, st.count(i.count)] for i in [*(summary.top_strings or []), *bottom]],
         align="lr", widths=(100,), noun="string", total=summary.unique_strings or None,
         tail=len(bottom) if st.verbose() else st.TOP_ROWS,
-    ))
+    ), detail=True)
     hosts: list[str] = []
     for role, mapping in (("client", summary.client_strings), ("server", summary.server_strings)):
         for ip, items in (mapping or {}).items():
@@ -97,4 +117,12 @@ def render_strings_summary(summary: StringsSummary) -> str:
             ("ctf_flag_or_challenge_markers", "CTF Flag / Challenge Markers"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    reasons_seen = " ".join(", ".join(d.get("reasons", [])) for d in (summary.suspicious_details or [])).lower()
+    top_src = next(((d.get("top_sources") or [("", 0)])[0][0] for d in (summary.suspicious_details or [])), "")
+    rep.chain(
+        ("--creds", "the credentials, with whether they worked") if creds or "credential" in reasons_seen else None,
+        ("--secrets", "the encoded values, decoded") if "token" in reasons_seen or "key" in reasons_seen else None,
+        (f"--hostdetails -ip {top_src}", "the host sending the suspicious strings") if top_src and top_src != "-" else None,
+        ("--webrequests", "the HTTP requests behind the URLs") if urls else None,
+    )
     return rep.render()

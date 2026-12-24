@@ -118,6 +118,20 @@ def _children(data: bytes, start: int, stop: int) -> Iterator[tuple[int, int, in
         pos = ve
 
 
+def _children_cut(data: bytes, start: int, stop: int) -> Iterator[tuple[int, int, int]]:
+    """``_children``, except that a last element the segment cuts short is
+    yielded ending at ``stop``: a SASL bind's token (a Kerberos AP-REQ with
+    its PAC) runs on into the next segment, its mechanism does not."""
+    pos = start
+    while pos < stop:
+        tag, vs, ve = _tlv(data, pos, stop)
+        if ve > stop:
+            yield tag, vs, stop
+            return
+        yield tag, vs, ve
+        pos = ve
+
+
 def _filter(data: bytes, pos: int, end: int, depth: int = 0) -> tuple[str, int]:
     if depth > 32:
         raise ValueError("filter too deep")
@@ -216,7 +230,7 @@ def _decode_op(data: bytes, msg_id: int, tag: int, vs: int, ve: int) -> LdapMess
         msg.truncated = True
     stop = min(ve, len(data))
     if op == 0:  # BindRequest: version, name, authentication
-        items = list(_children(data, vs, stop))
+        items = list(_children_cut(data, vs, stop))
         if len(items) >= 2:
             msg.dn = _text(data[items[1][1]:items[1][2]])
         if len(items) >= 3:
@@ -224,7 +238,7 @@ def _decode_op(data: bytes, msg_id: int, tag: int, vs: int, ve: int) -> LdapMess
             if atag == 0x80:
                 msg.auth, msg.password = "simple", _text(data[avs:ave])
             elif atag == 0xA3:
-                mech = _octet_strings(data, avs, ave)
+                mech = [_text(data[a:b]) for t, a, b in _children_cut(data, avs, ave) if t == 0x04]
                 msg.auth = "sasl:" + (mech[0] if mech else "?")
                 if len(mech) > 1 and mech[0].upper() == "PLAIN":
                     parts = mech[1].split("\x00")

@@ -36,12 +36,12 @@ def render_vlan_summary(summary: VlanSummary, limit: int = 20, verbose: bool = F
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("VLANs", st.table(
         ["VLAN", "Packets", "Bytes", "Hosts", "MACs", "Protocols", "First", "Last"],
         [[v.vlan_id, st.count(v.packets), st.size(v.bytes), st.count(len(v.src_ips | v.dst_ips)), st.count(len(v.src_macs | v.dst_macs)),
           st.top(v.protocols, 4), st.ts(v.first_seen), st.ts(v.last_seen)] for v in stats],
-        align="rrrrrlll", max_rows=20, noun="VLAN",
+        align="rrrrrlll", widths=(None, None, None, None, None, 30), max_rows=20, noun="VLAN",
     ))
     rep.section("Hosts per VLAN", st.table(
         ["VLAN", "Hosts"],

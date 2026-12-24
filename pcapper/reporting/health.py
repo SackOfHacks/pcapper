@@ -40,7 +40,7 @@ def render_health_summary(summary: HealthSummary) -> str:
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     syn_only = max(0, summary.tcp_syn - summary.tcp_syn_ack)
     rst_ratio = summary.tcp_rst / summary.tcp_syn if summary.tcp_syn else 0.0

@@ -185,6 +185,11 @@ class SmbSummary:
     threat_hypotheses: List[Dict[str, object]]
     benign_context: List[str]
     errors: List[str]
+    # observed_users/domains come from the logons (NTLM AUTHENTICATE in a
+    # session setup); these from printable strings in any SMB payload -- a
+    # heuristic that also reads binary data and file content as names.
+    string_users: Counter[str] = field(default_factory=Counter)
+    string_domains: Counter[str] = field(default_factory=Counter)
 
 
 # --- Constants ---
@@ -192,6 +197,15 @@ class SmbSummary:
 SMB1_MAGIC = b"\xffSMB"
 SMB2_MAGIC = b"\xfeSMB"
 SMB3_TRANSFORM_MAGIC = b"\xfdSMB"
+
+
+def smb1_offer_only(record: bytes) -> bool:
+    """An SMB1 NEGOTIATE request: the opening offer every Windows client sends
+    (dialects up to "SMB 2.???"), which a modern server answers in SMB2. It
+    says what a client can speak, not that SMBv1 is in use; any SMB1 reply,
+    or any other SMB1 command, is."""
+    return len(record) >= 10 and record[:4] == SMB1_MAGIC and record[4] == 0x72 and not record[9] & 0x80
+
 
 # SMB2 Commands
 SMB2_COM_NEGOTIATE = 0x00
@@ -276,7 +290,7 @@ STATUS_PASSWORD_EXPIRED = 0xC0000071
 STATUS_BAD_NETWORK_NAME = 0xC00000CC  # Share not found
 STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
 
-NT_STATUS_MAP = {
+NT_STATUS_MAP = {  # MS-ERREF 2.3.1
     0xC0000022: "Access Denied",
     0xC000006D: "Logon Failure",
     0xC0000234: "Account Locked",
@@ -284,6 +298,27 @@ NT_STATUS_MAP = {
     0xC00000CC: "Bad Network Name",
     0xC0000034: "Object Not Found",
     0x00000000: "Success",
+    0x00000103: "Pending",
+    0x80000005: "Buffer Overflow",
+    0x80000006: "No More Files",
+    0xC0000016: "More Processing Required",
+    0xC000000D: "Invalid Parameter",
+    0xC000000F: "No Such File",
+    0xC0000035: "Object Name Collision",
+    0xC000003A: "Object Path Not Found",
+    0xC0000043: "Sharing Violation",
+    0xC0000064: "No Such User",
+    0xC000006A: "Wrong Password",
+    0xC000006E: "Account Restriction",
+    0xC0000072: "Account Disabled",
+    0xC00000BB: "Not Supported",
+    0xC0000120: "Cancelled",
+    0xC0000128: "File Closed",
+    0xC0000193: "Account Expired",
+    0xC0000203: "User Session Deleted",
+    # The reply MS17-010 scanners read as "vulnerable" to their PeekNamedPipe probe.
+    0xC0000205: "Insufficient Server Resources",
+    0xC0000225: "Not Found",
 }
 
 SMB2_DIALECT_MAP = {
@@ -398,6 +433,8 @@ def analyze_smb(
     artifacts: Set[str] = set()
     observed_users: Counter[str] = Counter()
     observed_domains: Counter[str] = Counter()
+    string_users: Counter[str] = Counter()  # scraped from payload strings: a heuristic
+    string_domains: Counter[str] = Counter()
     analysis_notes: List[str] = []
 
     # State tracking
@@ -1747,9 +1784,17 @@ def analyze_smb(
         if tcp_layer is None:
             continue
         try:
-            raw_layer = tcp_layer.getlayer(Raw) if Raw is not None else None
+            # The segment's bytes as captured. scapy dissects 445/139 into
+            # NBTSession/SMB2_Header/... and leaves in Raw only the part it
+            # could not account for, so ``getlayer(Raw)`` was the SMB2 body
+            # without its NetBIOS and SMB headers -- every dialect, command
+            # and status in it lost (see voip._transport_payload).
+            inner = tcp_layer.payload
             try:
-                payload = bytes(raw_layer) if raw_layer is not None else bytes(tcp_layer.payload)
+                if type(inner).__name__ == "Padding":
+                    payload = bytes(inner)  # an empty segment's Ethernet padding, as before
+                else:
+                    payload = bytes(getattr(inner, "original", None) or b"") or bytes(inner)
             except Exception:
                 payload = b""
             if not payload:
@@ -1810,14 +1855,17 @@ def analyze_smb(
                         )
 
                 elif smb_data.startswith(SMB1_MAGIC):
-                    counter_inc(versions, "SMB1")
-                    if versions.get("SMB1", 0) == 1:
+                    if not smb1_offer_only(smb_data):
+                        counter_inc(versions, "SMB1")
+                    if versions.get("SMB1", 0) == 1 and not smb1_offer_only(smb_data):
                         _append_capped(
                             anomalies,
                             SmbAnomaly(
-                                "HIGH",
-                                "SMBv1 Detected",
-                                "Legacy, insecure SMBv1 protocol in use (EternalBlue/WannaCry-class exposure); common in OT/legacy environments.",
+                                "MEDIUM",
+                                "SMBv1 in use",
+                                "SMB1 beyond the opening negotiate: an MS17-010 (EternalBlue/WannaCry-class) exposure "
+                                "where unpatched; common on legacy and OT hosts. A client merely offering SMB1 in its "
+                                "first negotiate is not counted.",
                                 total_packets,
                                 packet_client,
                                 packet_server,
@@ -1881,9 +1929,9 @@ def analyze_smb(
                     _extract_workstations_from_strings(strings)
                 )
                 for user in users:
-                    counter_inc(observed_users, user)
+                    counter_inc(string_users, user)
                     set_add_cap(cli.usernames, user, max_size=MAX_SMB_UNIQUE)
-                    if user.lower() in {"guest", "anonymous", "anonymous logon"}:
+                    if user.lower() in {"guest", "anonymous", "anonymous logon"} and user in observed_users:
                         _append_capped(
                             anomalies,
                             SmbAnomaly(
@@ -1899,7 +1947,7 @@ def analyze_smb(
                             f"SMB anomalies capped at {MAX_SMB_ANOMALIES}",
                         )
                 for domain in domains:
-                    counter_inc(observed_domains, domain)
+                    counter_inc(string_domains, domain)
                     set_add_cap(cli.domains, domain, max_size=MAX_SMB_UNIQUE)
                 for workstation in refined_workstations:
                     set_add_cap(cli.workstations, workstation, max_size=MAX_SMB_UNIQUE)
@@ -2133,6 +2181,8 @@ def analyze_smb(
         artifacts=sorted(artifacts),
         observed_users=observed_users,
         observed_domains=observed_domains,
+        string_users=string_users,
+        string_domains=string_domains,
         anomalies=anomalies,
         top_clients=top_clients,
         top_servers=top_servers,

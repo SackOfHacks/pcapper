@@ -203,6 +203,57 @@ def _is_cdn_ip(ip: str) -> bool:
     return any(addr in net for net in _CDN_NETWORKS)
 
 
+is_cdn_ip = _is_cdn_ip
+
+# Registered domains of CDNs, cloud front doors and global traffic managers.
+# Their names resolve to many short-lived addresses by design -- answer
+# rotation that reads as fast flux. Extend from the providers' documentation.
+CDN_DOMAINS = frozenset({
+    # Akamai
+    "akamai.net", "akamaiedge.net", "akamaihd.net", "akamaized.net", "akadns.net", "akamaitechnologies.com",
+    "edgekey.net", "edgesuite.net", "akamaistream.net", "akamai.com",
+    # Amazon
+    "amazonaws.com", "cloudfront.net", "awsglobalaccelerator.com", "aws.dev",
+    # Microsoft
+    "azureedge.net", "azurefd.net", "trafficmanager.net", "msedge.net", "msecnd.net", "azure.com",
+    "windows.net", "office.net", "microsoft.com", "live.com", "office.com", "bing.com", "msn.com",
+    "windows.com", "windowsupdate.com", "skype.com", "microsoftonline.com", "msftncsi.com", "msftconnecttest.com",
+    # Google
+    "googleusercontent.com", "googlevideo.com", "gvt1.com", "gvt2.com", "1e100.net", "google.com",
+    "googleapis.com", "gstatic.com", "googlesyndication.com", "doubleclick.net",
+    # Cloudflare, Fastly and other CDNs
+    "cloudflare.net", "cloudflare.com", "fastly.net", "fastlylb.net", "edgecastcdn.net", "llnwd.net",
+    "llnw.net", "footprint.net", "cdn77.org", "b-cdn.net", "stackpathdns.com", "incapdns.net",
+    "impervadns.net", "cdngc.net", "kxcdn.com", "jsdelivr.net", "facebook.com", "fbcdn.net",
+})
+
+
+# Software vendors' own update and download hosts: what they serve is the
+# vendor's signed installer (BITS fetches Adobe's and Microsoft's updaters).
+# User-content hosting (Dropbox, GitHub, Discord's CDN, OneDrive), which
+# attackers do abuse, is deliberately not here.
+SOFTWARE_UPDATE_HOSTS = frozenset({
+    "ardownload.adobe.com", "ardownload2.adobe.com", "armmf.adobe.com", "download.adobe.com",
+    "windowsupdate.com", "update.microsoft.com", "download.windowsupdate.com", "download.microsoft.com",
+    "delivery.mp.microsoft.com", "officecdn.microsoft.com", "dl.delivery.mp.microsoft.com",
+    "dl.google.com", "edgedl.me.gvt1.com", "download.mozilla.org", "archive.mozilla.org",
+    "swcdn.apple.com", "swdist.apple.com", "javadl.oracle.com", "javadl-esd-secure.oracle.com",
+    "downloads.dell.com", "download.nvidia.com", "download.lenovo.com", "zoom.us",
+})
+
+
+def is_software_update_host(name: str) -> bool:
+    """Whether ``name`` is (a subdomain of) a software vendor's update host."""
+    labels = [part for part in str(name or "").strip(".").lower().split(":")[0].split(".") if part]
+    return any(".".join(labels[i:]) in SOFTWARE_UPDATE_HOSTS for i in range(max(0, len(labels) - 1)))
+
+
+def is_cdn_domain(name: str) -> bool:
+    """Whether ``name`` (any label depth) belongs to a CDN / cloud front door."""
+    labels = [part for part in str(name or "").strip(".").lower().split(".") if part]
+    return any(".".join(labels[i:]) in CDN_DOMAINS for i in range(max(0, len(labels) - 1)))
+
+
 def _details_contains_only_cdn_destinations(details: str) -> bool:
     """True when every destination IP in the details string sits in a
     known-CDN block. Used to distinguish a "SYN flood to Cloudflare"

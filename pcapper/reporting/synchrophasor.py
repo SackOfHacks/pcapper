@@ -28,7 +28,7 @@ def render_synchrophasor_summary(summary: SynchrophasorSummary, verbose: bool = 
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Stream", st.kv([
         counter_line("Command frames", summary.commands, 6),
         counter_line("Frame types", summary.frame_types, 6),

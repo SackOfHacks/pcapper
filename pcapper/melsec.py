@@ -26,9 +26,17 @@ MELSOFT_UDP_PORT = 5560
 # RESET was mis-keyed, which inverted the most operationally significant
 # OT control distinction (a PLC STOP vs RUN).
 MC_COMMANDS = {
+    0x0101: "Read Type Name (CPU model)",
     0x0401: "Batch Read",
     0x0403: "Random Read",
-    0x0601: "Read PLC Type",
+    # SLMP: an intelligent function module's buffer memory, not the CPU type.
+    0x0601: "Extend Unit Read",
+    0x0613: "Memory Read",
+    0x0619: "Self Test (loopback)",
+    0x1601: "Extend Unit Write",
+    0x1613: "Memory Write",
+    0x1630: "Remote Password Unlock",
+    0x1631: "Remote Password Lock",
     0x0602: "Read PLC Status",
     0x1001: "Remote Run",
     0x1002: "Remote Stop",
@@ -41,7 +49,7 @@ MC_COMMANDS = {
     0x1404: "Batch Write (Random)",
 }
 
-MC_WRITE_COMMANDS = {0x1401, 0x1402, 0x1403, 0x1404}
+MC_WRITE_COMMANDS = {0x1401, 0x1402, 0x1403, 0x1404, 0x1601, 0x1613}
 
 # Remote CPU control operations. Stop/Pause/Reset are operationally disruptive
 # (PLC halt/reset = ATT&CK for ICS T0816 Device Restart/Shutdown); Run/Latch

@@ -160,7 +160,7 @@ def render_icmp_summary(summary: IcmpSummary, limit: int = 12, verbose: bool = F
                        f"{summary.payload_size_variants} sizes"]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rep.section("Types", st.kv([("Types", st.top(summary.type_counts, 8, fmt=lambda k, v: f"{_type_label(str(k))} ({st.count(v)})"))]))
     rep.section("Recon", st.table(["Source", "Targets", "Packets", "Confidence"],
@@ -177,7 +177,7 @@ def render_icmp_summary(summary: IcmpSummary, limit: int = 12, verbose: bool = F
         [[p.get("payload_preview", "-"), st.count(p.get("count", 0)), p.get("size", "-"), f"{p.get('entropy', 0):.2f}",
           ", ".join(f"{ip} ({n})" for ip, n in p.get("top_sources", [])) or "-",
           ", ".join(f"{ip} ({n})" for ip, n in p.get("top_destinations", [])) or "-"] for p in summary.payload_summaries],
-        align="lrrrll", widths=(48, None, None, None, 36, 36), noun="payload",
+        align="lrrrll", widths=(32, None, None, None, 26, 26), noun="payload",
         max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, total=getattr(summary, "payload_digests", 0) or None,
     ))
     rep.section("Echo sessions", st.table(

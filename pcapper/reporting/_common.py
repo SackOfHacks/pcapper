@@ -928,7 +928,20 @@ _OT_CMD_CONTROL_KW = (
     "erase", "firmware",
     "select", "activate config", "set point", "setpoint", "mode change",
     "run mode", "format", "wipe", "clear ", "assign class",
+    # IEC 60870-5-101/104 control-direction ASDUs: single, double, regulating
+    # step, set point and bitstring commands, reset process -- what
+    # Industroyer sends to open breakers.
+    "c_sc", "c_dc", "c_rc", "c_se", "c_bo", "c_rp", "single command", "double command",
+    "regulating step", "bitstring command", "reset process", "control asdu", "execute",
 )
+
+# IEC 60870-5 link/session frames: STOPDT ends data transfer and STARTDT
+# starts it (session management, worth a look), TESTFR is a keepalive. "stop"
+# in CONTROL must not take them.
+_OT_CMD_SESSION_KW = ("startdt", "stopdt")
+_OT_CMD_FRAME_KW = ("testfr", "i-frame", "s-frame", "u-frame")
+# The device's answer to a command is not a command.
+_OT_CMD_REPLY_KW = ("response", "confirmation", "termination", " con")
 
 
 _OT_CMD_REVIEW_KW = (
@@ -950,8 +963,12 @@ def _ot_command_risk(name: str) -> str:
     """Classify an OT command name as CONTROL (state-changing), REVIEW
     (recon/config/session), or Normal (read/poll/monitor)."""
     low = str(name or "").lower()
-    if "response" in low:  # the device answering a write is not a write
+    if any(k in low for k in _OT_CMD_REPLY_KW):  # the device answering a write is not a write
         return "Normal"
+    if any(k in low for k in _OT_CMD_FRAME_KW):
+        return "Normal"
+    if any(k in low for k in _OT_CMD_SESSION_KW):
+        return "REVIEW"
     is_read = any(k in low for k in _OT_CMD_READ_KW)
     has_write_verb = any(k in low for k in _OT_CMD_WRITE_VERB)
     if is_read and not has_write_verb:

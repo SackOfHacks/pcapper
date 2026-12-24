@@ -649,6 +649,10 @@ def analyze_modbus(
     # read-then-write (recon -> manipulate) correlation.
     read_registers_seen: Set[Tuple[str, int, str, int]] = set()
     read_then_write_events: Counter[Tuple[str, str, int]] = Counter()
+    # Writes awaiting their reply, and what each write stream's replies said:
+    # "ok" (the echo: written) or the exception that refused it.
+    pending_writes: Dict[Tuple[str, int, str, int, int], Tuple[str, int, str, str]] = {}
+    write_outcomes: Dict[Tuple[str, int, str, str], Counter[str]] = defaultdict(Counter)
     # Request/response pairing keyed by TCP connection + transaction id + unit.
     pending_tx: Dict[Tuple[str, int, str, int, int], float] = {}
     # Read requests awaiting their response: (func, start address, quantity),
@@ -1020,6 +1024,8 @@ def analyze_modbus(
                         if original_func in WRITE_FUNCTIONS:
                             write_key = (func_name, unit_id, src_ip, dst_ip)
                             write_events[write_key] += 1
+                            if len(pending_writes) < 200000:
+                                pending_writes[tx_key] = write_key
                             if ts is not None:
                                 write_event_first_seen.setdefault(write_key, ts)
                                 write_event_last_seen[write_key] = ts
@@ -1248,6 +1254,11 @@ def analyze_modbus(
                         # request on the same connection + trans-id + unit.
                         # RTT per server; unmatched = phantom (injection). ---
                         resp_key = (dst_ip, dport, src_ip, trans_id, unit_id)
+                        answered = pending_writes.pop(resp_key, None)
+                        if answered is not None:
+                            write_outcomes[answered][
+                                f"refused ({exception_desc or 'exception'})" if is_exception else "ok"
+                            ] += 1
                         read_req = pending_reads.pop(resp_key, None)
                         if (
                             read_req is not None
@@ -1474,6 +1485,18 @@ def analyze_modbus(
         suffix = f" (x{count})" if count > 1 else ""
         detail = write_details.get((func_name, unit_id, src_ip, dst_ip))
         detail_text = f" [{detail}]" if detail else ""
+        # Severity follows the outcome: a write the device refused with an
+        # exception changed nothing. One with no reply seen may have landed.
+        outcome = write_outcomes.get((func_name, unit_id, src_ip, dst_ip)) or Counter()
+        accepted = int(outcome.get("ok", 0))
+        refusals = Counter({k: n for k, n in outcome.items() if k != "ok"})
+        unanswered = max(0, count - accepted - sum(refusals.values()))
+        result_text = ", ".join(t for t in (
+            f"{accepted:,} accepted" if accepted else "",
+            ", ".join(f"{n:,} {k}" for k, n in refusals.most_common(2)),
+            f"{unanswered:,} with no reply seen" if unanswered and (accepted or refusals) else "",
+        ) if t)
+        refused_only = bool(refusals) and not accepted and not unanswered
         # A coil write (FC 5/15) forces a digital OUTPUT on/off — direct
         # manipulation of a physical actuator (valve/relay/motor), i.e. ATT&CK
         # for ICS T0831 Manipulation of Control. Register writes (FC 6/16/22/23)
@@ -1486,11 +1509,16 @@ def analyze_modbus(
             if is_coil
             else "Modbus Write Operation"
         )
+        if refused_only:
+            write_title = "Modbus Coil Force refused" if is_coil else "Modbus Write refused"
         anomalies.append(
             ModbusAnomaly(
-                severity="HIGH",
+                severity="MEDIUM" if refused_only else "HIGH",
                 title=write_title,
-                description=f"Write command ({func_name}) sent to Unit ID {unit_id}{suffix}{detail_text}",
+                # The title says it is a write: the function, unit and result
+                # come first, before the target a narrow line may cut.
+                description=(f"{func_name} to unit {unit_id}{suffix}"
+                             + (f": {result_text}" if result_text else "") + detail_text),
                 src=src_ip,
                 dst=dst_ip,
                 ts=write_event_first_seen.get(
@@ -1626,9 +1654,13 @@ def analyze_modbus(
         desc_text = (
             f"Exception {entry['code']} ({exc_desc}){func_note}{count_note}"
         )
-        severity = "MEDIUM"
-        if exc_desc in {"Illegal Function", "Illegal Data Address"}:
-            severity = "HIGH"
+        # Probing is what makes these HIGH: unsupported functions tried
+        # across several codes (a function scan), or addresses swept until
+        # they run out. One Illegal Data Address is an HMI polling a
+        # register that is not there.
+        probing = ((exc_desc == "Illegal Function" and len(funcs) >= 3)
+                   or (exc_desc == "Illegal Data Address" and total >= 10))
+        severity = "HIGH" if probing else "MEDIUM"
         anomalies.append(
             ModbusAnomaly(
                 severity=severity,
@@ -1762,17 +1794,12 @@ def analyze_modbus(
                 )
             )
 
-    public_endpoints = [ip for ip in set(src_ips) | set(dst_ips) if _is_public_ip(ip)]
-    if public_endpoints and len(anomalies) < max_anomalies:
+    from .industrial_helpers import public_exposure
+
+    exposure = public_exposure("Modbus", set(src_ips) | set(dst_ips))
+    if exposure is not None and len(anomalies) < max_anomalies:
         anomalies.append(
-            ModbusAnomaly(
-                severity="HIGH",
-                title="Modbus Exposure to Public IP",
-                description=f"Modbus traffic observed with public endpoint(s): {', '.join(sorted(public_endpoints)[:5])}.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
+            ModbusAnomaly(severity=exposure[0], title=exposure[1], description=exposure[2], src="*", dst="*", ts=0.0)
         )
 
     # --- FrostyGoop-style read-then-write (recon -> manipulate) ---
@@ -1999,6 +2026,9 @@ def analyze_modbus(
             "first": write_event_first_seen.get((func_name, unit_id, src_ip, dst_ip)),
             "last": write_event_last_seen.get((func_name, unit_id, src_ip, dst_ip)),
             "detail": write_details.get((func_name, unit_id, src_ip, dst_ip), ""),
+            "accepted": int((write_outcomes.get((func_name, unit_id, src_ip, dst_ip)) or {}).get("ok", 0)),
+            "refused": dict(Counter({k: n for k, n in (write_outcomes.get((func_name, unit_id, src_ip, dst_ip)) or {}).items()
+                                     if k != "ok"})),
         }
         for (func_name, unit_id, src_ip, dst_ip), count in sorted(
             write_events.items(), key=lambda kv: (-kv[1], str(kv[0]))

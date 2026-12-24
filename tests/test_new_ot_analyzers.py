@@ -246,7 +246,7 @@ def test_lontalk_nv_update_and_management(tmp_path) -> None:
     nv = bytes.fromhex("010901aa01a901038120ca")
     packet = parse_cnip(_cnip(nv, 0))
     assert packet.message == "NV Update" and packet.source == "1/42" and packet.destination == "1/41"
-    set_mode = bytes.fromhex("010901aa01a901036b00")
+    set_mode = bytes.fromhex("010901aa01a901036c00")  # Set Node Mode is 0x6C (ISO/IEC 14908-1)
     capture = tmp_path / "lon.pcap"
     _udp(capture, [(False, _cnip(nv, 1)), (False, _cnip(set_mode, 2))], dport=1628)
     titles = {a.title: a for a in analyze_lontalk(capture, show_status=False).anomalies}

@@ -88,7 +88,7 @@ def render_dnp3_summary(summary: "Dnp3Analysis") -> str:
 
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {err}" for err in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rep.section("Control commands", st.table(
         ["Time", "Master", "Outstation", "Output addr", "Function"],

@@ -15,8 +15,14 @@ def findings_for(summary: object, *, ot: bool = True) -> list[st.Finding]:
     anomaly objects, with the OT ATT&CK technique where the analyzer did not
     name one."""
     attack = _ot_attack_for_title if ot else None
-    items = [st.finding(d, attack) for d in _filtered_detections(summary, st.verbose())]
-    items += [st.finding(a, attack) for a in (getattr(summary, "anomalies", None) or [])]
+
+    def _mapper(obj: object):  # type: ignore[no-untyped-def]
+        # LOW/INFO findings are context: the title mapper tags only material ones.
+        sev = obj.get("severity") if isinstance(obj, dict) else getattr(obj, "severity", "")
+        return attack if st.sev_rank(str(sev or "info")) >= 2 else None
+
+    items = [st.finding(d, _mapper(d)) for d in _filtered_detections(summary, st.verbose())]
+    items += [st.finding(a, _mapper(a)) for a in (getattr(summary, "anomalies", None) or [])]
     return items
 
 
@@ -105,14 +111,16 @@ def simple_report(
         return rep.absent(absent or f"{name} traffic", errors)
     severity, text = st.verdict(findings, high=high, medium=medium)
     dur = getattr(summary, "duration_seconds", None)
+    # "1 QoS-marked packet", not "1 QoS-marked packets": the units are plural.
+    unit_text = unit[:-1] if packets == 1 and unit.endswith("s") else unit
     rep.headline(severity, text, st.join([
-        f"{st.count(packets)} {unit}", st.duration(dur) if dur else "", window(summary),
+        f"{st.count(packets)} {unit_text}", st.duration(dur) if dur else "", window(summary),
     ]))
     if clients is not None or servers is not None:
         rep.scope(f"{st.plural(len(clients or {}), 'client')} -> {st.plural(len(servers or {}), 'server')}")
     if errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section(facts_title, st.kv(list(facts)))
     total = getattr(summary, "total_packets", None)
     rep.section("Details", st.kv(list(details) + ([("Total packets", st.count(total))] if total is not None else [])),

@@ -124,7 +124,7 @@ def render_generic_rollup(title: str, summaries: Iterable[object]) -> str:
                                      st.duration(value) if "duration" in key else st.count(int(value)))
     rep.headline(severity, text, st.join([st.plural(n, "capture")]
                                          + [f"{v} {k.lower().removeprefix('total ')}" for k, v in list(totals_kv.items())[:3]]))
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     client_counter = counters.get("client_ips") or counters.get("clients") or counters.get("src_ips")
     server_counter = counters.get("server_ips") or counters.get("servers") or counters.get("dst_ips")
     rep.section("Endpoints", st.kv([("Clients", st.top(client_counter, 8)), ("Servers", st.top(server_counter, 8))]

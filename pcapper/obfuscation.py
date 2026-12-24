@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float, shannon_entropy
+from .utils import extract_packet_endpoints, is_private_ip, is_public_ip, memoize_analysis, plausible_domain, safe_float, shannon_entropy
 
 try:
     from scapy.layers.inet import IP, TCP, UDP  # type: ignore
@@ -47,7 +47,20 @@ ENCRYPTED_PORTS = {
     8443,
     8883,
     9443,
+    # Encrypted by design: Kerberos and kpasswd (tickets), LDAP sealed by
+    # SASL and LDAPS, SMB (signed/encrypted, and the files it moves), WinRM
+    # (sealed SOAP), IKE/IPsec, WireGuard, FTPS, SIP-TLS.
+    88, 464, 389, 636, 3268, 3269, 445, 139, 5985, 5986, 500, 4500, 51820, 989, 990, 5061,
 }
+
+
+def _sealed_carrier(sample: bytes) -> bool:
+    """A DCE-RPC PDU (on any port: the endpoint mapper hands out dynamic
+    ones), whose stub is encrypted at packet privacy, or an SMB3 transform
+    (encrypted) message."""
+    if len(sample) >= 16 and sample[0] == 5 and sample[1] in (0, 1) and sample[2] <= 19 and sample[4] in (0x10, 0x00):
+        return True
+    return len(sample) >= 8 and sample[4:8] == b"\xfdSMB"
 
 DNS_PORTS = {53}
 WEB_TUNNEL_PORTS = {80, 8080, 8000, 8888}
@@ -470,6 +483,12 @@ def _extract_iocs_from_text(text: str) -> dict[str, set[str]]:
             continue
         if _is_valid_ipv4(host):
             continue
+        # A bare name out of decoded bytes is a domain only with a real TLD
+        # and a registrable label of three characters or more: random bytes
+        # decode into "k.eskai", "bn.js" and "n.pl" by the hundred.
+        labels = token.strip(".").split(".")
+        if not plausible_domain(token.strip(".")) or len(labels[-2]) < 3:
+            continue
         out["domain"].add(host)
 
     for token in EMAIL_RE.findall(text):
@@ -575,6 +594,9 @@ def _extract_decoded_artifacts(
             reasoning=f"Decoded {source_kind} blob exposed URL indicator ({preview}).",
         )
     for domain_value in sorted(iocs["domain"]):
+        # A name standing alone in decoded bytes: random data decodes into
+        # domain-shaped names now and then, so it is a lead, not an IOC.
+        in_url = any(domain_value in url for url in iocs["url"])
         _record_artifact(
             artifacts,
             artifact_seen,
@@ -590,7 +612,7 @@ def _extract_decoded_artifacts(
             proto=proto,
             flow_id=flow_id,
             ts=ts,
-            confidence="high",
+            confidence="high" if in_url else "low",
             reasoning=f"Decoded {source_kind} blob exposed domain indicator ({preview}).",
         )
     for ip_value in sorted(iocs["ipv4"]):
@@ -936,6 +958,8 @@ def analyze_obfuscation(
     total_packets = 0
     total_payload_bytes = 0
     suspicious_packets = 0
+    outbound_payload_bytes = 0  # internal -> public: what a covert channel would send
+    outbound_suspicious_bytes = 0
     suspicious_payload_bytes = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
@@ -1047,6 +1071,7 @@ def analyze_obfuscation(
             if flow not in expected_he_flows and (
                 _looks_compressed_or_media(sample)
                 or _http_declares_compressed_or_media(text)
+                or _sealed_carrier(sample)
             ):
                 expected_he_flows.add(flow)
 
@@ -1246,9 +1271,14 @@ def analyze_obfuscation(
                 hit_kind_counts["hex"] += 1
                 break
 
+            outward = bool(src_ip and dst_ip and is_private_ip(src_ip) and is_public_ip(dst_ip))
+            if outward:
+                outbound_payload_bytes += len(payload)
             if packet_suspicious:
                 suspicious_packets += 1
                 suspicious_payload_bytes += len(payload)
+                if outward:
+                    outbound_suspicious_bytes += len(payload)
                 state["suspicious_packets"] = int(state["suspicious_packets"]) + 1
                 state["suspicious_payload_bytes"] = int(
                     state["suspicious_payload_bytes"]
@@ -1383,17 +1413,19 @@ def analyze_obfuscation(
             }
         )
 
-    if total_payload_bytes and suspicious_payload_bytes:
-        suspicious_share = (suspicious_payload_bytes / total_payload_bytes) * 100.0
-        if suspicious_share >= 30.0 or suspicious_sessions >= 3:
+    # A covert channel or exfiltration is what internal hosts send out: the
+    # share of the bytes they sent to public hosts that is encoded or
+    # high-entropy (what they received is the high-entropy finding's).
+    if outbound_payload_bytes and outbound_suspicious_bytes and outbound_suspicious_bytes >= 4096:
+        suspicious_share = (outbound_suspicious_bytes / outbound_payload_bytes) * 100.0
+        if suspicious_share >= 30.0:
             detections.append(
                 {
                     "severity": "warning" if suspicious_share < 50.0 else "high",
                     "summary": "Potential covert-channel or exfiltration pattern",
                     "details": (
-                        f"Suspicious payload share {suspicious_share:.1f}% "
-                        f"({suspicious_payload_bytes}/{total_payload_bytes} bytes) across "
-                        f"{suspicious_sessions} session(s)."
+                        f"{suspicious_share:.1f}% of what internal hosts sent out is encoded or high-entropy "
+                        f"({outbound_suspicious_bytes}/{outbound_payload_bytes} bytes)."
                     ),
                     "source": "Obfuscation",
                     "top_sources": source_counts.most_common(5),
@@ -1406,18 +1438,28 @@ def analyze_obfuscation(
         ioc_evidence = [
             f"{name} ({count})" for name, count in ioc_counts.most_common(8)
         ]
+        # A URL, address, e-mail or hash decoded out of an encoded blob is
+        # evidence; a bare name is what random bytes also decode into now
+        # and then, so names alone are low.
+        strong = [name for name in ioc_counts if not str(name).startswith("domain:")]
         detections.append(
             {
-                "severity": "high",
+                "severity": "high" if strong else "low",
                 "summary": "IOCs recovered from encoded payloads",
                 "details": (
-                    f"{sum(ioc_counts.values())} IOC artifact(s), {len(ioc_counts)} unique indicator(s)."
+                    f"{sum(ioc_counts.values())} IOC artifact(s), {len(ioc_counts)} unique indicator(s)"
+                    + ("" if strong else " -- domain-shaped names only, which random bytes also decode into") + "."
                 ),
                 "source": "Obfuscation",
                 "evidence": ioc_evidence,
             }
         )
-    if attack_counts:
+    # Tradecraft is what decoded content says; a technique inferred from the
+    # port a high-entropy payload used (T1071.001 for anything on 80) is the
+    # "high-entropy payloads" finding's, and describes every compressed
+    # download too.
+    decoded_attack = [a for a in artifacts if a.kind == "attack" and a.source_kind != "high_entropy"]
+    if attack_counts and decoded_attack:
         attack_evidence = [
             f"{name} ({count})" for name, count in attack_counts.most_common(8)
         ]

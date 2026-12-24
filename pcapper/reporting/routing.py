@@ -26,7 +26,7 @@ def render_routing_summary(summary: RoutingSummary, limit: int = 200, verbose: b
     rep.scope(st.join([st.plural(len(summary.endpoint_counts), "speaker"), st.plural(len(summary.sessions), "session")]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Routers", st.kv([
         counter_line("Router IDs", summary.router_id_counts, 8),
         counter_line("ASNs", summary.asn_counts, 8),

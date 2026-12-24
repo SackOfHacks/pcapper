@@ -55,11 +55,13 @@ def render_secrets_summary(summary: SecretsSummary, *, verbose: bool = False) ->
     def _end(ip: object, port: object) -> str:
         return f"{ip}:{port}" if port is not None else str(ip)
 
+    wide = st.verbose() or verbose
     rep.section("Decoded", st.table(
-        ["Packet", "Type", "Encoded", "Cleartext", "Flow", "Note"],
+        ["Packet", "Type", "Encoded", "Cleartext", "Flow"] + (["Note"] if wide else []),
         [[f"{h.packet_number}" + (f" @{h.offset}" if h.offset is not None else ""), h.kind, h.encoded, h.decoded,
-          f"{_end(h.src_ip, h.src_port)} -> {_end(h.dst_ip, h.dst_port)}", h.note or "-"] for h in summary.hits],
-        max_rows=None if (st.verbose() or verbose) else 15, widths=(None, None, 48, 64, None, 28), noun="decoded finding",
+          f"{_end(h.src_ip, h.src_port)} -> {_end(h.dst_ip, h.dst_port)}"] + ([h.note or "-"] if wide else [])
+         for h in summary.hits],
+        max_rows=None if wide else 15, widths=(None, None, 24, 32, 36) + ((28,) if wide else ()), noun="decoded finding",
     ))
     if summary.truncated:
         rep.note("CAPPED", f"the analyzer kept the first {len(summary.hits)} matches")
@@ -88,4 +90,9 @@ def render_secrets_summary(summary: SecretsSummary, *, verbose: bool = False) ->
             ("ctf_flag_or_challenge_markers", "CTF Flag / Challenge Markers"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    sender = next((str(h.src_ip) for h in summary.hits if h.src_ip), "")
+    rep.chain(
+        ("--creds", "the credentials among them, with their outcome") if summary.hits else None,
+        (f"--webrequests -ip {sender}", "the requests that carried them") if sender else None,
+    )
     return rep.render()

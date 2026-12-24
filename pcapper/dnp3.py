@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import math
 import struct
 from collections import Counter, OrderedDict, defaultdict
@@ -365,6 +364,11 @@ def _object_data_length(
     return (size + index_prefix_size) * count
 
 
+# Group 80 (Internal Indications: a master clears IIN1.7 after a restart)
+# and group 50 (Time and Date: clock sync) -- what a Write routinely carries.
+_ROUTINE_WRITE_GROUPS = {50, 80}
+
+
 def _parse_objects(data: bytes) -> tuple[list[dict[str, object]], list[str]]:
     objects: list[dict[str, object]] = []
     details: list[str] = []
@@ -604,6 +608,8 @@ class Dnp3Message:
     func_name: str
     is_master: bool  # True if sending requests typically (heuristically)
     object_summary: Optional[str] = None
+    # A Write of only g80 (restart-bit clear) or g50 (clock): routine.
+    routine: bool = False
 
 
 @dataclass
@@ -667,6 +673,8 @@ class Dnp3Analysis:
     # Functions split by role for the command summary: what masters issue vs what
     # outstations answer.
     master_funcs: Counter[str] = field(default_factory=Counter)
+    # Writes of only g80/g50 (restart-bit clear, clock): not control.
+    routine_writes: int = 0
     outstation_funcs: Counter[str] = field(default_factory=Counter)
     select_count: int = 0
     operate_count: int = 0
@@ -778,6 +786,7 @@ def analyze_dnp3(
     conversations: Dict[tuple, Counter] = defaultdict(Counter)
     directed_conversations: Dict[tuple, Counter] = defaultdict(Counter)
     master_funcs: Counter[str] = Counter()
+    routine_writes = 0
     outstation_funcs: Counter[str] = Counter()
     iin_flags: Counter[str] = Counter()
     control_commands: List[dict[str, object]] = []
@@ -1137,7 +1146,7 @@ def analyze_dnp3(
                 # Select (3) arms a control point (group-12 CROB) in the
                 # select-before-operate sequence — control-plane intent even
                 # without the Operate. Track it alongside Write/Operate.
-                if func_code in CONTROL_FUNCTIONS or func_code == 3:
+                if (func_code in CONTROL_FUNCTIONS or func_code == 3) and func_code != 2:
                     src_control_counts[src_ip] += 1
                     # Record each control command with evidence (deduped per
                     # src->dst+func+outstation-addr). This is the load-bearing
@@ -1218,17 +1227,7 @@ def analyze_dnp3(
                         )
                     )
 
-                if func_code == 2 and len(anomalies) < max_anomalies:
-                    anomalies.append(
-                        Dnp3Anomaly(
-                            "MEDIUM",
-                            "DNP3 Write",
-                            f"Write command detected to {dst_ip} (Addr {dl_dst})",
-                            src_ip,
-                            dst_ip,
-                            ts,
-                        )
-                    )
+                # A Write is graded below, once its objects are known.
 
                 # Select-before-Operate state tracking. Select (3) arms a
                 # control point; Operate (4) should follow a prior Select.
@@ -1289,6 +1288,23 @@ def analyze_dnp3(
                         )
                     )
 
+                # Stop Application halts an application on the RTU/IED: one
+                # is worth a finding (below five, the application-control
+                # total never fired, and the command went unreported).
+                if func_code == 18 and not is_response and len(anomalies) < max_anomalies:
+                    anomalies.append(
+                        Dnp3Anomaly(
+                            "HIGH",
+                            "DNP3 Stop Application",
+                            f"Stop Application issued to outstation Addr {dl_dst} ({dst_ip}): "
+                            "halts an application on the RTU/IED.",
+                            src_ip,
+                            dst_ip,
+                            ts,
+                            attack="T0881 Service Stop",
+                        )
+                    )
+
                 if func_code in FILE_FUNCTIONS and len(anomalies) < max_anomalies:
                     anomalies.append(
                         Dnp3Anomaly(
@@ -1329,12 +1345,14 @@ def analyze_dnp3(
                     app_payload_start = 4
 
                 object_summary = None
+                obj_items = []
                 if app_payload_start < len(app_data):
                     obj_items, obj_keys = _parse_objects(
                         app_data[app_payload_start:]
                     )
                     if obj_items:
                         object_summary = str(obj_items[0].get("summary") or "")
+
                     for key in obj_keys:
                         object_counts[key] += 1
                         try:
@@ -1396,9 +1414,13 @@ def analyze_dnp3(
                     if obj_items and func_code in {2, 3, 4, 5, 6}:
                         for item in obj_items:
                             group_id = item.get("group")
+                            # A Select (3) only arms the point: the Operate
+                            # that follows is the operation, and a Select
+                            # with none is "DNP3 Select Without Operate".
                             if (
                                 isinstance(group_id, int)
                                 and group_id in CONTROL_OBJECT_GROUPS
+                                and func_code == 2
                             ):
                                 if len(anomalies) < max_anomalies:
                                     anomalies.append(
@@ -1429,6 +1451,40 @@ def analyze_dnp3(
                                     )
                                     break
 
+                # Write (FC 2), graded by what it writes: clearing the restart
+                # bit (g80) and setting the clock (g50) are what a master does
+                # after any restart, not control. Other objects change the
+                # outstation's configuration or data.
+                routine_write = False
+                if func_code == 2:
+                    written = {item.get("group") for item in obj_items if isinstance(item.get("group"), int)}
+                    routine_write = bool(written) and written <= _ROUTINE_WRITE_GROUPS
+                    if routine_write:
+                        routine_writes += 1
+                    else:
+                        src_control_counts[src_ip] += 1
+                        _cc_key = (src_ip, dst_ip, func_code, dl_dst)
+                        if _cc_key not in control_cmd_seen and len(control_commands) < MAX_DNP3_CONTROL_COMMANDS:
+                            control_cmd_seen.add(_cc_key)
+                            control_commands.append({
+                                "ts": ts, "src_ip": src_ip, "dst_ip": dst_ip, "src_addr": dl_src,
+                                "dst_addr": dl_dst, "func": func_name, "func_code": func_code,
+                            })
+                        if len(anomalies) < max_anomalies:
+                            what = ", ".join(
+                                str(item.get("summary") or f"g{item.get('group')}") for item in obj_items[:2]
+                            ) or "no parsed objects"
+                            anomalies.append(
+                                Dnp3Anomaly(
+                                    "MEDIUM",
+                                    "DNP3 Write",
+                                    f"Write of {what} to {dst_ip} (Addr {dl_dst})",
+                                    src_ip,
+                                    dst_ip,
+                                    ts,
+                                )
+                            )
+
                 if len(messages) < MAX_DNP3_MESSAGES:
                     messages.append(
                         Dnp3Message(
@@ -1442,6 +1498,7 @@ def analyze_dnp3(
                             func_name=func_name,
                             is_master=bool(dl_ctrl & 0x80),
                             object_summary=object_summary,
+                            routine=routine_write,
                         )
                     )
                 elif not message_limit_reported:
@@ -1570,18 +1627,8 @@ def analyze_dnp3(
                 )
             )
 
-    for src_ip, count in src_restart_counts.items():
-        if count and len(anomalies) < max_anomalies:
-            anomalies.append(
-                Dnp3Anomaly(
-                    "HIGH",
-                    "DNP3 Restart Activity",
-                    f"{count} restart commands observed.",
-                    src_ip,
-                    "*",
-                    summary_ts,
-                )
-            )
+    # The per-command "DNP3 Restart" findings already count the restarts
+    # (they group per source and target); a per-source total restated them.
 
     for src_ip, count in src_app_control_counts.items():
         if count >= 5 and len(anomalies) < max_anomalies:
@@ -1596,18 +1643,8 @@ def analyze_dnp3(
                 )
             )
 
-    for src_ip, count in src_file_counts.items():
-        if count and len(anomalies) < max_anomalies:
-            anomalies.append(
-                Dnp3Anomaly(
-                    "HIGH",
-                    "DNP3 File Operations",
-                    f"{count} file transfer/control operations observed.",
-                    src_ip,
-                    "*",
-                    summary_ts,
-                )
-            )
+    # The per-command "DNP3 File Op" findings count the file operations; a
+    # per-source total restated them.
 
     for src_ip, count in src_time_counts.items():
         if count >= 5 and len(anomalies) < max_anomalies:
@@ -1622,24 +1659,11 @@ def analyze_dnp3(
                 )
             )
 
-    public_endpoints = []
-    for ip_value in ip_endpoints:
-        try:
-            if ipaddress.ip_address(ip_value).is_global:
-                public_endpoints.append(ip_value)
-        except Exception:
-            continue
-    if public_endpoints and len(anomalies) < max_anomalies:
-        anomalies.append(
-            Dnp3Anomaly(
-                "HIGH",
-                "DNP3 Exposure to Public IP",
-                f"DNP3 traffic observed with public endpoint(s): {', '.join(sorted(public_endpoints)[:5])}.",
-                "*",
-                "*",
-                summary_ts,
-            )
-        )
+    from .industrial_helpers import public_exposure
+
+    exposure = public_exposure("DNP3", ip_endpoints)
+    if exposure is not None and len(anomalies) < max_anomalies:
+        anomalies.append(Dnp3Anomaly(exposure[0], exposure[1], exposure[2], "*", "*", summary_ts))
 
     # Collapse identical repeated findings (same title/src/dst/detail) to one —
     # DNP3 emits an anomaly per control-object/CRC/write packet, so a busy or
@@ -1685,6 +1709,7 @@ def analyze_dnp3(
         conversations={k: dict(v) for k, v in conversations.items()},
         directed_conversations={k: dict(v) for k, v in directed_conversations.items()},
         master_funcs=master_funcs,
+        routine_writes=routine_writes,
         outstation_funcs=outstation_funcs,
         select_count=select_count,
         operate_count=operate_count,

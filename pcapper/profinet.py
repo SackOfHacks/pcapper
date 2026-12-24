@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -681,22 +680,11 @@ def analyze_profinet(path: Path, show_status: bool = True) -> IndustrialAnalysis
         show_status=show_status,
     )
     merged = _merge(port_analysis, eth_analysis)
-    public_endpoints = []
-    for ip_value in set(merged.src_ips) | set(merged.dst_ips):
-        try:
-            if ipaddress.ip_address(ip_value).is_global:
-                public_endpoints.append(ip_value)
-        except Exception:
-            continue
-    if public_endpoints and len(merged.anomalies) < 200:
+    from .industrial_helpers import public_exposure
+
+    exposure = public_exposure("Profinet", set(merged.src_ips) | set(merged.dst_ips))
+    if exposure is not None and len(merged.anomalies) < 200:
         merged.anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="Profinet Exposure to Public IP",
-                description=f"Profinet traffic observed with public endpoint(s): {', '.join(sorted(public_endpoints)[:5])}.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
+            IndustrialAnomaly(severity=exposure[0], title=exposure[1], description=exposure[2], src="*", dst="*", ts=0.0)
         )
     return merged

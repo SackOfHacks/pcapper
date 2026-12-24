@@ -454,7 +454,10 @@ def _tristation_detections(
         return [f"{pair}: {count}" for pair, count in category_hosts.get(category, Counter()).most_common(5)]
 
     program = "program_change" in category_hosts
-    if program and ("mode_change" in category_hosts or "program_upload" in category_hosts):
+    # The TRITON finding names the upload and the mode change it was built
+    # from; separate findings for them would restate it.
+    triton = program and ("mode_change" in category_hosts or "program_upload" in category_hosts)
+    if triton:
         first_upload = category_first.get("program_upload")
         first_change = category_first.get("program_change")
         ordered = first_upload is not None and first_change is not None and first_upload <= first_change
@@ -502,7 +505,7 @@ def _tristation_detections(
                 "evidence": evidence("point_write"),
             }
         )
-    if "mode_change" in category_hosts:
+    if "mode_change" in category_hosts and not triton:
         found.append(
             {
                 "severity": "high",
@@ -511,7 +514,7 @@ def _tristation_detections(
                 "evidence": evidence("mode_change"),
             }
         )
-    if "program_upload" in category_hosts:
+    if "program_upload" in category_hosts and not triton:
         found.append(
             {
                 "severity": "warning",

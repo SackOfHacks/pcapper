@@ -4,6 +4,8 @@ negotiation; conversations and analysis notes are -v detail."""
 
 from __future__ import annotations
 
+from collections import Counter
+
 from typing import TYPE_CHECKING
 
 from . import _style as st
@@ -40,7 +42,7 @@ def render_ntlm_summary(summary: "NtlmAnalysis") -> str:
     rep.scope(f"{st.plural(len(summary.src_counts), 'source')} -> {st.plural(len(summary.dst_counts), 'destination')}")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     auths = sorted((s for s in summary.sessions if s.message_type == "Authenticate"), key=lambda s: s.ts or 0.0)
     rep.section("Authentications", st.table(
@@ -51,18 +53,21 @@ def render_ntlm_summary(summary: "NtlmAnalysis") -> str:
         max_rows=10, noun="authentication",
     ))
 
+    # The hashes themselves are --creds' (one home for every recovered
+    # secret) and -v's: a hashcat line is hundreds of characters, whole or
+    # useless. The default view says which accounts have one.
     crackable = list(getattr(summary, "crackable_hashes", None) or [])
     if crackable:
-        shown = crackable if st.verbose() else crackable[:5]
-        lines = [f"  {st.bad(st.plural(len(crackable), 'crackable hash', 'crackable hashes'))}"
-                 f"  {st.dim('NTLMv2: hashcat -m 5600 · NTLMv1: hashcat -m 5500')}"]
-        for rec in shown:
-            lines.append(f"  {st.strong(_account(rec.get('domain'), rec.get('username')))}  "
-                         + st.dim(f"{rec.get('version', '?')} · {rec.get('src_ip', '?')} -> {rec.get('dst_ip', '?')} · "
-                                  f"-m {rec.get('hashcat_mode', '?')}"))
-            lines.append(f"    {rec.get('hash', '')}")
-        if len(crackable) > len(shown):
-            lines.append(st.more(len(crackable) - len(shown), "hash"))
+        by_account = Counter(f"{_account(rec.get('domain'), rec.get('username'))} ({rec.get('version', '?')}, "
+                             f"-m {rec.get('hashcat_mode', '?')})" for rec in crackable)
+        lines = [f"  {st.bad(st.plural(len(crackable), 'crackable hash', 'crackable hashes'))}  "
+                 f"{st.top(by_account, 4)}"]
+        if st.verbose():
+            for rec in crackable:
+                lines.append(f"  {st.strong(_account(rec.get('domain'), rec.get('username')))}  "
+                             + st.dim(f"{rec.get('version', '?')} · {rec.get('src_ip', '?')} -> {rec.get('dst_ip', '?')} · "
+                                      f"-m {rec.get('hashcat_mode', '?')}"))
+                lines.append(f"    {rec.get('hash', '')}")
         rep.section("Crackable hashes", lines)
 
     users = sorted({_account(d, u) for d, u in summary.unique_users})
@@ -117,4 +122,11 @@ def render_ntlm_summary(summary: "NtlmAnalysis") -> str:
             ("public_endpoint_ntlm_activity", "Public Endpoint NTLM Activity"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+
+    host = st.focus_host(findings) or (str(summary.src_counts.most_common(1)[0][0]) if summary.src_counts else "")
+    rep.chain(
+        ("--creds", "the crackable hashes as hashcat lines, with every other credential") if crackable else None,
+        (f"--hostdetails -ip {host}", "the host that authenticated") if host else None,
+        ("--smb --winrm --rpc", "what the authenticated sessions did") if auths else None,
+    )
     return rep.render()

@@ -89,25 +89,45 @@ Add `-v` to any report for every row, exact timestamps and the evidence behind e
 
 ## Sample report
 
-`pcapper 2017-11-02-Smoke-Loader-traffic.pcap --overview` (a public malware-traffic-analysis.net sample), the first sections:
+`pcapper 2021-05-13-Hancitor-traffic-with-Ficker-Stealer-and-Cobalt-Strike.pcap --overview` (a public malware-traffic-analysis.net sample), the whole default view:
 
 ```text
-OVERVIEW · 2017-11-02-Smoke-Loader-traffic.pcap
+OVERVIEW · 2021-05-13-Hancitor-traffic-with-Ficker-Stealer-and-Cobalt-Strike.pcap
 ════════════════════════════════════════════════════════════════════════════════
   HIGH      active threat indicators: prioritize investigation now
-            IT/enterprise capture · 1,775 packets · 3m 59s · 13 hosts (2 internal, 11 public) · 2017-11-02T17:20:43Z → 17:24:42Z
-            why: 3 critical/high threat detections; 1 high-priority lead
+            IT/enterprise capture · 15,105 packets · 19m 21s · 93 hosts (4 internal, 84 public)
+            2021-05-13T21:55:36Z → 22:14:56Z
+            why: 3 critical/high threat detections
 
-Critical/high detections ───────────────────────────────────────────────────────
-  • Malware: Executable payload downloaded
-  • Obfuscation: Encoded payload content matches attack tradecraft patterns
-  • Obfuscation: IOCs recovered from encoded payloads
+Findings ───────────────────────────────────────────────────────────────────────
+  CRITICAL  Known-malicious TLS certificate observed           103.207.42.11 -> 10.0.0.101
+            Certificates · high confidence · Certificate(s) matching a known-malicious IOC: Cobalt Strike default…
+  HIGH      Periodic HTTP check-in behavior                    10.0.0.101 -> 103.207.42.11  T1071.001 Web Protocols
+            HTTP · high confidence · 10.0.0.101->103.207.42.11 GET /ca count=18 period=60.3s score=1.0…
+  HIGH      Executable payload downloaded                      8.211.5.232 -> 10.0.0.101
+            Malware · high confidence · EXE/DLL executable delivered over HTTP from 8.211.5.232
+  MEDIUM    3 beacon-like flows detected                       10.0.0.101 -> 92.62.115.177
+            Beacon · high confidence · Periodic communication patterns may indicate C2 or scheduled tasks. Top flows…
+  MEDIUM    High-entropy payloads on non-encrypted ports       99.192.178.36 -> 10.0.0.101
+            Obfuscation · high confidence · 110 hit(s) across 25 suspicious session(s); 1275370 suspicious payload…
+  MEDIUM    Connections retried to a closed or silent service  10.0.0.101 -> 92.62.115.177
+            TCP · high confidence · 10.0.0.101 -> 92.62.115.177:80 (363 SYN, refused with 287 RST, over 17m): a dead…
 
-Immediate leads ────────────────────────────────────────────────────────────────
-  1. HIGH     threat-correlation  Critical/high detections observed (3)
-              evidence: Detections: 10 (critical/high: 3).
-              next: pcapper <capture> --threats -v   (then --threats --mitre to map ATT&CK)
-              check: Triage the underlying detections in --threats; verify before escalating.
+Deep dives (auto-run) ──────────────────────────────────────────────────────────
+  MODULE   RESULT                                      TOP FINDING
+  threats  7 detections · 3 critical/high              Certificates: Known-malicious TLS certificate observed
+  files    8 detections · 16 artifacts · 2 executable  File artifacts=16 across protocols: HTTP(16).
+
+Traffic ────────────────────────────────────────────────────────────────────────
+  Protocols:  HTTPS 67%, HTTP 20%, LDAP 2%, SMB 2%, DNS 2%, Kerberos 2%, ARP 1%, RPC <1%, +5 more
+  Services:   HTTPS (73 hosts), HTTP (8 hosts), DHCP (1 host), DNS (1 host), Kerberos (1 host), LDAP (1 host), +5 more
+
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --threats                     every detection, ranked, with its evidence
+  pcapper <capture> --hostdetails -ip 10.0.0.101  the host the findings name most
+  pcapper <capture> --timeline -ip 10.0.0.101     its activity in time order
+
+  -v adds  threat hunt highlights · forensics highlights · recommended actions · likely benign · hosts · +6 more
 ```
 
 ## Usage

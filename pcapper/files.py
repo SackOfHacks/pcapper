@@ -1895,6 +1895,14 @@ def _is_cip_program_or_file_service(service_name: str) -> bool:
 # --- Protocol Parsers ---
 
 
+def is_partial_artifact(artifact: object) -> bool:
+    """Whether the capture holds only part of the file: a transfer cut short
+    (TRUNCATED) or one byte range of it (206 Partial Content). Its magic says
+    nothing about the file's type, and its hash is no IOC."""
+    note = str(getattr(artifact, "note", "") or (artifact.get("note", "") if isinstance(artifact, dict) else ""))
+    return "TRUNCATED" in note or "Partial Content" in note
+
+
 def _http_body_note(message: Dict[str, Any], body: bytes) -> str:
     """Artifact note for an HTTP response body.
 
@@ -1906,6 +1914,11 @@ def _http_body_note(message: Dict[str, Any], body: bytes) -> str:
     status = message.get("status_code")
     if isinstance(status, int) and not 200 <= status < 300:
         note = f"HTTP {status} Response Body (not the requested file)"
+    if status == 206:
+        # A byte range (BITS, resumed and segmented downloads): one piece of
+        # the file, whose type and hash are the piece's.
+        span = str((message.get("headers") or {}).get("content-range", "")).strip()
+        return f"HTTP 206 Partial Content ({span})" if span else "HTTP 206 Partial Content"
     if message.get("truncated"):
         declared = message.get("declared_length")
         if isinstance(declared, int) and declared > 0:
@@ -1914,9 +1927,13 @@ def _http_body_note(message: Dict[str, Any], body: bytes) -> str:
     return note
 
 
-def _parse_http_stream(stream: bytes) -> List[Dict[str, Any]]:
+def _parse_http_stream(stream: bytes, request_methods: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """The HTTP/1.x messages in one direction of a TCP stream. ``request_methods``
+    are the other direction's requests, in order: HTTP/1.1 answers them in
+    order, and a response to HEAD carries no body (RFC 9110 9.3.2)."""
     messages = []
     idx = 0
+    answered = 0  # final (non-1xx) responses parsed so far
     # Simple parser looking for methods
     methods = [b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"HTTP/1."]
 
@@ -1988,6 +2005,12 @@ def _parse_http_stream(stream: bytes) -> List[Dict[str, Any]]:
         ):
             content_len = 0
             is_chunked = False
+        if not is_request and status_code is not None and status_code >= 200:
+            method = (request_methods or [])[answered] if answered < len(request_methods or []) else ""
+            answered += 1
+            if str(method).upper() == "HEAD":
+                content_len = 0
+                is_chunked = False
 
         if content_len is not None and content_len >= 0:
             if body_start + content_len <= len(stream):
@@ -2775,7 +2798,8 @@ class FileExtractor:
                     # requests strictly in order. Skipping nameless requests
                     # ("/1", "/") shifted every later name onto the wrong body.
                     pending_requests[(dst, src, dport, sport)].append(
-                        {"filename": fn, "hostname": hostname}
+                        {"filename": fn, "hostname": hostname,
+                         "method": str(m["start_line"]).split(" ", 1)[0].upper()}
                     )
 
         # Pass 1b: FTP control parsing (supports non-standard ports)
@@ -2970,9 +2994,9 @@ class FileExtractor:
                         # exposure (EternalBlue/WannaCry-class) but common in
                         # OT/legacy environments; CRITICAL is reserved for active
                         # exploitation. Matches the --smb analyzer's severity.
-                        "severity": "high",
-                        "summary": "SMBv1 detected",
-                        "details": "Legacy SMBv1 traffic observed; susceptible to known exploits (EternalBlue/WannaCry-class); common in OT/legacy environments.",
+                        "severity": "info",  # --smb's to raise
+                        "summary": "SMBv1 in use",
+                        "details": "SMB1 beyond the opening negotiate: an MS17-010 (EternalBlue/WannaCry-class) exposure where unpatched; common on legacy and OT hosts.",
                         "source": "Files",
                         "top_sources": self.smb1_sources.most_common(5),
                         "top_destinations": self.smb1_destinations.most_common(5),
@@ -2982,7 +3006,7 @@ class FileExtractor:
         if self.netbios_sources or self.netbios_destinations:
             self.detections.append(
                 {
-                    "severity": "warning",
+                    "severity": "info",  # --smb / --netbios's to raise
                     "summary": "NetBIOS/SMB over port 139 detected",
                     "details": "NetBIOS session traffic observed in SMB streams.",
                     "source": "Files",
@@ -3053,7 +3077,7 @@ class FileExtractor:
         idx: int,
         known_requests: List[Dict[str, Any]] = None,
     ):
-        msgs = _parse_http_stream(stream)
+        msgs = _parse_http_stream(stream, [str(r.get("method") or "") for r in (known_requests or [])])
         pending_requests = list(known_requests) if known_requests else []
         current_hostname = None
 
@@ -3310,9 +3334,12 @@ class FileExtractor:
                         )
                     )
             elif record.startswith(b"\xffSMB"):
-                self.smb_versions["SMB1"] += 1
-                self.smb1_sources[src] += 1
-                self.smb1_destinations[dst] += 1
+                from .smb import smb1_offer_only
+
+                if not smb1_offer_only(record):
+                    self.smb_versions["SMB1"] += 1
+                    self.smb1_sources[src] += 1
+                    self.smb1_destinations[dst] += 1
                 filename = _extract_smb1_filename(record)
                 if filename and _is_plausible_filename(filename):
                     self.artifacts.append(
@@ -3806,7 +3833,9 @@ def _export_with_dpkt(
         # __post_init__ has already computed md5/sha256 from the payload; drop
         # the raw bytes unless the user requested extract/view/hash so default
         # runs keep the hashes without retaining every file in memory.
-        if not retain_payload:
+        # A 206 range keeps its bytes until the ranges are put back together
+        # (_reassemble_http_ranges), which needs them.
+        if not retain_payload and not _HTTP_RANGE_RE.search(str(artifact.note or "")):
             artifact.payload = None
         artifacts.append(artifact)
 
@@ -4047,7 +4076,8 @@ def _export_with_dpkt(
                 fn = _extract_request_filename(m["start_line"], host)
                 # Every request, named or not, so responses pair in order.
                 pending_requests[(dst, src, dport, sport)].append(
-                    {"filename": fn, "hostname": hostname}
+                    {"filename": fn, "hostname": hostname,
+                     "method": str(m["start_line"]).split(" ", 1)[0].upper()}
                 )
 
     # HTTP/IMF/SMB/DICOM/X509/FTP data extraction
@@ -4199,7 +4229,7 @@ def _export_with_dpkt(
         # HTTP/1.x
         if protocol == "HTTP":
             requests = pending_requests.get((src, dst, sport, dport), [])
-            msgs = _parse_http_stream(stream)
+            msgs = _parse_http_stream(stream, [str(r.get("method") or "") for r in requests])
             for m in msgs:
                 if m["is_request"]:
                     continue
@@ -5093,9 +5123,12 @@ def _dedupe_x509_artifacts(artifacts: List[FileArtifact]) -> List[FileArtifact]:
 
 
 def _dedupe_artifacts(artifacts: List[FileArtifact]) -> List[FileArtifact]:
-    seen: set[tuple[str, str, str, str, int, int | None]] = set()
+    seen: set[tuple] = set()
     unique: List[FileArtifact] = []
     for art in artifacts:
+        # The content hash too: the responses of one keep-alive connection
+        # share its first packet, so two 206 ranges of one length (or two
+        # same-sized files under one name) were one artifact.
         key = (
             art.protocol,
             art.src_ip,
@@ -5103,6 +5136,7 @@ def _dedupe_artifacts(artifacts: List[FileArtifact]) -> List[FileArtifact]:
             art.filename,
             art.packet_index,
             art.size_bytes,
+            art.sha256,
         )
         if key in seen:
             continue
@@ -5132,6 +5166,80 @@ def _collect_extension_mismatches(
             ext, _expected = result
             mismatches.append((filename, file_type, ext))
     return mismatches
+
+
+_HTTP_RANGE_RE = re.compile(r"206 Partial Content \(bytes (\d+)-(\d+)/(\d+)\)")
+
+
+def _reassemble_http_ranges(artifacts: List[FileArtifact]) -> List[FileArtifact]:
+    """One download's 206 ranges (BITS, segmented and resumed downloads) that
+    cover the whole file, contiguously, become that file -- its real type and
+    a hash worth looking up -- in place of its pieces. A set with a gap stays
+    as its pieces, each one marked partial."""
+    groups: Dict[tuple, List[tuple[int, int, int, FileArtifact]]] = defaultdict(list)
+    for index, art in enumerate(artifacts):
+        match = _HTTP_RANGE_RE.search(str(art.note or ""))
+        if match and art.payload is not None:
+            key = (art.protocol, art.src_ip, art.dst_ip, art.hostname, art.filename, int(match.group(3)))
+            groups[key].append((int(match.group(1)), int(match.group(2)), index, art))
+    replace: Dict[int, FileArtifact] = {}
+    drop: set[int] = set()
+    for key, parts in groups.items():
+        total = key[5]
+        parts.sort(key=lambda part: (part[0], part[1]))
+        data, pos = bytearray(), 0
+        for start, end, _index, art in parts:
+            if start > pos:
+                break  # a gap: the file is not all here
+            if end >= pos:
+                data += bytes(art.payload or b"")[pos - start:]
+                pos = end + 1
+        if pos != total or len(data) != total:
+            continue
+        first = parts[0][3]
+        replace[min(part[2] for part in parts)] = FileArtifact(
+            protocol=first.protocol, src_ip=first.src_ip, dst_ip=first.dst_ip,
+            src_port=first.src_port, dst_port=first.dst_port, filename=first.filename,
+            size_bytes=total, packet_index=first.packet_index,
+            note=f"HTTP 206 ranges reassembled ({len(parts)} ranges, {total} bytes)",
+            file_type=detect_file_type_bytes(bytes(data)), payload=bytes(data),
+            hostname=first.hostname, content_type=first.content_type,
+        )
+        drop.update(part[2] for part in parts)
+    if not replace:
+        return artifacts
+    return [replace[i] if i in replace else art for i, art in enumerate(artifacts) if i in replace or i not in drop]
+
+
+def _executable_transfer_detection(artifacts: List[FileArtifact]) -> Optional[Dict[str, object]]:
+    """The executables the capture carried whole (a piece of one is no
+    file), as one finding: what, from where, to whom, its SHA-256."""
+    from .skeptical import is_software_update_host
+
+    exes = [a for a in artifacts
+            if str(getattr(a, "file_type", "") or "").upper() in _EXECUTABLE_FILE_TYPES and not is_partial_artifact(a)
+            and not is_software_update_host(str(getattr(a, "hostname", "") or ""))]
+    if not exes:
+        return None
+    # Served as something it is not: an executable labelled an image, a page
+    # or a document (application/octet-stream is merely generic).
+    disguised = [a for a in exes if str(getattr(a, "content_type", "") or "").split(";")[0].strip().lower().startswith(
+        ("image/", "text/", "audio/", "video/", "application/pdf", "application/json"))]
+    return {
+        "severity": "high" if disguised else "warning",
+        "summary": "Executable files transferred" + (" under a non-executable content type" if disguised else ""),
+        "details": "; ".join(
+            f"{a.filename} ({a.protocol}, {a.src_ip} -> {a.dst_ip}"
+            + (f", {a.hostname}" if getattr(a, "hostname", None) else "")
+            + (f", served as {a.content_type}" if getattr(a, "content_type", None) else "")
+            + (f", sha256 {a.sha256}" if getattr(a, "sha256", None) else "") + ")"
+            for a in (disguised or exes)[:3]
+        ) + (f"; +{len(exes) - 3} more" if len(exes) > 3 else ""),
+        "source": "Files",
+        "attack": "T1105 Ingress Tool Transfer",
+        "top_sources": Counter(a.src_ip for a in exes if a.src_ip).most_common(3),
+        "top_destinations": Counter(a.dst_ip for a in exes if a.dst_ip).most_common(3),
+    }
 
 
 def _collect_lolbas_hits(artifacts: List[FileArtifact]) -> List[FileArtifact]:
@@ -5463,6 +5571,11 @@ def analyze_files(
             dst = str(getattr(op, "server_ip", "") or "")
             if filter_ip_in and filter_ip_in not in {src, dst}:
                 continue
+            # The files that moved or were made: a REMOVE, RENAME or SETATTR
+            # is --nfs's timeline, not a file in the capture.
+            action = str(getattr(op, "action", "") or "")
+            if action not in {"READ", "WRITE", "CREATE"}:
+                continue
             name = str(getattr(op, "name", "") or "").strip()
             if not name:
                 continue
@@ -5474,9 +5587,9 @@ def analyze_files(
                     src_port=None,
                     dst_port=2049,
                     filename=name,
-                    size_bytes=None,
+                    size_bytes=int(getattr(op, "bytes", 0) or 0) or None,
                     packet_index=0,
-                    note=f"NFS {str(getattr(op, 'action', 'OP') or 'OP')}",
+                    note=f"NFS {action}",
                     file_type="UNKNOWN",
                     payload=None,
                 )
@@ -5834,6 +5947,11 @@ def analyze_files(
             filter_ip_in=filter_ip,
             packets_in=parse_packets,
         )
+        artifacts = _reassemble_http_ranges(artifacts)
+        if not (extract_name or view_name or hash_name):
+            for _art in artifacts:
+                if "206" in str(_art.note or ""):
+                    _art.payload = None  # hashed; the bytes are not wanted
         artifacts = [a for a in artifacts if _artifact_matches_filters(a)]
         requested_hashes = _build_requested_hashes(artifacts)
         candidates = [c for c in dpkt_summary.candidates if _candidate_matches_filters(c)]
@@ -5854,6 +5972,9 @@ def analyze_files(
                     "source": "Files",
                 }
             )
+        exe_detection = _executable_transfer_detection(artifacts)
+        if exe_detection:
+            detections.append(exe_detection)
         lolbas_hits = _collect_lolbas_hits(artifacts)
         if lolbas_hits:
             tool_counts = Counter(
@@ -5919,6 +6040,11 @@ def analyze_files(
         filter_ip_in=filter_ip,
         packets_in=parse_packets,
     )
+    artifacts = _reassemble_http_ranges(artifacts)
+    if not (extract_name or view_name or hash_name):
+        for _art in artifacts:
+            if "206" in str(_art.note or ""):
+                _art.payload = None  # hashed; the bytes are not wanted
     artifacts = [a for a in artifacts if _artifact_matches_filters(a)]
     requested_hashes = _build_requested_hashes(artifacts)
     candidates = [c for c in dpkt_summary.candidates if _candidate_matches_filters(c)]
@@ -5935,6 +6061,9 @@ def analyze_files(
                 "source": "Files",
             }
         )
+    exe_detection = _executable_transfer_detection(artifacts)
+    if exe_detection:
+        detections.append(exe_detection)
     lolbas_hits = _collect_lolbas_hits(artifacts)
     if lolbas_hits:
         tool_counts = Counter(_normalize_basename(hit.filename) for hit in lolbas_hits)

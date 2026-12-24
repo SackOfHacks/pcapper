@@ -510,7 +510,12 @@ def analyze_carving(
         src_counts = Counter(hit.src for hit in hits)
         dst_counts = Counter(hit.dst for hit in hits)
         suspicious_types = {"EXE/DLL", "ELF", "ZIP/Office", "GZIP", "OLE2/Office", "7Z", "CAB", "RTF", "LNK", "RAR"}
-        suspicious_hits = [hit for hit in hits if hit.file_type in suspicious_types]
+        # What carving adds is a file outside the file protocols: over HTTP,
+        # FTP, SMB, TFTP or NFS --files reads the transfer itself (and sets an
+        # Adobe update apart), and GZIP there is HTTP's own compression.
+        file_protocol_ports = {80, 8080, 8000, 20, 21, 69, 139, 445, 2049}
+        suspicious_hits = [hit for hit in hits if hit.file_type in suspicious_types
+                           and not ({hit.src_port, hit.dst_port} & file_protocol_ports)]
         evidence = [
             f"{hit.file_type} {hit.length}B {hit.src}:{hit.src_port}->{hit.dst}:{hit.dst_port} sha256={hit.sha256[:12]}"
             + (

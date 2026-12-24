@@ -38,7 +38,7 @@ def render_safety_summary(summary) -> str:  # type: ignore[no-untyped-def]
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     if frames:
         rep.section("TriStation (Triconex)", st.kv([

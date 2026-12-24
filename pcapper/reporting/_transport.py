@@ -134,7 +134,7 @@ def transport_report(
     errors = list(getattr(summary, "errors", None) or [])
     if errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     _profiles(rep, summary, [p for p in profiles if p[3]])
 
     groups = _grouped(conversations, flags)
@@ -175,10 +175,10 @@ def transport_report(
         [[s.get("service", "-"), s.get("endpoint", "-"), s.get("port", "-"),
           (f"{s.get('client_count')}: " if s.get("client_count") else "") + str(s.get("clients", "-")), s.get("count", "-")]
          for s in services], align="lllll", widths=(None, None, None, 60), max_rows=10, noun="service",
-    ))
+    ), detail=True)  # --services' (and the conversations above say it per flow)
     files = getattr(summary, "file_artifacts", None)
     rep.section("Files", st.ranked(["File", "Count"], [[f, st.count(n)] for f, n in (files or Counter()).most_common()],
-                                   align="lr", noun="file"))
+                                   align="lr", noun="file"), detail=True)  # --files'.
 
     # ---- reference (-v) --------------------------------------------------
     rep.section("Assessment", st.kv([
@@ -243,6 +243,13 @@ def transport_report(
         legacy: list[str] = []
         _render_deterministic_checks(legacy, summary, deterministic[0], deterministic[1])
         rep.section("Deterministic checks", legacy[2:])
+    focus = st.focus_host(findings)
+    rep.chain(
+        (f"--hostdetails -ip {focus}", "the host behind the finding") if focus else None,
+        ("--streams", "each session, with its state and content"),
+        ("--services", "the servers, with their software"),
+        ("--files", "the files these sessions carried") if files else None,
+    )
     return rep.render()
 
 

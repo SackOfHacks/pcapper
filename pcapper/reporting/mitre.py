@@ -131,7 +131,10 @@ def render_mitre_summary(summary: MitreSummary, verbose: bool = False) -> str:
     # and a low-confidence signal at most MEDIUM, whatever single hit is worst.
     cap = "critical" if verdict.startswith("LIKELY") else "high" if verdict.startswith("POSSIBLE") else "medium"
     severity = worst if st.sev_rank(worst) <= st.sev_rank(cap) else cap
-    rep.headline(severity, f"{verdict.lower()} ({getattr(summary, 'executive_confidence', 'low') or 'low'} confidence)", st.join([
+    confidence = str(getattr(summary, "executive_confidence", "low") or "low")
+    # "low-confidence signal (low confidence)" said it twice.
+    verdict_text = verdict.lower() if "confidence" in verdict.lower() else f"{verdict.lower()} ({confidence} confidence)"
+    rep.headline(severity, verdict_text, st.join([
         f"{st.plural(mapped, 'technique hit')} from {st.plural(total, 'detection')}",
         st.plural(len(rows), "tactic"), st.plural(len(summary.technique_counts), "technique"),
         st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
@@ -150,24 +153,30 @@ def render_mitre_summary(summary: MitreSummary, verbose: bool = False) -> str:
           r["techniques"].most_common(1)[0][0] if r["techniques"] else "-"] for r in rows],
         align="rlrrll", widths=(None, None, None, None, None, 56), max_rows=None,
     ))
-    focus = sorted(rows, key=lambda r: (str(r["tactic"]) in _MITRE_HIGH_IMPACT_TACTICS, _MITRE_KILLCHAIN_ORDER.get(str(r["tactic"]), 0),
-                                        int(r["count"])), reverse=True)
+    # What the evidence carries most firmly first: a high-impact tactic leads
+    # among equals, not over better-evidenced ones (one low-confidence
+    # "Impact" hit led this list, ahead of seven C2 hits).
+    focus = sorted(rows, key=lambda r: (int(r["confidence_rank"]), str(r["tactic"]) in _MITRE_HIGH_IMPACT_TACTICS,
+                                        int(r["count"]), _MITRE_KILLCHAIN_ORDER.get(str(r["tactic"]), 0)), reverse=True)
     lines: list[str] = []
     for idx, r in enumerate(focus if st.verbose() else focus[:3], start=1):
         top = r["techniques"].most_common(1)[0][0] if r["techniques"] else "-"
         hit_text = st.plural(int(r["count"]), "hit")
         lines.append(f"  {idx}. {_tactic(r)}  {top}  {st.dim(f'[{hit_text}]')}")
         lines.append(f"     {st.dim('hosts:')} {st.listing(sorted(r['hosts']), 4) or 'no host attributed'}")
-        lines.append(f"     {st.dim('next:')}  pcapper <capture> {_mitre_tactic_action(str(r['tactic']), str(top))}")
+        lines.append(st.cut(f"     {st.dim('next:')}  pcapper <capture> {_mitre_tactic_action(str(r['tactic']), str(top))}",
+                            None if st.verbose() else st.LINE_WIDTH))
     rep.section("Focus", lines)
     heat = list(getattr(summary, "technique_heat", None) or [])
+    wide = st.verbose()
     rep.section("Techniques", st.table(
-        ["Technique", "Tactic", "Hits", "Hosts", "Confidence", "First", "Last"]
-        + (["Framework", "Sources", "Evidence"] if st.verbose() else []),
+        ["Technique", "Tactic", "Hits", "Hosts", "Confidence", "First"]
+        + (["Last", "Framework", "Sources", "Evidence"] if wide else []),
         [[f"{i.get('technique', '-')} ({i.get('technique_id', '-')})", i.get("tactic", "-"), i.get("count", "-"), i.get("host_count", "-"),
-          i.get("confidence", "-"), st.ts(i.get("first_seen")), st.ts(i.get("last_seen"))]
-         + ([i.get("framework", "-"), i.get("source_count", "-"), i.get("evidence_count", "-")] if st.verbose() else []) for i in heat],
-        align="llrrlll" + ("lrr" if st.verbose() else ""), widths=(56,), max_rows=10, noun="technique",
+          i.get("confidence", "-"), st.ts(i.get("first_seen"))]
+         + ([st.ts(i.get("last_seen")), i.get("framework", "-"), i.get("source_count", "-"), i.get("evidence_count", "-")] if wide else [])
+         for i in heat],
+        align="llrrll" + ("llrr" if wide else ""), widths=(None if wide else 44, None if wide else 20), max_rows=10, noun="technique",
     ))
     host_paths = getattr(summary, "host_attack_paths", {}) or {}
     host_roles = getattr(summary, "host_roles", {}) or {}
@@ -175,8 +184,8 @@ def render_mitre_summary(summary: MitreSummary, verbose: bool = False) -> str:
         ["Host", "Roles", "Steps", "Chain"],
         [[host, ", ".join((host_roles.get(host) or [])[:4]) or "-", len(chain),
           " -> ".join(chain if st.verbose() else chain[:3]) + ("" if st.verbose() or len(chain) <= 3 else " -> …")]
-         for host, chain in host_paths.items()],
-        align="llrl", widths=(None, 30, None, 110), max_rows=8, noun="host",
+         for host, chain in host_paths.items() if host != "GLOBAL"],  # GLOBAL: findings without a host
+        align="llrl", widths=(None, 20, None, 72), max_rows=8, noun="host",
     ))
     rep.section("Sequence warnings", st.bullets([_redact_in_text(str(i)) for i in (getattr(summary, "sequence_issues", None) or [])],
                                                 max_items=3, noun="warning"))
@@ -231,4 +240,12 @@ def render_mitre_summary(summary: MitreSummary, verbose: bool = False) -> str:
             ("ics_process_impact", "ICS Process/Safety Impact"), ("host_boundary_activity", "Host Boundary Activity"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    # The Focus tactics' own next steps, as commands.
+    steps = []
+    for r in focus[:3]:
+        flags, _sep, why = _mitre_tactic_action(str(r["tactic"])).partition(";")
+        flags = flags.split(" / ")[0].strip()
+        if flags.startswith("--") and "<" not in flags:
+            steps.append((flags, f"{r['tactic']}: {why.strip()}"))
+    rep.chain(*steps)
     return rep.render()

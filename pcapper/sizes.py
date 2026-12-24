@@ -165,15 +165,19 @@ def analyze_sizes(
         # label, so these detections were dead). SizeBucketStat has no low/high,
         # so resolve bounds from PACKET_BUCKETS.
         _pct_by_label = {b.label: b.pct for b in buckets}
-        jumbo_pct = sum(
-            _pct_by_label.get(lbl, 0.0) for (lo, _hi, lbl) in PACKET_BUCKETS if lo >= 1280
-        )
-        if jumbo_pct > 5:
+        # Frames above the Ethernet maximum (1,522 with a VLAN tag): the
+        # capturing host's segmentation offload merged them.
+        largest = max((b.max for b in buckets if b.count), default=0)
+        oversize = sum(b.count for b in buckets if b.min > 1522) + sum(
+            1 for b in buckets if b.count and b.min <= 1522 < b.max)
+        if largest > 1522:
             detections.append(
                 {
-                    "severity": "warning",
-                    "summary": "High volume of large/jumbo packets",
-                    "details": f"{jumbo_pct:.1f}% of traffic is >=1280 bytes (at/over typical MTU); check for tunneling or exfil.",
+                    "severity": "info",
+                    "summary": "Frames larger than the Ethernet maximum",
+                    "details": f"Frames up to {largest} bytes: segmentation offload (GRO/LRO/TSO) on the "
+                    "capturing host merged segments -- not an attack, but sizes and reassembly see the "
+                    "merged frames" + (f" ({oversize}+ frames)" if oversize else "") + ".",
                 }
             )
         tiny_pct = sum(
@@ -181,12 +185,17 @@ def analyze_sizes(
             for (_lo, hi, lbl) in PACKET_BUCKETS
             if hi is not None and hi <= 159
         )
-        if tiny_pct > 40:
+        full_pct = sum(_pct_by_label.get(lbl, 0.0) for (lo, _hi, lbl) in PACKET_BUCKETS if lo >= 1280)
+        # A transfer is full-size segments and the small ACKs answering them;
+        # almost nothing but small packets is control traffic -- polling,
+        # keep-alives -- or a scan.
+        if tiny_pct > 90 and full_pct < 2:
             detections.append(
                 {
-                    "severity": "warning",
-                    "summary": "Tiny-packet heavy profile",
-                    "details": f"{tiny_pct:.1f}% of packets are <=159 bytes; possible scanning or keepalive chatter.",
+                    "severity": "info",
+                    "summary": "Almost only small packets",
+                    "details": f"{tiny_pct:.1f}% of packets are <=159 bytes and {full_pct:.1f}% full-size: "
+                    "control traffic (polling, keep-alives, ACKs) or a scan; --scan and --beacon say which.",
                 }
             )
 

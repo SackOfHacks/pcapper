@@ -42,15 +42,62 @@ def linktype_text(value: object, *, number: bool = True) -> str:
 
 
 def render_pcapmeta_summary(summary: PcapMetaSummary) -> str:
+    """The capture file: which one exactly (hashes, format, link type),
+    what it holds (packets, first and last packet) and whether it is whole
+    (drops, truncation, time order, a capture filter); the capturing
+    interfaces follow."""
     rep = st.Report("Capture file", summary.path)
     gzipped = " (gzip)" if is_gzip_file(summary.path) else ""
-    rep.headline(False, st.join([f"{summary.file_type}{gzipped}", st.size(summary.size_bytes), linktype_text(summary.linktype),
-                                 f"snaplen {summary.snaplen}" if summary.snaplen else ""]),
-                 st.join([st.plural(summary.interface_count, "interface") if summary.interface_count else "",
-                          (st.bad(f"{summary.dropcount} packets dropped") if summary.dropcount else "no drops recorded")
-                          if summary.dropcount is not None else ""]))
+    packets = int(getattr(summary, "packet_count", 0) or 0)
+    first, last = getattr(summary, "first_seen", None), getattr(summary, "last_seen", None)
+    # Completeness: what limits what this capture can prove.
+    findings = []
+    if summary.dropcount:
+        findings.append(st.finding({"severity": "warning", "title": "Packets dropped while capturing",
+                                    "details": f"{summary.dropcount} packets the capturing host recorded as dropped: "
+                                               "the evidence has holes, and an absence proves less."}))
+    truncated = int(getattr(summary, "truncated", 0) or 0)
+    if truncated:
+        findings.append(st.finding({"severity": "warning", "title": "Packets truncated by the snap length",
+                                    "details": f"{truncated} of {packets} packets were cut short on disk"
+                                               + (f" (snaplen {summary.snaplen})" if summary.snaplen else "")
+                                               + ": payloads and files in them are incomplete."}))
+    disorder = int(getattr(summary, "out_of_order", 0) or 0)
+    if disorder:
+        # A few reordered packets are a NIC's queues; many are a merged or
+        # edited file.
+        findings.append(st.finding({"severity": "warning" if disorder > max(1, packets) * 0.001 else "info",
+                                    "title": "Timestamps out of order",
+                                    "details": f"{disorder} packets are earlier than the one before them: "
+                                               + ("a merged or edited file, or a capture across interfaces."
+                                                  if disorder > max(1, packets) * 0.001 else
+                                                  "a handful, as capture queues reorder them.")}))
+    if int(getattr(summary, "bad_times", 0) or 0):
+        findings.append(st.finding({"severity": "warning", "title": "Implausible timestamps",
+                                    "details": f"{summary.bad_times} packets dated before 1990 or in the future: "
+                                               "the capturing clock was wrong; correlate by order, not time."}))
+    filters = list(getattr(summary, "capture_filters", None) or [])
+    if filters:
+        findings.append(st.finding({"severity": "info", "title": "Captured through a filter",
+                                    "details": f"{', '.join(filters)}: traffic outside it was never recorded."}))
+    severity = next(f.severity for f in findings if st.sev_rank(f.severity) == st.worst(findings)) if findings else False
+    rep.headline(severity, st.join([f"{summary.file_type}{gzipped}", st.size(summary.size_bytes), linktype_text(summary.linktype),
+                                    f"snaplen {summary.snaplen}" if summary.snaplen else ""]),
+                 st.join([f"{st.count(packets)} packets" if packets else "",
+                          st.ts_range(first, last) if first is not None else "",
+                          st.duration(last - first) if first is not None and last is not None else ""]))
+    rep.scope(st.join([st.plural(summary.interface_count, "interface") if summary.interface_count else "",
+                       (st.bad(f"{summary.dropcount} packets dropped") if summary.dropcount else "no drops recorded")
+                       if summary.dropcount is not None else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.findings(findings)
+    rep.section("Identity", st.kv([
+        ("SHA-256", getattr(summary, "sha256", None) or "-"),
+        ("SHA-1", getattr(summary, "sha1", None) or "-"),
+        ("Time order", "strict" if not disorder else st.caution(f"{disorder} packets out of order")),
+        ("Truncated", st.caution(f"{truncated} packets") if truncated else "none"),
+    ]))
     details = [d for d in (summary.interface_details or []) if isinstance(d, dict)]
     keys = [k for k in _IDB_ORDER if any(k in d for d in details)]
     keys += sorted({k for d in details for k in d} - set(keys))

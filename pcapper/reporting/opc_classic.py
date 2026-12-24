@@ -33,7 +33,7 @@ def render_opc_classic_summary(summary: OpcClassicSummary, verbose: bool = False
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rep.section("Item writes", st.table(
         ["Time", "Client -> server", "Operation", "Item", "Value"],

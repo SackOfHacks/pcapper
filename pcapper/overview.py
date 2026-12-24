@@ -48,7 +48,7 @@ from .port_overrides import overrides as port_overrides_for
 from .threats import _STEP_THREAT_LABELS
 from .threats import OT_PORTS as _THREAT_OT_PORT_LABELS
 from .utils import call_with_packet_view, fan_out
-from .rollup import merge_benign_claims, merge_undirected, record_digests, rollup_numeric_kind, union_count
+from .rollup import merge_benign_claims, merge_records, merge_undirected, record_digests, rollup_numeric_kind, union_count
 
 
 # The dedicated report behind a medium lead, by the detection's source.
@@ -75,6 +75,9 @@ class OverviewModuleResult:
     # -summarize counts a record several captures report once. Not exported.
     digests: dict[str, Counter] = field(default_factory=dict, repr=False, compare=False,
                                         metadata={"export": False})
+    # The threat correlation's detections (threats module only): the overview
+    # leads with the ones --threats ranks first, in its order.
+    detections: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1252,6 +1255,7 @@ def _notable_flows(protocols, limit: int = 20) -> list[dict[str, object]]:
                 "protocol": protocol,
                 "packets": packets,
                 "bytes": bytes_total,
+                "src_bytes": int(getattr(conv, "src_bytes", 0) or 0),
                 "start_ts": start_ts,
                 "end_ts": end_ts,
                 "duration_seconds": duration_seconds,
@@ -1725,14 +1729,18 @@ def _build_hunt_leads(
         scope_pair = str(flow.get("scope_pair", "") or "")
         ports = [int(v) for v in list(flow.get("ports", []) or [])[:5]]
 
-        if scope_pair in {"internal->public", "public->internal"} and bytes_total >= 2_000_000:
+        # What the internal end sent: a download (an update, a CDN) is volume
+        # too, and was this capture's one lead (3.5 MB from Akamai, 56 KB out).
+        src_bytes = int(flow.get("src_bytes", 0) or 0)
+        sent = src_bytes if scope_pair == "internal->public" else bytes_total - src_bytes
+        if scope_pair in {"internal->public", "public->internal"} and sent >= 2_000_000:
             add_lead(
-                score=90,
+                score=78,
                 entity=f"{src} -> {dst}",
-                finding="Large cross-zone transfer",
+                finding="Large cross-zone upload",
                 evidence=(
                     f"{protocol} ports={','.join(str(v) for v in ports) or '-'} "
-                    f"bytes={bytes_total} packets={packets}"
+                    f"sent={sent} of bytes={bytes_total} packets={packets}"
                 ),
                 first_seen=_coerce_ts(flow.get("start_ts")),
                 last_seen=_coerce_ts(flow.get("end_ts")),
@@ -1842,15 +1850,25 @@ def _build_hunt_leads(
                     evidence=f"control_ops={control_ops} anomalies={anomalies}",
                 )
 
-    if not rows:
+    # The top talkers are a scoping aid when nothing else stood out: beside
+    # a finding (which the Findings section shows and Next points at) they
+    # are noise.
+    material_threats = any(
+        getattr(result, "module", "") == "threats"
+        and int(result.metrics.get("high_severity", 0) or 0) + int(result.metrics.get("medium_severity", 0) or 0) > 0
+        for result in module_results
+    )
+    if not rows and not material_threats:
         for item in ip_activity[:3]:
             if not isinstance(item, dict):
                 continue
             ip_text = str(item.get("ip", "") or "").strip()
             if not ip_text:
                 continue
+            # A scoping aid when nothing else stood out: LOW, so it never
+            # turns a quiet capture's posture into "elevated exposure".
             add_lead(
-                score=70,
+                score=60,
                 entity=ip_text,
                 finding="Top talker baseline lead for first-pass scoping",
                 evidence=(
@@ -1969,6 +1987,7 @@ def _build_module_result(module: str, reason: str, summary: object) -> OverviewM
                 sev_counts[sev] += 1
         high_count = int(sev_counts.get("critical", 0) + sev_counts.get("high", 0))
         metrics["high_severity"] = high_count
+        metrics["medium_severity"] = int(sev_counts.get("warning", 0) + sev_counts.get("medium", 0))
         ot_risk_score = getattr(summary, "ot_risk_score", None)
         if isinstance(ot_risk_score, int):
             metrics["ot_risk_score"] = ot_risk_score
@@ -2251,6 +2270,8 @@ def _build_module_result(module: str, reason: str, summary: object) -> OverviewM
         highlights=_dedupe_limited(highlights, 5),
         errors=_dedupe_limited(errors, 8),
         digests=_metric_digests(metrics, summary),
+        detections=[dict(d) for d in getattr(summary, "detections", None) or [] if isinstance(d, dict)]
+        if module == "threats" else [],
     )
 
 
@@ -3210,6 +3231,7 @@ def merge_overview_summaries(summaries: list[OverviewSummary]) -> OverviewSummar
                     metrics[key] = value
             bucket.setdefault("highlight_lists", []).append(list(result.highlights or []))
             bucket.setdefault("digest_maps", []).append(dict(getattr(result, "digests", None) or {}))
+            bucket.setdefault("detection_lists", []).append(list(getattr(result, "detections", None) or []))
             bucket_errors = bucket.get("errors")
             if isinstance(bucket_errors, list):
                 bucket_errors.extend(result.errors)
@@ -3240,6 +3262,10 @@ def merge_overview_summaries(summaries: list[OverviewSummary]) -> OverviewSummar
                     [str(item) for item in list(bucket.get("errors") or [])], 10
                 ),
                 digests=merged_digests,
+                # A detection several captures report is one detection, as in
+                # the --threats rollup.
+                detections=merge_records(list(bucket.get("detection_lists") or []))
+                if any(bucket.get("detection_lists") or []) else [],
             )
         )
 

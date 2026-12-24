@@ -322,14 +322,23 @@ class TestFtp:
 
 class TestThreatsRates:
     def test_brute_force_needs_concentration(self) -> None:
-        """20 SMB sessions over a working day were reported as brute force."""
+        """20 SSH sessions over a working day were reported as brute force."""
         from pcapper.threats import _brute_force_candidates
 
-        key = ("192.168.10.50", "192.168.10.10", "SMB")
+        key = ("192.168.10.50", "192.168.10.10", "SSH")
         attempts = Counter({key: 20})
         assert _brute_force_candidates(attempts, {key: (T0, T0 + 8 * 3600)}) == []
         assert _brute_force_candidates(attempts, {key: (T0, T0 + 120)}) == [(*key, 20)]
         assert _brute_force_candidates(attempts, {}) == [(*key, 20)]  # no timestamps: keep the count rule
+
+    def test_a_domain_member_reconnecting_to_its_dc_is_not_brute_force(self) -> None:
+        """A logon opens twenty LDAP connections to the DC in a minute; SMB
+        reuses sessions: connection counts on those are not login attempts."""
+        from pcapper.threats import _brute_force_candidates
+
+        for service in ("LDAP", "SMB"):
+            key = ("10.0.0.101", "10.0.0.2", service)
+            assert _brute_force_candidates(Counter({key: 21}), {key: (T0, T0 + 60)}) == []
 
     def test_udp_flood_is_a_rate(self) -> None:
         """A resolver receiving 6000 datagrams over an hour is not a flood."""

@@ -68,3 +68,32 @@ def test_analyzer_ignores_truncated_command_frame(tmp_path) -> None:
 
     assert result.synchrophasor_packets == 0
     assert result.commands == {}
+
+
+def _stream(tmp_path, name, steps):
+    """(src, dst, frame) steps, one UDP datagram each, a second apart."""
+    pkts = []
+    for i, (src, dst, frame) in enumerate(steps):
+        pkt = Ether() / IP(src=src, dst=dst) / UDP(sport=4712, dport=4712) / Raw(load=frame)
+        pkt.time = 1_700_000_000 + i
+        pkts.append(pkt)
+    capture = tmp_path / name
+    wrpcap(str(capture), pkts)
+    return analyze_synchrophasor(capture, show_status=False)
+
+
+PDC, PMU, OTHER = "192.0.2.10", "192.0.2.20", "192.0.2.99"
+
+
+def test_the_streams_own_pdc_turning_it_off_is_routine(tmp_path) -> None:
+    # Start-up handshake and teardown: the PDC the data goes to sends OFF.
+    result = _stream(tmp_path, "own.pcap", [(PDC, PMU, _frame(4, 1)), (PDC, PMU, _frame(4, 2)),
+                                            (PMU, PDC, _frame(0)), (PMU, PDC, _frame(0)), (PDC, PMU, _frame(4, 1))])
+    assert not [d for d in result.detections if d["severity"] in ("high", "warning")]
+
+
+def test_another_host_turning_the_stream_off_is_the_finding(tmp_path) -> None:
+    result = _stream(tmp_path, "other.pcap", [(PMU, PDC, _frame(0)), (OTHER, PMU, _frame(4, 1)), (PMU, PDC, _frame(0))])
+    (det,) = [d for d in result.detections if d["severity"] in ("high", "warning")]
+    assert det["severity"] == "warning" and "turned off by another host, then back on" in det["summary"]
+    assert det["src"] == OTHER

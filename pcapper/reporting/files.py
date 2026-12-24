@@ -132,7 +132,7 @@ def _render(summary: FileTransferSummary, limit: int | None, show_hashes: bool, 
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     display = _display_artifacts(summary)
     if st.is_rollup(summary) and len(display) < len(artifacts):
@@ -148,25 +148,47 @@ def _render(summary: FileTransferSummary, limit: int | None, show_hashes: bool, 
         flagged = getattr(item, "file_type", "") in _EXECUTABLE_TYPES or _mismatch(item)
         return (0 if flagged else 1, entry[2])
 
-    rows = []
+    from ..files import is_partial_artifact
+
+    rows, hash_lines = [], []
+    verbose_view = st.verbose()
     for item, count, packet in sorted(display, key=_interest):
         ftype = getattr(item, "file_type", "UNKNOWN")
         name = str(item.filename)
+        partial = is_partial_artifact(item)
         if ftype in _EXECUTABLE_TYPES:
             name, ftype = danger_bg(name), orange(ftype)
-        elif ftype == "BINARY":
+        elif ftype == "BINARY" and not partial:
             name = orange(name)
-        elif _mismatch(item):
+        elif _mismatch(item) and not partial:
             name = st.bad(name)
-        note = str(item.note or "-") + (f" ×{count}" if count > 1 else "")
-        rows.append([packet, item.protocol, name, ftype, st.size(item.size_bytes) if item.size_bytes is not None else "-",
-                     st.flow(item.src_ip, item.dst_ip), getattr(item, "hostname", None) or "-", getattr(item, "content_type", "-") or "-",
-                     note])
-    rep.section("Files", st.table(
-        ["Packet", "Proto", "Filename", "Type", "Size", "Flow", "Host", "Content type", "Note"], rows,
-        align="rllllllll", widths=(None, None, 56, None, None, None, 32, 28, 40),
-        max_rows=None if (st.verbose() or limit is None and len(rows) <= 25) else (limit or 25), noun="file",
-    ))
+        if partial:
+            ftype = f"{ftype} {st.caution('partial')}"
+        row = [packet, item.protocol, name + (st.dim(f" ×{count}") if count > 1 else ""), ftype,
+               st.size(item.size_bytes) if item.size_bytes is not None else "-",
+               st.flow(item.src_ip, item.dst_ip), getattr(item, "hostname", None) or "-"]
+        if verbose_view:
+            row += [getattr(item, "content_type", "-") or "-", str(item.note or "-")]
+        rows.append(row)
+        sha = getattr(item, "sha256", None)
+        # The hash whole (it is the pivot), and whether it can be one: a
+        # piece of a file hashes as nothing anyone else has seen.
+        hash_lines.append(st.dim(f"sha256 {sha}" + ("  (part of the file: not an IOC)" if partial else ""))
+                          if sha else "")
+    limit_rows = None if (verbose_view or (limit is None and len(rows) <= 12)) else (limit or 12)
+    table = st.table(
+        ["Packet", "Proto", "Filename", "Type", "Size", "Flow", "Host"] + (["Content type", "Note"] if verbose_view else []),
+        rows, align="rllllll" + ("ll" if verbose_view else ""),
+        widths=(None, None, 34, None, None, 30, 26) + ((None, None) if verbose_view else ()),
+        max_rows=limit_rows, noun="file",
+    )
+    shown = len(rows) if limit_rows is None else min(len(rows), limit_rows)
+    interleaved = table[:1]
+    for line, sha_line in zip(table[1:1 + shown], hash_lines[:shown]):
+        interleaved.append(line)
+        if sha_line:
+            interleaved.append(" " * 10 + sha_line)
+    rep.section("Files", interleaved + table[1 + shown:])
     if show_hashes and not hash_filter_active:
         seen: set[str] = set()
         hash_rows = []
@@ -248,4 +270,15 @@ def _render(summary: FileTransferSummary, limit: int | None, show_hashes: bool, 
             ("known_malware_filename", "Known Malware/Tool Filename"), ("internal_executable_staging", "Internal Executable Staging"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+
+    # The file in hand, then the sessions that carried them.
+    lead = next((a for a, _n, _p in sorted(display, key=_interest)), None)
+    protocols = Counter(str(a.protocol or "").upper() for a in artifacts)
+    session_flag = next((f"--{p.lower()}" for p, _n in protocols.most_common()
+                         if p.lower() in ("http", "smb", "ftp", "email", "tftp", "nfs")), "")
+    rep.chain(
+        (f'--files -extract "{lead.filename}"', "write it to disk (-view shows it, -hash hashes it)") if lead is not None else None,
+        ("--malware", "what the executables did next") if executables else None,
+        (session_flag, "the sessions that carried them") if session_flag else None,
+    )
     return rep.render()

@@ -29,6 +29,7 @@ from .utils import (
     set_add_cap,
     setdict_add,
 )
+from .skeptical import is_cdn_domain, is_cdn_ip
 from .utils import vt_api_key
 
 try:
@@ -685,6 +686,12 @@ def analyze_dns(
     llmnr_response_packets = 0
     llmnr_client_counts: Counter[str] = Counter()
     llmnr_server_counts: Counter[str] = Counter()
+    # Who answered which LLMNR names (and for whom): one host answering many
+    # names is Responder-style poisoning; the names asked are the exposure.
+    llmnr_responder_names: dict[str, set[str]] = defaultdict(set)
+    llmnr_responder_clients: dict[str, Counter[str]] = defaultdict(Counter)
+    llmnr_responder_first: dict[str, float] = {}
+    llmnr_query_names: Counter[str] = Counter()
     query_sizes: list[int] = []
     response_sizes: list[int] = []
 
@@ -891,11 +898,15 @@ def analyze_dns(
                     if getattr(dns_layer, "qr", 0) == 0:
                         llmnr_query_packets += 1
                         counter_inc(llmnr_client_counts, src_ip)
-                        counter_inc(llmnr_server_counts, dst_ip)
+                        if dst_ip not in ("224.0.0.252", "ff02::1:3"):
+                            counter_inc(llmnr_server_counts, dst_ip)
                     else:
                         llmnr_response_packets += 1
                         counter_inc(llmnr_client_counts, dst_ip)
                         counter_inc(llmnr_server_counts, src_ip)
+                        llmnr_responder_clients[src_ip][dst_ip] += 1
+                        if ts is not None and src_ip not in llmnr_responder_first:
+                            llmnr_responder_first[src_ip] = float(ts)
 
             qd_records = getattr(dns_layer, "qd", None)
             qdcount = int(getattr(dns_layer, "qdcount", 0) or 0)
@@ -949,6 +960,11 @@ def analyze_dns(
                             qname_lengths[name] = len(name)
                         if is_mdns:
                             counter_inc(mdns_qname_counts, name)
+                        if is_llmnr and src_ip:
+                            if getattr(dns_layer, "qr", 0) == 0:
+                                counter_inc(llmnr_query_names, name)
+                            elif len(llmnr_responder_names[src_ip]) < 64:
+                                llmnr_responder_names[src_ip].add(name)
                         if src_ip and getattr(dns_layer, "qr", 0) == 0:
                             setdict_add(
                                 client_unique_qnames,
@@ -1317,7 +1333,7 @@ def analyze_dns(
                 )
 
         for qname, answers in sorted(
-            ((q, a) for q, a in answers_by_qname.items() if len(a) >= 6),
+            ((q, a) for q, a in answers_by_qname.items() if len(a) >= 6 and not is_cdn_domain(q)),
             key=lambda item: len(item[1]),
             reverse=True,
         )[:8]:
@@ -1327,10 +1343,10 @@ def analyze_dns(
                 )
                 detections.append(
                     {
-                        "type": "dns_poisoning_indicator",
-                        "severity": "warning",
-                        "summary": f"Multiple answers observed for {qname}",
-                        "details": f"Observed {len(answers)} distinct answers; verify expected CDN/rotation.",
+                        "type": "dns_answer_rotation",
+                        "severity": "info",
+                        "summary": f"Answer rotation for {qname} ({len(answers)} addresses)",
+                        "details": f"Observed {len(answers)} distinct answers (round-robin or a CDN this list does not know).",
                         # Clients that queried this exact name (may be empty when
                         # the name is only a CNAME target — fall back to capture-
                         # wide so the resolver evidence still has a client view).
@@ -1343,8 +1359,24 @@ def analyze_dns(
                     }
                 )
 
+        base_ttls: dict[str, list[int]] = defaultdict(list)
+        for ttl_name, ttl_values in qname_ttl_values.items():
+            base_ttls[_base_domain(ttl_name)].extend(ttl_values)
+
+        def _flux_candidate(base: str, answers: object) -> bool:
+            """Fast flux: ten or more addresses on short TTLs (median <= 300 s
+            where answers carried a TTL), not a CDN's rotation by name or by
+            address."""
+            if len(answers) < 10 or is_cdn_domain(base):  # type: ignore[arg-type]
+                return False
+            addresses = [str(a) for a in answers]  # type: ignore[union-attr]
+            if sum(1 for a in addresses if is_cdn_ip(a)) * 2 >= len(addresses):
+                return False
+            ttls = sorted(base_ttls.get(base) or [])
+            return not ttls or ttls[len(ttls) // 2] <= 300
+
         for base, answers in sorted(
-            ((b, a) for b, a in base_domain_answers.items() if len(a) >= 10),
+            ((b, a) for b, a in base_domain_answers.items() if _flux_candidate(b, a)),
             key=lambda item: len(item[1]),
             reverse=True,
         )[:8]:
@@ -1357,7 +1389,8 @@ def analyze_dns(
                         "type": "dns_fast_flux",
                         "severity": "warning",
                         "summary": f"Fast-flux indicator for {base}",
-                        "details": f"Observed {len(answers)} unique A/AAAA answers.",
+                        "details": f"Observed {len(answers)} unique A/AAAA answers on short TTLs, outside known CDNs.",
+                        "attack": "T1568.001 Fast Flux DNS",
                         # Clients that queried this domain, not capture-wide
                         # talkers (fall back only if unknown).
                         "top_clients": (
@@ -1842,7 +1875,7 @@ def analyze_dns(
                 detections.append(
                     {
                         "type": "mdns_unicast",
-                        "severity": "warning",
+                        "severity": "info",
                         "summary": "Unicast mDNS traffic detected",
                         "details": f"Observed {mdns_unicast_packets} mDNS packets sent via unicast; review for abuse or misconfiguration.",
                         "top_clients": mdns_client_counts.most_common(3),
@@ -1854,7 +1887,7 @@ def analyze_dns(
                 detections.append(
                     {
                         "type": "udp_multicast_streams",
-                        "severity": "warning",
+                        "severity": "info",
                         "summary": "UDP multicast streams detected",
                         "details": f"Observed {udp_multicast_packets} UDP multicast DNS packets; review for discovery abuse.",
                         "top_clients": client_counts.most_common(3),
@@ -1862,7 +1895,10 @@ def analyze_dns(
                     }
                 )
 
-            allowed_types = {1, 28, 12, 16, 33}
+            # A, AAAA, PTR, TXT, SRV, NSEC (negative answers) and ANY (the
+            # probe every responder sends before claiming a name, RFC 6762
+            # 8.1) are what service discovery asks.
+            allowed_types = {1, 28, 12, 16, 33, 47, 255}
             unusual_mdns = [
                 (t, c) for t, c in mdns_qtype_counts.items() if t not in allowed_types
             ]
@@ -1876,7 +1912,7 @@ def analyze_dns(
                 detections.append(
                     {
                         "type": "mdns_unusual_qtypes",
-                        "severity": "warning",
+                        "severity": "info",
                         "summary": "Unusual mDNS query record types detected",
                         "details": f"Observed uncommon mDNS qtypes: {top_unusual}",
                         "top_clients": mdns_client_counts.most_common(3),
@@ -1888,7 +1924,7 @@ def analyze_dns(
                 detections.append(
                     {
                         "type": "mdns_txt_records",
-                        "severity": "warning",
+                        "severity": "info",
                         "summary": "mDNS TXT Record Analysis",
                         "details": f"Observed {mdns_txt_queries} mDNS TXT queries; review for metadata leakage or abuse.",
                         "top_clients": mdns_client_counts.most_common(3),
@@ -1896,13 +1932,42 @@ def analyze_dns(
                     }
                 )
 
-        if llmnr_packets > 0:
+        poisoners = sorted(
+            (ip for ip, names in llmnr_responder_names.items()
+             if len(names) >= 2 or any(n.split(".")[0] == "wpad" for n in names)),
+            key=lambda ip: (-len(llmnr_responder_names[ip]), ip),
+        )
+        for responder in poisoners:
+            names = sorted(llmnr_responder_names[responder])
+            victims = llmnr_responder_clients.get(responder) or Counter()
+            detections.append(
+                {
+                    "type": "llmnr_poisoning",
+                    "severity": "high",
+                    "summary": "LLMNR responder answering other hosts' names",
+                    "details": (
+                        f"{responder} answered {len(names)} LLMNR name(s) for {len(victims)} client(s): "
+                        f"{', '.join(names[:6])}{' +' + str(len(names) - 6) if len(names) > 6 else ''}. "
+                        "A host answering names it does not own (wpad, mistyped shares) is how Responder "
+                        "captures Net-NTLM hashes."
+                    ),
+                    "attack": "T1557.001 LLMNR/NBT-NS Poisoning and SMB Relay",
+                    "ts": llmnr_responder_first.get(responder),
+                    "top_sources": [(responder, sum(victims.values()))],
+                    "top_destinations": victims.most_common(3),
+                }
+            )
+        if llmnr_packets > 0 and not poisoners:
+            asked = ", ".join(name for name, _n in llmnr_query_names.most_common(5))
             detections.append(
                 {
                     "type": "llmnr_present",
-                    "severity": "warning",
-                    "summary": f"LLMNR traffic observed ({llmnr_packets} packets)",
-                    "details": "LLMNR can be abused for spoofing/poisoning; in OT/ICS environments it is a common lateral movement risk.",
+                    "severity": "info",
+                    "summary": f"LLMNR name queries ({llmnr_query_packets} queries, {llmnr_response_packets} answered)",
+                    "details": (
+                        "Hosts fall back to LLMNR for names DNS could not resolve: an exposure to poisoning "
+                        f"(T1557.001), not an attack. Names asked: {asked or '-'}."
+                    ),
                     "top_clients": llmnr_client_counts.most_common(3),
                     "top_servers": llmnr_server_counts.most_common(3),
                 }

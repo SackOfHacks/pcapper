@@ -460,10 +460,14 @@ def analyze_compromised(
             evidence = [str(ev) for ev in item.get("evidence") or []]
         ts = _extract_detection_time(item)
         iocs = set()
-        iocs.update(_extract_iocs(summary))
-        iocs.update(_extract_iocs(details))
-        for ev in evidence:
-            iocs.update(_extract_iocs(ev))
+        # A low or informational finding is context: its indicators (names
+        # decoded out of random bytes, a vendor's update host) would link
+        # hosts into "campaigns" that do not exist.
+        if severity != "info":
+            iocs.update(_extract_iocs(summary))
+            iocs.update(_extract_iocs(details))
+            for ev in evidence:
+                iocs.update(_extract_iocs(ev))
         stage = _classify_stage(summary, details, str(item.get("source", "Threats")))
         ips = _ips_for_compromise_attribution(item, stage, summary)
         if not ips:

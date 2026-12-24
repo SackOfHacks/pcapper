@@ -439,13 +439,23 @@ def analyze_aim(
     except Exception as exc:
         errors.append(str(exc))
 
+    # Whose, and where: the counts alone named neither (the values are
+    # --creds'). The servers are the conversations' server ends.
+    accounts = ", ".join(u for u, _ in username_counts.most_common(3))
+    servers = sorted({str(server) for (_client, server, _port) in conv_map})
+    where = f" to {', '.join(servers[:2])}" + (f" +{len(servers) - 2}" if len(servers) > 2 else "") if servers else ""
     if password_counts:
         detections.append(
             {
                 "severity": "high",
                 "summary": "AIM credential exposure detected",
-                "details": f"Observed {sum(password_counts.values())} password artifact(s) in AIM traffic.",
+                "details": (
+                    (f"Cleartext AIM login for {accounts}" if accounts
+                     else f"{sum(password_counts.values())} AIM password(s) in the clear")
+                    + where + " (T1040; --creds shows the secrets)."
+                ),
                 "source": "AIM",
+                "mitre": "T1040",
             }
         )
     if secret_counts:
@@ -453,7 +463,8 @@ def analyze_aim(
             {
                 "severity": "high",
                 "summary": "AIM secrets exposure detected",
-                "details": f"Observed {sum(secret_counts.values())} secret/token artifact(s) in AIM traffic.",
+                "details": (f"{sum(secret_counts.values())} token or session secret(s) in AIM traffic" + where
+                            + " (--creds shows them)."),
                 "source": "AIM",
             }
         )

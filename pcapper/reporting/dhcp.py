@@ -64,7 +64,7 @@ def render_dhcp_summary(summary: DhcpSummary, limit: int = 15, verbose: bool = F
                        st.plural(len(summary.host_leases or []), "lease") if getattr(summary, "host_leases", None) else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     profiles = list(summary.server_policy_profiles or [])
 

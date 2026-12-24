@@ -18,8 +18,12 @@ try:
 except Exception:  # pragma: no cover
     TCP = None  # type: ignore
 
-# Legacy CoDeSys runtime/gateway and V3 runtime/gateway/discovery ports.
-CODESYS_TCP_PORTS = {2455, 1217, 11740, 11741, 11742, 11743}
+# Legacy CoDeSys runtime/gateway and V3 runtime/gateway/discovery ports. The
+# V2 runtime listens on 1200 or 2455 (Redpoint codesys-v2-discover).
+CODESYS_TCP_PORTS = {1200, 2455, 1217, 11740, 11741, 11743, 11742}
+# CODESYS V2: frames open with 0xBB; the device-info request, little- and
+# big-endian (Redpoint codesys-v2-discover).
+CODESYS_V2_INFO_REQUESTS = (bytes.fromhex("bbbb0100000001"), bytes.fromhex("bbbb0100000101"))
 CODESYS_UDP_PORTS = {1740, 1741, 1742, 1743}
 CODESYS_MODEL_PATH = Path(__file__).with_name("codesys_opcodes.json")
 CODESYS_TCP_MAGIC = b"\x00\x01\x17\xe8"
@@ -322,9 +326,34 @@ def _parse_v3_commands(payload: bytes) -> list[str]:
     return commands
 
 
+def _v2_device_info(payload: bytes) -> tuple[str, str, str] | None:
+    """(OS name, OS type, product) of a V2 device-info reply: 0xBB first,
+    then NUL-terminated strings at offsets 64, 96 and 128."""
+    if len(payload) < 130 or payload[0] != 0xBB or payload.startswith(CODESYS_V2_INFO_REQUESTS):
+        return None
+
+    def _z(offset: int) -> str:
+        end = payload.find(b"\x00", offset)
+        raw = payload[offset : end if end >= 0 else len(payload)][:64]
+        return raw.decode("latin-1") if raw and all(0x20 <= b < 0x7F for b in raw) else ""
+
+    os_name, os_type, product = _z(64), _z(96), _z(128)
+    return (os_name, os_type, product) if (os_name or product) else None
+
+
+def _framed(payload: bytes) -> bool:
+    """CODESYS framing: V3 (block-driver magic or a UDP datagram) or V2."""
+    return bool(payload) and (payload[0] == 0xBB or bool(_iter_v3_tcp_datagrams(payload))
+                              or _parse_v3_datagram(payload) is not None)
+
+
 def _parse_commands(payload: bytes) -> list[str]:
     if not payload:
         return []
+    if payload.startswith(CODESYS_V2_INFO_REQUESTS):
+        return ["CODESYS V2 Device Info Request"]
+    if _v2_device_info(payload) is not None:
+        return ["CODESYS V2 Device Info Reply"]
     tcp_datagrams = _iter_v3_tcp_datagrams(payload)
     if tcp_datagrams:
         return [
@@ -364,6 +393,11 @@ def _parse_commands(payload: bytes) -> list[str]:
 def _parse_artifacts(payload: bytes) -> list[tuple[str, str]]:
     artifacts: list[tuple[str, str]] = []
     if not payload:
+        return artifacts
+    info = _v2_device_info(payload)
+    if info is not None:
+        os_name, os_type, product = info
+        artifacts.append(("codesys_v2_device", " / ".join(t for t in (f"{os_name} {os_type}".strip(), product) if t)))
         return artifacts
     tcp_datagrams = _iter_v3_tcp_datagrams(payload)
     if tcp_datagrams:
@@ -405,6 +439,27 @@ def _detect_anomalies(
     payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
 ) -> list[IndustrialAnomaly]:
     anomalies: list[IndustrialAnomaly] = []
+    if "CODESYS V2 Device Info Request" in commands:
+        anomalies.append(
+            IndustrialAnomaly(
+                severity="MEDIUM",
+                title="CODESYS V2 Device Identification",
+                description=(
+                    "CODESYS V2 device-info request (as the Redpoint codesys-v2-discover probe sends): "
+                    "asks the runtime for its OS and product. Device fingerprinting; confirm an "
+                    "authorized engineering station."
+                ),
+                src=src_ip,
+                dst=dst_ip,
+                ts=ts,
+                attack="T0888 Remote System Information Discovery",
+            )
+        )
+    # A keyword in unframed bytes ("stop", "download" ...) is a guess about
+    # what the payload means: only framed CODESYS traffic raises the
+    # transfer and stop findings below.
+    if not _framed(payload):
+        return anomalies
     datagram = _parse_v3_datagram(payload)
     if datagram is not None and datagram.get("issues"):
         anomalies.append(

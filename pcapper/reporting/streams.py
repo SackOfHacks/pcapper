@@ -61,21 +61,43 @@ def render_streams_summary(summary: StreamSummary, verbose: bool = False) -> str
         selected = next((r for r in summary.streams if r.stream_id == summary.followed_stream_id), None)
         if selected is None:
             rep.note("MISSING", f"stream ID not found: {summary.followed_stream_id}")
+    wide = st.verbose()
     ordered = sorted(summary.streams, key=lambda r: (r.first_seen is None, r.first_seen or 0.0, r.last_seen or 0.0, r.stream_id))
-    shown = [selected] if selected else ordered
+    # The default view leads with the largest streams -- downloads, pages, C2
+    # sessions -- where time order led with the first twenty DC handshakes.
+    biggest = sorted(summary.streams, key=lambda r: (-int(r.bytes or 0), r.first_seen or 0.0))
+    shown = [selected] if selected else (ordered if wide else biggest)
+
+    def _number(r) -> str:  # type: ignore[no-untyped-def]
+        # A 4-tuple a port reuse or a retry after a reset numbered again
+        # ("152+3": 152 and the three after it, in Wireshark too).
+        numbers = list(getattr(r, "tcp_streams", None) or [])
+        if not numbers:
+            value = getattr(r, "tcp_stream", None)
+            return str(value) if value is not None else "-"
+        return str(numbers[0]) + (f"+{len(numbers) - 1}" if len(numbers) > 1 else "")
 
     def _row(r) -> list:  # type: ignore[no-untyped-def]
         dur = max(0.0, r.last_seen - r.first_seen) if r.first_seen is not None and r.last_seen is not None else None
-        return [r.stream_id, f"{r.client_ip}:{r.client_port} -> {r.server_ip}:{r.server_port}", st.ts(r.first_seen)] + (
-            [st.ts(r.last_seen)] if st.verbose() else []) + [
+        state = str(getattr(r, "conn_state", "unknown"))
+        reassembly = _reassembly(r)
+        if not wide and reassembly not in ("complete", "-", ""):
+            state = f"{state}, " + ("gaps" if reassembly.startswith("gaps") else reassembly)
+        start = st.ts(r.first_seen)
+        return [_number(r)] + ([r.stream_id] if wide else []) + [
+            f"{r.client_ip}:{r.client_port} -> {r.server_ip}:{r.server_port}", start if wide else start[11:19] or start] + (
+            [st.ts(r.last_seen)] if wide else []) + [
                 st.duration(dur) if dur is not None else "-",
                 f"{r.packets} pkt / {format_bytes_as_mb(r.bytes)}",
-                COMMON_PORTS.get(int(r.server_port), f"TCP/{int(r.server_port)}"), getattr(r, "conn_state", "unknown"), _reassembly(r)]
+                COMMON_PORTS.get(int(r.server_port), f"TCP/{int(r.server_port)}"), state] + ([reassembly] if wide else [])
 
     rep.section("Selected stream" if selected else "Streams", st.table(
-        ["Stream ID", "Flow", "Start"] + (["Stop"] if st.verbose() else []) + ["Duration", "Traffic", "Service", "State", "Reassembly"],
-        [_row(r) for r in shown], max_rows=20, noun="stream",
-    ))
+        ["Stream"] + (["Stream ID"] if wide else []) + ["Flow", "Start"] + (["Stop"] if wide else [])
+        + ["Duration", "Traffic", "Service", "State"] + (["Reassembly"] if wide else []),
+        [_row(r) for r in shown], align="r" + "l" * 20, widths=None if wide else (None, 38, None, None, None, 10, 22),
+        max_rows=20, noun="stream",
+    ) + ([st.dim("  largest first; Stream is Wireshark's tcp.stream number (-v lists every stream in time order)")]
+         if not selected and not wide and len(shown) > 1 else []))
 
     if getattr(summary, "view_content", False) and shown:
         blocks: list[str] = []
@@ -101,6 +123,9 @@ def render_streams_summary(summary: StreamSummary, verbose: bool = False) -> str
             ("Endpoints", f"{selected.src}:{selected.src_port} <-> {selected.dst}:{selected.dst_port}"),
             ("Client -> server", f"{selected.client_ip}:{selected.client_port} -> {selected.server_ip}:{selected.server_port}"),
             ("Connection state", getattr(selected, "conn_state", "unknown")),
+            ("Wireshark", (f"tcp.stream in {{{' '.join(str(n) for n in selected.tcp_streams)}}}"
+                           if len(getattr(selected, "tcp_streams", None) or []) > 1
+                           else f"tcp.stream eq {selected.tcp_stream}" if getattr(selected, "tcp_stream", None) is not None else "")),
             ("First / last seen", f"{st.ts(selected.first_seen)} / {st.ts(selected.last_seen)}"),
             ("Duration", st.duration(dur) if dur is not None else "-"),
             ("Packets / bytes", f"{selected.packets} / {selected.bytes}"),
@@ -121,4 +146,11 @@ def render_streams_summary(summary: StreamSummary, verbose: bool = False) -> str
             ("Client gaps", _gaps(summary.followed_client_gaps or [])),
             ("Server gaps", _gaps(summary.followed_server_gaps or [])),
         ]) + _content("payload", summary.followed_client_payload or b"", summary.followed_server_payload or b""))
+    if not selected and biggest:
+        top = biggest[0]
+        number = getattr(top, "tcp_stream", None)
+        rep.chain(
+            (f"--streams -id {number if number is not None else top.stream_id}", "the largest stream, followed"),
+            ("--files", "the files the streams carried"),
+        )
     return rep.render()

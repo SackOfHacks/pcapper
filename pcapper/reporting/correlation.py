@@ -31,7 +31,7 @@ def render_correlation_summary(summary, min_count: int = 2, verbose: bool = Fals
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     presence = summary.host_presence or {}
     rep.section("Recurring hosts", st.table(
         ["Host", "Captures"] + (["In"] if st.verbose() else []),

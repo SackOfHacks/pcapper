@@ -217,3 +217,58 @@ def test_stream_pass_retained_payload_is_budgeted(tmp_path, monkeypatch) -> None
         retained = sum(len(chunk[1]) for chunks in extractor.tcp_streams.values() for chunk in chunks)
         assert retained == 1000
         assert any("Stream reconstruction budget of 1000 bytes" in e for e in extractor.errors)
+
+
+# BITS (Windows Update, Adobe and others) downloads with a HEAD, then
+# Range requests answered with 206 Partial Content.
+
+def test_a_head_response_has_no_body_whatever_its_length() -> None:
+    first = _response("200 OK", headers="Content-Length: 40000\r\n")  # HEAD: length, no body
+    second = _response("206 Partial Content", b"MZ" + b"\x00" * 10, "Content-Range: bytes 0-11/40000\r\n")
+    msgs = _parse_http_stream(first + second, ["HEAD", "GET"])
+    assert [m["status_code"] for m in msgs] == [200, 206]
+    assert msgs[0]["body"] == b"" and msgs[1]["body"].startswith(b"MZ")
+
+
+def test_a_range_names_itself() -> None:
+    note = _http_body_note({"status_code": 206, "headers": {"content-range": "bytes 0-1395/305832"}}, b"x")
+    assert note == "HTTP 206 Partial Content (bytes 0-1395/305832)"
+
+
+def _bits(tmp_path, name: str, ranges: list[tuple[int, int]], exe: bytes):
+    requests = f"HEAD /upd/setup.exe HTTP/1.1\r\nHost: {SERVER}\r\n\r\n".encode()
+    responses = _response("200 OK", headers=f"Content-Length: {len(exe)}\r\nContent-Type: application/octet-stream\r\n")
+    for start, end in ranges:
+        requests += f"GET /upd/setup.exe HTTP/1.1\r\nHost: {SERVER}\r\nRange: bytes={start}-{end}\r\n\r\n".encode()
+        responses += _response("206 Partial Content", exe[start:end + 1],
+                               f"Content-Range: bytes {start}-{end}/{len(exe)}\r\nContent-Type: application/octet-stream\r\n")
+    packets = [_tcp(CLIENT, SERVER, 50010, 80, requests, seq=100)]
+    packets += _segments(SERVER, CLIENT, 80, 50010, responses, seq=9000)
+    from pcapper.files import analyze_files
+
+    return analyze_files(_write(tmp_path, name, packets), show_status=False)
+
+
+def test_complete_ranges_are_the_file(tmp_path) -> None:
+    pytest.importorskip("scapy.all")
+    import hashlib
+
+    exe = b"MZ" + bytes(range(256)) * 40
+    summary = _bits(tmp_path, "bits.pcap", [(0, 3999), (4000, 7999), (8000, len(exe) - 1)], exe)
+    setups = [a for a in summary.artifacts if a.filename == "setup.exe"]
+    assert len(setups) == 1, [(a.note, a.size_bytes) for a in setups]
+    whole = setups[0]
+    assert whole.file_type == "EXE/DLL" and whole.size_bytes == len(exe)
+    assert whole.sha256 == hashlib.sha256(exe).hexdigest() and "reassembled" in whole.note
+
+
+def test_ranges_with_a_gap_stay_pieces_marked_partial(tmp_path) -> None:
+    pytest.importorskip("scapy.all")
+    from pcapper.files import is_partial_artifact
+
+    exe = b"MZ" + bytes(range(256)) * 40
+    summary = _bits(tmp_path, "gap.pcap", [(0, 3999), (8000, len(exe) - 1)], exe)
+    setups = [a for a in summary.artifacts if a.filename == "setup.exe"]
+    assert len(setups) == 2 and all(is_partial_artifact(a) for a in setups)
+    # A piece is never a type mismatch: --threats reads the same mark.
+    assert not any("type mismatch" in str(d.get("summary", "")) for d in summary.detections)

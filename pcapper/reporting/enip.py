@@ -108,7 +108,7 @@ def cip_family_report(summary: object, *, name: str, unit: str, packets: int, si
     ]))
     rep.scope(st.join([
         f"{st.plural(len(masters), 'master')} -> {st.plural(len(servers), 'device')}",
-        f"{st.count(reads)} tag reads / {st.count(writes)} writes / {st.count(high_risk)} high-risk services",
+        f"{st.plural(reads, 'tag read')} / {st.plural(writes, 'write')} / {st.plural(high_risk, 'high-risk service')}",
         f"{st.plural(cip_err, 'CIP error')}",
         f"{st.count(len(connections))} ForwardOpen" if hasattr(summary, "connections") else "",
         f"{st.count(sum(pccc.values()))} PCCC" if hasattr(summary, "pccc_commands") else "",
@@ -118,7 +118,7 @@ def cip_family_report(summary: object, *, name: str, unit: str, packets: int, si
 
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {err}" for err in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rank = {"dangerous": 0, "suspicious": 1, "normal": 2}
     services = [(name, cnt) for name, cnt in summary.cip_services.items() if name != "Service 0x00"]

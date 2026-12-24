@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..qos import QosSummary
+from . import _style as st
 from ._kv import counter_line, simple_report
 
 
@@ -10,7 +11,7 @@ def render_qos_summary(summary: QosSummary, verbose: bool = False) -> str:
     return simple_report(
         "QoS", summary, packets=summary.qos_packets, unit="QoS-marked packets",
         facts_title="Markings",
-        facts=[("Marked packets", f"{summary.qos_packets} of {summary.total_packets} "
+        facts=[("Marked packets", f"{st.count(summary.qos_packets)} of {st.count(summary.total_packets)} "
                                   f"({summary.ip_qos_packets} IP, {summary.wireless_qos_packets} wireless)"),
                ("High priority", str(summary.high_priority_packets)),
                counter_line("DSCP", summary.dscp_counts, 8), counter_line("ECN", summary.ecn_counts, 4),

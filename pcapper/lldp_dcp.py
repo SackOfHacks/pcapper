@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,14 @@ except Exception:  # pragma: no cover
 
 LLDP_ETHERTYPE = 0x88CC
 PROFINET_ETHERTYPE = 0x8892
+# CDP: 802.3 to this multicast MAC, then LLC (AA AA 03) and SNAP (Cisco OUI,
+# PID 0x2000).
+CDP_MAC = bytes.fromhex("01000ccccccc")
+CDP_SNAP = bytes.fromhex("aaaa0300000c2000")
+CDP_CAPABILITIES = (
+    (0x01, "router"), (0x02, "bridge"), (0x04, "source-route bridge"), (0x08, "switch"),
+    (0x10, "host"), (0x20, "IGMP"), (0x40, "repeater"), (0x80, "phone"), (0x100, "remotely managed"),
+)
 
 DCP_SERVICE_IDS = {
     0x03: "Identify",
@@ -68,6 +77,10 @@ class LldpDcpSummary:
     first_seen: Optional[float]
     last_seen: Optional[float]
     duration_seconds: Optional[float]
+    cdp_packets: int = 0
+    # One record per CDP neighbour (device ID, port, sending MAC): platform,
+    # software, addresses, native VLAN, VTP domain, capabilities, frames, window.
+    cdp_devices: list[dict[str, object]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -154,6 +167,81 @@ def _parse_dcp(payload: bytes) -> tuple[list[str], list[str], list[str]]:
     return services, names, ips
 
 
+def _cdp_payload(frame: bytes) -> Optional[bytes]:
+    """The CDP PDU of an 802.3 frame, or None."""
+    if len(frame) < 26 or frame[0:6] != CDP_MAC or frame[14:22] != CDP_SNAP:
+        return None
+    length = int.from_bytes(frame[12:14], "big")  # 802.3: LLC + SNAP + CDP
+    if length > 1500:
+        return None
+    return frame[22 : 14 + length] if length >= 12 else frame[22:]
+
+
+def _cdp_text(value: bytes) -> str:
+    return value.decode("utf-8", errors="replace").strip("\x00").strip()
+
+
+def _cdp_addresses(value: bytes) -> list[str]:
+    """The addresses of a CDP Addresses or Management Addresses TLV: a count,
+    then per address protocol type, length, protocol, address length, address
+    (NLPID 0xCC is IPv4; 802.2 with 0x86DD is IPv6)."""
+    if len(value) < 4:
+        return []
+    out: list[str] = []
+    pos = 4
+    for _ in range(min(int.from_bytes(value[:4], "big"), 16)):
+        if pos + 2 > len(value):
+            break
+        ptype, plen = value[pos], value[pos + 1]
+        proto = value[pos + 2 : pos + 2 + plen]
+        pos += 2 + plen
+        if pos + 2 > len(value):
+            break
+        alen = int.from_bytes(value[pos : pos + 2], "big")
+        addr = value[pos + 2 : pos + 2 + alen]
+        pos += 2 + alen
+        if ptype == 1 and proto == b"\xcc" and len(addr) == 4:
+            out.append(str(ipaddress.IPv4Address(addr)))
+        elif ptype == 2 and proto.endswith(b"\x86\xdd") and len(addr) == 16:
+            out.append(str(ipaddress.IPv6Address(addr)))
+    return out
+
+
+def parse_cdp(data: bytes) -> dict[str, object]:
+    """A CDP PDU: version, TTL, checksum, then type/length/value TLVs (the
+    length counts the 4-byte TLV header)."""
+    if len(data) < 4:
+        return {}
+    out: dict[str, object] = {"version": data[0], "ttl": data[1]}
+    pos = 4
+    while pos + 4 <= len(data):
+        kind = int.from_bytes(data[pos : pos + 2], "big")
+        size = int.from_bytes(data[pos + 2 : pos + 4], "big")
+        if size < 4:
+            break
+        value = data[pos + 4 : pos + size]
+        pos += size
+        if kind == 0x0001:
+            out["device_id"] = _cdp_text(value)
+        elif kind in (0x0002, 0x0016):
+            addresses = list(out.get("addresses") or [])  # type: ignore[call-overload]
+            out["addresses"] = list(dict.fromkeys(addresses + _cdp_addresses(value)))
+        elif kind == 0x0003:
+            out["port"] = _cdp_text(value)
+        elif kind == 0x0004 and len(value) >= 4:
+            bits = int.from_bytes(value[:4], "big")
+            out["capabilities"] = [name for bit, name in CDP_CAPABILITIES if bits & bit]
+        elif kind == 0x0005:
+            out["software"] = _cdp_text(value)
+        elif kind == 0x0006:
+            out["platform"] = _cdp_text(value)
+        elif kind == 0x0009:
+            out["vtp_domain"] = _cdp_text(value)
+        elif kind == 0x000A and len(value) >= 2:
+            out["native_vlan"] = int.from_bytes(value[:2], "big")
+    return out
+
+
 _LLDP_DCP_TYPES = frozenset((LLDP_ETHERTYPE, PROFINET_ETHERTYPE))
 
 
@@ -210,6 +298,8 @@ def analyze_lldp_dcp(
     errors: list[str] = []
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
+    cdp_packets = 0
+    cdp_devices: dict[tuple[str, str, str], dict[str, object]] = {}
 
     # Read from disk, only LLDP/PROFINET frames are handed over (the totals
     # come from the pass), as lite records parsed from their bytes.
@@ -225,6 +315,38 @@ def analyze_lldp_dcp(
     ):
         total_packets += 1
         ts = safe_float(getattr(pkt, "time", None))
+
+        # CDP is 802.3 with LLC/SNAP: read from the frame's own bytes (scapy
+        # would make it Dot3, which the Ethernet path below never sees).
+        raw = getattr(pkt, "original", None)
+        cdp = _cdp_payload(bytes(raw)) if isinstance(raw, (bytes, bytearray)) else None
+        if cdp is not None:
+            cdp_packets += 1
+            if ts is not None:
+                first_seen = ts if first_seen is None or ts < first_seen else first_seen
+                last_seen = ts if last_seen is None or ts > last_seen else last_seen
+            info = parse_cdp(cdp)
+            src_mac = ":".join(f"{b:02x}" for b in bytes(raw)[6:12])
+            key = (str(info.get("device_id") or ""), str(info.get("port") or ""), src_mac)
+            record = cdp_devices.get(key)
+            if record is None and len(cdp_devices) < 2000:
+                record = cdp_devices[key] = {
+                    "device_id": key[0], "port": key[1], "src_mac": src_mac, "frames": 0,
+                    "first": ts, "last": ts,
+                    **{k: v for k, v in info.items() if k not in ("device_id", "port", "version", "ttl")},
+                }
+                for text, source in ((info.get("platform"), "CDP platform"), (info.get("device_id"), "CDP device ID")):
+                    for detail in device_fingerprints_from_text(str(text or ""), source=source):
+                        dkey = f"device:{detail}"
+                        if dkey not in seen_device_artifacts:
+                            seen_device_artifacts.add(dkey)
+                            artifacts.append(LldpDcpArtifact(kind="device", detail=detail, src=src_mac,
+                                                             dst="01:00:0c:cc:cc:cc"))
+            if record is not None:
+                record["frames"] = int(record["frames"]) + 1  # type: ignore[call-overload]
+                if ts is not None:
+                    record["last"] = ts
+            continue
 
         first = pkt.lite_first_ether() if type(pkt) is LitePacket else UNSUPPORTED
         if first is None:
@@ -336,6 +458,27 @@ def analyze_lldp_dcp(
                 "details": f"Large LLDP inventory footprint (systems={len(system_names)} chassis={len(chassis_ids)}).",
             }
         )
+    if cdp_packets:
+        detections.append(
+            {
+                "severity": "info",
+                "summary": "CDP neighbour announcements observed",
+                "details": f"{cdp_packets} CDP frames from {len(cdp_devices)} neighbour(s).",
+            }
+        )
+    # A CDP table flood (Yersinia's attack) announces thousands of device IDs
+    # to exhaust a switch's neighbour table; a network has a handful.
+    cdp_ids = {key[0] for key in cdp_devices}
+    if len(cdp_ids) >= 25:
+        macs = Counter(key[2] for key in cdp_devices)
+        detections.append(
+            {
+                "severity": "warning",
+                "summary": "CDP neighbour-table flood",
+                "details": (f"{len(cdp_ids)} distinct CDP device IDs (most from {macs.most_common(1)[0][0]}): "
+                            "a flood that fills a switch's neighbour table (Yersinia), or a spoofer."),
+            }
+        )
     if dcp_packets >= 500 or len(dcp_frame_ids) >= 20:
         detections.append(
             {
@@ -368,4 +511,6 @@ def analyze_lldp_dcp(
         first_seen=first_seen,
         last_seen=last_seen,
         duration_seconds=duration,
+        cdp_packets=cdp_packets,
+        cdp_devices=sorted(cdp_devices.values(), key=lambda r: (-int(r["frames"]), str(r["device_id"]))),  # type: ignore[call-overload]
     )

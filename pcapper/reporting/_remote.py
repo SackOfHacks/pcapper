@@ -199,6 +199,7 @@ def remote_report(
     high: str = "high-severity remote access to investigate",
     medium: str = "remote access to review",
     deterministic: Optional[tuple[str, list[tuple[str, str]]]] = None,
+    chain: Sequence[object] = (),
 ) -> str:
     rep = st.Report(name, getattr(summary, "path", "") or "")
     findings = findings_for(summary, ot=False)
@@ -227,7 +228,7 @@ def remote_report(
     ] + list(scope)))
     if errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     for title, lines, detail in sections:
         rep.section(title, lines, detail=detail)
 
@@ -275,4 +276,18 @@ def remote_report(
         legacy: list[str] = []
         _render_deterministic_checks(legacy, summary, deterministic[0], deterministic[1])
         rep.section("Deterministic checks", legacy[2:])
+
+    # Where the rest lives: the protocol's own next steps, then the client
+    # behind the worst finding (else the busiest one), the credentials and
+    # the files the sessions carried.
+    host = st.focus_host(findings, exclude=server_counts)
+    why = "the client behind the finding"
+    if not host and client_counts:
+        host, why = str(client_counts.most_common(1)[0][0]), "the busiest client"
+    creds = getattr(summary, "credentials", None) or getattr(summary, "credential_hits", None)
+    rep.chain(*chain,
+              (f"--hostdetails -ip {host}", why) if host else None,
+              (f"--timeline -ip {host}", "what it did before and after") if host else None,
+              ("--creds", "the credentials these sessions exposed") if creds else None,
+              ("--files", "the files transferred, hashed and extractable") if files else None)
     return rep.render()

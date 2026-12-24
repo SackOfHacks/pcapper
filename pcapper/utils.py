@@ -760,6 +760,28 @@ def format_speed_bps(speed_bps: Optional[int]) -> str:
     return f"{speed_bps} bps"
 
 
+def transport_payload(layer: object) -> bytes:
+    """Every byte above a TCP/UDP header, as captured. On a port scapy
+    dissects (SMB, DNS, NetBIOS, SIP ...) ``pkt[Raw]`` holds only what the
+    dissector left over; ``layer.payload.original`` is the bytes it was
+    dissected from."""
+    try:
+        inner = layer.payload  # type: ignore[attr-defined]
+    except Exception:
+        return b""
+    # An empty segment's payload is the frame's Ethernet padding, which
+    # scapy hangs there: not data the segment carried.
+    if type(inner).__name__ in ("NoPayload", "Padding"):
+        return b""
+    original = getattr(inner, "original", None)
+    if original:
+        return bytes(original)
+    try:
+        return bytes(inner)
+    except Exception:
+        return b""
+
+
 def safe_float(value: object | None) -> Optional[float]:
     if value is None:
         return None

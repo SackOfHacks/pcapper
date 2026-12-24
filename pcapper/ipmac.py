@@ -8,7 +8,7 @@ CLI modes differ only in which side of the pair the query filters on.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable
@@ -88,7 +88,9 @@ def mac_manufacturer(mac_value: str | None) -> str:
     try:
         result = manufdb.lookup(mac)
         if isinstance(result, tuple):
-            for candidate in result:
+            # (short, long): Wireshark's 12-character label ("HewlettPacka")
+            # reads as cut off in a table; the long name is the maker's.
+            for candidate in reversed(result):
                 text = str(candidate or "").strip()
                 if text and text.lower() != mac:
                     return text
@@ -234,6 +236,107 @@ def analyze_ip_lookup(
     return IpLookupSummary(
         path, query, total, len(associations), associations, ip_hostnames, errors
     )
+
+
+@dataclass(frozen=True)
+class L2Pair:
+    ip: str
+    mac: str
+    methods: tuple[str, ...]  # "ARP", "Ethernet"
+    frames: int
+    arp_claims: int  # ARP packets in which this MAC said it has this IP
+
+
+@dataclass(frozen=True)
+class L2Gateway:
+    mac: str
+    own_ips: tuple[str, ...]  # the addresses it answers ARP for
+    fronted: tuple[tuple[str, int], ...]  # (ip, frames): the addresses behind it, busiest first
+    frames: int
+
+
+@dataclass(frozen=True)
+class L2Inventory:
+    hosts: list[L2Pair]  # addresses on this segment and their MACs, busiest first
+    gateways: list[L2Gateway]
+    conflicts: dict[str, list[str]]  # an address two or more MACs claim
+    # A MAC answering ARP for several IPv4 addresses: proxy ARP, aliases, or
+    # a poisoner claiming the gateway's address beside its own.
+    multi_claims: dict[str, list[str]] = field(default_factory=dict)
+
+
+# A host has an address or two (an IPv4 and an IPv6). A MAC carrying two
+# IPv4 addresses it never claimed in ARP forwards for them: a next hop
+# (router, or a poisoner relaying what it intercepts). So is one carrying
+# this many in all.
+_GATEWAY_MIN_IPV4 = 4
+
+
+def _group_mac(mac: str) -> bool:
+    try:
+        return bool(int(mac.split(":", 1)[0], 16) & 1)  # multicast/broadcast bit
+    except ValueError:
+        return False
+
+
+def _group_ip(ip: str) -> bool:
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    return addr.is_multicast or addr.is_unspecified or ip == "255.255.255.255"
+
+
+def l2_inventory(associations: list[IpMacAssociation]) -> L2Inventory:
+    """The observations as a segment's inventory: each address's MAC once
+    (ARP and Ethernet folded together), the MACs that front many addresses
+    (gateways), and the addresses two MACs claim. Multicast and broadcast
+    pairs (01:00:5e:..., ff:ff:...) are derived mappings, not hosts."""
+    frames: dict[tuple[str, str], int] = {}
+    methods: dict[tuple[str, str], set[str]] = {}
+    claims: dict[tuple[str, str], int] = {}
+    for a in associations:
+        ip, mac = str(a.ip), str(a.mac)
+        if _group_mac(mac) or _group_ip(ip):
+            continue
+        key = (ip, mac)
+        frames[key] = frames.get(key, 0) + int(a.count or 0)
+        methods.setdefault(key, set()).add("ARP" if str(a.discovery_method).startswith("ARP") else "Ethernet")
+        if a.discovery_method == "ARP sender":
+            claims[key] = claims.get(key, 0) + int(a.count or 0)
+    ips_of: dict[str, set[str]] = {}
+    for ip, mac in frames:
+        ips_of.setdefault(mac, set()).add(ip)
+    gateways: list[L2Gateway] = []
+    gateway_macs: set[str] = set()
+    for mac, ips in ips_of.items():
+        v4 = [ip for ip in ips if ":" not in ip]
+        unclaimed = [ip for ip in v4 if not claims.get((ip, mac))]
+        if len(unclaimed) < 2 and len(v4) < _GATEWAY_MIN_IPV4:
+            continue
+        own = tuple(sorted(ip for ip in ips if claims.get((ip, mac))))
+        fronted = tuple(sorted(((ip, frames[(ip, mac)]) for ip in ips if ip not in own), key=lambda x: (-x[1], x[0])))
+        gateways.append(L2Gateway(mac, own, fronted, sum(frames[(ip, mac)] for ip in ips)))
+        gateway_macs.add(mac)
+    gateways.sort(key=lambda g: (-g.frames, g.mac))
+    hosts = [
+        L2Pair(ip, mac, tuple(sorted(methods[(ip, mac)])), n, claims.get((ip, mac), 0))
+        for (ip, mac), n in frames.items()
+        if mac not in gateway_macs or claims.get((ip, mac))
+    ]
+    hosts.sort(key=lambda p: (-p.frames, p.ip, p.mac))
+    macs_of: dict[str, list[str]] = {}
+    for pair in hosts:
+        macs_of.setdefault(pair.ip, []).append(pair.mac)
+    conflicts = {ip: sorted(macs) for ip, macs in macs_of.items() if len(macs) > 1}
+    claimed_by: dict[str, list[str]] = {}
+    for ip, mac in claims:
+        if ":" not in ip:
+            claimed_by.setdefault(mac, []).append(ip)
+    multi = {mac: sorted(ips) for mac, ips in claimed_by.items() if len(ips) > 1}
+    return L2Inventory(hosts, gateways, conflicts, multi)
 
 
 def _merged_counts(

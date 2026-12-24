@@ -161,3 +161,36 @@ def test_incomplete_apdu_at_capture_end_is_reported(tmp_path: Path) -> None:
 
     assert result.commands["DC EXECUTE ON"] == 0
     assert any("incomplete APDU" in error for error in result.errors)
+
+
+def _element_apdu(type_id: int, element: bytes, cot: int = 6) -> bytes:
+    asdu = bytes((type_id, 1, cot, 0)) + b"\x01\x00" + b"\x05\x00\x00" + element
+    return b"\x68" + bytes((4 + len(asdu),)) + b"\x00\x00\x00\x00" + asdu
+
+
+_CP56 = b"\x00" * 7  # CP56Time2a
+
+
+def test_time_tagged_commands_and_select_execute_are_read() -> None:
+    # 090813_diverse runs C_SC_TA_1 (58) select-before-operate: Select, then Execute.
+    select = _parse_asdu(_element_apdu(58, b"\x81" + _CP56))[0]
+    execute = _parse_asdu(_element_apdu(58, b"\x01" + _CP56))[0]
+    assert "SC SELECT ON" in select and "SC EXECUTE ON" in execute
+    # Setpoints carry S/E in their QOS byte; a bitstring command has none (4 bytes).
+    assert "Setpoint SELECT 100" in _parse_asdu(_element_apdu(49, (100).to_bytes(2, "little") + b"\x80"))[0]
+    assert "BO 0x0000000f" in _parse_asdu(_element_apdu(51, (15).to_bytes(4, "little")))[0]
+    titles = [a.title for a in _detect_anomalies(_element_apdu(58, b"\x81" + _CP56), "10.0.0.1", "10.0.0.2", 1.0,
+                                                    _parse_commands(_element_apdu(58, b"\x81" + _CP56)))]
+    assert "IEC-104 Control Select" in titles and "IEC-104 Control Command" not in titles
+
+
+def test_a_refused_command_is_graded_down(tmp_path: Path) -> None:
+    master, rtu = "192.0.2.10", "192.0.2.20"
+    pkts = [_tcp(master, rtu, 40000, 2404, _element_apdu(45, b"\x01"), seq=100),
+            _tcp(rtu, master, 2404, 40000, _element_apdu(45, b"\x01", cot=0x47), seq=900)]  # ActCon NEG
+    for i, pkt in enumerate(pkts):
+        pkt.time = T0 + i
+    result = analyze_iec104(_write(tmp_path, "neg.pcap", pkts), show_status=False)
+    (finding,) = [a for a in result.anomalies if a.title.startswith("IEC-104 Control Command")]
+    assert (finding.severity, finding.title) == ("MEDIUM", "IEC-104 Control Command refused")
+    assert "ActCon NEG" in finding.description

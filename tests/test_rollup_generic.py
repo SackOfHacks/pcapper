@@ -178,6 +178,9 @@ def _normalised(text: str, name: str) -> list[str]:
         line = line.replace("<CAP>: ", "")
         # A report names its capture; a rollup counts its captures.
         line = re.sub(r"^(\s*)(?:Path:\s+\S*<CAP>|Captures:\s+\d+)$", r"\1<CAPTURES>", line.rstrip())
+        # A rollup's next steps are -summarize runs (aligned as a block, so
+        # the padding is the same once the prefix is).
+        line = line.replace("pcapper -summarize <captures> ", "pcapper <capture> ")
         out.append(line.replace("in these captures", "in this capture").rstrip())
     return out
 

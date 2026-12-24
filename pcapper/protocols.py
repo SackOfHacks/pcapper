@@ -45,6 +45,9 @@ class Conversation:
     start_ts: float
     end_ts: float
     ports: Set[int]
+    # ``bytes`` by direction: what ``src`` sent, what ``dst`` sent.
+    src_bytes: int = 0
+    dst_bytes: int = 0
 
 
 @dataclass
@@ -284,7 +287,10 @@ def merge_protocols_summaries(
 
     # Conversations are keyed by their endpoints either way round (as the
     # analyzer keys them): another capture may hold A<->B as B->A.
-    conversations = merge_undirected([list(summary.conversations or []) for summary in summary_list])
+    # A capture holding the conversation the other way round swaps its
+    # per-direction byte counts with its ends.
+    conversations = merge_undirected([list(summary.conversations or []) for summary in summary_list],
+                                     paired=(("src_bytes", "dst_bytes"),))
     anomalies = merge_records([list(summary.anomalies or []) for summary in summary_list])
 
     top_protocols = _ranked(top_counter, 10)
@@ -468,6 +474,14 @@ for _ot_port, _ot_label in OT_PORT_PROTOCOLS.items():
     INDUSTRIAL_PORTS.setdefault(_ot_port, _ot_label)
 
 KNOWN_PORTS.update(INDUSTRIAL_PORTS)
+# Where a UDP port carries another protocol than the TCP one of that number.
+UDP_PORT_NAMES = {443: "QUIC", 853: "DoQ"}
+
+
+def udp_port_name(sport: object, dport: object) -> str | None:
+    """The protocol a UDP port pair names: QUIC on 443, else KNOWN_PORTS."""
+    return (UDP_PORT_NAMES.get(sport) or UDP_PORT_NAMES.get(dport)  # type: ignore[call-overload]
+            or KNOWN_PORTS.get(sport) or KNOWN_PORTS.get(dport))  # type: ignore[call-overload]
 
 OSCILLATION_REPEAT_CAP = 3
 
@@ -529,7 +543,7 @@ def _get_proto_name(
         elif proto_num == 17 and udp_layer is not None:
             sport = udp_layer.sport  # type: ignore[attr-defined]
             dport = udp_layer.dport  # type: ignore[attr-defined]
-            return KNOWN_PORTS.get(sport) or KNOWN_PORTS.get(dport) or "UDP"
+            return udp_port_name(sport, dport) or "UDP"
         elif proto_num == 1:
             return "ICMP"
         return "IP"
@@ -541,7 +555,7 @@ def _get_proto_name(
         if udp_layer is not None:
             sport = udp_layer.sport  # type: ignore[attr-defined]
             dport = udp_layer.dport  # type: ignore[attr-defined]
-            return KNOWN_PORTS.get(sport) or KNOWN_PORTS.get(dport) or "UDP"
+            return udp_port_name(sport, dport) or "UDP"
         return "IPv6"
     elif arp_layer is not None:
         return "ARP"
@@ -732,7 +746,7 @@ def analyze_protocols(
                     ether = classes[0] is Ether
                     is_tcp, sport, dport = l4[0], l4[1], l4[2]
                     ipv4 = classes[-2] is IP
-                    known = KNOWN_PORTS.get(sport) or KNOWN_PORTS.get(dport)
+                    known = (KNOWN_PORTS.get(sport) or KNOWN_PORTS.get(dport)) if is_tcp else udp_port_name(sport, dport)
                     transport = "TCP" if is_tcp else "UDP"
                     if not ipv4:
                         port_protocol_counts[known or transport] += 1
@@ -833,6 +847,10 @@ def analyze_protocols(
                         c = convs[key]
                         c.packets += 1
                         c.bytes += pkt_len
+                        if src == c.src:
+                            c.src_bytes += pkt_len
+                        else:
+                            c.dst_bytes += pkt_len
                         c.end_ts = ts
                         c.ports.update(ports)
                         if is_tcp:
@@ -978,9 +996,7 @@ def analyze_protocols(
                     port_label = None
             elif udp_layer is not None:
                 try:
-                    port_label = KNOWN_PORTS.get(
-                        int(udp_layer.sport)
-                    ) or KNOWN_PORTS.get(int(udp_layer.dport))
+                    port_label = udp_port_name(int(udp_layer.sport), int(udp_layer.dport))
                 except Exception:
                     port_label = None
             scapy_child = None
@@ -1016,11 +1032,7 @@ def analyze_protocols(
                     ports.add(tcp_layer.sport)
                     ports.add(tcp_layer.dport)
                 elif udp_layer is not None:
-                    proto = (
-                        KNOWN_PORTS.get(udp_layer.sport)
-                        or KNOWN_PORTS.get(udp_layer.dport)
-                        or "UDP"
-                    )
+                    proto = udp_port_name(udp_layer.sport, udp_layer.dport) or "UDP"
                     ports.add(udp_layer.sport)
                     ports.add(udp_layer.dport)
                 elif icmp_layer is not None:
@@ -1037,11 +1049,7 @@ def analyze_protocols(
                     ports.add(tcp_layer.sport)
                     ports.add(tcp_layer.dport)
                 elif udp_layer is not None:
-                    proto = (
-                        KNOWN_PORTS.get(udp_layer.sport)
-                        or KNOWN_PORTS.get(udp_layer.dport)
-                        or "UDP"
-                    )
+                    proto = udp_port_name(udp_layer.sport, udp_layer.dport) or "UDP"
                     ports.add(udp_layer.sport)
                     ports.add(udp_layer.dport)
                 else:
@@ -1103,6 +1111,10 @@ def analyze_protocols(
                 c = convs[key]
                 c.packets += 1
                 c.bytes += pkt_len
+                if src == c.src:
+                    c.src_bytes += pkt_len
+                else:
+                    c.dst_bytes += pkt_len
                 c.end_ts = ts
                 c.ports.update(ports)
                 if tcp_layer is not None and (ip_layer is not None or ipv6_layer is not None):
@@ -1323,7 +1335,10 @@ def analyze_protocols(
     # TCP scan heuristics
     for ip, count in tcp_syn_sources.items():
         unique_ports = len(tcp_syn_ports.get(ip, set()))
-        if count > 200 or unique_ports > 100:
+        # A scan is breadth -- many ports. A busy client opens hundreds of
+        # connections to a handful (603 SYNs to 8 ports, web and a dead C2
+        # retried, was a "Port Scan").
+        if unique_ports >= 50 or (count > 1000 and unique_ports >= 20):
             anomalies.append(
                 Anomaly(
                     "MEDIUM",

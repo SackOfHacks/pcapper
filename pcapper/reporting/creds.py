@@ -50,7 +50,7 @@ def _secret(value: object) -> str:
 
 
 def _packets(values: set) -> str:
-    ordered = sorted(values)
+    ordered = sorted(v for v in values if v)  # 0: recovered from a reassembled session
     if not ordered:
         return "-"
     if st.verbose() or len(ordered) <= 6:
@@ -124,7 +124,7 @@ def render_creds_summary(summary: CredentialSummary) -> str:
     if severity == "critical":
         text = "credential compromise: rotate the exposed accounts now"
     elif severity == "high":
-        text = "active credential attack"
+        text = "active credential attack" if abuse else "working cleartext credentials exposed: rotate them"
     elif severity == "medium":
         text = ("credential reuse / token misuse" if (replay or fanout) and not cleartext_hits
                 else "cleartext credentials exposed" if cleartext_hits
@@ -172,14 +172,68 @@ def render_creds_summary(summary: CredentialSummary) -> str:
     def _sorted(table: dict) -> list:
         return sorted(table.items(), key=lambda kv: (_FAMILY_RANK.get(_entry_family(kv[1]["protocols"]), 9), -kv[1]["hits"], str(kv[0]).lower()))
 
+    # Logins as the sessions carried them: a USER and the PASS after it on the
+    # same flow are one login (FTP, POP3 and Telnet send them apart), and the
+    # server's reply says whether it worked.
+    logins: dict[tuple, dict] = {}
+    flow_user: dict[tuple, str] = {}
+    for hit in sorted(summary.hits, key=lambda h: int(h.packet_number)):
+        evidence, kind = str(hit.evidence or ""), str(hit.kind or "")
+        if "hashcat -m" in evidence or kind.endswith("Hash"):
+            continue
+        user, secret = str(hit.username or "").strip(), str(hit.secret or "").strip()
+        flow = (hit.src_ip, hit.src_port, hit.dst_ip, hit.dst_port)
+        if user and not secret:
+            flow_user[flow] = user
+            continue
+        if not secret:
+            continue
+        user = user or flow_user.get(flow, "")
+        if not user:
+            continue
+        key = (user, secret, str(hit.protocol or "-"), str(hit.src_ip), f"{hit.dst_ip}:{hit.dst_port}" if hit.dst_port else str(hit.dst_ip))
+        entry = logins.setdefault(key, {"hits": 0, "packets": set(), "outcomes": Counter()})
+        entry["hits"] += 1
+        entry["packets"].add(int(hit.packet_number))
+        entry["outcomes"][str(getattr(hit, "outcome", "") or "")] += 1
+
+    def _result(outcomes: Counter) -> str:
+        parts = []
+        for name, n in sorted(outcomes.items(), key=lambda kv: (kv[0] != "ok", kv[0] != "failed", kv[0])):
+            if not name:
+                continue
+            label = f"{n} {name}" if len(outcomes) > 1 or n > 1 else name
+            parts.append(st.bad(label) if name == "ok" else label)
+        return ", ".join(parts) or "-"
+
+    def _login_rank(item: tuple) -> tuple:
+        (user, _secret_value, proto, _client, _server), entry = item
+        outcomes = entry["outcomes"]
+        state = 0 if outcomes.get("ok") else 2 if set(outcomes) == {"failed"} else 1
+        return (state, _FAMILY_RANK.get(_protocol_family(proto), 9), -entry["hits"], user.lower())
+
+    # Guesses that all failed collapse to one row per account and server (a
+    # brute force is 30 rows of "failed" otherwise); a login that worked
+    # keeps its own row.
+    guessed: dict[tuple, list] = {}
+    for key, entry in logins.items():
+        if set(entry["outcomes"]) == {"failed"}:
+            guessed.setdefault((key[0], key[2], key[3], key[4]), []).append(entry)
+    collapse = {group for group, entries in guessed.items() if len(entries) > 3}
+    login_rows = [[user, _secret(secret_value), proto, f"{client} -> {server}", _result(e["outcomes"]), _packets(e["packets"])]
+                  for (user, secret_value, proto, client, server), e in sorted(logins.items(), key=_login_rank)
+                  if (user, proto, client, server) not in collapse]
+    for user, proto, client, server in sorted(collapse):
+        entries = guessed[(user, proto, client, server)]
+        packets = set().union(*(e["packets"] for e in entries))
+        login_rows.append([user, st.dim(f"{len(entries)} tried"), proto, f"{client} -> {server}",
+                           f"{sum(e['hits'] for e in entries)} failed", _packets(packets)])
     rep.section("Credentials", st.table(
-        ["Username", "Secret", "Family", "Protocols", "Packets", "Hits"],
-        [[u, _secret(sec), _entry_family(e["protocols"]), st.top(e["protocols"], 4), _packets(e["packets"]), st.count(e["hits"])]
-         for (u, sec), e in _sorted(groups["pair"])],
-        align="lllllr", widths=(40, 48), max_rows=25, noun="pair",
+        ["Account", "Secret", "Service", "Client -> server", "Result", "Packet"], login_rows,
+        align="llllll", widths=(26, 18, 12, 36, 14), max_rows=25, noun="login",
     ))
-    paired_users = {u for u, _ in groups["pair"]}
-    paired_secrets = {sec for _, sec in groups["pair"]}
+    paired_users = {key[0] for key in logins} | {u for u, _ in groups["pair"]}
+    paired_secrets = {key[1] for key in logins} | {sec for _, sec in groups["pair"]}
     lone_secrets = [(k, e) for k, e in _sorted(groups["secret"]) if k not in paired_secrets]
     rep.section("Secrets without a username", st.table(
         ["Secret / token", "Family", "Protocols", "Packets", "Hits"],
@@ -225,4 +279,19 @@ def render_creds_summary(summary: CredentialSummary) -> str:
             ("likely_benign_test_credentials", "Likely Benign Test Credentials"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+
+    # The attacker, then the protocol reports for the logins.
+    flags = {"FTP": "--ftp", "SMTP": "--email", "POP3": "--email", "IMAP": "--email", "HTTP": "--http",
+             "LDAP": "--ldap", "TELNET": "--telnet", "SNMP": "--snmp", "NTLM": "--ntlm", "KERBEROS": "--kerberos"}
+    steps: list = []
+    if abuse:
+        steps.append((f"--hostdetails -ip {abuse[0].get('src')}", "the host guessing passwords"))
+    for (_user, _secret_value, proto, client, _server), _entry in sorted(logins.items(), key=_login_rank):
+        flag = flags.get(str(proto).split("-")[0].split()[0].upper())
+        if flag and all(flag != step[0] for step in steps):
+            steps.append((flag, f"the {proto} sessions behind the logins"))
+    if hashes:
+        steps.append(("--ntlm" if any("ntlm" in str(h["type"]).lower() for h in hashes) else "--kerberos",
+                      "the authentications the hashes came from"))
+    rep.chain(*steps)
     return rep.render()

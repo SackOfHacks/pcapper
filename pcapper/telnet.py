@@ -52,6 +52,9 @@ PASSWORD_RE = re.compile(
 )
 # What a server prints after refusing a login; searched only between one
 # password and the next prompt.
+# The server letting a login in: the "Last login" banner, or a shell prompt
+# ($ # % >) ending a line of its own.
+LOGIN_ACCEPTED_RE = re.compile(r"(?im)\blast login\b|^[^\r\n]{0,60}[$#%>] ?$")
 LOGIN_REJECTED_RE = re.compile(
     r"\b(?:login incorrect|incorrect|invalid|denied|failed|failure|bad password)\b",
     re.IGNORECASE,
@@ -93,6 +96,8 @@ class TelnetConversation:
     password_values: tuple[str, ...] = ()
     # Every login attempt in the session, in order: (user, password, rejected).
     logins: tuple[tuple[Optional[str], Optional[str], bool], ...] = ()
+    # Per login, as ``logins``: "ok", "failed" or "" (transcript_attempts).
+    login_outcomes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -237,10 +242,18 @@ def _extract_transcript_logins(
     transcript: str,
 ) -> list[tuple[Optional[str], Optional[str], bool]]:
     """Every login attempt in a reassembled telnet transcript, in order, as
-    (user, password, rejected). The server's "login:"/"Password:" prompt and the
-    client's typed value only sit next to each other once both directions are
-    merged in order. A session often holds a failed attempt before the one that
-    works, so keeping only the first match loses the account that got in."""
+    (user, password, rejected): ``transcript_attempts`` without the success."""
+    return [(user, password, outcome == "failed") for user, password, outcome in transcript_attempts(transcript)]
+
+
+def transcript_attempts(transcript: str) -> list[tuple[Optional[str], Optional[str], str]]:
+    """Every login attempt in a reassembled telnet transcript, in order, as
+    (user, password, outcome): "failed" when the server rejected it, "ok" when
+    a "Last login" banner or a shell prompt followed, "" when neither did. The
+    server's "login:"/"Password:" prompt and the client's typed value only sit
+    next to each other once both directions are merged in order. A session
+    often holds a failed attempt before the one that works, so keeping only
+    the first match loses the account that got in."""
     events: list[tuple[int, int, str, str]] = []
     for match in USERNAME_RE.finditer(transcript):
         # Strip trailing CR/LF debris and reject prompt-only / empty captures.
@@ -252,20 +265,25 @@ def _extract_transcript_logins(
         if candidate and candidate.lower() not in {"password", "passwd", "pass"}:
             events.append((match.start(), match.end(), "pass", candidate))
     events.sort()
-    logins: list[tuple[Optional[str], Optional[str], bool]] = []
+    logins: list[tuple[Optional[str], Optional[str], str]] = []
     user: Optional[str] = None
     for index, (_start, end, kind, value) in enumerate(events):
         if kind == "user":
             if user is not None:
-                logins.append((user, None, False))
+                logins.append((user, None, ""))
             user = value
             continue
         following = events[index + 1][0] if index + 1 < len(events) else len(transcript)
-        rejected = LOGIN_REJECTED_RE.search(transcript, end, following) is not None
-        logins.append((user, value, rejected))
+        if LOGIN_REJECTED_RE.search(transcript, end, following) is not None:
+            outcome = "failed"
+        elif LOGIN_ACCEPTED_RE.search(transcript, end, following) is not None:
+            outcome = "ok"
+        else:
+            outcome = ""
+        logins.append((user, value, outcome))
         user = None
     if user is not None:
-        logins.append((user, None, False))
+        logins.append((user, None, ""))
     return logins
 
 
@@ -654,9 +672,12 @@ def analyze_telnet(
         # Reassembled-transcript credential pass: recovers interactive
         # (character-mode) logins the per-packet regex above cannot see.
         logins: list[tuple[Optional[str], Optional[str], bool]] = []
+        outcomes: tuple[str, ...] = ()
         if session.transcript_parts:
             transcript = session.transcript_parts.decode("latin-1")
-            logins = _extract_transcript_logins(transcript)
+            attempts = transcript_attempts(transcript)
+            logins = [(u, pw, outcome == "failed") for u, pw, outcome in attempts]
+            outcomes = tuple(outcome for _u, _pw, outcome in attempts)
             for t_user, t_pass, _rejected in logins:
                 if t_user and t_user not in session.usernames:
                     counter_inc(session.usernames, t_user, max_keys=2000)
@@ -684,6 +705,7 @@ def analyze_telnet(
                 passwords=sum(session.passwords.values()),
                 password_values=tuple(session.passwords.keys()),
                 logins=tuple(logins),
+                login_outcomes=outcomes,
             )
         )
         if session.packets <= 6 and session.bytes < 2000:

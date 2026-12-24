@@ -35,8 +35,18 @@ MIN_HEX_LEN = 16
 MIN_URLENC_LEN = 12
 MAX_DECOMPRESSED_BYTES = env_int("PCAPPER_MAX_DECOMPRESSED_BYTES", 10 * 1024 * 1024, minimum=0)
 _ALL_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
-_KEY_VALUE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{2,}\s*=")
-_WORD_RE = re.compile(r"[A-Za-z]{4,}")
+# key=value as a form, a query or a config writes it: the key starts the text
+# or follows a separator, and a value follows ("MajCFy=#" out of random bytes
+# is neither). The key must read as a word, or be a credential's short name.
+_KEY_VALUE_RE = re.compile(r"(?:^|[\s&;,?{\"'])([A-Za-z_][A-Za-z0-9_.-]{2,})\s*=\s*[^\s=&;]")
+_SHORT_KEYS = {"pwd", "uid", "usr", "key", "pin", "sid", "tok", "otp", "api"}
+# A word as people write one -- lower case, Capitalised or ALL CAPS -- with
+# a vowel. Random bytes decode into letter runs ("SzjSi", "zjqW") as well.
+_WORD_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z][a-z]{3,}|[a-z]{4,}|[A-Z]{4,})(?![a-z])")
+_VOWELS = set("aeiouAEIOU")
+# A name in CamelCase ("MaxTempTableSize", "ContentEncoding") is an
+# identifier that happens to use the Base64 alphabet, not Base64.
+_IDENTIFIER_RE = re.compile(r"(?:[A-Z][a-z]+){2,}|[a-z]+(?:[A-Z][a-z]+)+")
 
 BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
 BASE64URL_RE = re.compile(
@@ -212,6 +222,10 @@ def _looks_cleartext(data: bytes) -> bool:
     return False
 
 
+def _has_word(text: str) -> bool:
+    return any(_VOWELS & set(word) for word in _WORD_RE.findall(text))
+
+
 def _is_meaningful_text(text: str) -> bool:
     """Decoded output that is actually readable, not binary-as-text soup.
 
@@ -225,22 +239,26 @@ def _is_meaningful_text(text: str) -> bool:
     t = (text or "").strip()
     if len(t) < 6:
         return False
-    # Reject high-bit / binary content rendered as text (cert DER, ciphertext).
+    # Reject high-bit / binary content rendered as text (cert DER, ciphertext),
+    # and control characters: text people wrote has none but tabs and breaks.
     ascii_printable = sum(1 for c in t if 32 <= ord(c) <= 126)
     if ascii_printable / len(t) < 0.85:
+        return False
+    if any(ord(c) < 32 and c not in "\t\r\n" for c in t):
         return False
     # Structured data is meaningful even when symbol-heavy: JSON / arrays / kv.
     if t[0] in "{[" and ":" in t and '"' in t:
         return True
-    if _KEY_VALUE_RE.search(t):
-        return True
+    for key in _KEY_VALUE_RE.findall(t):
+        if key.lower() in _SHORT_KEYS or _has_word(key.replace("_", " ").replace(".", " ").replace("-", " ")):
+            return True
     # Otherwise require word-bearing, alnum-dense, varied text.
     alnum = sum(1 for c in t if c.isalnum())
     if alnum / len(t) < 0.72:
         return False
     if len(set(t)) < 5:
         return False
-    return bool(_WORD_RE.search(t))
+    return _has_word(t)
 
 
 def _looks_like_jwt_header(text: str) -> bool:
@@ -416,7 +434,7 @@ def analyze_secrets(
                     continue
                 if _overlaps_jwt(match.start(), match.end()):
                     continue
-                if _ALL_HEX_RE.fullmatch(token):
+                if _ALL_HEX_RE.fullmatch(token) or _IDENTIFIER_RE.fullmatch(token):
                     continue
                 raw = _decode_base64(token, urlsafe=False)
                 if not raw:
@@ -450,6 +468,8 @@ def analyze_secrets(
                 if _overlaps_jwt(match.start(), match.end()) or _overlaps_base64(
                     match.start(), match.end()
                 ):
+                    continue
+                if _IDENTIFIER_RE.fullmatch(token):
                     continue
                 raw = _decode_base64(token, urlsafe=True)
                 if not raw:

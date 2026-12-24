@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -62,6 +62,11 @@ class StreamRecord:
     # but no final ACK; "refused" = SYN answered with RST; "reset" = RST without a
     # captured SYN; "no-handshake" = data/flags seen without a captured SYN.
     conn_state: str = "unknown"
+    # Wireshark's tcp.stream: TCP conversations numbered from 0 in the order of
+    # their first packet, over the whole capture; ``tcp_streams`` every number
+    # the 4-tuple took (a reused port starts a new one, as in Wireshark).
+    tcp_stream: Optional[int] = None
+    tcp_streams: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -253,6 +258,14 @@ def analyze_streams(
     followed_packets: list[StreamPacketDetail] = []
     followed_id: Optional[str] = None
     target_followed_id: Optional[str] = stream_id.strip() if stream_id else None
+    # A number follows Wireshark's tcp.stream of that number.
+    target_stream_number: Optional[int] = (
+        int(target_followed_id) if target_followed_id and target_followed_id.isdigit() else None
+    )
+    tcp_stream_index: dict[tuple, list[int]] = {}  # 4-tuple -> its tcp.stream numbers
+    stream_base_seq: dict[tuple, dict[tuple[str, int], int]] = {}  # 4-tuple -> sender -> base seq
+    next_stream_number = 0
+    stream_reset: set[tuple] = set()  # 4-tuples reset since their last SYN
     total_streams = 0
     stream_bytes: Counter[str] = Counter()
     stream_ids: dict[tuple[str, int, str, int], str] = {}
@@ -281,6 +294,35 @@ def analyze_streams(
         dport = int(getattr(tcp, "dport", 0) or 0)
         if sport == 0 or dport == 0:
             continue
+        # Numbered before any filter, so -ip and -port do not renumber: a new
+        # 4-tuple, or a SYN on a known one with a sequence number other than
+        # its direction's base (a reused port), takes the next number.
+        index_key = _canonical_key(src_ip, dst_ip, sport, dport)
+        sender = (src_ip, sport)
+        seq_now = int(getattr(tcp, "seq", 0) or 0)
+        flags_now = tcp_flags_int(getattr(tcp, "flags", 0))
+        pure_syn = (flags_now & 0x12) == 0x02
+        bases = stream_base_seq.get(index_key)
+        new_number = False
+        if bases is None:
+            stream_base_seq[index_key] = {sender: seq_now}
+            tcp_stream_index[index_key] = []
+            new_number = True
+        elif pure_syn and ((sender in bases and bases[sender] != seq_now) or index_key in stream_reset):
+            # A reused port, or a retry after the connection was reset: a new
+            # conversation in Wireshark even with the same sequence number.
+            stream_base_seq[index_key] = {sender: seq_now}
+            stream_reset.discard(index_key)
+            new_number = True
+        elif sender not in bases:
+            bases[sender] = seq_now
+        if flags_now & 0x04:
+            stream_reset.add(index_key)
+        if new_number:
+            tcp_stream_index[index_key].append(next_stream_number)
+            if target_stream_number is not None and next_stream_number == target_stream_number:
+                target_followed_id = _stream_id(index_key[0], index_key[1], index_key[2], index_key[3])
+            next_stream_number += 1
         if filter_ip and src_ip != filter_ip and dst_ip != filter_ip:
             continue
         if (
@@ -452,6 +494,8 @@ def analyze_streams(
                 client_gaps=gaps_ab,
                 server_gaps=gaps_ba,
                 conn_state=_conn_state(info, bool(payload_ab), bool(payload_ba)),
+                tcp_stream=(tcp_stream_index.get(key) or [None])[0],
+                tcp_streams=list(tcp_stream_index.get(key) or []),
             )
         )
         if target_followed_id and sid == target_followed_id:

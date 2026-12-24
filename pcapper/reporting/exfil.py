@@ -75,14 +75,18 @@ def _flow_rows(flows: list) -> list[list[object]]:
     for item in flows:
         rate = float(item.get("bytes_per_second", 0.0) or 0.0)
         port = item.get("dst_port")
+        out_b, in_b = int(item.get("bytes", 0) or 0), int(item.get("in_bytes", 0) or 0)
+        # Producer/consumer ratio: +1 all out (an upload), -1 all in.
+        pcr = f"{(out_b - in_b) / (out_b + in_b):+.2f}" if "in_bytes" in item and out_b + in_b else "-"
         rows.append([item.get("src", "-"), item.get("dst", "-"), item.get("proto", "-"),
                      port if isinstance(port, int) and port > 0 else "-", st.count(item.get("packets", 0)),
-                     st.size(int(item.get("bytes", 0) or 0)), st.duration(float(item.get("duration_seconds", 0.0) or 0.0)),
+                     st.size(out_b), st.size(in_b) if "in_bytes" in item else "-", pcr,
+                     st.duration(float(item.get("duration_seconds", 0.0) or 0.0)),
                      f"{st.size(int(rate * 60))}/min" if rate > 0 else "-"])
     return rows
 
 
-_FLOW_HEADER = ["Source", "Destination", "Proto", "Port", "Packets", "Bytes", "Duration", "Rate"]
+_FLOW_HEADER = ["Source", "Destination", "Proto", "Port", "Packets", "Out", "In", "PCR", "Duration", "Rate"]
 
 
 def render_exfil_summary(summary: ExfilSummary, limit: int = 12, verbose: bool = False) -> str:
@@ -107,8 +111,8 @@ def render_exfil_summary(summary: ExfilSummary, limit: int = 12, verbose: bool =
         rep.scope(f"top destination {dst}: {st.size(dst_bytes)} ({dst_bytes / max(outbound, 1):.0%} of outbound)")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
-    rep.section("Outbound flows", st.table(_FLOW_HEADER, _flow_rows(summary.outbound_flows), align="lllrrrrr", max_rows=8,
+    rep.findings(findings)
+    rep.section("Outbound flows", st.table(_FLOW_HEADER, _flow_rows(summary.outbound_flows), align="lllrrrrrrr", max_rows=8,
                                            noun="flow"))
     rep.section("DNS tunneling", st.table(
         ["Source", "Queries", "Unique", "Long", "Entropy", "Max label"],
@@ -142,13 +146,13 @@ def render_exfil_summary(summary: ExfilSummary, limit: int = 12, verbose: bool =
         ["Source", "Destination", "Proto", "File", "Type", "Size", "Risk", "Packet", "Why"], file_rows,
         align="lllllrlrl", widths=(None, None, None, 48), max_rows=8, noun="file",
     ))
-    rep.section("OT control-port flows", st.table(_FLOW_HEADER, _flow_rows(summary.ot_flows), align="lllrrrrr", max_rows=8,
+    rep.section("OT control-port flows", st.table(_FLOW_HEADER, _flow_rows(summary.ot_flows), align="lllrrrrrrr", max_rows=8,
                                                   noun="flow"))
 
     verdict, confidence, score, reasons = _assessment(summary)
     rep.section("Assessment", st.kv([("Verdict", verdict), ("Confidence", f"{confidence} (score={score})")])
                 + st.bullets([_redact_in_text(r) for r in reasons], max_items=None), detail=True)
-    rep.section("Internal flows", st.table(_FLOW_HEADER, _flow_rows(summary.internal_flows), align="lllrrrrr", max_rows=None),
+    rep.section("Internal flows", st.table(_FLOW_HEADER, _flow_rows(summary.internal_flows), align="lllrrrrrrr", max_rows=None),
                 detail=True)
     rep.section("External destinations", st.kv([("By bytes", st.top(summary.top_external_dsts, None,
                                                                     fmt=lambda k, v: f"{k} ({st.size(v)})"))]), detail=True)
@@ -184,4 +188,14 @@ def render_exfil_summary(summary: ExfilSummary, limit: int = 12, verbose: bool =
             ("websockets", "WebSockets"), ("ntp", "NTP")) for line in (
             [f"  {st.strong(label_text)}"] + st.bullets([_redact_in_text(str(e)) for e in protocol_checks.get(key, []) or []],
                                                         max_items=None, indent=4)) if protocol_checks.get(key)])
+
+    # What left, over which channel, and the host it left from.
+    uploads = [f for f in summary.outbound_flows if int(f.get("bytes", 0) or 0) > int(f.get("in_bytes", 0) or 0)]
+    host = st.focus_host(findings) or (str(uploads[0].get("src")) if uploads else "")
+    rep.chain(
+        ("--webrequests -post", "the HTTP uploads, request by request") if summary.http_post_suspects or uploads else None,
+        ("--files", "the files that crossed the boundary, hashed") if getattr(summary, "file_artifacts", None) else None,
+        ("--dnsqueries", "the lookups behind the DNS tunnelling suspects") if summary.dns_tunnel_suspects else None,
+        (f"--hostdetails -ip {host}", "the host that sent the most") if host else None,
+    )
     return rep.render()

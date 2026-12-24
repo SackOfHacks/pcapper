@@ -66,7 +66,9 @@ def render_webrequests_summary(summary: WebRequestSummary, limit: int = 15, verb
         rep.section("Requests", [f"  {st.dim('no web requests matched the current scope')}"])
         return rep.render()
 
-    interesting = []
+    # One row per repeated request (a beacon's eighteen identical check-ins
+    # are one row with its count and first time).
+    grouped: dict[tuple, dict] = {}
     for item in requests:
         reasons = []
         if _EXE_RE.search(item.uri or "") or _EXE_RE.search(item.response_location or ""):
@@ -74,10 +76,17 @@ def render_webrequests_summary(summary: WebRequestSummary, limit: int = 15, verb
         if _host_is_ip_literal(item.host or ""):
             reasons.append("host is an IP")
         if reasons:
-            interesting.append([st.ts(item.ts), item.method, f"{item.host}{item.uri}" if item.host else item.uri,
-                                f"{item.dst_ip}:{item.dst_port or '-'}", _status(item), st.caution(", ".join(reasons))])
-    rep.section("Interesting", st.table(["Time", "Method", "Request", "Remote", "Status", "Why"], interesting,
-                                        widths=(None, None, 80), max_rows=max(limit, 8), noun="request"))
+            target = f"{item.host}{item.uri}" if item.host else item.uri
+            key = (item.method, target, f"{item.dst_ip}:{item.dst_port or '-'}", ", ".join(reasons))
+            entry = grouped.setdefault(key, {"first": item.ts, "n": 0, "status": _status(item)})
+            entry["n"] += 1
+            if entry["status"] == "-":
+                entry["status"] = _status(item)
+    interesting = [[st.ts(e["first"]), method, target, remote, st.count(e["n"]), e["status"], st.caution(why)]
+                   for (method, target, remote, why), e in sorted(grouped.items(), key=lambda kv: (kv[1]["first"] or 0, kv[0]))]
+    rep.section("Interesting", st.table(["First", "Method", "Request", "Remote", "Times", "Status", "Why"], interesting,
+                                        align="llllrll", widths=(None, None, 40, None, None, None, 20),
+                                        max_rows=max(limit, 8), noun="request"))
     vt = dict(getattr(summary, "vt_results", None) or {})
     ranked = sorted(vt.items(), key=lambda kv: (int(kv[1].get("malicious", 0) or 0), int(kv[1].get("suspicious", 0) or 0),
                                                 int(kv[1].get("reputation", 0) or 0)), reverse=True)
@@ -92,10 +101,11 @@ def render_webrequests_summary(summary: WebRequestSummary, limit: int = 15, verb
     shown = requests if (st.verbose() or verbose) else requests[:limit]
     if view_mode == "minimal":
         rep.section("Requests", st.table(
-            ["Time", "Packet", "Method", "Request", "Remote", "Status", "Referer", "User agent"],
+            ["Time", "Packet", "Method", "Request", "Remote", "Status", "User agent"] + (["Referer"] if st.verbose() else []),
             [[st.ts(i.ts), i.packet_number, i.method, f"{i.host}{i.uri}", f"{i.dst_ip}:{i.dst_port or '-'}", _status(i),
-              str(i.headers.get("referer", "") or "-"), str(i.headers.get("user-agent", "") or "-")] for i in shown],
-            align="lrllllll", widths=(None, None, None, 62, None, None, 44, 56), max_rows=None, noun="request",
+              str(i.headers.get("user-agent", "") or "-")] + ([str(i.headers.get("referer", "") or "-")] if st.verbose() else [])
+             for i in shown],
+            align="lrllllll", widths=(None, None, None, 34, None, None, 18), max_rows=None, noun="request",
         ) + ([st.more(len(requests) - len(shown), "request")] if len(requests) > len(shown) else []))
     elif view_mode == "simple":
         rep.section("Requests", st.table(
@@ -149,4 +159,13 @@ def render_webrequests_summary(summary: WebRequestSummary, limit: int = 15, verb
         counter_line("Risk levels", getattr(summary, "risk_level_counts", None), None),
         ("Packets scanned", str(summary.total_packets)),
     ]), detail=True)
+
+    # One request in full, the objects, and the cadence of what repeats.
+    lead = next(iter(grouped), None) if grouped else None
+    rep.chain(
+        ("--webrequests -host", "each request's request line, headers and body") if view_mode == "minimal" else None,
+        ("--files", "the objects the responses carried, hashed") if any(k[3].startswith("executable") for k in grouped) else None,
+        ("--beacon", "the cadence of the repeated requests") if lead and any(e["n"] >= 5 for e in grouped.values()) else None,
+        ("--webrequests -post", "only the uploads"),
+    )
     return rep.render()

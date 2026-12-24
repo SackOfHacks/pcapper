@@ -15,4 +15,8 @@ Conversations ──────────────────────
   SRC            DST            PROTO  PACKETS  BYTES  DURATION  PORTS
   192.168.10.50  192.168.10.10  DNS          6  591 B     0.05s  53,50000,50001,50002
 
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --services  the servers behind the protocols
+  pcapper <capture> --streams   the busiest sessions' content
+
   -v adds  assessment · traffic · port-based protocols · hierarchy · endpoints

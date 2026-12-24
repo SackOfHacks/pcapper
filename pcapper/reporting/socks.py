@@ -35,7 +35,7 @@ def render_socks_summary(summary: SocksSummary) -> str:
     rep.scope(f"{st.plural(len(summary.client_counts), 'client')} -> {st.plural(len(summary.server_counts), 'proxy', 'proxies')}")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Proxies", st.kv([
         counter_line("Versions", summary.version_counts, 6),
         counter_line("Commands", summary.command_counts, 6),

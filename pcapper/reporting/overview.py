@@ -1,11 +1,11 @@
 """Rendered output for --overview: the triage entry point. It leads with
-the posture verdict and why, the critical/high detections by name, and the
-immediate leads -- each with the pcapper command that scopes it and what to
-confirm -- then what the auto-run deep dives found, the threat-hunt /
-forensics / OT / CTF highlights (each line once), recommended actions and
-what not to chase, and the inventory (hosts, devices, protocols, services,
-notable flows). The capture counters and per-module extra highlights are
--v detail."""
+the posture verdict and why, then the findings --threats ranks first (who,
+to whom, what, when), the immediate leads -- one per kind, naming the hosts
+it covers, each with the pcapper command that scopes it and what to confirm
+-- what the auto-run deep dives found and what the capture holds, and where
+to go next. The deep dives' own highlights, the recommended actions and the
+inventories that --ips, --protocols, --services and --tcp own (hosts,
+devices, protocols, services, notable flows) are -v detail."""
 
 from __future__ import annotations
 
@@ -282,23 +282,22 @@ def _overview_lead_lookfor(finding: str) -> str:
     """One-line 'what to confirm' guidance for a lead, by finding type."""
     lowered = str(finding or "").lower()
     if "egress-heavy" in lowered or "large cross-zone" in lowered or "exfil" in lowered:
-        return "Confirm destination reputation and whether the volume/timing matches a sanctioned backup or sync."
+        return "destination reputation; does the volume and timing match a sanctioned backup or sync?"
     if "scan-like" in lowered or "scanner" in lowered or "recon" in lowered:
-        return "Identify whether the source is an approved vuln scanner/asset-discovery tool; if not, scope it as recon."
+        return "is the source an approved scanner or asset-discovery tool? If not, scope it as recon."
     if "boundary" in lowered or "cross-zone" in lowered:
-        return "Validate segmentation/jump-host policy; OT should not speak directly across the IT/OT or public boundary."
+        return "segmentation and jump-host policy: OT should not talk across the IT/OT or internet boundary."
     if "reverse vnc" in lowered:
-        return ("Confirm the repeater/listening viewer and the desktop's VNC config are sanctioned; "
-                "find which viewers present the repeater ID (repeater logs / its viewer port).")
+        return "is the repeater or listening viewer sanctioned, and which viewers present its ID (repeater logs)?"
     if "low-and-slow" in lowered or "persistent flow" in lowered:
-        return "Rule out a legitimate keepalive/monitoring session before treating as covert C2."
+        return "rule out a keepalive or monitoring session before treating it as covert C2."
     if "control" in lowered or "write" in lowered or "modbus" in lowered or "dnp3" in lowered:
-        return "Correlate with a change ticket / maintenance window and confirm the source is an authorized engineering workstation."
+        return "a change ticket or maintenance window, and an authorized engineering workstation as the source."
     if "service node" in lowered:
-        return "Establish the asset's role and owner; confirm the exposed services are expected for that host."
+        return "the asset's role and owner: are the services it exposes expected for it?"
     if "critical/high detections" in lowered:
-        return "Triage the underlying detections in --threats; verify before escalating."
-    return "Scope the entity, establish whether the behavior is sanctioned, and corroborate with endpoint/AD telemetry."
+        return "triage the underlying detections in --threats before escalating."
+    return "is the behaviour sanctioned? Corroborate with endpoint and AD telemetry."
 
 
 _METRIC_LABELS = {  # most telling first: the Result column is cut at its width
@@ -316,6 +315,9 @@ def _metrics_result(metrics: dict) -> str:
     for key, label_text in _METRIC_LABELS.items():
         value = metrics.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
+            if value == 1 and label_text.endswith("s"):
+                # "1 detection", "1 anomaly": the labels are plural nouns.
+                label_text = label_text[:-3] + "y" if label_text.endswith("ies") else label_text[:-1]
             parts.append(f"{st.count(value)} {label_text}" if key != "ot_risk_score" else f"OT risk {value}/100")
     return st.join(parts) or "nothing found"
 
@@ -327,14 +329,19 @@ def _posture(summary: OverviewSummary) -> tuple[object, str, list[str]]:
     threats = modules.get("threats")
     high_sev = int(threats.metrics.get("high_severity", 0) or 0) if threats else 0
     medium_threat_leads = len(list(threats.metrics.get("medium_leads", []) or [])) if threats else 0
+    # A MEDIUM finding listed under an "OK baseline" headline contradicted it.
+    medium_sev = int(threats.metrics.get("medium_severity", 0) or 0) if threats else 0
     ot_risk = int(threats.metrics.get("ot_risk_score", 0) or 0) if threats else 0
     scanners = int(modules["scan"].metrics.get("scanners", 0) or 0) if "scan" in modules else 0
-    leads = list(summary.hunt_leads or [])
+    # The leads the report shows: a meta lead restates the findings, and was
+    # counted as "1 high-priority lead" over an empty leads section.
+    leads = [lead for lead in (summary.hunt_leads or []) if str(lead.get("entity", "")).strip() not in _META_LEADS]
     high_leads = [lead for lead in leads if str(lead.get("priority", "")).lower() == "high"]
     medium_leads = [lead for lead in leads if str(lead.get("priority", "")).lower() == "medium"]
     cross_zone_ot = int(detail.get("cross_zone_ot_iot_flows", 0) or 0)
     reasons = [text for cond, text in (
         (high_sev, f"{st.plural(high_sev, 'critical/high threat detection')}"),
+        (not high_sev and not medium_threat_leads and medium_sev, f"{st.plural(medium_sev, 'medium threat detection')}"),
         (high_leads, f"{st.plural(len(high_leads), 'high-priority lead')}"),
         (medium_threat_leads, f"{st.plural(medium_threat_leads, 'attributed medium threat detection')}"),
         (scanners, f"{st.plural(scanners, 'scanning source')}"),
@@ -345,6 +352,8 @@ def _posture(summary: OverviewSummary) -> tuple[object, str, list[str]]:
         return "high", "active threat indicators: prioritize investigation now", reasons
     if high_sev >= 1 or high_leads or medium_threat_leads:
         return "medium", "suspicious: corroborate the leads before escalating", reasons
+    if medium_sev:
+        return "medium", "weak threat indicators: corroborate before escalating", reasons
     if scanners or cross_zone_ot or medium_leads:
         return "medium", "elevated exposure or reconnaissance: review boundary and scan activity", reasons
     return None, "baseline: no strong attack signal (scoping / triage pass)", reasons
@@ -360,6 +369,128 @@ def _window(start: object, end: object) -> str:
     if first is None and last is None:
         return "-"
     return st.ts_range(first if first is not None else last, last if last is not None else first)
+
+
+def _top_label(counter: object, exclude: str = "") -> str:
+    """The most frequent key of a Counter-like mapping (other than ``exclude``)."""
+    try:
+        items = sorted(dict(counter or {}).items(), key=lambda kv: (-int(kv[1] or 0), str(kv[0])))
+    except (TypeError, ValueError):
+        return ""
+    return next((str(k) for k, _n in items if str(k) and str(k) != exclude), "")
+
+
+def _overview_findings(threats: object) -> tuple[list[st.Finding], int]:
+    """The detections --threats ranks first, in its order, as findings (every
+    category with -v), and how many categories it ranked in all."""
+    detections = list(getattr(threats, "detections", None) or [])
+    if not detections:
+        return [], 0
+    from types import SimpleNamespace
+
+    from .threats import concise_threats, rank_threats, threat_findings
+
+    ranked = rank_threats(SimpleNamespace(detections=detections))[0]
+    return threat_findings(ranked if st.verbose() else concise_threats(ranked)), len(ranked)
+
+
+# Leads that only count what the Findings section lists.
+_META_LEADS = {"threat-correlation"}
+
+
+def _lead_groups(leads: list[dict]) -> list[dict]:
+    """Leads of one kind as one entry (the hosts it names, in rank order): an
+    OT segment talking to the internet is one lead about 14 hosts, not 14."""
+    rank = {"high": 0, "medium": 1, "low": 2}
+    groups: dict[str, dict] = {}
+    for lead in sorted(leads, key=lambda lead: (rank.get(str(lead.get("priority", "")).lower(), 3),
+                                                -int(lead.get("score", 0) or 0))):
+        entity = str(lead.get("entity", "")).strip()
+        finding = str(lead.get("finding", "")).strip()
+        if not entity or not finding or entity in _META_LEADS:
+            continue
+        group = groups.setdefault(finding, {"priority": str(lead.get("priority", "medium")).lower(), "finding": finding,
+                                            "entities": [], "evidence": "", "next": "", "first": None, "last": None})
+        if entity not in group["entities"]:
+            group["entities"].append(entity)
+        if not group["evidence"]:
+            group["evidence"] = _redact_in_text(str(lead.get("evidence", "") or "").strip())
+        group["next"] = group["next"] or str(lead.get("next", "") or "")
+        for key, pick in (("first", min), ("last", max)):
+            value = _overview_ts(lead.get("first_seen" if key == "first" else "last_seen"))
+            if value is not None:
+                group[key] = value if group[key] is None else pick(group[key], value)
+    return list(groups.values())
+
+
+def _lead_lines(groups: list[dict]) -> list[str]:
+    lines: list[str] = []
+    pad = " " * (5 + st.BADGE_W + 1)
+    shown = groups if st.verbose() else groups[:5]
+    for idx, group in enumerate(shown, start=1):
+        entities = group["entities"]
+        if len(entities) == 1:
+            lines.append(f"  {idx}. {st.badge(group['priority'])} {st.strong(entities[0])}  {group['finding']}")
+        else:
+            lines.append(f"  {idx}. {st.badge(group['priority'])} {group['finding']}  {st.dim(st.plural(len(entities), 'host'))}")
+            lines.append(pad + st.listing(entities, 6))
+        if group["evidence"]:
+            lines.append(pad + st.dim(st.cut("evidence: " + group["evidence"], 110)))
+        when = _window(group["first"], group["last"])
+        if when != "-":
+            lines.append(pad + st.dim(f"when: {when}"))
+        command = group["next"] or _overview_next_command(entities[0])
+        if command:
+            lines.append(pad + st.dim(f"next: pcapper <capture> {command}"))
+        lines.append(pad + st.dim(st.cut(f"check: {_overview_lead_lookfor(group['finding'])}", st.LINE_WIDTH - len(pad))))
+    if len(groups) > len(shown):
+        lines.append(st.more(len(groups) - len(shown), "lead"))
+    return lines
+
+
+# Layers every capture has: the protocol mix line names what runs over them.
+_CARRIER_PROTOCOLS = {"ethernet", "ip", "ipv4", "ipv6", "tcp", "udp", "encrypted content", "tls", "raw", "padding",
+                      "unknown", "vlan", "802.1q", "llc", "sll", "loopback"}
+
+
+def _traffic_lines(summary: OverviewSummary) -> list[tuple[str, str]]:
+    """What the capture holds, in two lines: its application protocols by share
+    of packets and the services its hosts offer (--protocols and --services
+    list them)."""
+    rows = [p for p in (summary.protocol_activity or []) if isinstance(p, dict)
+            and str(p.get("protocol", "")).strip().lower() not in _CARRIER_PROTOCOLS]
+    total = max(1, int(summary.total_packets or 0))
+    protocols = {str(p.get("protocol")): int(p.get("packets", 0) or 0) for p in rows}
+    if not protocols:
+        protocols = {str(n): int(c) for n, c in summary.observed_protocols or []
+                     if str(n).strip().lower() not in _CARRIER_PROTOCOLS}
+    services = {str(x.get("service")): int(x.get("host_count", 0) or x.get("asset_count", 0) or 0)
+                for x in (summary.service_activity or []) if isinstance(x, dict) and x.get("service")}
+    return [
+        ("Protocols", st.top(protocols, 8, fmt=lambda k, v: f"{k} {v / total:.0%}" if v / total >= 0.01 else f"{k} <1%")),
+        ("Services", st.top(services, 8, fmt=lambda k, v: f"{k} ({st.plural(int(v), 'host')})" if v else str(k))),
+    ]
+
+
+def _focus_host(findings: list[st.Finding], groups: list[dict], summary: OverviewSummary) -> str:
+    """The internal host the report points at first: the one the findings name
+    most, else the first lead's, else the top talker."""
+    from ..utils import is_private_ip
+
+    named: dict[str, int] = {}
+    for f in findings:
+        for end in (f.src, f.dst):
+            if end and is_private_ip(end):
+                named[end] = named.get(end, 0) + st.sev_rank(f.severity) + 1
+    if named:
+        return max(sorted(named), key=lambda ip: named[ip])
+    for group in groups:
+        for entity in group["entities"]:
+            ip = entity.split("->", 1)[0].strip()
+            if ip and is_private_ip(ip):
+                return ip
+    top = next((r for r in summary.ip_activity or summary.observed_ips or [] if isinstance(r, dict)), None)
+    return str(top.get("ip", "")) if top else ""
 
 
 def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> str:
@@ -388,55 +519,51 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
         rep.scope("OT/ICS families: " + ", ".join(ot_families[:10]))
     shown: set[str] = {_key(verdict), _key("Detected OT/ICS protocol families: " + ", ".join(ot_families[:10]))}
 
+    # What --threats ranks first, as findings: who, to whom, what, when.
     threats = modules.get("threats")
-    high_sev = int(threats.metrics.get("high_severity", 0) or 0) if threats else 0
-    named = [h for h in (threats.highlights if threats else []) if h and not _key(h).startswith(("detections:", "ot risk score"))
-             and "no threat detections" not in _key(h)]
-    shown.update(_key(h) for h in named)
-    rep.section("Critical/high detections", (st.bullets([_redact_in_text(str(h)) for h in named], max_items=6)
-                                             + ([st.dim(f"  +{high_sev - len(named)} more: pcapper <capture> --threats")]
-                                                if high_sev > len(named) else [])) if high_sev else [])
+    findings, categories = _overview_findings(threats)
+    if findings:
+        lines = st.findings_block(findings, max_groups=None, keep_order=True)
+        if categories > len(findings):
+            lines.append(st.more(categories - len(findings), "threat category", ))
+        rep.section("Findings", lines)
+        shown.update(_key(f.title) for f in findings)
+    else:
+        high_sev = int(threats.metrics.get("high_severity", 0) or 0) if threats else 0
+        named = [h for h in (threats.highlights if threats else []) if h and not _key(h).startswith(("detections:", "ot risk score"))
+                 and "no threat detections" not in _key(h)]
+        shown.update(_key(h) for h in named)
+        rep.section("Findings", st.bullets([_redact_in_text(str(h)) for h in named], max_items=6) if high_sev else [])
 
-    queue: list[dict] = []
-    seen_entities: set[str] = set()
-    rank = {"high": 0, "medium": 1, "low": 2}
-    for lead in sorted(summary.hunt_leads or [], key=lambda lead: (rank.get(str(lead.get("priority", "")).lower(), 3), -int(lead.get("score", 0) or 0))):
-        entity = str(lead.get("entity", "")).strip()
-        if entity and entity not in seen_entities:
-            seen_entities.add(entity)
-            queue.append(lead)
-    lead_lines: list[str] = []
-    pad = " " * (5 + st.BADGE_W + 1)
-    for idx, lead in enumerate(queue if st.verbose() else queue[:5], start=1):
-        priority = str(lead.get("priority", "medium")).lower()
-        entity = str(lead.get("entity", "-")).strip()
-        finding = str(lead.get("finding", "")).strip()
-        evidence = _redact_in_text(str(lead.get("evidence", "") or "").strip())
-        when = _window(lead.get("first_seen"), lead.get("last_seen"))
-        lead_lines.append(f"  {idx}. {st.badge(priority)} {st.strong(entity)}  {finding}")
-        if evidence and _key(evidence) not in shown:
-            lead_lines.append(pad + st.dim(st.cut("evidence: " + evidence, 140)))
-        if when != "-":
-            lead_lines.append(pad + st.dim(f"when: {when}"))
-        command = str(lead.get("next", "") or "") or _overview_next_command(entity)
-        if command:
-            lead_lines.append(pad + st.dim(f"next: pcapper <capture> {command}"))
-        lead_lines.append(pad + st.dim(f"check: {_overview_lead_lookfor(finding)}"))
-        shown.update({_key(finding), _key(evidence), _key(f"{entity}: {finding}")})
-    if not st.verbose() and len(queue) > 5:
-        lead_lines.append(st.more(len(queue) - 5, "lead"))
-    rep.section("Immediate leads", lead_lines)
+    groups = _lead_groups(list(summary.hunt_leads or []))
+    rep.section("Immediate leads", _lead_lines(groups))
+    for group in groups:
+        shown.update({_key(group["finding"]), _key(group["evidence"])})
 
+    # What ran, and what it found (a module that found nothing is -v detail).
     deep_rows = []
     for result in summary.module_results or []:
-        top = next((h for h in result.highlights if _key(h) not in shown and not _key(h).startswith("no ")), "")
-        deep_rows.append([result.module, _metrics_result(result.metrics), _redact_in_text(str(top)) or "-", result.reason])
+        found = _metrics_result(result.metrics)
+        if found == "nothing found" and not result.errors and not st.verbose():
+            continue
+        # The Result column already counts the module's records.
+        top = next((h for h in result.highlights if _key(h) not in shown
+                    and not _key(h).startswith(("no ", "detections:", "errors:"))), "")
+        deep_rows.append([result.module, found, _redact_in_text(str(top)) or "-", result.reason])
         shown.add(_key(top))
     rep.section("Deep dives (auto-run)", st.table(
         ["Module", "Result", "Top finding"] + (["Why it ran"] if st.verbose() else []),
-        [row if st.verbose() else row[:3] for row in deep_rows], widths=(None, 50, 70), max_rows=None,
+        [row if st.verbose() else row[:3] for row in deep_rows], widths=(None, 44, 58), max_rows=None,
     ))
+    rep.section("Traffic", st.kv(_traffic_lines(summary)))
 
+    gaps = list(summary.errors or [])
+    module_errors = int(detail.get("module_errors", 0) or 0)
+    rep.section("Errors and gaps", ([st.dim(f"  coverage gaps ({module_errors} deep-dive errors): findings are a lower bound")] if gaps or module_errors else [])
+                + [f"  {st.caution('!')} {_redact_in_text(str(g))}" for g in (gaps if st.verbose() else gaps[:8])])
+
+    # ---- reference material (-v): the deep dives' own highlights and the
+    # inventories --ips, --protocols, --services and --tcp own ----
     for title, items in (("Threat hunt", summary.hunt_highlights), ("Forensics", summary.forensics_highlights),
                          ("OT/ICS", summary.ot_highlights), ("CTF", summary.ctf_highlights)):
         fresh = []
@@ -444,18 +571,19 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
             if _key(item) not in shown:
                 shown.add(_key(item))
                 fresh.append(_redact_in_text(str(item)))
-        rep.section(f"{title} highlights", st.bullets(fresh, max_items=6))
-
-    rep.section("Recommended actions", st.bullets([_redact_in_text(str(r)) for r in (summary.recommendations or [])], max_items=4))
+        rep.section(f"{title} highlights", st.bullets(fresh, max_items=None), detail=True)
+    rep.section("Recommended actions", st.bullets([_redact_in_text(str(r)) for r in (summary.recommendations or [])], max_items=None),
+                detail=True)
     benign = []
     if ot_families:
         benign.append("OT is deterministic: steady internal HMI<->PLC polling and cyclic I/O are baseline, not C2 -- check a process "
                       "baseline before chasing periodicity")
+    high_sev = int(threats.metrics.get("high_severity", 0) or 0) if threats else 0
     if int(detail.get("public_ips", 0) or 0) and not high_sev:
         benign.append("public peers without a high-severity detection are often CDN / cloud / update / NTP -- confirm reputation "
                       "before treating egress as exfiltration")
     benign.append("activity inside a documented maintenance window with an open change ticket is a false positive by default")
-    rep.section("Likely benign", st.bullets(benign, max_items=None))
+    rep.section("Likely benign", st.bullets(benign, max_items=None), detail=True)
 
     ip_rows = list(summary.ip_activity or summary.observed_ips or [])
     # Ranked by volume: the top 10 and the bottom 10 (the analyzer keeps the
@@ -477,14 +605,15 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
         ])
     rep.section("Hosts", st.ranked(["Host", "Role", "What", "When", "Volume", "Top peers"], host_table,
                                    widths=(32, 26, 48, None, None, 44), noun="host",
-                                   total=int(getattr(summary, "ip_activity_total", 0) or 0) if summary.ip_activity else None))
+                                   total=int(getattr(summary, "ip_activity_total", 0) or 0) if summary.ip_activity else None),
+                detail=True)
     devices = _overview_detected_devices(ip_rows, limit=10**6)
     rep.section("Devices", st.table(
         ["Device", "Role", "Likely type", "Signals", "Services", "Ports", "When"],
         [[d["ip"], d["role"], d["profile"], d["signals"], d["services"], d["ports"], _window(d.get("first_seen"), d.get("last_seen"))
           if d.get("first_seen") is not None else d["when"]] for d in devices],
         widths=(32, 22, None, 44, 38, 20), max_rows=6, noun="device",
-    ))
+    ), detail=True)
     protocols = [p for p in (summary.protocol_activity or []) if isinstance(p, dict)]
     if protocols:
         protocols += [p for p in (getattr(summary, "protocol_activity_tail", None) or []) if isinstance(p, dict)]
@@ -502,7 +631,7 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
         proto_table = st.ranked(["Protocol", "Packets", "Share"], [[n, st.count(int(c)), f"{int(c) / total:.1%}"]
                                                                   for n, c in summary.observed_protocols or []],
                                 align="lrr", noun="protocol")
-    rep.section("Protocols", proto_table)
+    rep.section("Protocols", proto_table, detail=True)
     services = [x for x in (summary.service_activity or []) if isinstance(x, dict)]
     if services:
         services += [x for x in (getattr(summary, "service_activity_tail", None) or []) if isinstance(x, dict)]
@@ -517,7 +646,7 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
         total = sum(int(c) for _n, c in summary.observed_services or []) or 1
         svc_table = st.ranked(["Service", "Count", "Share"], [[n, st.count(int(c)), f"{int(c) / total:.1%}"] for n, c in summary.observed_services or []],
                               align="lrr", noun="service")
-    rep.section("Services", svc_table)
+    rep.section("Services", svc_table, detail=True)
     flows = [f for f in (summary.notable_flows or []) if isinstance(f, dict)]
     rep.section("Notable flows", st.table(
         ["Flow", "Protocol / ports", "When", "Packets", "Bytes", "Rate"],
@@ -526,12 +655,8 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
                    _overview_list_preview(f.get("ports"), 3) if _overview_list_preview(f.get("ports"), 3) != "-" else ""], " "),
           _window(f.get("start_ts"), f.get("end_ts")), st.count(int(f.get("packets", 0) or 0)), st.size(int(f.get("bytes", 0) or 0)),
           _overview_rate_text(f)] for f in flows],
-        align="lllrrl", max_rows=6, noun="flow",
-    ))
-    gaps = list(summary.errors or [])
-    module_errors = int(detail.get("module_errors", 0) or 0)
-    rep.section("Errors and gaps", ([st.dim(f"  coverage gaps ({module_errors} deep-dive errors): findings are a lower bound")] if gaps or module_errors else [])
-                + [f"  {st.caution('!')} {_redact_in_text(str(g))}" for g in (gaps if st.verbose() else gaps[:8])])
+        align="lllrrl", max_rows=None, noun="flow",
+    ), detail=True)
 
     top_talker = ip_rows[0] if ip_rows and isinstance(ip_rows[0], dict) else None
     iot = [label_text for label_text in ot_families if any(t in str(label_text).lower() for t in ("mqtt", "coap"))]
@@ -555,4 +680,17 @@ def render_overview_summary(summary: OverviewSummary, verbose: bool = False) -> 
             extra += st.bullets([_redact_in_text(str(h)) for h in more], max_items=None, indent=4)
         extra += [f"    {st.caution('!')} {e}" for e in (result.errors or [])]
     rep.section("Deep-dive detail", extra, detail=True)
+
+    # Where the rest lives.
+    focus = _focus_host(findings, groups, summary)
+    ot_writes = any(int((modules.get(m).metrics if modules.get(m) else {}).get(k, 0) or 0)
+                    for m in ("ot_commands", "modbus", "dnp3") for k in ("commands", "write_ops", "control_ops"))
+    rep.chain(
+        ("--threats", "every detection, ranked, with its evidence") if threats else None,
+        ("--ot-commands", "who sent which control/write command to which device") if ot_families and ot_writes else None,
+        (f"--hostdetails -ip {focus}", "the host the findings name most") if focus else None,
+        (f"--timeline -ip {focus}", "its activity in time order") if focus else None,
+        ("--ips", "every host, its role and peers"),
+        ("--protocols --services", "the protocol hierarchy and the services offered"),
+    )
     return rep.render()

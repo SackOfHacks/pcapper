@@ -21,11 +21,7 @@ Credentials ──────────────────────�
   14 credentials recovered from cleartext signalling
   TIME                  PROTOCOL  CONTEXT          USER  REALM     FLOW
   2021-01-01T00:03:20Z  SIP       REGISTER Digest  1001  asterisk  198.18.7.44 -> 192.168.10.5  ×14
-  Crack-ready SIP (SIP lines: hashcat -m 11400)
-    $sip$*192.168.10.5*198.18.7.44*1001*asterisk*REGISTER*sip*pbx.example.com**6f1e2d3c4b5a****MD5*00000000000000000000000000000000
-    $sip$*192.168.10.5*198.18.7.44*1001*asterisk*REGISTER*sip*pbx.example.com**6f1e2d3c4b5a****MD5*00000000000000000000000000000001
-    $sip$*192.168.10.5*198.18.7.44*1001*asterisk*REGISTER*sip*pbx.example.com**6f1e2d3c4b5a****MD5*00000000000000000000000000000002
-  … 11 more crack-ready lines (-v shows all)
+  Crack-ready SIP (SIP lines: hashcat -m 11400): 14 lines (-v prints them; --creds collects every secret)
 
 Calls ──────────────────────────────────────────────────────────────────────────
   TIME                  PROTOCOL  FROM  TO    DISPOSITION  DURATION  AUTH

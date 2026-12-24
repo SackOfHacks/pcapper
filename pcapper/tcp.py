@@ -452,12 +452,20 @@ def analyze_tcp(
     # flow's client/server roles rather than to whichever side sent it.
     known_services: set[tuple[str, int]] = set()
     syn_triplet_counts: Counter[tuple[str, str, int]] = Counter()
+    syn_triplet_span: dict[tuple[str, str, int], list[float]] = {}  # first, last SYN
+    # RSTs a server sent to a client from a port: (client, server, port), the
+    # SYN triplet's key -- a refused connection, where silence is a dead host.
+    rst_reply_counts: Counter[tuple[str, str, int]] = Counter()
     syn_ack_triplet_counts: Counter[tuple[str, str, int]] = Counter()
     syn_ack_service_counts: Counter[tuple[str, int]] = Counter()
     null_scan_triplet_counts: Counter[tuple[str, str, int]] = Counter()
     fin_scan_triplet_counts: Counter[tuple[str, str, int]] = Counter()
     xmas_scan_triplet_counts: Counter[tuple[str, str, int]] = Counter()
     ack_probe_triplet_counts: Counter[tuple[str, str, int]] = Counter()
+    # Bare ACKs per 4-tuple, and the 4-tuples (either direction) that carried
+    # a handshake or data: an ACK probe is a bare ACK to a session that never was.
+    bare_ack_flows: Counter[tuple[str, int, str, int]] = Counter()
+    live_flows: set[tuple[str, int, str, int]] = set()
     land_attack_packets = 0
     retrans_counts: Counter[str] = Counter()
     zero_window_counts: Counter[str] = Counter()
@@ -591,6 +599,9 @@ def analyze_tcp(
                 syn_counts[sender_key] += 1
                 if src_ip and dst_ip:
                     syn_triplet_counts[(src_ip, dst_ip, dport)] += 1
+                    if ts is not None:
+                        span = syn_triplet_span.setdefault((src_ip, dst_ip, dport), [ts, ts])
+                        span[0], span[1] = min(span[0], ts), max(span[1], ts)
             if is_syn_ack:
                 convo["syn_ack"] = int(convo["syn_ack"]) + 1
                 if src_ip and dst_ip:
@@ -599,6 +610,8 @@ def analyze_tcp(
             if flags_val & 0x04:
                 convo["rst"] = int(convo["rst"]) + 1
                 rst_counts[sender_key] += 1
+                if src_ip and dst_ip:
+                    rst_reply_counts[(dst_ip, src_ip, sport)] += 1
             if flags_val & 0x01:
                 convo["fin"] = int(convo["fin"]) + 1
             if flags_val & 0x10:
@@ -618,7 +631,10 @@ def analyze_tcp(
                 ):
                     xmas_scan_triplet_counts[triplet_key] += 1
                 elif flags_val == 0x10 and payload_len == 0:
-                    ack_probe_triplet_counts[triplet_key] += 1
+                    bare_ack_flows[(src_ip, sport, dst_ip, dport)] += 1
+                if (flags_val & 0x02) or payload_len > 0:
+                    live_flows.add((src_ip, sport, dst_ip, dport))
+                    live_flows.add((dst_ip, dport, src_ip, sport))
                 if src_ip == dst_ip and sport == dport and (flags_val & 0x02):
                     land_attack_packets += 1
 
@@ -719,12 +735,19 @@ def analyze_tcp(
         )
 
     syn_only = sum(syn_counts.values()) - sum(int(c.syn_ack) for c in conversation_rows)
-    if syn_only > 50:
+    # The SYNs a dead or blocked service explains are the retried-connection
+    # finding's (below); what is left is a scan, or blocking, worth a look.
+    retried_syns = sum(
+        n for key, n in syn_triplet_counts.items()
+        if n >= 50 and syn_ack_triplet_counts.get(key, 0) / max(n, 1) <= 0.1
+    )
+    if syn_only - retried_syns > 50:
         detections.append(
             {
                 "severity": "warning",
                 "summary": "High SYN without SYN-ACK",
-                "details": f"Potential scan or blocked services (SYN-only: {syn_only}).",
+                "details": f"Potential scan or blocked services (SYN-only: {syn_only - retried_syns}"
+                + (f", besides {retried_syns} retrying dead services" if retried_syns else "") + ").",
             }
         )
 
@@ -747,22 +770,40 @@ def analyze_tcp(
     for (src_ip, dst_ip, dport), count in syn_triplet_counts.items():
         syn_target_counts[(dst_ip, dport)] += int(count)
     syn_ack_target_counts.update(syn_ack_service_counts)
+    # A flood is a rate, or many sources (distributed): one client retrying
+    # a dead service 363 times in 17 minutes was a "SYN flood" (T1498).
+    syn_target_sources: dict[tuple[str, int], set[str]] = {}
+    syn_target_span: dict[tuple[str, int], list[float]] = {}
+    for (src_ip, dst_ip, dport), _count in syn_triplet_counts.items():
+        syn_target_sources.setdefault((dst_ip, dport), set()).add(src_ip)
+        span = syn_triplet_span.get((src_ip, dst_ip, dport))
+        if span:
+            target_span = syn_target_span.setdefault((dst_ip, dport), [span[0], span[1]])
+            target_span[0], target_span[1] = min(target_span[0], span[0]), max(target_span[1], span[1])
     syn_flood_hits: list[str] = []
     for (dst_ip, dport), syn_total in syn_target_counts.items():
         if syn_total < 200:
             continue
         syn_ack_total = syn_ack_target_counts.get((dst_ip, dport), 0)
         ack_ratio = syn_ack_total / max(syn_total, 1)
-        if ack_ratio <= 0.2:
-            syn_flood_hits.append(
-                f"{dst_ip}:{dport} SYN={syn_total} SYN-ACK={syn_ack_total} ({ack_ratio:.1%})"
-            )
+        if ack_ratio > 0.2:
+            continue
+        first, last = syn_target_span.get((dst_ip, dport), [0.0, 0.0])
+        rate = syn_total / max(last - first, 1.0)
+        sources = len(syn_target_sources.get((dst_ip, dport), ()))
+        if rate < 100 and sources < 20:
+            continue  # retries of a dead service: the rule above
+        syn_flood_hits.append(
+            f"{dst_ip}:{dport} SYN={syn_total} SYN-ACK={syn_ack_total} ({ack_ratio:.1%}), "
+            f"{rate:.0f}/s from {sources} source(s)"
+        )
     if syn_flood_hits:
         detections.append(
             {
                 "severity": "high",
                 "summary": "Potential TCP SYN flood",
                 "details": "; ".join(syn_flood_hits[:5]),
+                "mitre": "T1498.001",
             }
         )
 
@@ -773,7 +814,7 @@ def analyze_tcp(
         )
         detections.append(
             {
-                "severity": "warning",
+                "severity": "info",  # the network's health, not an attack
                 "summary": "TCP retransmission spikes",
                 "details": f"Total retransmissions: {total_retrans}. Top sources: {top_retrans}",
             }
@@ -786,7 +827,7 @@ def analyze_tcp(
         )
         detections.append(
             {
-                "severity": "warning",
+                "severity": "info",
                 "summary": "TCP zero-window events",
                 "details": f"Total zero-window packets: {total_zero_window}. Top sources: {top_zero}",
             }
@@ -885,20 +926,54 @@ def analyze_tcp(
     # completed handshakes before any login attempt. Labeling it "brute-force"
     # mischaracterizes the activity (e.g. an OT host sweeping EtherNet/IP
     # devices on 44818 is recon, not a credential attack).
-    probing = []
+    # One service that never answers is either flooded (a rate: hundreds of
+    # SYNs a second) or dead/blocked and being retried -- by malware whose C2
+    # is gone or filtered, more often than not. Probing and sweeping are many
+    # ports or hosts, the rules above and below.
+    floods: list[str] = []
+    retried: list[tuple[str, str, int, int, float]] = []
     for key, syn_count in syn_triplet_counts.items():
         if syn_count < 50:
             continue
         syn_ack = syn_ack_triplet_counts.get(key, 0)
-        if syn_ack / max(syn_count, 1) <= 0.1:
-            src_ip, dst_ip, dport = key
-            probing.append(f"{src_ip} -> {dst_ip}:{dport} ({syn_count} SYN)")
-    if probing:
+        if syn_ack / max(syn_count, 1) > 0.1:
+            continue
+        src_ip, dst_ip, dport = key
+        first, last = syn_triplet_span.get(key, [0.0, 0.0])
+        seconds = max(0.0, last - first)
+        if syn_count / max(seconds, 1.0) >= 100:
+            floods.append(f"{src_ip} -> {dst_ip}:{dport} ({syn_count} SYN in {seconds:.1f}s)")
+        else:
+            retried.append((src_ip, dst_ip, dport, syn_count, seconds))
+    if floods:
         detections.append(
             {
                 "severity": "high",
-                "summary": "Potential TCP connection probing (unanswered SYNs)",
-                "details": ", ".join(probing[:5]),
+                "summary": "SYN flood (unanswered SYNs at a high rate)",
+                "details": ", ".join(floods[:5]),
+                "mitre": "T1498.001",
+            }
+        )
+    if retried:
+        retried.sort(key=lambda item: -item[3])
+        src_ip, dst_ip, dport, syn_count, seconds = retried[0]
+        outward = is_private_ip(src_ip) and is_public_ip(dst_ip)
+        def _answer(s_ip: str, d_ip: str, port: int) -> str:
+            refused = rst_reply_counts.get((s_ip, d_ip, port), 0)
+            return f"refused with {refused} RST" if refused else "no reply"
+
+        detections.append(
+            {
+                "severity": "warning",
+                "summary": "Connections retried to a closed or silent service",
+                "details": ", ".join(
+                    f"{s_ip} -> {d_ip}:{port} ({n} SYN, {_answer(s_ip, d_ip, port)}, over {secs / 60:.0f}m)"
+                    for s_ip, d_ip, port, n, secs in retried[:5]
+                ) + (": a dead or blocked destination retried -- malware whose server is gone or "
+                     "filtered, or an application misconfigured; look the destination up" if outward else
+                     ": a closed or filtered service retried"),
+                "top_sources": [(src_ip, syn_count)],
+                "top_destinations": [(dst_ip, syn_count)],
             }
         )
 
@@ -956,6 +1031,9 @@ def analyze_tcp(
             }
         )
 
+    for (a_src, a_sport, a_dst, a_dport), n in bare_ack_flows.items():
+        if (a_src, a_sport, a_dst, a_dport) not in live_flows:
+            ack_probe_triplet_counts[(a_src, a_dst, a_dport)] += n
     ack_probe_hits = _scan_source_hits(
         ack_probe_triplet_counts, min_packets=80, min_targets=20
     )

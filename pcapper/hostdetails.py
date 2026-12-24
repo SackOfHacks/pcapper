@@ -8,6 +8,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Iterable, Optional
 
 from .arp import analyze_arp
@@ -27,6 +28,17 @@ from .services import analyze_services
 from .threats import analyze_threats
 from .timeline import analyze_timeline
 from .webrequests import analyze_webrequests
+from .ctf import analyze_ctf
+from .host_context import (
+    analyze_host_os_signals,
+    ctf_findings,
+    discovered_hosts,
+    dns_lookup_profile,
+    network_context,
+    os_from_signals,
+    peer_name_map,
+    tls_client_fingerprints,
+)
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _SEVERITY_WEIGHT = {"critical": 8, "high": 5, "warning": 3, "medium": 3, "info": 1}
@@ -168,6 +180,13 @@ class HostDetailsSummary:
     smb_access: list[dict[str, object]] = field(default_factory=list)
     email_activity: list[dict[str, object]] = field(default_factory=list)
     peer_intel: list[dict[str, object]] = field(default_factory=list)
+    # Investigation context (3.6.0): see host_context.py. The host's
+    # chronology is --timeline -ip's, not repeated here.
+    peer_names: dict[str, list[str]] = field(default_factory=dict)
+    network: dict[str, object] = field(default_factory=dict)
+    dns_lookups: list[dict[str, object]] = field(default_factory=list)
+    discovery: dict[str, object] = field(default_factory=dict)
+    ctf_findings: list[dict[str, object]] = field(default_factory=list)
 
 
 def _canonical_ip(value: str | None) -> str | None:
@@ -609,10 +628,39 @@ def merge_hostdetails_summaries(
     netbios_comment = ""
     dossier: dict[str, list[dict[str, object]]] = {
         "auth_events": [], "tls_fingerprints": [], "smb_access": [], "email_activity": [], "peer_intel": [],
+        "ctf_findings": [],
     }
     dossier_seen: dict[str, set[str]] = {key: set() for key in dossier}
+    peer_names: dict[str, list[str]] = {}
+    network: dict[str, object] = {}
+    dns_rows: dict[str, dict[str, object]] = {}
+    discovered: dict[str, dict[str, object]] = {}
+    asked = arp_asked = 0
 
     for summary in summary_list:
+        for ip_value, names in (getattr(summary, "peer_names", None) or {}).items():
+            merged_names = peer_names.setdefault(ip_value, [])
+            merged_names.extend(n for n in names if n not in merged_names)
+        for key, value in (getattr(summary, "network", None) or {}).items():
+            network.setdefault(key, value)
+        for row in getattr(summary, "dns_lookups", None) or []:
+            name = str(row.get("name", ""))
+            have = dns_rows.get(name)
+            if have is None:
+                dns_rows[name] = dict(row, qtypes=list(row.get("qtypes") or []))
+                continue
+            have["count"] = int(have.get("count", 0) or 0) + int(row.get("count", 0) or 0)
+            have["qtypes"] = list(dict.fromkeys(list(have["qtypes"]) + list(row.get("qtypes") or [])))
+            if row.get("first") is not None and (have.get("first") is None or row["first"] < have["first"]):
+                have["first"] = row["first"]
+        disc = getattr(summary, "discovery", None) or {}
+        asked = max(asked, int(disc.get("asked", 0) or 0))
+        arp_asked = max(arp_asked, int(disc.get("arp_asked", 0) or 0))
+        for host in disc.get("hosts", []) or []:
+            have = discovered.setdefault(str(host.get("ip")), {"ip": host.get("ip"), "mac": "", "via": [], "ports": []})
+            have["mac"] = have["mac"] or host.get("mac", "")
+            have["via"] = list(dict.fromkeys(list(have["via"]) + list(host.get("via") or [])))
+            have["ports"] = sorted(set(have["ports"]) | set(host.get("ports") or []))
         for role in getattr(summary, "netbios_roles", None) or []:
             if role not in netbios_roles:
                 netbios_roles.append(role)
@@ -942,6 +990,11 @@ def merge_hostdetails_summaries(
         smb_access=dossier["smb_access"][:200],
         email_activity=dossier["email_activity"][:200],
         peer_intel=dossier["peer_intel"][:200],
+        peer_names=peer_names,
+        network=network,
+        dns_lookups=sorted(dns_rows.values(), key=lambda r: (not r.get("flags"), -int(r.get("count", 0) or 0), str(r.get("name")))),
+        discovery={"asked": asked, "arp_asked": arp_asked, "hosts": list(discovered.values())} if (asked or discovered) else {},
+        ctf_findings=dossier["ctf_findings"][:50],
     )
 
 
@@ -1257,7 +1310,9 @@ def analyze_hostdetails(
             or src_canonical == target_canonical
             or dst_canonical == target_canonical
         )
-        if mapped_canonical == target_canonical:
+        # DHCP option 15 is the network's DNS domain, not the host's name:
+        # keep it as evidence, never as an identity hostname.
+        if mapped_canonical == target_canonical and finding.method != "DHCP domain option":
             hostnames.add(finding.hostname)
         if involves_target:
             hostname_findings.append(
@@ -1602,8 +1657,18 @@ def analyze_hostdetails(
 
     conversations.sort(key=lambda item: int(item.get("bytes", 0) or 0), reverse=True)
     services.sort(key=lambda item: int(item.get("packets", 0) or 0), reverse=True)
+    # Only what the HOST says about itself: the software it serves (a peer's
+    # "Microsoft-IIS" is the peer's OS) and its own DHCP vendor class (the
+    # capture-wide counter made one Windows client's "MSFT 5.0" every host's).
+    host_vendor_classes: Counter[str] = Counter()
+    host_vendor_classes.update((getattr(dhcp_summary, "vendor_classes_by_ip", None) or {}).get(target_ip, Counter()))
+    for mac in mac_addresses:
+        host_vendor_classes.update((getattr(dhcp_summary, "vendor_classes_by_mac", None) or {}).get(str(mac).lower(), Counter()))
     operating_system, os_evidence = _infer_operating_system(
-        hostnames, services, dhcp_summary, user_agents=list(host_user_agents)
+        hostnames,
+        [s for s in services if str(s.get("role", "")) == "server"],
+        SimpleNamespace(vendor_classes=host_vendor_classes),
+        user_agents=list(host_user_agents),
     )
     # A Browser-announced OS is a direct, self-reported signal; adopt it when
     # the naming/service heuristics couldn't determine one.
@@ -1634,6 +1699,25 @@ def analyze_hostdetails(
             operating_system = label
         else:
             operating_system = f"{operating_system}; EtherNet/IP {label}"
+    # Header-level signals from the packets the host sent: TTL family, TCP SYN
+    # options and the MAC vendor. They name a host that never says its name or
+    # OS (a silent scanner); they only fill in, never override, a stated OS.
+    try:
+        ttl_counts, syn_hints, syn_evidence = _busy(
+            "OS fingerprint", analyze_host_os_signals, path, target_ip, show_status=False
+        )
+        from .ipmac import mac_manufacturer as _mac_vendor
+
+        header_os, header_evidence = os_from_signals(
+            ttl_counts, syn_hints, [_mac_vendor(m) for m in mac_addresses]
+        )
+        if header_evidence or syn_evidence:
+            os_evidence = [item for item in os_evidence if item != _NO_OS_EVIDENCE]
+            os_evidence = list(os_evidence) + header_evidence + syn_evidence
+        if header_os and operating_system in _GENERIC_DEVICE_LABELS:
+            operating_system = f"{header_os} (passive fingerprint)"
+    except Exception as exc:  # noqa: BLE001 - a fingerprint must not sink the host view
+        errors.append(f"hostdetails OS fingerprint: {exc}")
     hostname_findings.sort(
         key=lambda item: int(item.get("count", 0) or 0), reverse=True
     )
@@ -1852,9 +1936,11 @@ def analyze_hostdetails(
     if high:
         host_verdict_score += min(6, high * 2)
         host_verdict_reasons.append(f"{high} high-severity detection(s)")
-    if warn_ct >= 3:
-        host_verdict_score += 1
-        host_verdict_reasons.append(f"{warn_ct} warning-level detection(s)")
+    # Any medium/warning detection is a signal: the verdict may not read "no
+    # strong signal" under a MEDIUM headline that the same detection set.
+    if warn_ct:
+        host_verdict_score += 1 if warn_ct < 3 else 2
+        host_verdict_reasons.append(f"{warn_ct} medium/warning-level detection(s)")
     if actor_detections:
         actor_sev = [
             str(d.get("severity", "info") or "info").lower() for d in actor_detections
@@ -1955,21 +2041,39 @@ def analyze_hostdetails(
     except Exception:
         pass
 
+    # Per-SNI client fingerprints from the TLS conversations this host opened
+    # (JA3/JA4 were always "-" when read from sni_to_clients, which has none).
     tls_fingerprints: list[dict[str, object]] = []
     try:
-        sni_to_clients = getattr(tls_summary, "sni_to_clients", {}) or {}
-        for sni, clients in sni_to_clients.items():
-            if target_ip in (clients or {}):
-                tls_fingerprints.append(
-                    {
-                        "sni": str(sni),
-                        "count": int(clients.get(target_ip, 0)),
-                        "ja3": "-",
-                    }
-                )
-        tls_fingerprints.sort(key=lambda r: -int(r.get("count", 0)))
+        for row in tls_client_fingerprints(tls_summary, target_ip):
+            tls_fingerprints.append({
+                "sni": row["sni"], "count": row["count"], "servers": ", ".join(row["servers"][:3]),
+                "ja3": ", ".join(row["ja3"][:2]) or "-", "ja4": ", ".join(row["ja4"][:2]) or "-",
+            })
+        if not tls_fingerprints:
+            for sni, clients in (getattr(tls_summary, "sni_to_clients", {}) or {}).items():
+                if target_ip in (clients or {}):
+                    tls_fingerprints.append({"sni": str(sni), "count": int(clients.get(target_ip, 0)),
+                                             "servers": "-", "ja3": "-", "ja4": "-"})
+            tls_fingerprints.sort(key=lambda r: -int(r.get("count", 0)))
     except Exception:
         pass
+
+    # --- Investigation context (host_context.py) ---------------------------
+    def _safe(fn, default):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - one section must not sink the host view
+            errors.append(f"hostdetails context: {fn.__name__ if hasattr(fn, '__name__') else 'section'}: {exc}")
+            return default
+
+    peer_names = _safe(lambda: peer_name_map(list(peer_counts), ips_summary, tls_summary, target_ip), {})
+    network = _safe(lambda: network_context(target_ip, mac_addresses, dns_queries, arp_summary, dhcp_summary,
+                                            ips_summary, gateway_macs_fn=gateway_macs), {})
+    dns_lookups = _safe(lambda: dns_lookup_profile(dns_queries, target_ip), [])
+    discovery = _safe(lambda: discovered_hosts(target_ip, arp_summary, conversations), {})
+    ctf_summary = _safe(lambda: _busy("CTF flags", analyze_ctf, path, show_status=False), None)
+    ctf_rows = _safe(lambda: ctf_findings(ctf_summary, target_ip), []) if ctf_summary is not None else []
 
     smb_access: list[dict[str, object]] = []
     try:
@@ -2088,7 +2192,9 @@ def analyze_hostdetails(
         host_confidence=host_confidence,
         host_verdict_score=host_verdict_score,
         host_verdict_reasons=host_verdict_reasons,
-        errors=dedup_errors,
+        # Re-deduplicated: threat correlation and the context sections append
+        # after dedup_errors was taken, and their errors were being dropped.
+        errors=list(dict.fromkeys(dedup_errors + errors)),
         netbios_roles=netbios_roles,
         netbios_domain=netbios_domain,
         netbios_comment=netbios_comment,
@@ -2097,4 +2203,9 @@ def analyze_hostdetails(
         smb_access=smb_access,
         email_activity=email_activity,
         peer_intel=peer_intel,
+        peer_names=peer_names,
+        network=network,
+        dns_lookups=dns_lookups,
+        discovery=discovery,
+        ctf_findings=ctf_rows,
     )

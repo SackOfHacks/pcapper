@@ -40,7 +40,7 @@ from .utils import (
     safe_float,
     shannon_entropy,
 )
-from .utils import vt_api_key
+from .utils import is_public_ip, vt_api_key
 
 try:
     from scapy.layers.inet import IP, TCP  # type: ignore
@@ -1881,20 +1881,32 @@ def analyze_tls(
         )
 
     if self_signed_certs:
-        sev = "warning" if self_signed_certs >= 3 else "info"
-        endpoint_rows = self_signed_endpoints.most_common(6)
-        endpoint_text = ", ".join(
-            f"{host}({count})" for host, count in endpoint_rows
+        # A self-signed leaf on an internet server is how a C2 team server or
+        # a phishing kit stands up TLS (T1587.003); on internal hosts it is
+        # appliances and lab gear, notable only in numbers.
+        presenters: Counter[str] = Counter()
+        names: dict[str, set[str]] = defaultdict(set)
+        for cert in filtered_cert_artifacts:
+            subject = str(cert.subject or "").strip()
+            if subject and subject == str(cert.issuer or ""):
+                server = str(cert.src_ip or "?")
+                presenters[server] += 1
+                names[server].add(str(cert.sni or "").strip() or "no SNI")
+        public_self_signed = [ip for ip in presenters if is_public_ip(ip)]
+        sev = "warning" if public_self_signed or self_signed_certs >= 3 else "info"
+        servers_text = ", ".join(
+            f"{ip} ({', '.join(sorted(names[ip])[:2])})" for ip, _n in presenters.most_common(6)
         )
         detections.append(
             {
                 "severity": sev,
                 "summary": "Self-signed TLS certificates observed",
                 "details": (
-                    f"Count: {self_signed_certs}"
-                    + (f" | Hosts: {endpoint_text}" if endpoint_text else "")
+                    f"{self_signed_certs} self-signed certificate(s) from {servers_text}"
+                    + (f"; {len(public_self_signed)} on public servers" if public_self_signed else "")
                 ),
-                "top_destinations": endpoint_rows,
+                "top_sources": presenters.most_common(6),
+                "attack": "T1587.003 Digital Certificates" if public_self_signed else "",
             }
         )
     if expired_certs:
@@ -1990,11 +2002,13 @@ def analyze_tls(
     if ja3_fanout:
         ja3_fanout.sort(key=lambda row: (row[1], row[2]), reverse=True)
         details = ", ".join(f"{fp} sni={u} obs={t}" for fp, u, t in ja3_fanout[:5])
+        # One client stack across many server names is what a browser does;
+        # it is context for a malicious fingerprint, not a finding of its own.
         detections.append(
             {
-                "severity": "high",
+                "severity": "info",
                 "summary": "JA3 to SNI cardinality anomaly",
-                "details": details,
+                "details": details + " (one TLS stack, many server names: a browser's shape)",
             }
         )
 
@@ -2009,9 +2023,9 @@ def analyze_tls(
         details = ", ".join(f"{sni} ja3={u} obs={t}" for sni, u, t in sni_fanout[:5])
         detections.append(
             {
-                "severity": "warning",
+                "severity": "info",
                 "summary": "SNI to JA3 cardinality anomaly",
-                "details": details,
+                "details": details + " (many client stacks to one name: a popular service's shape)",
             }
         )
 
@@ -2087,7 +2101,9 @@ def analyze_tls(
         elif validity_days >= 825:
             very_long += 1
     if very_short or very_long:
-        sev = "high" if very_short >= 2 else "warning"
+        # Long-lived alone is a self-signed or internal CA's habit; the
+        # self-signed and known-bad certificate findings say more.
+        sev = "high" if very_short >= 2 else ("warning" if very_short else "info")
         detections.append(
             {
                 "severity": sev,
@@ -2126,11 +2142,19 @@ def analyze_tls(
             }
         )
 
+    from .skeptical import is_cdn_domain
+
     periodic_candidates: list[tuple[str, str, int, float]] = []
+    periodic_sni: dict[tuple[str, str, int], str] = {}
     for conv in conversation_rows:
         if conv.first_seen is None or conv.last_seen is None:
             continue
         if int(conv.packets) < 12:
+            continue
+        # A big provider's name (push, telemetry, presence keep their sessions
+        # open and quiet): not a beacon lead. No name at all -- a session to a
+        # bare address -- stays one.
+        if conv.sni and is_cdn_domain(str(conv.sni)):
             continue
         duration = max(0.0, float(conv.last_seen) - float(conv.first_seen))
         if duration < 60.0:
@@ -2140,10 +2164,13 @@ def analyze_tls(
             periodic_candidates.append(
                 (conv.client_ip, conv.server_ip, conv.server_port, avg_gap)
             )
+            periodic_sni[(conv.client_ip, conv.server_ip, conv.server_port)] = str(conv.sni or "")
     if periodic_candidates:
         periodic_candidates.sort(key=lambda row: row[3])
         details = ", ".join(
-            f"{src}->{dst}:{port} avg={gap:.1f}s"
+            f"{src}->{dst}:{port}"
+            + (f" ({periodic_sni[(src, dst, port)]})" if periodic_sni.get((src, dst, port)) else " (no SNI)")
+            + f" avg={gap:.1f}s"
             for src, dst, port, gap in periodic_candidates[:6]
         )
         detections.append(
@@ -2151,6 +2178,9 @@ def analyze_tls(
                 "severity": "warning",
                 "summary": "TLS handshake periodicity proxy",
                 "details": details,
+                "top_sources": Counter(src for src, _d, _p, _g in periodic_candidates).most_common(3),
+                "top_destinations": [(f"{dst}:{port}", 1) for _s, dst, port, _g in periodic_candidates[:3]],
+                "attack": "T1071.001 Web Protocols",
             }
         )
 

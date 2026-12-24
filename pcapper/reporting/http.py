@@ -174,7 +174,7 @@ def render_http_summary(summary: HttpSummary, limit: int = 12, verbose: bool = F
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     mismatched = [d for d in summary.downloads if d.get("mismatch")]
     rep.section("Suspicious downloads", st.table(
@@ -184,11 +184,19 @@ def render_http_summary(summary: HttpSummary, limit: int = 12, verbose: bool = F
           st.count(d.get("bytes", 0)), d.get("status", "-")] for d in mismatched],
         align="llllrl", max_rows=rows, widths=(None, 48), noun="download",
     ))
+    # One row per check-in target: a beacon POSTing every two minutes is one
+    # row with its count, not nine identical rows.
+    posts: dict[tuple, dict] = {}
+    for p in summary.post_payloads:
+        key = (p.get("src"), p.get("dst"), p.get("host"), p.get("uri"), p.get("content_type"))
+        entry = posts.setdefault(key, {"n": 0, "bytes": 0, "sample": p.get("sample", "-")})
+        entry["n"] += 1
+        entry["bytes"] += int(p.get("bytes", 0) or 0)
     rep.section("POST payloads", st.table(
-        ["Flow", "Host", "URI", "Bytes", "Type", "Sample"],
-        [[st.flow(p.get("src", "-"), p.get("dst", "-")), p.get("host") or "-", p.get("uri", "-"), st.count(p.get("bytes", 0)),
-          p.get("content_type") or "-", p.get("sample", "-")] for p in summary.post_payloads],
-        align="lllrll", max_rows=rows, widths=(None, 32, 48, None, 24, 40), noun="POST",
+        ["Flow", "Host", "URI", "Posts", "Bytes", "Sample"],
+        [[st.flow(src or "-", dst or "-"), host or "-", uri or "-", st.count(e["n"]), st.count(e["bytes"]),
+          e["sample"]] for (src, dst, host, uri, _ct), e in sorted(posts.items(), key=lambda kv: -kv[1]["n"])],
+        align="lllrrl", max_rows=rows, widths=(None, 26, 30, None, None, 36), noun="POST target",
     ))
 
     host_ips = getattr(summary, "host_ip_counts", {}) or {}
@@ -213,8 +221,10 @@ def render_http_summary(summary: HttpSummary, limit: int = 12, verbose: bool = F
                                          [[ua, st.count(n)] for ua, n in summary.user_agents.most_common()],
                                          align="lr", widths=(100,), noun="user agent", **every))
     client_hosts = getattr(summary, "client_host_counts", {}) or {}
-    rep.section("Clients", st.ranked(["Client", "Requests", "Hosts"],
-                                     [[c, st.count(n), _top_with(summary.client_counts, client_hosts, c)]
+    # A client's "Own vhost" is the name it serves when it is also an HTTP
+    # server (a proxy); a pure client has none, so the column is -v only.
+    rep.section("Clients", st.ranked(["Client", "Requests"] + (["Own vhost"] if st.verbose() else []),
+                                     [[c, st.count(n)] + ([_top_with(summary.client_counts, client_hosts, c)] if st.verbose() else [])
                                       for c, n in summary.client_counts.most_common()],
                                      align="lrl", noun="client", **every))
     rep.section("Requests and responses", st.kv([
@@ -287,4 +297,13 @@ def render_http_summary(summary: HttpSummary, limit: int = 12, verbose: bool = F
                     ("Statuses", lambda c: _counter_text(c, "statuses"))],
         max_rows=None,
     ), detail=True)
+
+    host = st.focus_host(findings) or (str(summary.client_counts.most_common(1)[0][0]) if summary.client_counts else "")
+    downloads = bool(getattr(summary, "downloads", None) or getattr(summary, "file_artifacts", None))
+    rep.chain(
+        ("--files", "the objects these responses carried, hashed and extractable") if downloads else None,
+        (f"--webrequests -ip {host}", "every request that host made, in order, with headers") if host else None,
+        ("--beacon", "the cadence of the check-ins") if any("periodic" in f.title.lower() for f in findings) else None,
+        ("--tls", "the HTTPS the same hosts used"),
+    )
     return rep.render()

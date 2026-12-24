@@ -31,7 +31,7 @@ def render_ptp_summary(summary: PtpSummary, verbose: bool = False) -> str:
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Clocks", st.kv([
         counter_line("Message types", summary.msg_types, 6),
         counter_line("Domains", summary.domain_numbers, 6),

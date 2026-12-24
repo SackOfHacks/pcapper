@@ -31,7 +31,7 @@ def render_rpc_summary(summary: RpcSummary, limit: int = 12, verbose: bool = Fal
                        f"port {ports}" if ports else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rep.section("Interfaces", counts(summary.interface_counts, "Interface", width=80, noun="interface"))
     rep.section("Operations", counts(summary.command_counts, "Operation", width=80, noun="operation"))
@@ -86,4 +86,12 @@ def render_rpc_summary(summary: RpcSummary, limit: int = 12, verbose: bool = Fal
             ("rpc_public_exposure", "Public Exposure"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+
+    host = st.focus_host(findings)
+    rep.chain(
+        (f"--hostdetails -ip {host}", "the client behind the finding") if host else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host else None,
+        ("--smb", "the named pipes and shares the calls ran over") if st.material(findings) else None,
+        ("--creds", "credentials the same sessions exposed") if st.material(findings) else None,
+    )
     return rep.render()

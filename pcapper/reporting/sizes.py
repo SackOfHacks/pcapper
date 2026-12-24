@@ -23,7 +23,7 @@ def render_sizes_summary(summary: SizeSummary, limit: int = 12, verbose: bool = 
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     buckets = list(summary.buckets or [])
     rep.section("Distribution", st.table(
         ["Bucket", "Packets", "Share", "Avg", "Min", "Max", "Rate pkt/s", "Burst rate", "Burst start"],

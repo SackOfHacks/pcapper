@@ -101,16 +101,32 @@ def render_dnsqueries_summary(summary: DnsQuerySummary) -> str:
             group["count"] += 1
     header = (["Capture"] if by_capture else []) + _cols("First seen", "Client", "Server") + (["Proto"] if mixed else []) \
         + _cols("Type", "Name", "×", "Response") + (["VirusTotal"] if vt else [])
+    # One date: the scope gives it, and the row the time of day.
+    dates = {st.ts(g["record"].get("ts"))[:10] for g in groups.values() if g["record"].get("ts") is not None}
+    clock = len(dates) == 1
+
+    def _when(ts: object) -> str:
+        text = st.ts(ts)
+        return text[11:19] if clock and len(text) >= 19 else text
+
     rows = [([g["record"].get("capture", "-")] if by_capture else []) + [
-        st.ts(g["record"].get("ts")), g["record"].get("client", "-"), g["record"].get("server", "-")]
+        _when(g["record"].get("ts")), g["record"].get("client", "-"), g["record"].get("server", "-")]
         + ([g["record"].get("protocol", "-")] if mixed else [])
         + [g["record"].get("qtype", "-"), g["record"].get("name", "-"), g["count"], g["response"]]
         + ([_vt(summary, str(g["record"].get("name", "")))] if vt else []) for g in groups.values()]
     align = ("l" if by_capture else "") + "lll" + ("l" if mixed else "") + "llrl" + ("l" if vt else "")
     name_col = (1 if by_capture else 0) + 3 + (1 if mixed else 0) + 1
     widths = [None] * (name_col + 3)
-    widths[name_col] = 60
-    widths[name_col + 2] = 90
+    # The name gets up to 34 columns and the response what is left of the
+    # line: a fixed 90-wide response ran every row off the terminal.
+    def _span(index: int) -> int:
+        return max([len(str(header[index]))] + [len(str(row[index])) for row in rows])
+
+    fixed = sum(_span(i) for i in range(len(header)) if i not in (name_col, name_col + 2))
+    gaps = 2 * (len(header) - 1) + 2
+    name_w = min(34, _span(name_col))
+    widths[name_col] = name_w
+    widths[name_col + 2] = max(16, st.LINE_WIDTH - gaps - fixed - name_w)
     rep.section("Queries", st.table(header, rows, align=align, max_rows=None, widths=tuple(widths), noun="query"))
     rep.omitted("every query with its packet, txid and round-trip time")
     return rep.render()

@@ -36,7 +36,7 @@ def render_goose_summary(summary: GooseSummary, verbose: bool = False) -> str:
 
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Publications", st.kv([
         counter_line("Publishers (src MAC/IP)" if routed else "Publishers (src MAC)", summary.src_macs),
         counter_line("Groups (dst MAC/IP)" if routed else "Groups (dst MAC)", summary.dst_macs),

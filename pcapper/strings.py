@@ -18,11 +18,13 @@ except Exception:  # pragma: no cover
     IP = TCP = UDP = Raw = None  # type: ignore
 
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, plausible_domain, ranked_slice
+from .utils import extract_packet_endpoints, memoize_analysis, plausible_domain, ranked_slice, transport_payload
 
 SUSPICIOUS_PATTERNS = [
-    (re.compile(r"password\s*[:=]", re.IGNORECASE), "Credential exposure"),
-    (re.compile(r"passwd\s*[:=]", re.IGNORECASE), "Credential exposure"),
+    # A word of its own with a value: "ClearTextPassword = 0" (a Group Policy
+    # setting) and "password: 0" are not a password.
+    (re.compile(r"\bpass(?:word|wd)\s*[:=]\s*(?![01]\b|true\b|false\b)[^\s\"'&;,]{3,}", re.IGNORECASE),
+     "Credential exposure"),
     (re.compile(r"api[_-]?key\s*[:=]", re.IGNORECASE), "API key exposure"),
     (re.compile(r"secret\s*[:=]", re.IGNORECASE), "Secret exposure"),
     (re.compile(r"authorization:\s*bearer\s+", re.IGNORECASE), "Bearer token"),
@@ -37,8 +39,25 @@ SUSPICIOUS_PATTERNS = [
         "Command execution",
     ),
     (re.compile(r"curl\s+http|wget\s+http", re.IGNORECASE), "Download/exfil tooling"),
-    (re.compile(r"^GET\s+|^POST\s+|^PUT\s+", re.IGNORECASE), "HTTP request"),
+    # A request for a program or script (not every request: --http reads those).
+    (re.compile(r"^(?:GET|POST)\s+\S*\.(?:exe|dll|scr|ps1|hta|vbs|jar|msi|bat|cmd|lnk)(?:[?#\s]|$)", re.IGNORECASE),
+     "Executable requested"),
 ]
+
+# The next DER element's tag (0x30, "0") and a length byte after a URL a
+# certificate carries: "http://ocsp.digicert.com0:", ".../root.crl07".
+_DER_TAIL_RE = re.compile(r"(?<=[A-Za-z])0[^A-Za-z0-9/]?[^/]?$")
+
+
+_TLS_PORTS = {443, 465, 636, 853, 989, 990, 993, 995, 3269, 5061, 6697, 8443}
+
+
+def clean_url(url: str) -> str:
+    """A URL without the DER bytes a certificate leaves after it; "" for a
+    fragment a segment boundary cut ("http://ww")."""
+    url = _DER_TAIL_RE.sub("", url)
+    host = url.split("://", 1)[-1].split("/", 1)[0]
+    return url if "." in host and not host.endswith(".") else ""
 
 URL_PATTERN = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -95,7 +114,9 @@ OT_WRITE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 OT_PROTO_PATTERN = re.compile(
-    r"\b(?:modbus|dnp3|iec[- ]?104|s7comm|siemens s7|bacnet|profinet|ethernet/ip|enip|cip|opc ua|mms|iec 61850|goose|sv)\b",
+    # Protocol names: bare "sv", "cip", "mms" and "goose" are in random text
+    # and English ("sv=$").
+    r"\b(?:modbus|dnp3|iec[- ]?104|s7comm|siemens s7|bacnet|profinet|ethernet/ip|enip|opc ua|iec 61850|sampled values)\b",
     re.IGNORECASE,
 )
 MALWARE_FILE_PATTERN = re.compile(
@@ -152,6 +173,8 @@ class StringsSummary:
     # each recurring string once per capture). Not exported.
     string_digests: frozenset = field(default_factory=frozenset, repr=False, compare=False,
                                       metadata={"export": False})
+    # URLs read out of TLS payloads: certificates' (CRL, OCSP, issuer) URLs.
+    tls_urls: List[str] = field(default_factory=list)
 
 
 def _get_ip_pair(pkt: Packet) -> Tuple[str, str]:
@@ -238,6 +261,7 @@ def analyze_strings(
     suspicious_srcs: Dict[str, Counter[str]] = defaultdict(Counter)
     suspicious_dsts: Dict[str, Counter[str]] = defaultdict(Counter)
     url_counter: Counter[str] = Counter()
+    tls_urls: Set[str] = set()
     email_counter: Counter[str] = Counter()
     domain_counter: Counter[str] = Counter()
     client_map: Dict[str, Counter[str]] = defaultdict(Counter)
@@ -248,17 +272,13 @@ def analyze_strings(
         for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
             total_packets += 1
             payload = b""
-            if Raw in pkt:
+            transport = pkt[TCP] if TCP in pkt else pkt[UDP] if UDP in pkt else None
+            if transport is not None:
+                # The whole payload: on a port scapy dissects, Raw is only the tail.
+                payload = transport_payload(transport)
+            elif Raw in pkt:
                 payload = bytes(pkt[Raw])
-            elif TCP in pkt or UDP in pkt:
-                try:
-                    payload = (
-                        bytes(pkt[TCP].payload)
-                        if TCP in pkt
-                        else bytes(pkt[UDP].payload)
-                    )
-                except Exception:
-                    payload = b""
+            ports = {int(getattr(transport, "sport", 0) or 0), int(getattr(transport, "dport", 0) or 0)} if transport is not None else set()
 
             if not payload:
                 continue
@@ -287,7 +307,11 @@ def analyze_strings(
                     suspicious_dsts[value][dst] += 1
 
                 for url in URL_PATTERN.findall(value):
-                    url_counter[url] += 1
+                    url = clean_url(url)
+                    if url:
+                        url_counter[url] += 1
+                        if ports & _TLS_PORTS:  # all a TLS session shows in clear is its certificates
+                            tls_urls.add(url)
                 for email in EMAIL_PATTERN.findall(value):
                     email_counter[email] += 1
                 for domain in DOMAIN_PATTERN.findall(value):
@@ -517,6 +541,7 @@ def analyze_strings(
         suspicious_strings=_top_artifacts(suspicious_counter, 20),
         suspicious_details=suspicious_details,
         urls=_ranked_artifacts(url_counter),
+        tls_urls=sorted(tls_urls)[:2000],
         emails=_ranked_artifacts(email_counter),
         domains=_ranked_artifacts(domain_counter),
         ranking_totals={"urls": len(url_counter), "emails": len(email_counter), "domains": len(domain_counter),

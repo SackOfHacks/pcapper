@@ -9,6 +9,7 @@ distributions are -v reference material.
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from typing import Callable, Optional
 
@@ -21,6 +22,27 @@ _DEVICE_HINTS = (
     "vendor=", "model=", "product=", "software=", "firmware=", "simatic", "siemens",
     "plc", "hmi", "scada", "dcs", "rtu",
 )
+
+
+# "DC EXECUTE OFF IOA 1101" -> ("DC EXECUTE OFF", "IOA 1101"): a command and
+# the point it addressed.
+_TARGET_RE = re.compile(
+    r"^(.*?)\s+((?:IOA|addr|address|register|reg|coil|point|index|tag|offset|object|block|db|var)\b[\s:=#]*\S+)$",
+    re.IGNORECASE,
+)
+
+
+# A device's refusal: IEC-104's negative confirmation, a Modbus/CIP exception,
+# a rejected or failed reply.
+# Transport framing under ISO-on-TCP protocols (S7, MMS): counted, but not
+# what the analyst asks a Commands table about.
+_FRAMING_RE = re.compile(r"^(?:TPKT$|COTP:)")
+_REJECTED_RE = re.compile(r"\bNEG\b|negative|exception|\breject|\bfail(?:ed|ure)?\b|\berror\b", re.IGNORECASE)
+
+
+def _natural(text: str) -> tuple:
+    """Sort "IOA 1101" before "IOA 260911" (numbers as numbers)."""
+    return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text))
 
 
 def _bucket_summary(buckets: list) -> Optional[str]:
@@ -123,17 +145,32 @@ def ot_report(
 
     if errors:
         rep.section("Errors", [f"  {st.bad('!')} {err}" for err in errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     if commands:
         # State-changing commands first, then review-worthy ones, then the
-        # rest (where transport framing such as TPKT/COTP would otherwise lead).
+        # rest (where transport framing such as TPKT/COTP would otherwise lead);
+        # each with who sent it to whom.
         rank = {"control": 0, "dangerous": 0, "review": 1, "suspicious": 1}
         rows = []
-        for cmd, cnt in sorted(commands.items(), key=lambda kv: (rank.get(classes[str(kv[0])], 2), -kv[1], str(kv[0]))):
+        framing = [c for c in commands if _FRAMING_RE.match(str(c))]
+        listed = dict(commands)
+        if framing and not st.verbose() and len(framing) < len(commands):
+            for c in framing:
+                listed.pop(c, None)
+        for cmd, cnt in sorted(listed.items(), key=lambda kv: (rank.get(classes[str(kv[0])], 2), -kv[1], str(kv[0]))):
             klass = classes[str(cmd)]
-            rows.append([_class_style(klass)(str(cmd)), st.count(cnt), klass])
-        rep.section("Commands", st.table(["Command", "Count", "Class"], rows, align="lrl", widths=(60,)))
+            flows = service_endpoints.get(str(cmd)) or Counter()
+            rows.append([_class_style(klass)(str(cmd)), st.count(cnt), klass,
+                         st.top(flows, 1, fmt=lambda k, _v: str(k)) if flows else "-"])
+        # The outcome: what the devices refused (a negative confirmation, an
+        # exception reply) -- an attack that half-failed, or a wrong target.
+        rejected = {str(cmd): int(n) for cmd, n in commands.items() if _REJECTED_RE.search(str(cmd))}
+        outcome = ([f"  {st.caution('rejected')}  {st.count(sum(rejected.values()))} replies refused a command: "
+                    f"{st.top(Counter(rejected), 3)}"] if rejected else [])
+        hidden = len(commands) - len(listed)
+        rep.section("Commands", st.table(["Command", "Count", "Class", "Flow"], rows, align="lrll", widths=(48, None, None, 44))
+                    + outcome + ([st.dim(f"  + {st.plural(hidden, 'TPKT/COTP framing label')} (-v)")] if hidden else []))
 
     # Devices: device-like artifacts. Generic payload keyword hits and (for
     # S7) COTP TSAP connection profiles are -v reference material.
@@ -174,12 +211,41 @@ def ot_report(
         [[d, st.count(n), st.top(device_eps[d], 2)] for d, n in device_counts.most_common()],
         align="lrl", widths=(72,), noun="device",
     ))
+    # Control commands with their targets, one row per command: which points
+    # an operator -- or Industroyer -- commanded, and from where.
+    targets: dict[tuple[str, str], list[str]] = defaultdict(list)
+    target_flows: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    for (kind, detail, src, dst), n in other.items():
+        if classify(detail) not in ("control", "dangerous"):
+            continue
+        match = _TARGET_RE.match(detail)
+        command, target = (match.group(1), match.group(2)) if match else (detail, "")
+        key = (kind, command)
+        if target and target not in targets[key]:
+            targets[key].append(target)
+        target_flows[key][st.flow(src, dst)] += n
+    def _target_list(values: list[str]) -> str:
+        """"IOA 1101, 1102, 1103 +5": a shared kind word ("IOA") said once."""
+        ordered = sorted(values, key=_natural)
+        heads = {v.split(" ", 1)[0] for v in ordered if " " in v}
+        if len(heads) == 1 and all(" " in v for v in ordered):
+            head = next(iter(heads))
+            return f"{head} " + st.listing([v.split(" ", 1)[1] for v in ordered], None, width=47 - len(head))
+        return st.listing(ordered, None, width=48)
+
+    rep.section("Control targets", st.table(
+        ["Command", "Points", "Targets", "Flow"],
+        [[command, st.count(len(targets[(kind, command)])) if targets[(kind, command)] else "-",
+          _target_list(targets[(kind, command)]) or "-", st.top(target_flows[(kind, command)], 1, fmt=lambda k, _v: str(k))]
+         for kind, command in sorted(target_flows, key=lambda k: (-sum(target_flows[k].values()), k))],
+        align="lrll", widths=(30, None, 48, 31), noun="command",
+    ))
     rep.section("Artifacts", st.ranked(
         ["Kind", "Detail", "Flow"],
         [[kind, detail + (st.dim(f" ×{n}") if n > 1 else ""), st.flow(src, dst)]
          for (kind, detail, src, dst), n in other.most_common()],
         widths=(None, 80), noun="artifact",
-    ))
+    ), detail=True)
 
     # Up to six of each role by default, so servers are not pushed out by a
     # long client list.
@@ -225,4 +291,15 @@ def ot_report(
         if text:
             sizes.append((label_text, text))
     rep.section("Sizes", st.kv(sizes), detail=True)
+
+    # Where the rest lives: every protocol's control commands together, and
+    # the host behind the finding.
+    host = st.focus_host(findings, exclude=servers)
+    rep.chain(
+        ("--ot-commands", "every control and write command across the OT protocols, by source")
+        if n_state or st.material(findings) else None,
+        (f"--hostdetails -ip {host}", "the master behind the finding") if host else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host else None,
+        ("--baseline-diff <baseline>", "what changed from a known-good capture") if n_state else None,
+    )
     return rep.render()

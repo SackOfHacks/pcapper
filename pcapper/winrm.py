@@ -220,6 +220,11 @@ class _SessionState:
     hosts: Counter[str] = field(default_factory=Counter)
 
 
+# A sealed WinRM message: multipart/encrypted;protocol="application/
+# HTTP-SPNEGO-session-encrypted" (or -Kerberos-, -CredSSP-).
+_SEALED_RE = re.compile(rb"application/HTTP-(SPNEGO|Kerberos|CredSSP)-session-encrypted", re.IGNORECASE)
+
+
 def _scan_plaintext(
     payload: bytes,
     plaintext_counter: Counter[str],
@@ -386,6 +391,10 @@ def analyze_winrm(
     artifacts: list[str] = []
 
     short_session_counts: Counter[tuple[str, str]] = Counter()
+    # (client, server) -> sealed messages, and the sealing each used.
+    sealed_messages: Counter[tuple[str, str]] = Counter()
+    sealing: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    sealed_first: dict[tuple[str, str], float] = {}
     short_session_by_client: Counter[str] = Counter()
     short_session_targets: dict[str, set[str]] = defaultdict(set)
     pair_first_seen: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -546,6 +555,15 @@ def analyze_winrm(
             ):
                 session.https_detected = True
 
+            sealed = _SEALED_RE.search(payload[:2048]) if payload else None
+            if sealed:
+                # Which end asked: the request side is the one talking to the
+                # service port.
+                pair = (str(session.client_ip), str(session.server_ip))
+                sealed_messages[pair] += 1
+                sealing[pair][sealed.group(1).decode("ascii", "ignore")] += 1
+                if ts is not None and pair not in sealed_first:
+                    sealed_first[pair] = float(ts)
             if payload:
                 _scan_plaintext(
                     payload,
@@ -664,6 +682,24 @@ def analyze_winrm(
                 "summary": "WinRM remote command/shell execution (WSMan) [T1021.006]",
                 "details": "WSMan shell operations observed (cleartext WinRM): "
                 + ", ".join(exec_actions),
+            }
+        )
+    for (client_ip, server_ip), count in sealed_messages.most_common(5):
+        kinds = ", ".join(sorted(sealing[(client_ip, server_ip)]))
+        detections.append(
+            {
+                "severity": "warning",
+                "summary": "Sealed WinRM session (PowerShell remoting)",
+                "details": (
+                    f"{count} WinRM message(s) {client_ip} -> {server_ip} sealed with {kinds}: "
+                    "PowerShell remoting (Enter-PSSession, Invoke-Command) or WinRS ran here, "
+                    "and the commands are encrypted -- the account is in the NTLM/Kerberos "
+                    "handshake (--ntlm, --kerberos). Confirm it is sanctioned administration."
+                ),
+                "attack": "T1021.006 Windows Remote Management",
+                "src": client_ip,
+                "dst": server_ip,
+                "ts": sealed_first.get((client_ip, server_ip)),
             }
         )
 

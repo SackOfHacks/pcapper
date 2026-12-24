@@ -107,7 +107,7 @@ def render_email_summary(summary: EmailSummary, verbose: bool = False, show_time
         rep.scope("ATT&CK: " + ", ".join(tids))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rep.section("Messages", st.kv([
         counter_line("Senders", summary.from_counts, 8),
@@ -128,7 +128,10 @@ def render_email_summary(summary: EmailSummary, verbose: bool = False, show_time
     rep.section("Sender authentication", st.kv([("SPF/DKIM/DMARC", auth_results)]))
     rep.section("Credentials", st.kv([
         counter_line("Users", summary.username_counts, 8),
-        ("Passwords", st.top(summary.password_counts, 8, fmt=lambda k, v: f"{_redact_secret(str(k))} ({v})")),
+        # The values are --creds' to show; -v repeats them here.
+        ("Passwords", st.top(summary.password_counts, 8, fmt=lambda k, v: f"{_redact_secret(str(k))} ({v})")
+         if st.verbose() else (f"{st.plural(sum(summary.password_counts.values()), 'password')} (--creds or -v)"
+                               if summary.password_counts else "")),
         counter_line("Auth methods", summary.auth_methods, 6),
         counter_line("Auth failures", summary.auth_failure_ip_counts, 6),
         counter_line("Auth successes", summary.auth_success_ip_counts, 6),

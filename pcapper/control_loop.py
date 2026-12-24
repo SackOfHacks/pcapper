@@ -37,6 +37,52 @@ class ControlLoopSummary:
     destination_counts: Counter[str]
     detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # One record per target, most changed first: protocol, changes, the
+    # range of values seen, the last value, the writers and the window.
+    target_stats: list[dict[str, object]] = field(default_factory=list)
+
+
+def _target_stats(records_by_target: dict[str, list[dict[str, object]]]) -> list[dict[str, object]]:
+    stats: list[dict[str, object]] = []
+    for target, records in records_by_target.items():
+        values = [r["new"] for r in records if r.get("new") is not None]
+        if records and records[0].get("old") is not None:
+            values.append(records[0]["old"])
+        times = [float(r["ts"]) for r in records if r.get("ts") is not None]  # type: ignore[arg-type]
+        writers = Counter(str(r["src"]) for r in records if r.get("src"))
+        last = max(records, key=lambda r: float(r.get("ts") or 0.0))  # type: ignore[arg-type]
+        stats.append({
+            "target": target,
+            "protocol": str(records[0].get("protocol") or ""),
+            "changes": len(records),
+            "min": min(values) if values else None,  # type: ignore[type-var]
+            "max": max(values) if values else None,  # type: ignore[type-var]
+            "last": last.get("new"),
+            "sources": [w for w, _ in writers.most_common(3)],
+            "first_ts": min(times) if times else None,
+            "last_ts": max(times) if times else None,
+        })
+    stats.sort(key=lambda t: (-int(t["changes"]), str(t["target"])))  # type: ignore[call-overload]
+    return stats
+
+
+def _merge_target_stats(lists: list[list[dict[str, object]]]) -> list[dict[str, object]]:
+    merged: dict[str, dict[str, object]] = {}
+    for rows in lists:
+        for row in rows:
+            key = str(row.get("target"))
+            cur = merged.get(key)
+            if cur is None:
+                merged[key] = dict(row, sources=list(row.get("sources") or []))
+                continue
+            cur["changes"] = int(cur.get("changes") or 0) + int(row.get("changes") or 0)  # type: ignore[call-overload]
+            for name, pick in (("min", min), ("max", max), ("first_ts", min), ("last_ts", max)):
+                both = [v for v in (cur.get(name), row.get(name)) if v is not None]
+                cur[name] = pick(both) if both else None  # type: ignore[type-var]
+            if float(row.get("last_ts") or 0.0) >= float(cur.get("last_ts") or 0.0):  # type: ignore[arg-type]
+                cur["last"] = row.get("last")
+            cur["sources"] = list(dict.fromkeys([*cur["sources"], *(row.get("sources") or [])]))[:3]  # type: ignore[misc]
+    return sorted(merged.values(), key=lambda t: (-int(t["changes"]), str(t["target"])))  # type: ignore[call-overload]
 
 
 def _to_number(value: object) -> Optional[float]:
@@ -344,6 +390,7 @@ def build_control_loop_summary(
         destination_counts=destination_counts,
         detections=detections,
         errors=sorted({err for err in (errors or []) if err}),
+        target_stats=_target_stats(records_by_target),
     )
 
 
@@ -381,7 +428,6 @@ def merge_control_loop_summaries(
             errors=[],
         )
     total_changes = sum(item.total_changes for item in summaries)
-    total_targets = sum(item.total_targets for item in summaries)
     findings: list[ControlLoopFinding] = []
     kind_counts: Counter[str] = Counter()
     target_counts: Counter[str] = Counter()
@@ -397,10 +443,12 @@ def merge_control_loop_summaries(
         destination_counts.update(summary.destination_counts)
         detections.extend(summary.detections)
         errors.extend(summary.errors)
+    target_stats = _merge_target_stats([list(getattr(item, "target_stats", None) or []) for item in summaries])
     return ControlLoopSummary(
         path=Path("ALL_PCAPS"),
         total_changes=total_changes,
-        total_targets=total_targets,
+        # A target two captures both changed is one target.
+        total_targets=len(target_counts) or sum(item.total_targets for item in summaries),
         findings=findings[:200],
         kind_counts=kind_counts,
         target_counts=target_counts,
@@ -408,4 +456,5 @@ def merge_control_loop_summaries(
         destination_counts=destination_counts,
         detections=detections,
         errors=list(dict.fromkeys(err for err in errors if err)),
+        target_stats=target_stats,
     )

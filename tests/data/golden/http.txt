@@ -18,12 +18,16 @@ User agents ──────────────────────�
   pcapper-tests/1.0         1
 
 Clients ────────────────────────────────────────────────────────────────────────
-  CLIENT         REQUESTS  HOSTS
-  192.168.10.50         2  -
+  CLIENT         REQUESTS
+  192.168.10.50         2
 
 Requests and responses ─────────────────────────────────────────────────────────
   Methods:   GET (1)
   Statuses:  200 OK (1)
   Versions:  HTTP/1.1 (2)
+
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --webrequests -ip 192.168.10.50  every request that host made, in order, with headers
+  pcapper <capture> --tls                            the HTTPS the same hosts used
 
   -v adds  assessment · traffic · servers · referrers · server software · sessions

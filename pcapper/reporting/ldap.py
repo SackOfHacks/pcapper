@@ -39,17 +39,28 @@ def render_ldap_summary(summary: "LdapAnalysis", limit: int = 25, verbose: bool 
                        st.plural(int(stats.get("total_sessions", 0) or 0), "session") if stats else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
-    binds = sorted(summary.bind_identities or [], key=lambda b: b.get("ts") or 0.0)
+    binds = sorted(summary.bind_identities or [], key=lambda b: (-int(b.get("failed", 0) or 0), b.get("ts") or 0.0))
+
+    def _outcome(b: dict) -> str:
+        failed, ok = int(b.get("failed", 0) or 0), int(b.get("ok", 0) or 0)
+        if not failed:
+            return "ok" if ok else "-"
+        why = ", ".join(str(r) for r in (b.get("reasons") or {}))
+        return st.bad(f"{failed} failed") + (f": {why}" if why else "") + (f" · {ok} ok" if ok else "")
+
     rep.section("Binds", st.table(
-        ["Time", "Flow", "Identity", "Auth"],
+        ["First", "Client -> server", "Identity", "Auth", "Binds", "Result"],
         [[st.ts(b.get("ts")), st.flow(b.get("src_ip"), f"{b.get('dst_ip')}:{b.get('dst_port')}"),
-          _redact_in_text(str(b.get("identity", "-"))), b.get("auth") or "-"] for b in binds],
-        max_rows=10, noun="bind",
+          _redact_in_text(str(b.get("identity", "-"))), str(b.get("auth") or "-").replace("sasl:", "SASL "),
+          st.count(int(b.get("binds", 0) or 0)) if "binds" in b else "-", _outcome(b)] for b in binds],
+        align="llllrl", widths=(None, None, 40, 16, None, 30), max_rows=10, noun="bind",
     ))
+    # The values are --creds' to show; -v repeats them here.
     rep.section("Credentials", st.bullets([f"{_redact_secret(str(k))}" + (st.dim(f"  ×{v}") if v > 1 else "")
-                                           for k, v in summary.secrets.most_common()], max_items=10, noun="credential"))
+                                           for k, v in summary.secrets.most_common()], max_items=None, noun="credential"),
+                detail=True)
 
     searches = list(getattr(summary, "search_requests", None) or [])
     if searches:
@@ -58,7 +69,7 @@ def render_ldap_summary(summary: "LdapAnalysis", limit: int = 25, verbose: bool 
         rep.section("Searches", st.table(
             ["Base", "Scope", "Filter", "Attributes", "Count"],
             [[base or "(root DSE)", scope, flt, attrs or "(all)", st.count(n)] for (base, scope, flt, attrs), n in grouped.most_common()],
-            align="llllr", widths=(40, None, 60, 40), max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, noun="search",
+            align="llllr", widths=(30, None, 44, 26), max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, noun="search",
         ))
     else:
         rep.section("Queries", counts(summary.ldap_queries, "Query", width=90, max_rows=10, noun="query"))
@@ -67,7 +78,7 @@ def render_ldap_summary(summary: "LdapAnalysis", limit: int = 25, verbose: bool 
         ["Time", "Client", "Operation", "DN", "Attributes"],
         [[st.ts(w.get("ts")), w.get("client", "-"), w.get("op", "-"), w.get("dn", "-"), ", ".join(w.get("changes") or []) or "-"]
          for w in writes],
-        widths=(None, None, None, 60, 60), max_rows=10, noun="write",
+        widths=(None, None, None, 36, 24), max_rows=10, noun="write",
     ))
     rep.section("Directory data", st.kv([
         ("Entries returned", st.count(getattr(summary, "entries_returned", 0)) if getattr(summary, "entries_returned", 0) else ""),
@@ -150,4 +161,12 @@ def render_ldap_summary(summary: "LdapAnalysis", limit: int = 25, verbose: bool 
             ("public_ldap_endpoint_exposure", "Public LDAP Endpoint Exposure"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    auths = " ".join(str(b.get("auth", "")) + " " + str(b.get("identity", "")) for b in binds).lower()
+    failing = next((str(b.get("src_ip")) for b in binds if int(b.get("failed", 0) or 0)), "")
+    rep.chain(
+        ("--creds", "the cleartext bind passwords") if summary.secrets else None,
+        (f"--hostdetails -ip {failing}", "the host whose binds failed") if failing else None,
+        ("--ntlm", "the NTLM logons inside the SASL binds") if "(ntlm)" in auths else None,
+        ("--kerberos", "who the Kerberos binds were (ldap/<DC> tickets)") if "kerberos" in auths else None,
+    )
     return rep.render()
