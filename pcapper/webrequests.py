@@ -4,12 +4,14 @@ from __future__ import annotations
 import re
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional, Union
 from urllib.parse import parse_qsl, urlsplit
 
 from .dns import _vt_lookup_domains, vt_lookup_candidate
 from .pcap_cache import PcapMeta, iter_packets
+from .reassembly import SEQ_MODULO, relative_seq
 from .utils import (
     env_int,
     extract_packet_endpoints,
@@ -17,15 +19,15 @@ from .utils import (
     memoize_analysis,
     network_egress_allowed,
     safe_float,
+    transport_payload,
 )
 from .utils import vt_api_key
 
 try:
     from scapy.layers.inet import TCP  # type: ignore
-    from scapy.packet import Packet, Raw  # type: ignore
+    from scapy.packet import Packet  # type: ignore
 except Exception:  # pragma: no cover
     TCP = None  # type: ignore
-    Raw = None  # type: ignore
     Packet = object  # type: ignore
 
 # Every parsed request is kept as a WebRequestEntry (the report and the JSON
@@ -35,11 +37,11 @@ MAX_WEB_REQUESTS = env_int("PCAPPER_MAX_WEB_REQUESTS", 50000, minimum=1)
 _MAX_UNANSWERED = 256
 
 
-HTTP_REQUEST_LINE_RE = re.compile(
-    r"(?im)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+([^\s]+)\s+HTTP/(\d(?:\.\d+)?)"
-)
-HTTP_RESPONSE_LINE_RE = re.compile(
-    r"(?im)HTTP/(\d(?:\.\d+)?)\s+(\d{3})(?:\s+([^\r\n]*))?"
+# The first line of a request (method, target, version) or answer (code, reason).
+_MESSAGE_RE = re.compile(
+    r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+([^\s]+)\s+HTTP/(\d(?:\.\d+)?)"
+    r"|HTTP/\d(?:\.\d+)?\s+(\d{3})(?:[ \t]+([^\r\n]*))?",
+    re.IGNORECASE,
 )
 COMMON_HTTP_PROXY_PORTS = {
     80,
@@ -289,16 +291,6 @@ def _ip_pair(pkt: Packet) -> tuple[str, str]:
     return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
 
 
-def _payload(tcp_layer) -> bytes:
-    raw_layer = tcp_layer.getlayer(Raw) if Raw is not None else None
-    try:
-        if raw_layer is not None:
-            return bytes(raw_layer)
-        return bytes(tcp_layer.payload)
-    except Exception:
-        return b""
-
-
 def _parse_headers(lines: list[str]) -> tuple[dict[str, str], int]:
     headers: dict[str, str] = {}
     body_start = len(lines)
@@ -350,151 +342,615 @@ def _extract_request_from_block(
     }
 
 
-# Header bytes read before a message without an end to them is given up on.
+# Header bytes read before a message is taken without waiting for their end.
 _MAX_HEADER_CHARS = 65536
-# What is kept of a request's body (an upload's rest is skipped, not held).
+# What is kept of a request's body (an upload's rest is skipped, not held), and
+# of all the bodies listed; those after that are cut to _SHORT_BODY.
 MAX_REQUEST_BODY = env_int("PCAPPER_MAX_WEB_REQUEST_BODY", 1024 * 1024, minimum=1)
-# Text held back over all streams, waiting for the rest of its message.
+_MAX_LISTED_BODIES = 256 * 1024 * 1024
+_SHORT_BODY = 4096
+# What all connections hold: text waiting for the rest of its message, requests
+# for their answer, and _CONNECTION_CHARS for each connection that is followed.
 _MAX_HELD_CHARS = 256 * 1024 * 1024
+_CONNECTION_CHARS = 4096
+# Segments of one direction held back while one before them is missing.
+_MAX_AHEAD = 128
+# Answers kept per connection that were captured before their request, and
+# places of missing segments that may still turn up.
+_MAX_EARLY = 64
+_MAX_HOLES = 16
+# Segments that start like a message, remembered until the numbers add up.
+_MAX_STARTS = 16
+# Sequence numbers further apart than any window are another connection's.
+_MAX_JUMP = 1 << 26
 
-
-# A segment that opens a message, as nearly every message does.
+# The first line of a message as nearly every client and server writes it.
 _MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n")
+_ASKING_RE = re.compile(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT) \S")
+_HEADER_END_RE = re.compile(r"\r?\n\r?\n")
+# The line before each chunk of a body, with the end of the chunk before it.
+_CHUNK_RE = re.compile(r"(?:\r?\n)?([0-9A-Fa-f]{1,15})[ \t]*(?:;[^\r\n]{0,1024})?\r?\n")
+_MAX_CHUNK_LINE = 1100
+_FIRST_WORDS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "HTTP/")
+
+_Stamp = tuple[int, Optional[float]]  # packet number, time
 
 
-class _HttpDirection:
-    """The text of one direction of a connection not parsed yet.
-
-    A message is parsed when all of it that is needed is there, not tried
-    again with every segment: a download was joined and searched from its
-    start for each of its packets, 20 s for 16 MB and four times that for
-    twice the size.
-    """
-
-    __slots__ = ("parts", "size", "need", "skip")
-
-    def __init__(self) -> None:
-        self.parts: list[str] = []
-        self.size = 0
-        self.need = 0  # characters the message at the start is known to take
-        self.skip = 0  # characters of a body nobody reads, still to come
-
-    def add(self, text: str) -> Optional[str]:
-        """The held text with ``text``, once there is something to parse."""
-        if self.skip and _MESSAGE_START_RE.match(text):
-            # The body ended early: an answer to HEAD declares a length and has
-            # none, and segments missing from the capture are not counted.
-            self.skip = 0
-        if self.skip:
-            dropped = min(self.skip, len(text))
-            self.skip -= dropped
-            text = text[dropped:]
-            if not text:
-                return None
-        self.parts.append(text)
-        self.size += len(text)
-        if self.size < self.need:
-            return None
-        return self.parts[0] if len(self.parts) == 1 else "".join(self.parts)
-
-    def hold(self, text: str, need: int, skip: int) -> None:
-        self.parts = [text] if text else []
-        self.size = len(text)
-        self.need = need
-        self.skip = skip
-
-
-def _unfinished_line(text: str) -> str:
-    """The end of ``text`` a message could still start in: a start line is one
-    line, so its last one."""
-    return text[text.rfind("\n") + 1 :][-_MAX_HEADER_CHARS // 4 :]
-
-
-def _header_block(buffer: str, start: int) -> Optional[tuple[int, dict[str, str]]]:
-    """(end of the header block of the message at ``start``, its headers);
-    None while the block is incomplete."""
-    line_end = buffer.find("\n", start)
-    if line_end == -1:
-        return None
-    header_end = buffer.find("\r\n\r\n", line_end - 1 if buffer[line_end - 1] == "\r" else line_end)
-    term_len = 4
-    if header_end == -1:
-        header_end = buffer.find("\n\n", line_end)
-        term_len = 2
-    if header_end == -1:
-        return None
-    end = header_end + term_len
-    headers, _body_start = _parse_headers(buffer[start:end].splitlines()[1:])
-    return end, headers
+def _open_line(text: str, start: int) -> int:
+    """Where from ``start`` on a message begins whose first line goes on in the
+    next segment; the end of ``text`` if nowhere."""
+    begin = max(text.rfind("\n", start) + 1, start)
+    word = text[begin : begin + 8].upper()
+    if word and any(word.startswith(first[: len(word)]) for first in _FIRST_WORDS):
+        return begin
+    return len(text)
 
 
 def _content_length(headers: dict[str, str]) -> int:
-    text = str(headers.get("content-length", "") or "").strip()
+    text = headers.get("content-length", "")
     if not (text.isascii() and text.isdigit()) or len(text) > 18:
         return 0
     return int(text)
 
 
-def _consume_http_requests(buffer: str) -> tuple[list[dict[str, object]], str, int, int]:
-    """(the complete requests in ``buffer``, the text to hold for the next
-    segment, the length that text must reach, the characters to skip)."""
-    out: list[dict[str, object]] = []
-    cursor = 0
-    while "HTTP/" in buffer:
-        match = HTTP_REQUEST_LINE_RE.search(buffer, cursor)
-        if not match:
-            break
-        start = match.start()
-        block = _header_block(buffer, start)
-        if block is None:
-            held = buffer[start:]
-            return out, held if len(held) <= _MAX_HEADER_CHARS else "", 0, 0
-        header_end, headers = block
-        content_length = _content_length(headers)
-        kept = min(content_length, MAX_REQUEST_BODY)
-        if header_end + kept > len(buffer):
-            return out, buffer[start:], header_end + kept - start, 0
-        out.append(
-            _extract_request_from_block(
-                str(match.group(1) or "").upper(),
-                str(match.group(2) or "").strip(),
-                str(match.group(3) or "").strip(),
-                buffer[start:header_end],
-                buffer[header_end : header_end + kept],
-            )
+class _Request:
+    """A request, followed until it is known how it was answered."""
+
+    __slots__ = (
+        "message", "source", "target", "position", "ack", "stamp", "body", "room", "sending", "answered", "answer",
+        "listed", "size",
+    )
+
+    def __init__(
+        self, message: dict[str, object], source: tuple[str, int], target: tuple[str, int],
+        position: Optional[int], ack: Optional[int], stamp: _Stamp,
+    ) -> None:
+        self.message = message
+        self.source = source
+        self.target = target
+        self.position = position  # in what the client sent
+        self.ack = ack  # the server's bytes the client had: its answer starts there
+        self.stamp = stamp  # of the packet that completed it
+        self.body: list[str] = []
+        self.room = MAX_REQUEST_BODY  # below 0: what of the body was not kept
+        self.size = 1024  # about what it takes in memory
+        self.sending = True
+        self.listed = True  # False: too little of it is there, but it was answered too
+        self.answered = False  # or known not to be
+        self.answer: Optional[_Answer] = None
+
+    def add(self, text: str, stamp: _Stamp) -> int:
+        """Take a part of the body; returns what it takes in memory."""
+        if not text:
+            return 0
+        self.stamp = stamp
+        part = text[: max(self.room, 0)]
+        self.room -= len(text)
+        if not part:
+            return 0
+        self.body.append(part)
+        self.size += len(part) + 64
+        return len(part) + 64
+
+
+class _Answer:
+    """A final answer, and which of the server's bytes it is."""
+
+    __slots__ = ("code", "reason", "location", "body", "end")
+
+    def __init__(self, code: int, reason: str, location: str, body: Optional[int]) -> None:
+        self.code = code
+        self.reason = reason
+        self.location = location
+        self.body = body  # position of its body
+        self.end = body  # and behind it; None while unknown
+
+    @property
+    def size(self) -> int:
+        """About what it takes in memory."""
+        return 256 + len(self.reason) + len(self.location)
+
+
+class _Side:
+    """What one end of a connection sent, in the order it was sent."""
+
+    __slots__ = (
+        "first", "next", "holes", "ahead", "size", "head", "head_ack", "searched", "stamp", "left", "chunked", "request",
+        "asks", "last", "end", "answer", "adds_up", "starts",
+    )
+
+    def __init__(self, seq: int) -> None:
+        self.first = seq
+        self.next = seq  # position of the next byte; goes on where sequence numbers wrap
+        self.holes = [(seq - _MAX_JUMP, seq)]  # what was gone past without having it
+        self.ahead: list[tuple[int, int, str, Optional[int], _Stamp]] = []  # a heap, by position
+        self.size = 0  # characters in it
+        self.head = ""  # the start of a message that goes on in the next segment
+        self.head_ack: Optional[int] = None  # what its first segment acknowledged
+        self.searched = 0  # where to look on for the end of its headers; 0: its first line is open
+        self.stamp: _Stamp = (0, None)
+        self.left = 0  # bytes of a body, or of its current chunk, still to come
+        self.chunked = False  # more chunks follow
+        self.request: Optional[_Request] = None  # whose body it is; None: nobody reads it
+        self.asks: Optional[bool] = None  # it sends requests, or answers
+        self.last: Optional[int] = None  # position of its last message
+        self.end: Optional[int] = None  # where that message ends, once known
+        self.answer: Optional[_Answer] = None  # the message, if it is one
+        self.adds_up = False  # its numbers match what it sent
+        self.starts: dict[int, str] = {}  # first words of the segments that start like a message
+
+    def contradicts(self, position: int, text: str) -> bool:
+        """Whether a message claims a place where another text was read: the
+        numbers were made up, this is no segment sent again."""
+        if self.adds_up or not _MESSAGE_START_RE.match(text):
+            return False
+        words = self.starts.get(position)
+        if words is not None:
+            return not (text.startswith(words) or words.startswith(text))
+        last = self.next - len(self.head) if self.head else self.last
+        if last is not None and last <= position < self.next:
+            return True
+        if len(self.starts) < _MAX_STARTS:
+            self.starts[position] = text[:64]
+        return False
+
+    def expect_body(self, headers: dict[str, str], position: Optional[int], block: str) -> None:
+        self.chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        self.left = 0 if self.chunked else _content_length(headers)
+        if position is not None and not self.chunked:
+            self.ends_at(position + len(block) + self.left)
+
+    def no_body(self) -> None:
+        """The last answer has none, whatever it declared: it is to a HEAD."""
+        self.left, self.chunked = 0, False
+        if self.answer is not None and self.answer.body is not None:
+            self.ends_at(self.answer.body)
+
+    def ends_at(self, position: int) -> None:
+        self.end = position
+        if self.answer is not None:
+            self.answer.end = position
+
+    def find(self, text: str, start: int) -> Optional[re.Match[str]]:
+        """The next first line of a message of the kind this side sends."""
+        while text.find("HTTP/", start) >= 0:
+            match = _MESSAGE_RE.search(text, start)
+            if match is None or self.asks is None or self.asks == (match.group(1) is not None):
+                return match
+            start = match.end()
+        return None
+
+
+class _Connection:
+    """The requests of a TCP connection, each with the answer it got.
+
+    Read by sequence number, not in the order of the capture: a segment sent or
+    mirrored twice is read once, and one the capture lacks does not give every
+    request after it the answer to the one before. A request acknowledges all
+    the server sent before it, so its answer starts at that very number.
+    """
+
+    __slots__ = (
+        "ends", "done", "sides", "waiting", "early", "numbered", "pipelined", "lost", "unasked", "late", "last_ack",
+        "answered", "followed", "packets", "counted", "kept",
+    )
+
+    def __init__(self, ends: tuple[tuple[str, int], tuple[str, int]], done: Callable[[_Request], None]) -> None:
+        self.ends = ends
+        self.done = done  # called with each request once all is known of it
+        self.sides: list[Optional[_Side]] = [None, None]
+        self.waiting: deque[_Request] = deque()  # for their answer, in the order sent
+        # Answers without a request yet, by sequence number; for an interim one
+        # that of the answer after it.
+        self.early: dict[int, Union[_Answer, int]] = {}
+        self.numbered = True  # the capture has sequence numbers that add up
+        self.pipelined = False  # requests do not wait for the answer to the one before
+        self.lost = False  # bytes are missing where the next answer may have been
+        self.unasked = False  # a request is missing: there is an answer to it as well
+        self.late = False  # reading what was sent before what was read last
+        self.last_ack: Optional[int] = None  # of the last request
+        self.answered: Optional[_Request] = None  # the last one settled
+        self.followed = False  # a message was read
+        self.packets = 0  # that completed a request
+        self.counted = 0  # the last of them
+        self.kept = 0  # what the requests and early answers take
+
+    @property
+    def held(self) -> int:
+        """What the connection counts for in _MAX_HELD_CHARS."""
+        kept = self.kept + sum(len(side.head) + side.size for side in self.sides if side is not None)
+        return kept + _CONNECTION_CHARS if kept or self.followed else 0
+
+    def superseded(self, who: int, seq: int, ack: Optional[int], syn: bool) -> bool:
+        """Whether a segment is of a later connection between the same ports."""
+        side = self.sides[who]
+        if syn:
+            if side is None:
+                return ack is None
+            return (seq + 1) % SEQ_MODULO not in (side.first % SEQ_MODULO, side.next % SEQ_MODULO)
+        return (
+            side is not None and self.numbered and (side.adds_up or side.asks is not False)
+            and abs(relative_seq(seq, side.next)) > _MAX_JUMP
         )
-        cursor = header_end + content_length
-        if cursor > len(buffer):
-            return out, "", 0, cursor - len(buffer)
-    return out, _unfinished_line(buffer[cursor:]), 0, 0
 
+    def segment(self, who: int, seq: int, ack: Optional[int], text: str, stamp: _Stamp) -> None:
+        """Read a segment that end ``who`` sent."""
+        if self.numbered:
+            # scapy's segments acknowledge 0 by default, real ones only where the numbers wrap around.
+            other = self.sides[1 - who]
+            wraps = other is not None and (other.adds_up or 0 < -other.first % SEQ_MODULO < _MAX_JUMP)
+            if (ack or (seq and ack is None) or wraps) and self._place(who, seq, ack, text, stamp):
+                return
+            self.numbered = False  # made up: what is left is the order of the capture
+            self._drain()
+            self.lost = False
+        if self.sides[who] is None:
+            self.sides[who] = _Side(seq)
+        self._read(who, text, None, None, stamp)
 
-def _consume_http_responses(buffer: str) -> tuple[list[tuple[int, str, str]], str, int, int]:
-    """As :func:`_consume_http_requests`, for (code, reason, location) of the
-    final responses. A response counts once its headers are read; its body is
-    skipped, not held."""
-    out: list[tuple[int, str, str]] = []
-    cursor = 0
-    while "HTTP/" in buffer:
-        match = HTTP_RESPONSE_LINE_RE.search(buffer, cursor)
-        if not match:
-            break
-        start = match.start()
-        block = _header_block(buffer, start)
-        if block is None:
-            held = buffer[start:]
-            return out, held if len(held) <= _MAX_HEADER_CHARS else "", 0, 0
-        header_end, headers = block
-        code = int(match.group(2))
-        if code >= 200:  # 1xx: the final response is still to come
-            out.append(
-                (code, str(match.group(3) or "").strip(), str(headers.get("location", "") or "").strip())
+    def _place(self, who: int, seq: int, ack: Optional[int], text: str, stamp: _Stamp) -> bool:
+        """Read a segment when its turn comes; False if its numbers do not add up."""
+        side, other = self.sides[who], self.sides[1 - who]
+        if side is None:
+            side = self.sides[who] = _Side(seq)
+        if other is not None and ack is not None:
+            acked = other.next + relative_seq(ack, other.next)
+            if other.first < other.next <= acked <= other.next + _MAX_JUMP:
+                other.adds_up = True
+            # These bytes arrived: any the capture lacks by now are missing in it.
+            self._read_on(1 - who, acked)
+        position = side.next + relative_seq(seq, side.next)
+        for hole in side.holes if position < side.next else ():
+            if hole[0] <= position < hole[1]:
+                self._read_late(side, who, hole, position, text, ack, stamp)
+                return True
+        side.adds_up = side.adds_up or side.first < side.next == position
+        if abs(position - side.next) > _MAX_JUMP or side.contradicts(position, text):
+            return False
+        heappush(side.ahead, (position, stamp[0], text, ack, stamp))
+        side.size += len(text)
+        self._read_on(who, side.ahead[0][0] + 1 if len(side.ahead) > _MAX_AHEAD else None)
+        return True
+
+    def close(self) -> None:
+        """Nothing more will come: settle every request."""
+        self._drain()
+        asking = int(self.sides[1] is not None and self.sides[1].asks is True)
+        self._cut(asking)
+        self._cut(1 - asking)
+        while self.waiting:
+            self._settle(self.waiting.popleft(), None)
+
+    def _drain(self) -> None:
+        """Read what waits behind missing segments, in the order it was captured."""
+        while True:
+            held = [(side.ahead[0][1], who) for who, side in enumerate(self.sides) if side is not None and side.ahead]
+            if not held:
+                return
+            _number, who = min(held)
+            self._read_on(who, self.sides[who].ahead[0][0] + 1)  # type: ignore[union-attr]
+
+    def _read_on(self, who: int, upto: Optional[int] = None) -> None:
+        """Read the segments whose turn it is, and any that starts before
+        position ``upto`` whatever is missing in front of it."""
+        side = self.sides[who]
+        assert side is not None
+        while side.ahead:
+            position, _number, text, ack, stamp = side.ahead[0]
+            missing = position - side.next
+            unread = side.request is None and missing <= side.left  # of a body nobody reads
+            if missing > 0 and not unread and (upto is None or position >= upto):
+                return
+            heappop(side.ahead)
+            side.size -= len(text)
+            if missing < 0:
+                text = text[-missing:]
+            elif missing > 0:
+                if missing > side.left:
+                    if side.asks and side.end is not None and side.next <= side.end:
+                        self.unasked = True  # it lies behind the end of the last one
+                    self._cut(who)
+                    self.lost = True
+                    side.holes.append((side.next, position))
+                    del side.holes[:-_MAX_HOLES]
+                else:
+                    side.left -= missing
+                side.next = position
+            if text:
+                start = side.next
+                side.next += len(text)
+                self._read(who, text, start, ack, stamp)
+
+    def _read_late(
+        self, side: _Side, who: int, hole: tuple[int, int], position: int, text: str, ack: Optional[int], stamp: _Stamp
+    ) -> None:
+        """Read a segment for a hole that was gone past, by itself."""
+        text = text[: hole[1] - position]
+        late, lost = _Side(position), self.lost
+        late.asks, late.next = side.asks, position + len(text)
+        side.holes.remove(hole)
+        side.holes += [part for part in ((hole[0], position), (late.next, hole[1])) if part[0] < part[1]]
+        del side.holes[:-_MAX_HOLES]
+        self.sides[who], self.late = late, True
+        try:
+            self._read(who, text, position, ack, stamp)
+            self._cut(who)
+        finally:
+            self.sides[who], self.late, self.lost = side, False, lost
+
+    def _cut(self, who: int) -> None:
+        """The message end ``who`` was sending has no more to it. One whose
+        first line is there still counts (a snap length cuts every header)."""
+        side = self.sides[who]
+        if side is None:
+            return
+        head, side.head, side.searched = side.head, "", 0
+        match = _MESSAGE_RE.match(head) if _MESSAGE_START_RE.match(head) else None
+        position = side.next - len(head) if self.numbered else None
+        if match is not None:
+            whole_lines = head[: head.rfind("\n") + 1] or head
+            self._message(who, match, whole_lines, position, side.head_ack, side.stamp)
+            side.end = None  # it is not known how much was cut
+        elif _ASKING_RE.match(head):
+            method, target = head.split(None, 2)[:2]
+            message = _extract_request_from_block(method, target, "", head, "")
+            request = _Request(message, self.ends[who], self.ends[1 - who], position, side.head_ack, side.stamp)
+            request.size += 2 * len(head)
+            request.listed = len(head) > _MAX_HEADER_CHARS
+            request.sending = False
+            self._ask(request, self.sides[1 - who])
+            side.end = None
+        request, side.request, side.left, side.chunked = side.request, None, 0, False
+        if request is not None:
+            self._sent(request)
+
+    def _read(self, who: int, text: str, position: Optional[int], ack: Optional[int], stamp: _Stamp) -> None:
+        """Read the next bytes of end ``who``: at ``position``, in a segment
+        that acknowledged ``ack`` (None: the capture has no numbers)."""
+        side = self.sides[who]
+        assert side is not None
+        if position is None and (side.left or side.chunked) and _MESSAGE_START_RE.match(text):
+            side.left, side.chunked = 0, False  # no numbers to tell a missing segment by: the body has ended
+        held, searched = len(side.head), side.searched
+        if held:
+            text, side.head, side.searched = side.head + text, "", 0
+            if position is not None:
+                position -= held
+        start, size = 0, len(text)
+        while True:
+            end = min(start + side.left, size)
+            if side.request is not None:
+                self.kept += side.request.add(text[start:end], stamp)
+            side.left -= end - start
+            start = end
+            if side.left or (side.chunked and start >= size):
+                return
+            if side.chunked:
+                chunk = _CHUNK_RE.match(text, start)
+                side.left = int(chunk.group(1), 16) if chunk is not None else 0
+                if chunk is not None and side.left:
+                    start = chunk.end()
+                    continue
+                last = _HEADER_END_RE.search(text, chunk.end(1)) if chunk is not None else None
+                if last is None and size - start < _MAX_CHUNK_LINE and (chunk or text.find("\n", start + 2) < 0):
+                    begin, searched = start, 0
+                    break
+                side.chunked = False  # behind the last one, or what follows is no chunk
+                if last is not None:
+                    start = last.end()
+                    if position is not None:
+                        side.ends_at(position + start)
+                continue
+            if side.request is not None:
+                request, side.request = side.request, None
+                self._sent(request)
+            if start >= size:
+                return
+            if searched and _HEADER_END_RE.search(text, searched) is None:
+                begin, searched = 0, size
+                break
+            if held and not start and text.find("\n", held) < 0:
+                begin = 0  # its first line still has no end
+                break
+            match = side.find(text, start)
+            if match is None:
+                begin, searched = _open_line(text, start), 0
+                break
+            begin = match.start()
+            header_end = _HEADER_END_RE.search(text, match.end())
+            if header_end is None:
+                searched = size
+                break
+            if side.asks is None and begin == start and _MESSAGE_START_RE.match(text, begin):
+                side.asks = match.group(1) is not None
+            start, searched = header_end.end(), 0
+            self._message(
+                who, match, text[begin:start], None if position is None else position + begin,
+                side.head_ack if begin < held else ack, stamp,
             )
-        # RFC 9112 section 6.3: these have no body, whatever their headers say.
-        cursor = header_end + (0 if code < 200 or code in (204, 304) else _content_length(headers))
-        if cursor > len(buffer):
-            return out, "", 0, cursor - len(buffer)
-    return out, _unfinished_line(buffer[cursor:]), 0, 0
+        # From ``begin`` on it is a message that goes on in the next segment.
+        if begin >= held:
+            side.head_ack = ack
+        side.head = text[begin:]
+        side.searched = max(searched - begin - 3, 1) if searched else 0
+        side.stamp = stamp
+        if size - begin > _MAX_HEADER_CHARS:
+            self._cut(who)
+
+    def _message(
+        self, who: int, match: re.Match[str], block: str, position: Optional[int], ack: Optional[int], stamp: _Stamp
+    ) -> None:
+        """Take a message whose header block was read; its body comes next."""
+        side = self.sides[who]
+        assert side is not None
+        self.followed = True
+        if position is not None:
+            side.last, side.end, side.answer = position, None, None
+        method = match.group(1)
+        if method is not None:
+            message = _extract_request_from_block(method.upper(), match.group(2), match.group(3), block, "")
+            request = _Request(message, self.ends[who], self.ends[1 - who], position, ack, stamp)
+            request.size += 2 * len(block) + 128 * (len(message["headers"]) + len(message["params"]))  # type: ignore[arg-type]
+            side.expect_body(message["headers"], position, block)  # type: ignore[arg-type]
+            request.sending = side.left > 0 or side.chunked
+            side.request = request if request.sending else None
+            self._ask(request, self.sides[1 - who])
+            if self.sides[1 - who] is None and ack is not None:
+                self.sides[1 - who] = _Side(ack)
+            return
+        code = int(match.group(4))
+        headers, _body_start = _parse_headers(block.splitlines()[1:])
+        asked = self._asked(position)
+        method = str(asked.message["method"]) if asked is not None else ""
+        if code >= 200 or code == 101:
+            answer = side.answer = _Answer(
+                code, str(match.group(5) or "").strip(), headers.get("location", ""),
+                None if position is None else position + len(block),
+            )
+            if asked is not None:
+                self.waiting.popleft()
+                self._settle(asked, answer)
+            elif position is not None:
+                self._keep(position, answer)
+        elif position is not None:  # an interim answer: the final one follows it
+            behind = (position + len(block)) % SEQ_MODULO
+            if asked is not None:
+                asked.ack = behind
+            else:
+                self._keep(position, behind)
+        if code == 101 or (method == "CONNECT" and 200 <= code < 300):
+            for end in self.sides:
+                if end is not None:
+                    end.asks = None  # another protocol from here on, maybe HTTP again
+        else:  # RFC 9112 section 6.3: these have no body, whatever they declare
+            bodyless = code < 200 or code in (204, 304) or method == "HEAD"
+            side.expect_body({} if bodyless else headers, position, block)
+
+    def _ask(self, request: _Request, server: Optional[_Side]) -> None:
+        """Queue a request for its answer."""
+        self.kept += request.size
+        if request.listed and request.stamp[0] != self.counted:
+            self.counted = request.stamp[0]
+            self.packets += 1
+        if not self.numbered or request.ack is None:
+            self.pipelined = True  # nothing tells whose an answer is but the order
+        else:
+            due = self._due(request)
+            if request.ack == self.last_ack or due != request.ack:
+                self.pipelined = True  # sent before all of the last answer had come
+            if not self.late:
+                self.last_ack = request.ack
+                if self.unasked and not self.waiting and self._starts_at(server) in (due, request.ack):
+                    self.pipelined = self.lost = True  # what comes next answers the missing one
+                self.unasked = False
+            if not self.waiting or (self.waiting[0].position or 0) > (request.position or 0):
+                request.ack = due  # no other is before it
+                answer = None if self.pipelined and self.lost else self._take(due)
+                while isinstance(answer, int):
+                    request.ack = answer
+                    answer = self._take(answer)
+                if answer is not None:
+                    if request.message["method"] == "HEAD":
+                        answer.end = answer.body
+                        if server is not None and server.answer is answer:
+                            server.no_body()
+                    self._settle(request, answer)
+                    return
+            if self.late and server is not None and relative_seq(server.next - len(server.head), request.ack) > 0:
+                self._settle(request, None)  # its answer went by unseen
+                return
+            if server is not None and not (self.pipelined or self.late):
+                self._expect_answer(server, server.next + relative_seq(request.ack, server.next))
+        if len(self.waiting) >= _MAX_UNANSWERED:
+            self._settle(self.waiting.popleft(), None)
+            self.lost = self.lost or self.pipelined
+        index = len(self.waiting)
+        while index and request.position is not None and (self.waiting[index - 1].position or 0) > request.position:
+            index -= 1  # captured behind requests that were sent after it
+        self.waiting.insert(index, request)
+
+    def _expect_answer(self, server: _Side, position: int) -> None:
+        """A request was sent when the client had the server's bytes up to
+        ``position``: all of the last answer, unless it does not wait for them."""
+        answer = server.answer
+        if answer is not None and answer.body == position and (self.answered is None or self.answered.answer is not answer):
+            server.no_body()  # the client went on where one would start: the HEAD is missing, so far
+        if position > server.next or (position == server.next and (self.lost or not (server.left or server.chunked))):
+            if not self.waiting or position == server.next:
+                # Whatever the bytes before were taken for, the answer starts here.
+                server.left, server.chunked = position - server.next, False
+                server.head, server.searched = "", 0
+                self.lost = False
+        elif server.last is not None and server.last < position and (server.end is None or position < server.end):
+            self.pipelined = True  # sent before the end of the last answer
+        else:
+            self.lost = True  # the answer went by unseen
+
+    def _starts_at(self, server: Optional[_Side]) -> Optional[int]:
+        """Where the answer behind the last one that found its request starts."""
+        if self.answered is None:
+            return None if server is None else server.first % SEQ_MODULO
+        answer = self.answered.answer
+        return None if answer is None or answer.end is None else answer.end % SEQ_MODULO
+
+    def _due(self, request: _Request) -> Optional[int]:
+        """Where the answer to ``request`` starts: behind all the client had by
+        then, and behind the answer to the request before it."""
+        last = self.answered
+        if last is None or last.answer is None or last.answer.end is None or request.ack is None:
+            return request.ack
+        if (last.position or 0) >= (request.position or 0) or relative_seq(last.answer.end, request.ack) <= 0:
+            return request.ack
+        return last.answer.end % SEQ_MODULO
+
+    def _asked(self, position: Optional[int]) -> Optional[_Request]:
+        """The request that an answer at ``position`` of the server's bytes is for."""
+        waiting = self.waiting
+        if not waiting:
+            return None
+        if position is None:
+            return None if self.lost else waiting[0]
+        if self.pipelined:
+            waiting[0].ack = self._due(waiting[0])
+            return waiting[0] if not self.lost and waiting[0].ack in (None, position % SEQ_MODULO) else None
+        while len(waiting) > 1 and relative_seq(position, waiting[1].ack or 0) >= 0:
+            # The client had its answer before it sent the next: the capture lacks it.
+            self._settle(waiting.popleft(), None)
+        behind = relative_seq(position, waiting[0].ack or 0)
+        if behind < 0 or (behind and self.lost):
+            return None
+        self.lost = False
+        return waiting[0]
+
+    def _keep(self, position: int, answer: Union[_Answer, int]) -> None:
+        """Hold an answer whose request may still come."""
+        self._take(position % SEQ_MODULO)
+        self.early[position % SEQ_MODULO] = answer
+        self.kept += 256 if isinstance(answer, int) else answer.size
+        if len(self.early) > _MAX_EARLY:
+            self._take(next(iter(self.early)))
+
+    def _take(self, position: Optional[int]) -> Union[_Answer, int, None]:
+        answer = self.early.pop(position, None) if position is not None else None
+        if answer is not None:
+            self.kept -= 256 if isinstance(answer, int) else answer.size
+        return answer
+
+    def _settle(self, request: _Request, answer: Optional[_Answer]) -> None:
+        request.answer, request.answered = answer, True
+        self.answered = request
+        if not request.sending:
+            self._finish(request)
+
+    def _sent(self, request: _Request) -> None:
+        request.sending = False
+        if request.answered:
+            self._finish(request)
+
+    def _finish(self, request: _Request) -> None:
+        self.kept -= request.size
+        if request.listed:
+            self.done(request)
 
 
 @memoize_analysis
@@ -602,71 +1058,74 @@ def analyze_webrequests(
     server_counts: Counter[str] = Counter()
     risk_level_counts: Counter[str] = Counter()
     requests: list[WebRequestEntry] = []
-    Flow = tuple[str, str, int, int]
-    request_streams: dict[Flow, _HttpDirection] = {}
-    response_streams: dict[Flow, _HttpDirection] = {}
-    # Requests in the order sent; HTTP/1.1 answers in that order.
-    unanswered: dict[Flow, deque[dict[str, object]]] = {}
+    connections: dict[tuple[tuple[str, int], tuple[str, int]], _Connection] = {}
     held_chars = 0
+    listed_bodies = 0
+    cut_bodies = 0
     dropped_requests = 0
     skipped_packets = 0
     first_skip_error: str | None = None
 
-    def _parse_segment(streams, key, text, consume):  # type: ignore[no-untyped-def]
-        """The messages ``text`` completes in its direction's stream."""
-        nonlocal held_chars
-        stream = streams.get(key) or _HttpDirection()
-        held_chars -= stream.size
-        joined = stream.add(text)
-        found: list = []
-        if joined is not None:
-            found, rest, need, skip = consume(joined)
-            stream.hold(rest, need, skip)
-        streams.pop(key, None)  # re-inserted last: the first one is the longest idle
-        if stream.size or stream.skip:
-            streams[key] = stream
-            held_chars += stream.size
-        while held_chars > _MAX_HELD_CHARS and streams:
-            held_chars -= streams.pop(next(iter(streams))).size
-        return found
-
-    def _record(entry: dict[str, object], answer: Optional[tuple[int, str, str]]) -> None:
-        """Count and list a request whose response is known, or known not to come."""
-        nonlocal dropped_requests
-        code, reason, location = answer or (None, "", "")
-        entry.update(response_code=code, response_name=reason or "-", response_location=location)
+    def _record(request: _Request) -> None:
+        """Count and list a request whose answer is known, or known not to come."""
+        nonlocal dropped_requests, listed_bodies, cut_bodies
+        message = request.message
+        method = str(message["method"] or "-")
+        host = str(message["host"] or "-")
+        uri = str(message["uri"] or "-")
+        request_line = str(message["request_line"])
+        headers: dict[str, str] = message["headers"]  # type: ignore[assignment]
+        params: list[tuple[str, str]] = message["params"]  # type: ignore[assignment]
+        body = "".join(request.body)
+        answer = request.answer
+        code, reason, location = (answer.code, answer.reason, answer.location) if answer else (None, "", "")
         if not _matches_search(
-            **{
-                name: entry[name]
-                for name in (
-                    "method", "host", "uri", "request_line", "headers", "params", "body",
-                    "response_code", "response_name", "response_location",
-                )
-            }  # type: ignore[arg-type]
+            method=method, host=host, uri=uri, request_line=request_line, headers=headers, params=params,
+            body=body, response_code=code, response_name=reason or "-", response_location=location,
         ):
             return
-        method, host, uri = str(entry["method"]), str(entry["host"]), str(entry["uri"])
-        if post_filter_enabled and method.upper() != "POST":
+        if post_filter_enabled and method != "POST":
             return
-        if high_filter_enabled and str(entry["risk_level"]).lower() == "low":
+        (src_ip, src_port), (dst_ip, dst_port) = request.source, request.target
+        risk_score, risk_level, risk_reasons = _score_request(method, dst_ip, uri, headers, params, body)
+        if high_filter_enabled and risk_level.lower() == "low":
             return
-        risk_level_counts[str(entry["risk_level"])] += 1
+        risk_level_counts[risk_level] += 1
         method_counts[method] += 1
-        port = int(entry["dst_port"] or 0)  # type: ignore[call-overload]
-        if port > 0:
-            request_port_counts[port] += 1
-            if port in COMMON_HTTP_PROXY_PORTS:
-                proxy_port_counts[port] += 1
-        if host and host != "-":
+        if dst_port > 0:
+            request_port_counts[dst_port] += 1
+            if dst_port in COMMON_HTTP_PROXY_PORTS:
+                proxy_port_counts[dst_port] += 1
+        if host != "-":
             host_counts[host] += 1
-        if uri and uri != "-":
+        if uri != "-":
             uri_counts[uri] += 1
-        client_counts[str(entry["src_ip"])] += 1
-        server_counts[str(entry["dst_ip"])] += 1
+        client_counts[src_ip] += 1
+        server_counts[dst_ip] += 1
         if len(requests) >= MAX_WEB_REQUESTS:
             dropped_requests += 1
             return
-        requests.append(WebRequestEntry(**entry))  # type: ignore[arg-type]
+        short = listed_bodies >= _MAX_LISTED_BODIES and len(body) > _SHORT_BODY
+        if short:
+            body = body[:_SHORT_BODY]
+        listed_bodies += len(body)
+        cut_bodies += int(short or request.room < 0)
+        role = ("client" if src_ip == target_ip_value else "server") if scoped else "unscoped"
+        requests.append(
+            WebRequestEntry(
+                packet_number=request.stamp[0], ts=request.stamp[1], src_ip=src_ip, dst_ip=dst_ip,
+                src_port=src_port, dst_port=dst_port, target_role=role, method=method, host=host, uri=uri,
+                http_version=str(message["http_version"] or "-"), params=params, headers=headers,
+                request_line=request_line, body=body, response_code=code, response_name=reason or "-",
+                response_location=location, risk_score=risk_score, risk_level=risk_level,
+                risk_reasons=risk_reasons,
+            )
+        )
+
+    def _close(connection: _Connection) -> None:
+        nonlocal http_packets
+        connection.close()
+        http_packets += connection.packets
 
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
         total_packets += 1
@@ -678,75 +1137,47 @@ def analyze_webrequests(
             if scoped and src_ip != target_ip_value and dst_ip != target_ip_value:
                 continue
 
-            payload = _payload(tcp_layer)
-            if not payload:
+            payload = transport_payload(tcp_layer)
+            flags = int(getattr(tcp_layer, "flags", 0) or 0)
+            seq = int(getattr(tcp_layer, "seq", 0) or 0)
+            syn = bool(flags & 0x02 and seq)  # scapy's default is a SYN numbered 0, data or not
+            if not payload and not syn:
                 continue
-            text = payload.decode("latin-1", errors="ignore")
-            src_port = int(getattr(tcp_layer, "sport", 0) or 0)
-            dst_port = int(getattr(tcp_layer, "dport", 0) or 0)
-            s_port, d_port = src_port, dst_port
-            stream_key = (src_ip, dst_ip, s_port, d_port)
-
-            answers = _parse_segment(response_streams, stream_key, text, _consume_http_responses)
-            waiting = unanswered.get((dst_ip, src_ip, d_port, s_port)) if answers else None
-            for answer in answers:
-                if not waiting:
-                    break  # its request is not in the capture
-                _record(waiting.popleft(), answer)
-
-            parsed_requests = _parse_segment(request_streams, stream_key, text, _consume_http_requests)
-            if not parsed_requests:
-                continue
-            http_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
-            target_role = (
-                "client"
-                if (scoped and src_ip == target_ip_value)
-                else ("server" if scoped else "unscoped")
-            )
-            for item in parsed_requests:
-                method = str(item.get("method", "") or "-")
-                host = str(item.get("host", "") or "-")
-                uri = str(item.get("uri", "") or "-")
-                headers = dict(item.get("headers", {}) or {})
-                params = list(item.get("params", []) or [])
-                body = str(item.get("body", "") or "")
-                risk_score, risk_level, risk_reasons = _score_request(
-                    method, dst_ip, uri, headers, params, body
-                )
-                queue = unanswered.setdefault(stream_key, deque())
-                if len(queue) >= _MAX_UNANSWERED:
-                    _record(queue.popleft(), None)
-                queue.append(
-                    {
-                        "packet_number": total_packets,
-                        "ts": ts,
-                        "src_ip": src_ip,
-                        "dst_ip": dst_ip,
-                        "src_port": src_port,
-                        "dst_port": dst_port,
-                        "target_role": target_role,
-                        "method": method,
-                        "host": host,
-                        "uri": uri,
-                        "http_version": str(item.get("http_version", "") or "-"),
-                        "params": params,
-                        "headers": headers,
-                        "request_line": str(item.get("request_line", "") or ""),
-                        "body": body,
-                        "risk_score": risk_score,
-                        "risk_level": risk_level,
-                        "risk_reasons": risk_reasons,
-                    }
-                )
+            text = payload.decode("latin-1")
+            ack = int(getattr(tcp_layer, "ack", 0) or 0) if flags & 0x10 else None
+            source = (src_ip, int(getattr(tcp_layer, "sport", 0) or 0))
+            target = (dst_ip, int(getattr(tcp_layer, "dport", 0) or 0))
+            who = int(source > target)
+            ends = (target, source) if who else (source, target)
+            connection = connections.pop(ends, None)
+            if connection is not None:
+                held_chars -= connection.held
+                if connection.superseded(who, seq, ack, syn):
+                    _close(connection)
+                    connection = None
+            if connection is None:
+                if "HTTP/" not in text and _open_line(text, 0) == len(text):
+                    continue
+                connection = _Connection(ends, _record)
+            try:
+                if text:
+                    stamp = (total_packets, safe_float(getattr(pkt, "time", None)))
+                    connection.segment(who, seq + 1 if syn else seq, ack, text, stamp)
+            finally:
+                if connection.held:  # re-inserted last: the first one is the longest idle
+                    connections[ends] = connection
+                    held_chars += connection.held
+            while held_chars > _MAX_HELD_CHARS and connections:
+                connection = connections.pop(next(iter(connections)))
+                held_chars -= connection.held
+                _close(connection)
         except Exception as exc:  # noqa: BLE001 — one malformed segment must not end the pass
             skipped_packets += 1
             if first_skip_error is None:
                 first_skip_error = f"{type(exc).__name__}: {exc}"
 
-    for queue in unanswered.values():
-        for entry in queue:
-            _record(entry, None)
+    for connection in connections.values():
+        _close(connection)
 
     if skipped_packets:
         errors.append(
@@ -757,6 +1188,11 @@ def analyze_webrequests(
         errors.append(
             f"{dropped_requests} request(s) beyond the first {MAX_WEB_REQUESTS} were counted "
             "but not listed (PCAPPER_MAX_WEB_REQUESTS)."
+        )
+    if cut_bodies:
+        errors.append(
+            f"{cut_bodies} request bod{'y is' if cut_bodies == 1 else 'ies are'} listed in part: up to "
+            f"{MAX_REQUEST_BODY} bytes of each are kept (PCAPPER_MAX_WEB_REQUEST_BODY), {_MAX_LISTED_BODIES} of all."
         )
 
     requests.sort(

@@ -248,23 +248,6 @@ class TestWebRequests:
             (entry,) = analyze_webrequests(capture, show_status=False).requests
             assert (entry.uri, entry.host, entry.body) == ("/form", "x.example.com", "user=a&pw=b")
 
-    def test_a_download_costs_what_its_size_does(self) -> None:
-        """The buffer was joined and searched from its start for every packet:
-        16 MB took 20 s, twice that four times as long."""
-        from pcapper.webrequests import _consume_http_responses, _HttpDirection
-
-        stream, segment, searched = _HttpDirection(), "a" * 1400, 0
-        text = "HTTP/1.1 200 OK\r\nContent-Length: 14000000\r\n\r\n"
-        for _ in range(10_000):
-            joined = stream.add(text)
-            text = segment
-            if joined is not None:
-                searched += len(joined)
-                _found, rest, need, skip = _consume_http_responses(joined)
-                stream.hold(rest, need, skip)
-        assert searched < 100_000
-        assert stream.size == 0
-
 
 class TestLookups:
     def test_an_api_key_does_not_follow_a_redirect(self) -> None:

@@ -27,12 +27,13 @@ Every report was run over 49 synthetic hostile captures (one repeated token on e
 #### Fixed
 
 - **`--kerberos` crashed on captures with Kerberos traffic to report**, and **`--streams -v` on any capture with a TCP stream** (`TypeError`). Both came in with the report review below, after 3.6.0, so no release had them.
-- **`--webrequests` gave each response to the wrong request.** On a kept-alive connection the status of `/admin` was shown on the request after it. Requests and responses are now paired in order; HEAD answers, interim (1xx) responses and pipelined requests are handled.
+- **`--webrequests` gave each response to the wrong request.** On a kept-alive connection the status of `/admin` was shown on the request after it. Connections are now read by their sequence numbers, and a request gets the answer that starts at the byte it acknowledged. HEAD answers, interim (1xx) responses, `101 Switching Protocols`, answers sent before an upload is complete, chunked bodies and pipelined requests are handled, and segments that a capture repeats, swaps or lacks no longer shift the answers after them. A request whose answer is not in the capture has no status, rather than the next one's. Checked against tshark on 1,082 captures with 41,376 requests: 37,780 statuses agree and none contradicts it; before, 14,589 agreed, 1,178 were wrong and 21,992 were missing. Pipelined requests in a capture with missing packets can still be paired wrongly.
+- **`--webrequests` keeps chunked uploads**, and says when a request's body is listed in part.
 - **A CoAP option longer than any integer** no longer drops its packet from the analysis.
 
 #### Performance
 
-- **`--webrequests` on a download** re-read everything received so far for each packet: 16 MB took 20 s and now takes 1.6 s, and time grows in step with size. At most 1 MB of a request's body is kept (`PCAPPER_MAX_WEB_REQUEST_BODY`).
+- **`--webrequests` on a download** re-read everything received so far for each packet: 16 MB took 14 s and now takes 1 s, and time grows in step with size. At most 1 MiB of a request's body is kept (`PCAPPER_MAX_WEB_REQUEST_BODY`) and 256 MiB of all bodies; requests waiting for an answer, as every one does in a capture of one direction, have a limit of 256 MiB too.
 - **One long value no longer pads a whole table.** The `--coap -v` report of a 7 MB capture was 474 MB, nearly all spaces; it is 3 MB. The value is still shown whole.
 - **The packet cache is sized to the memory of a Windows machine**, as on Linux, instead of a fixed million packets.
 
