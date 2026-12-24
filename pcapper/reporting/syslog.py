@@ -37,7 +37,7 @@ def render_syslog_summary(summary: SyslogSummary, limit: int = 12, verbose: bool
                        f"port {ports}" if ports else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     messages = list(getattr(summary, "messages", None) or [])
     texts = [m for m in messages if is_text_message(str(m.get("message") or ""))]

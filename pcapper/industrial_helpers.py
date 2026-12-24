@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable, Generator, Iterable
 
 from .ot_ports import foreign_service_reply
+from .utils import is_private_ip as _is_private_ip
 from .utils import is_public_ip as _is_public_ip
 from .utils import packet_length
 
@@ -70,6 +71,25 @@ class IndustrialAnomaly:
     evidence: list[str] = field(default_factory=list)
 
 
+def public_exposure(protocol_name: str, endpoints: Iterable[object]) -> tuple[str, str, str] | None:
+    """(severity, title, description) for an OT protocol seen with public
+    endpoints, or None. Crossing from private to public addresses is HIGH
+    (exposure or remote access); with every endpoint public the capture
+    cannot tell an internet-exposed device from a network numbered in public
+    space (utilities and labs own such blocks): MEDIUM, to check."""
+    seen = {str(ip) for ip in endpoints if ip}
+    public = sorted(ip for ip in seen if _is_public_ip(ip))
+    if not public:
+        return None
+    shown = ", ".join(public[:5])
+    if any(_is_private_ip(ip) for ip in seen):
+        return ("HIGH", f"{protocol_name} Exposure to Public IP",
+                f"{protocol_name} traffic observed with public endpoint(s): {shown}.")
+    return ("MEDIUM", f"{protocol_name} on Public Addresses",
+            f"Every {protocol_name} endpoint is a public address ({shown}): an internet-exposed device, "
+            "or a network numbered in public space. Check whether these addresses are routed to the internet.")
+
+
 def append_public_exposure_anomaly(
     analysis: "IndustrialAnalysis",
     protocol_name: str,
@@ -88,21 +108,16 @@ def append_public_exposure_anomaly(
     outer ``analyze_<protocol>`` function that owns the object is the one
     memoized, after all post-processing has run.
     """
-    public_endpoints = [
-        ip
-        for ip in set(analysis.src_ips) | set(analysis.dst_ips)
-        if _is_public_ip(ip)
-    ]
-    if public_endpoints and len(analysis.anomalies) < max_anomalies:
-        shown = ", ".join(sorted(public_endpoints)[:5])
+    endpoints = set(analysis.src_ips) | set(analysis.dst_ips)
+    public_endpoints = [ip for ip in endpoints if _is_public_ip(ip)]
+    exposure = public_exposure(protocol_name, endpoints)
+    if exposure is not None and len(analysis.anomalies) < max_anomalies:
+        severity, title, description = exposure
         analysis.anomalies.append(
             IndustrialAnomaly(
-                severity="HIGH",
-                title=f"{protocol_name} Exposure to Public IP",
-                description=(
-                    f"{protocol_name} traffic observed with public endpoint(s): "
-                    f"{shown}."
-                ),
+                severity=severity,
+                title=title,
+                description=description,
                 src="*",
                 dst="*",
                 ts=0.0,

@@ -197,6 +197,8 @@ def analyze_exfil(
     total_bytes = 0
     outbound_bytes = 0
     outbound_flow_bytes: Counter[tuple[str, str, str, Optional[int]]] = Counter()
+    # The replies on the same flows (internal, public, proto, service port).
+    inbound_flow_bytes: Counter[tuple[str, str, str, Optional[int]]] = Counter()
     outbound_flow_packets: Counter[tuple[str, str, str, Optional[int]]] = Counter()
     outbound_flow_first: dict[tuple[str, str, str, Optional[int]], float] = {}
     outbound_flow_last: dict[tuple[str, str, str, Optional[int]], float] = {}
@@ -320,6 +322,8 @@ def analyze_exfil(
                         external_dsts[dst_ip] += pkt_len
                         if dst_port is not None and dst_port > 0:
                             outbound_port_bytes[(proto, dst_port)] += pkt_len
+                    elif is_public_ip(src_ip) and is_private_ip(dst_ip):
+                        inbound_flow_bytes[(dst_ip, src_ip, proto, src_port)] += pkt_len
 
                     if is_private_ip(src_ip) and is_private_ip(dst_ip):
                         flow_key = (src_ip, dst_ip, proto, dst_port)
@@ -428,6 +432,8 @@ def analyze_exfil(
                 external_dsts[dst_ip] += pkt_len
                 if dst_port is not None and dst_port > 0:
                     outbound_port_bytes[(proto, dst_port)] += pkt_len
+            elif is_public_ip(src_ip) and is_private_ip(dst_ip):
+                inbound_flow_bytes[(dst_ip, src_ip, proto, src_port)] += pkt_len
 
             if is_private_ip(src_ip) and is_private_ip(dst_ip):
                 flow_key = (src_ip, dst_ip, proto, dst_port)
@@ -512,6 +518,7 @@ def analyze_exfil(
                     "bytes": bytes_sent,
                     "packets": counter_packets.get((src, dst, proto, dst_port), 0),
                     "duration_seconds": duration,
+                    "in_bytes": inbound_flow_bytes.get((src, dst, proto, dst_port), 0),
                 }
             )
         return rows

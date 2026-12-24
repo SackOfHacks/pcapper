@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from . import _style as st
 from ._common import _render_deterministic_checks
 from ._kv import counter_line
+from ..netbios import chromium_probe_names
 
 if TYPE_CHECKING:
     from ..netbios import NetbiosAnalysis
@@ -78,7 +79,10 @@ def render_netbios_summary(summary: "NetbiosAnalysis") -> str:
     dcs = sorted(getattr(summary, "announced_dcs", set()) or set())
     masters = sorted((getattr(summary, "master_browsers", set()) or set()) - set(dcs))
     browser_hosts = getattr(summary, "browser_hosts", {}) or {}
-    rep.scope(st.join([st.plural(len(summary.hosts), "host"), st.plural(len(summary.unique_names), "name"),
+    claimed = sum(len(h.names) for h in summary.hosts.values())
+    queried = getattr(summary, "queried_names", None) or Counter()
+    rep.scope(st.join([st.plural(len(summary.hosts), "host"), st.plural(claimed, "name") + " claimed" if claimed else "",
+                       f"{st.plural(len(queried), 'name')} queried" if queried else "",
                        f"{summary.name_conflicts} name conflicts" if summary.name_conflicts else "",
                        f"{summary.browser_elections} browser elections" if summary.browser_elections else ""]))
     infra = [f"DC {ip}" + (f" ({browser_hosts[ip].name})" if browser_hosts.get(ip) and browser_hosts[ip].name else "")
@@ -89,20 +93,23 @@ def render_netbios_summary(summary: "NetbiosAnalysis") -> str:
         rep.scope(reason)
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     host_rows = []
     for ip, host in sorted(summary.hosts.items(), key=lambda kv: (not kv[1].is_domain_controller, not kv[1].is_master_browser, kv[0])):
         roles = ", ".join(r for r, on in (("DC", host.is_domain_controller), ("master browser", host.is_master_browser)) if on)
-        names = ", ".join(f"{n.name.strip()}<{n.suffix:02X}> {n.type_str}" for n in host.names) or "-"
-        host_rows.append([ip, names, host.mac or "-", st.caution(roles) if roles else "", host.group_name or "-"])
-    rep.section("Hosts", st.table(["IP", "Names", "MAC", "Roles", "Group"], host_rows, widths=(None, 80), max_rows=15,
+        names = ", ".join(f"{n.name.strip()}<{n.suffix:02X}> {n.type_str}" for n in host.names)
+        if not names and browser_hosts.get(ip) is not None and browser_hosts[ip].name:
+            names = f"{browser_hosts[ip].name} (announced)"
+        group = host.group_name or (browser_hosts[ip].domain if browser_hosts.get(ip) is not None else "") or "-"
+        host_rows.append([ip, names or "-", host.mac or "-", st.caution(roles) if roles else "", group])
+    rep.section("Hosts", st.table(["IP", "Names", "MAC", "Roles", "Group"], host_rows, widths=(None, 60), max_rows=15,
                                   noun="host"))
     rep.section("Browser announcements", st.table(
         ["Host", "IP", "OS", "Domain", "Roles", "Comment"],
         [[b.name or "-", ip, b.os_label, b.domain or "-", ", ".join(b.roles) or "-", b.comment or "-"]
          for ip, b in sorted(browser_hosts.items(), key=lambda kv: (not kv[1].is_domain_controller, kv[0]))],
-        widths=(None, None, None, None, 40, 32), max_rows=15, noun="host",
+        widths=(None, None, 24, None, 30, 16), max_rows=15, noun="host",
     ) + st.kv([counter_line("Workgroups/domains", getattr(summary, "browser_domains", None), 6)]))
     seen: set = set()
     logon_rows = []
@@ -123,10 +130,20 @@ def render_netbios_summary(summary: "NetbiosAnalysis") -> str:
         counter_line("Beaconing", summary.beacon_candidates, 4),
         ("Exfil candidates", st.top(summary.exfil_candidates, 4, fmt=lambda k, v: f"{k} ({st.size(v)})")),
     ]))
+    probes = set(chromium_probe_names(n for n in queried if n not in (getattr(summary, "name_responders", None) or {})))
+    responders = getattr(summary, "name_responders", None) or {}
+    askers = getattr(summary, "name_askers", None) or {}
+    rep.section("Names queried", st.table(
+        ["Name", "Asked by", "Queries", "Answered by"],
+        [[name, ", ".join(askers.get(name, [])[:3]) or "-", st.count(n),
+          ", ".join(responders.get(name, [])[:3]) or (st.dim("random: Chromium probe") if name in probes else "-")]
+         for name, n in queried.most_common()],
+        align="llrl", widths=(24, 34, None, 40), max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, noun="name",
+    ))
     rep.section("Identities", st.kv([
         counter_line("SMB users", summary.smb_users, 8),
         counter_line("SMB domains", summary.smb_domains, 6),
-        counter_line("Names seen", summary.observed_users, 10),
+        counter_line("Accounts and workstations", summary.observed_users, 10),
     ]))
     # Repeated bids from one candidate collapse to one row with a count.
     elections: dict[tuple, list] = {}
@@ -216,4 +233,11 @@ def render_netbios_summary(summary: "NetbiosAnalysis") -> str:
             ("public_netbios_exposure", "Public NetBIOS Exposure"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    poisoned = [f for f in findings if f.title == "NBNS poisoning"]
+    rep.chain(
+        ("--ntlm", "the NTLM logons the poisoned hosts then sent") if poisoned else None,
+        (f"--hostdetails -ip {poisoned[0].src}", "the answering host") if poisoned and poisoned[0].src else None,
+        ("--dnsqueries", "the same names asked of DNS, LLMNR and mDNS") if queried else None,
+        ("--smb", "the sessions over NetBIOS (TCP/139)") if summary.sessions else None,
+    )
     return rep.render()

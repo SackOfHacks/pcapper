@@ -40,7 +40,7 @@ def render_wlan_summary(summary: WlanSummary) -> str:
     rep.scope(st.top(summary.security_counts, 6))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     rep.section("WPA handshakes", [f"  {st.dim('Crackable offline (hashcat -m 22000) when the 4-way exchange is complete.')}"] + st.table(
         ["BSSID", "Station", "EAPOL frames"],

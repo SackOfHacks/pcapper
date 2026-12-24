@@ -74,23 +74,32 @@ def render_services_summary(summary: ServiceSummary, verbose: bool = False) -> s
         f"{summary.total_services - len(confirmed)} inferred/UDP (-v)" if not show_all and summary.total_services > len(confirmed) else "",
     ]))
     tids = _services_mitre_techniques(summary)
-    if tids:
-        rep.scope("ATT&CK: " + ", ".join(tids))
+    if tids and findings:  # techniques for findings, not for an inventory
+        # The IDs; the names are -v (four of them ran off the line).
+        rep.scope("ATT&CK: " + ", ".join(tids if show_all else [t.split(" ", 1)[0] for t in tids]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     # A public server address is an external site in a client capture and
     # internet exposure when the server is yours: the Scope column says
     # which side of the boundary it is on, the analyst knows which applies.
     from ..utils import is_public_ip
 
+    # The network's own servers first -- its attack surface -- then the
+    # external servers its hosts used, busiest first; in a client capture
+    # those are the websites visited, and --ips / --tls are theirs.
+    internal = sorted((a for a in shown if not is_public_ip(a.ip)), key=lambda a: (str(a.ip), int(a.port or 0)))
+    external = sorted((a for a in shown if is_public_ip(a.ip)), key=lambda a: -int(a.bytes or 0))
+    listed = internal + (external if show_all else external[:10])
     rep.section("Services", st.table(
         ["Address", "Port", "Proto", "Service", "Software", "Clients", "Bytes", "Scope"] + (["Discovery"] if show_all else []),
         [[a.ip, a.port, a.protocol, a.service_name, a.software or "-", st.count(len(a.clients)), st.size(a.bytes),
           "public" if is_public_ip(a.ip) else "private"]
-         + ([getattr(a, "discovery_method", "observed")] if show_all else []) for a in shown],
-        align="lrlllrrl", widths=(None, None, None, None, 50), max_rows=25, noun="service",
-    ) or [f"  {st.dim('no handshake-confirmed TCP services (-v includes inferred and UDP services)')}"])
+         + ([getattr(a, "discovery_method", "observed")] if show_all else []) for a in listed],
+        align="lrlllrrl", widths=(None, None, None, None, 30), max_rows=None if show_all else 25, noun="service",
+    ) + ([st.dim(f"  + {st.plural(len(external) - 10, 'external server')} (-v lists them)")]
+         if not show_all and len(external) > 10 else [])
+        or [f"  {st.dim('no handshake-confirmed TCP services (-v includes inferred and UDP services)')}"])
     exposed = [p for p in (getattr(summary, "boundary_exposure_profiles", None) or []) if isinstance(p, dict)]
     rep.section("Boundary exposure", st.table(
         ["Asset", "Service", "Clients", "Packets"],

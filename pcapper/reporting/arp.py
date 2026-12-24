@@ -72,7 +72,7 @@ def render_arp_summary(summary: ArpSummary, limit: int = 15, verbose: bool = Fal
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     gw_macs = summary.gateway_mac_candidates or {}
     rep.section("Gateway", st.table(
@@ -91,7 +91,7 @@ def render_arp_summary(summary: ArpSummary, limit: int = 15, verbose: bool = Fal
         ["Time", "Event", "Source", "Destination"],
         [[st.ts(t.ts), _redact_in_text(t.detail), t.src, t.dst] for t in (summary.timeline or [])],
         widths=(None, 80), max_rows=10, noun="event",
-    ))
+    ), detail=True)  # the findings, in time order: the Findings above say them
     rep.section("Proxy ARP", st.table(
         ["MAC", "Destination targets", "Claimed addresses"],
         [[_mac(p.get("mac", "-")), p.get("dst_targets", "-"), p.get("claimed_ips", "-")] for p in (summary.proxy_arp_candidates or [])],

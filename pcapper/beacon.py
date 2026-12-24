@@ -138,6 +138,9 @@ class BeaconSummary:
     explainability: list[str] = field(default_factory=list)
     detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # The names each beacon destination answered to in this capture (DNS
+    # answers, HTTP Host headers): a CDN or C2 IP rotates, its name does not.
+    dst_names: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _flow_key(
@@ -1874,11 +1877,25 @@ def analyze_beacons(
             "No high-stability low-jitter beaconing pattern dominated the capture"
         )
 
+    names: dict[str, Counter[str]] = defaultdict(Counter)
+    for qname, answers in (getattr(dns_summary, "answers_by_qname", None) or {}).items():
+        for answer in answers or ():
+            if is_valid_ip(str(answer)):
+                names[str(answer)][str(qname).strip(".").lower()] += 1
+    for host, ips in (getattr(http_summary, "host_ip_counts", None) or {}).items():
+        bare = str(host).split(":", 1)[0].strip().lower()
+        if bare and not is_valid_ip(bare):
+            for ip_value, n in dict(ips or {}).items():
+                names[str(ip_value)][bare] += int(n or 0) + 1  # the name the client itself asked for
+    wanted = {c.dst_ip for c in candidates} | {c.src_ip for c in candidates}
+    dst_names = {ip: [n for n, _c in names[ip].most_common(2)] for ip in sorted(wanted) if names.get(ip)}
+
     return BeaconSummary(
         path=path,
         total_packets=total_packets,
         candidate_count=len(candidates),
         candidates=candidates,
+        dst_names=dst_names,
         http_post_beacons=http_post_beacons,
         protocol_beacon_checks=protocol_beacon_checks,
         deterministic_checks=deterministic_checks,

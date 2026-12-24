@@ -153,25 +153,39 @@ CIP_GENERAL_STATUS = {
     0x13: "Vendor specific error",
 }
 
+# CIP object classes as Wireshark's cip dissector names them (tshark 4.6
+# -G values), plus the Rockwell objects pycomm3 names (0x6B, 0x6C, 0x8B).
 CIP_CLASS_NAMES = {
-    0x01: "Identity",
-    0x02: "Message Router",
-    0x03: "DeviceNet",
-    0x04: "Assembly",
-    0x05: "Connection",
-    0x06: "Connection Manager",
-    0x07: "Register",
-    0x08: "Discrete Input Point",
-    0x09: "Discrete Output Point",
-    0x0A: "Analog Input Point",
-    0x0B: "Analog Output Point",
-    0x0C: "Analog Input Group",
-    0x0D: "Analog Output Group",
-    0x0E: "Programmable Controller",
-    0x0F: "Discrete Input Group",
-    0x10: "Discrete Output Group",
-    0x11: "Discrete Group",
-    0x37: "File Object",
+    0x01: "Identity", 0x02: "Message Router", 0x03: "DeviceNet", 0x04: "Assembly",
+    0x05: "Connection", 0x06: "Connection Manager", 0x07: "Register", 0x08: "Discrete Input Point",
+    0x09: "Discrete Output Point", 0x0A: "Analog Input Point", 0x0B: "Analog Output Point",
+    0x0E: "Presence Sensing", 0x0F: "Parameter", 0x10: "Parameter Group", 0x12: "Group",
+    0x1D: "Discrete Input Group", 0x1E: "Discrete Output Group", 0x1F: "Discrete Group",
+    0x20: "Analog Input Group", 0x21: "Analog Output Group", 0x22: "Analog Group",
+    0x23: "Position Sensor", 0x24: "Position Controller Supervisor", 0x25: "Position Controller",
+    0x26: "Block Sequencer", 0x27: "Command Block", 0x28: "Motor Data", 0x29: "Control Supervisor",
+    0x2A: "AC/DC Drive", 0x2B: "Acknowledge Handler", 0x2C: "Overload", 0x2D: "Softstart",
+    0x2E: "Selection", 0x30: "S-Device Supervisor", 0x31: "S-Analog Sensor", 0x32: "S-Analog Actuator",
+    0x33: "S-Single Stage Controller", 0x34: "S-Gas Calibration", 0x35: "Trip Point", 0x37: "File",
+    0x38: "S-Partial Pressure", 0x39: "Safety Supervisor", 0x3A: "Safety Validator",
+    0x3B: "Safety Discrete Output Point", 0x3C: "Safety Discrete Output Group",
+    0x3D: "Safety Discrete Input Point", 0x3E: "Safety Discrete Input Group",
+    0x3F: "Safety Dual Channel Output", 0x40: "S-Sensor Calibration", 0x41: "Event Log",
+    0x42: "Motion Device Axis", 0x43: "Time Sync", 0x44: "Modbus", 0x45: "Originator Connection List",
+    0x46: "Modbus Serial Link", 0x47: "Device Level Ring (DLR)", 0x48: "QoS",
+    0x49: "Safety Analog Input Point", 0x4A: "Safety Analog Input Group",
+    0x4B: "Safety Dual Channel Analog Input", 0x4C: "SERCOS III Link", 0x4D: "Target Connection List",
+    0x4E: "Base Energy", 0x4F: "Electrical Energy", 0x50: "Non-Electrical Energy", 0x51: "Base Switch",
+    0x52: "SNMP", 0x53: "Power Management", 0x54: "RSTP Bridge", 0x55: "RSTP Port",
+    0x56: "PRP/HSR Protocol", 0x57: "PRP/HSR Nodes Table", 0x58: "Safety Feedback",
+    0x59: "Safety Dual Channel Feedback", 0x5A: "Safety Stop Functions", 0x5B: "Safety Limit Functions",
+    0x5C: "Power Curtailment", 0x5D: "CIP Security", 0x5E: "EtherNet/IP Security",
+    0x5F: "Certificate Management", 0x60: "Authority", 0x61: "Password Authenticator",
+    0x62: "Certificate Authenticator", 0x63: "Ingress Egress", 0x67: "PCCC",
+    0x6B: "Symbol (Rockwell)", 0x6C: "Template (Rockwell)", 0x8B: "Wall Clock Time (Rockwell)",
+    0xF0: "ControlNet", 0xF1: "ControlNet Keeper", 0xF2: "ControlNet Scheduling",
+    0xF3: "Connection Configuration", 0xF4: "Port", 0xF5: "TCP/IP Interface", 0xF6: "Ethernet Link",
+    0xF7: "CompoNet", 0xF8: "CompoNet Repeater", 0xF9: "HART Master Port", 0xFA: "I/O Aggregation",
 }
 
 CIP_ATTRIBUTE_NAMES = {
@@ -215,35 +229,15 @@ CIP_DATA_TYPES = {
     0xCB: "LREAL",
 }
 
-CIP_SAFETY_CLASS_IDS = {0x43, 0x44}
-CIP_SECURITY_CLASS_IDS = {0x64}
+# CIP Safety objects (Wireshark's class names: Safety Supervisor/Validator,
+# the safety I/O points and groups, feedback, stop and limit functions).
+CIP_SAFETY_CLASS_IDS = {0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x49, 0x4A, 0x4B, 0x58, 0x59, 0x5A, 0x5B}
+# CIP Security, EtherNet/IP Security, Certificate Management, Authority and
+# the authenticators, Ingress Egress.
+CIP_SECURITY_CLASS_IDS = {0x5D, 0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63}
 # CIP File Object (class 0x37) transfers files including device firmware and
 # program content — a write/create here is a program/firmware download.
 CIP_FILE_CLASS_IDS = {0x37}
-
-# Write/control/program services (not reads). Rederived for the corrected
-# service codes: Read_Tag (0x4C) and Read_Tag_Fragmented (0x52) are reads and
-# must NOT be here; the writes are Write_Tag (0x4D), Write_Tag_Fragmented (0x53),
-# Read_Modify_Write_Tag (0x4E) and the Set_Attribute services.
-SUSPICIOUS_SERVICE_CODES = {
-    0x02,  # Set_Attributes_All
-    0x04,  # Set_Attribute_List
-    0x05,  # Reset
-    0x06,  # Start
-    0x07,  # Stop
-    0x08,  # Create
-    0x09,  # Delete
-    0x10,  # Set_Attribute_Single
-    0x4D,  # Write_Tag
-    0x4E,  # Read_Modify_Write_Tag
-    0x53,  # Write_Tag_Fragmented
-    # 0x54 (Forward_Open) is ubiquitous CIP connection setup -- flagging every
-    # one floods the report. Connection paths to safety/critical classes are
-    # still caught by the dedicated safety/security-class detection.
-    0x73,  # ProgramUpload
-    0x74,  # ProgramDownload
-    0x75,  # ProgramCommand
-}
 
 HIGH_RISK_SERVICE_CODES = {
     0x05,  # Reset
@@ -333,7 +327,12 @@ ENUMERATION_SERVICE_CODES = {
 # lifecycle are "suspicious"; writes/control/program are HIGH_RISK.
 READ_TAG_SERVICE_CODES = frozenset({0x4C, 0x52})
 DISCOVERY_SERVICE_CODES = frozenset({0x01, 0x03, 0x0E, 0x11, 0x55})
-SUSPICIOUS_SERVICE_CODES = frozenset({0x02, 0x04, 0x10, 0x54, 0x73})
+# Config writes and program upload. (Defined once: a second definition used
+# to replace a documented first one.) Forward_Open (0x54) is ubiquitous
+# connection setup, not suspicious; the Set services' finding comes from
+# CipSetLedger, graded by the reply.
+SUSPICIOUS_SERVICE_CODES = frozenset({0x02, 0x04, 0x10, 0x73})
+SET_ATTRIBUTE_SERVICE_CODES = frozenset({0x02, 0x04, 0x10})
 FORWARD_OPEN_SERVICE_CODES = frozenset({0x54, 0x5B})
 # PCCC (legacy Allen-Bradley PLC-5/SLC/MicroLogix) tunnelled in CIP via the
 # Execute_PCCC service (0x4B). PCCC carries its own command set for legacy
@@ -913,6 +912,114 @@ def _match_sensitive_tag(tag_name: Optional[str]) -> Optional[str]:
     return None
 
 
+class CipSetLedger:
+    """Set_Attribute requests and the replies that answered them. Explicit
+    messaging answers in turn, so a reply settles the oldest open request of
+    its service between the same two hosts. One finding per target object:
+    what was written, how many the device accepted or refused."""
+
+    __slots__ = ("pending", "records")
+
+    def __init__(self) -> None:
+        self.pending: dict[tuple[str, str, int], list[tuple]] = {}
+        self.records: dict[tuple, dict] = {}
+
+    def observe(self, service: object, is_request: bool, class_id: object, instance_id: object,
+                attribute_id: object, general_status: object, status_text: object,
+                src: str, dst: str, ts: object) -> None:
+        if not isinstance(service, int) or (service & 0x7F) not in SET_ATTRIBUTE_SERVICE_CODES:
+            return
+        code = service & 0x7F
+        if is_request:
+            key = (code, class_id, instance_id, attribute_id, src, dst)
+            record = self.records.get(key)
+            if record is None:
+                if len(self.records) >= 2000:
+                    return
+                record = self.records[key] = {"count": 0, "accepted": 0, "refused": Counter(), "first": ts, "last": ts}
+            record["count"] += 1
+            record["last"] = ts if ts is not None else record["last"]
+            queue = self.pending.setdefault((src, dst, code), [])
+            if len(queue) < 256:
+                queue.append(key)
+        elif isinstance(general_status, int):
+            queue = self.pending.get((dst, src, code))
+            if not queue:
+                return
+            record = self.records.get(queue.pop(0))
+            if record is None:
+                return
+            if general_status == 0:
+                record["accepted"] += 1
+            else:
+                record["refused"][str(status_text or CIP_GENERAL_STATUS.get(general_status)
+                                      or f"0x{general_status:02x}")] += 1
+
+    @staticmethod
+    def _kind(class_id: object) -> str:
+        if class_id in (0xF5, 0xF6):
+            return "network"
+        return "clock" if class_id == 0x8B else "other"
+
+    @staticmethod
+    def _object(class_id: object) -> str:
+        if not isinstance(class_id, int):
+            return "an unresolved path"
+        name = CIP_CLASS_NAMES.get(class_id, "")
+        if name.endswith(" (Rockwell)"):
+            return f"{name[:-11]} (Rockwell class 0x{class_id:02X})"
+        return f"{name} (class 0x{class_id:02X})" if name else f"class 0x{class_id:02X}"
+
+    def anomalies(self) -> list[IndustrialAnomaly]:
+        grouped: dict[tuple, list[tuple[tuple, dict]]] = {}
+        for key, record in self.records.items():
+            code, class_id, _inst, _attr, src, dst = key
+            grouped.setdefault((code, self._kind(class_id), src, dst), []).append((key, record))
+        out: list[IndustrialAnomaly] = []
+        for (code, kind, src, dst), items in grouped.items():
+            total = sum(int(r["count"]) for _, r in items)
+            accepted = sum(int(r["accepted"]) for _, r in items)
+            refused: Counter[str] = Counter()
+            for _, r in items:
+                refused.update(r["refused"])
+            unanswered = max(0, total - accepted - sum(refused.values()))
+            refused_only = bool(refused) and not accepted and not unanswered
+            targets = []
+            for key, _ in sorted(items, key=lambda kr: -int(kr[1]["count"])):
+                _code, class_id, inst, attr, _src, _dst = key
+                label = self._object(class_id) + (f" instance {inst}" if inst is not None else "") + (
+                    f" attribute {attr}" if attr is not None else "")
+                if label not in targets:
+                    targets.append(label)
+            where = ", ".join(targets[:2]) + (f" +{len(targets) - 2} more" if len(targets) > 2 else "")
+            outcome = ", ".join(t for t in (
+                f"{accepted} accepted" if accepted else "",
+                ", ".join(f"{n} refused ({k})" for k, n in refused.most_common(2)),
+                f"{unanswered} with no reply seen" if unanswered else "",
+            ) if t)
+            if kind == "network":
+                base, title = "HIGH", "CIP network interface reconfigured"
+                why = "changes the controller's address, link or port: it can drop off the network"
+            elif kind == "clock":
+                base, title = "MEDIUM", "CIP controller clock set"
+                why = "moves the PLC's clock: event timestamps and time-based logic follow it"
+            else:
+                base, title = "MEDIUM", CIP_SERVICE_TITLE.get(code, "CIP attribute write")
+                why = "changes object attributes"
+            severity = {"HIGH": "MEDIUM", "MEDIUM": "LOW"}[base] if refused_only else base
+            out.append(IndustrialAnomaly(
+                severity=severity,
+                title=title + (" refused" if refused_only else ""),
+                description=f"{CIP_SERVICE_NAMES.get(code, f'0x{code:02x}')} to {where}: {outcome}. It {why}.",
+                src=src,
+                dst=dst,
+                ts=float(min((r["first"] for _, r in items if r["first"] is not None), default=0.0) or 0.0),
+                attack="" if refused_only else CIP_SERVICE_ATTACK.get(code, "T0836 Modify Parameter"),
+                evidence=[f"{src} -> {dst} {t}" for t in targets[:8]],
+            ))
+        return out
+
+
 def _parse_cip_message(
     payload: bytes,
 ) -> tuple[
@@ -1098,6 +1205,7 @@ def analyze_cip(
     security_sessions_seen: set[str] = set()
     sensitive_write_seen: set[str] = set()
     msp_bundle_seen: set[str] = set()
+    set_ledger = CipSetLedger()
     # Forensic-baseline state (ported from the --enip upgrade).
     src_enum_commands: Counter[str] = Counter()
     src_high_risk_commands: Counter[str] = Counter()
@@ -1408,6 +1516,8 @@ def analyze_cip(
                 path_str,
                 cip_payload,
             ) = _parse_cip_message(parse_payload)
+            set_ledger.observe(service, bool(cip_is_request) if service is not None else False, class_id,
+                               instance_id, attribute_id, general_status, general_status_text, src_ip, dst_ip, ts)
 
             if service is not None and not service_name:
                 service_name = f"Service 0x{service & 0x7F:02x}"
@@ -1855,6 +1965,7 @@ def analyze_cip(
                 service is not None
                 and is_request
                 and (service & 0x7F) in SUSPICIOUS_SERVICE_CODES
+                and (service & 0x7F) not in SET_ATTRIBUTE_SERVICE_CODES
             ):
                 svc = service & 0x7F
                 # HIGH = device-state / program control: ProgramDownload(0x74),
@@ -1922,6 +2033,9 @@ def analyze_cip(
 
     except Exception as exc:
         analysis.errors.append(f"{type(exc).__name__}: {exc}")
+    for anomaly in set_ledger.anomalies():
+        if len(analysis.anomalies) < max_anomalies:
+            analysis.anomalies.append(anomaly)
     if stats.active:
         analysis.total_packets = stats.packets
         analysis.total_bytes = stats.bytes

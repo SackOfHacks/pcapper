@@ -246,6 +246,7 @@ high_priority_tokens = (
     "correlation",
     "beacon",
     "c2",
+    "check-in",
     "credential",
     "lateral",
     "exfil",
@@ -340,9 +341,53 @@ def _threats_verdict(summary: ThreatSummary, filtered: list[dict[str, object]]) 
         score,
     )
 
+# A detection's own hedge ("Potential ...") marks a heuristic; an artifact
+# in its evidence (a file hash, a known-bad match) marks something observed.
+# Within a severity the observed outranks the inferred: an executable
+# download with its SHA-256 before "Potential brute-force" over 21 binds.
+_HEDGED_PREFIXES = ("potential ", "possible ", "suspected ", "likely ")
+_ARTIFACT_RE = re.compile(
+    r"(?:sha256|sha1|md5|serial)\s*[=:]|\b[0-9a-f]{40,64}\b|known-malicious|ioc match|matching a known|file=",
+    re.IGNORECASE,
+)
+
+
+_FLOW_TEXT_RE = re.compile(
+    r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?::\d+)?\s*->\s*((?:\d{1,3}\.){3}\d{1,3})(?![\d.])"
+)
+
+
+def _written_flow(item: dict[str, object]) -> tuple[str, str] | None:
+    """The first ``a -> b`` (IPv4, optional source port) a detection writes in
+    its details or evidence."""
+    evidence = item.get("evidence")
+    texts = [str(item.get("details", "") or "")] + ([str(e) for e in evidence] if isinstance(evidence, list) else [])
+    for text in texts:
+        match = _FLOW_TEXT_RE.search(text)
+        if match and match.group(1) != match.group(2):
+            return match.group(1), match.group(2)
+    return None
+
+
+def _is_hedged(summary_text: str) -> bool:
+    return summary_text.strip().lower().startswith(_HEDGED_PREFIXES)
+
+
+def _has_artifact(item: dict[str, object]) -> bool:
+    evidence = item.get("evidence")
+    texts = [str(item.get("details", "") or "")]
+    if isinstance(evidence, list):
+        texts.extend(str(e) for e in evidence)
+    return any(_ARTIFACT_RE.search(text) for text in texts if text)
+
+
 def _rollup_likelihood(item: dict[str, object]) -> int:
     sev = _severity_level(item.get("severity", "info"))
     score = {"critical": 90, "high": 72, "warning": 48, "info": 12}.get(sev, 0)
+    if _is_hedged(str(item.get("summary", ""))):
+        score -= 12
+    if _has_artifact(item):
+        score += 10
     score += min(20, int(item.get("count", 0) or 0) * 3)
     score += min(16, int(item.get("strength", 0) or 0) // 2)
     conf_rank = int(item.get("confidence_rank", 3) or 3)
@@ -393,8 +438,11 @@ def _build_rollups(
                 "confidence_rank": 3,
                 "priority": _is_priority_summary(summary_text),
                 "noisy": _is_noisy_summary(summary_text),
+                "attack": "",
             }
             rollups[key] = bucket
+        if not bucket["attack"]:
+            bucket["attack"] = str(item.get("attack") or item.get("technique") or item.get("mitre") or "").strip()
 
         bucket["count"] = int(bucket["count"]) + 1
         bucket["strength"] = max(
@@ -432,6 +480,18 @@ def _build_rollups(
                     overall_sources[label_text] += pair_count
                 else:
                     overall_destinations[label_text] += pair_count
+
+        if not any(isinstance(item.get(k), list) and item.get(k) for k in
+                   ("top_sources", "top_clients", "top_destinations", "top_servers")):
+            # An analyzer that names the flow only in its text ("delivered
+            # from 8.211.5.232", "10.0.0.101->103.207.42.11 GET /ca"): its
+            # first written flow is the detection's source and target.
+            flow = _written_flow(item)
+            if flow:
+                bucket["src_counts"][flow[0]] += 1
+                bucket["dst_counts"][flow[1]] += 1
+                overall_sources[flow[0]] += 1
+                overall_destinations[flow[1]] += 1
 
         bucket_evidence = bucket["evidence"]
         evidence_value = item.get("evidence")
@@ -526,8 +586,11 @@ def _hypothesis_evidence(value: object) -> int:
         return 0
 
 
-def render_threats_summary(summary: ThreatSummary, verbose: bool = False) -> str:
-    rep = st.Report("Threats", summary.path)
+def rank_threats(summary: object) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict], Counter, Counter]:
+    """The threat ranking --threats prints, shared with --overview: (ranked
+    categories, suppressed categories, every candidate detection, the kept
+    ones, the suppressed ones, actors as source, actors as target).
+    ``summary`` needs ``detections`` only."""
     raw = [i for i in _filtered_detections(summary, verbose=True) if isinstance(i, dict) and _is_network_attack_detection(i)]
     filtered: list[dict[str, object]] = []
     suppressed: list[dict[str, object]] = []
@@ -538,6 +601,71 @@ def render_threats_summary(summary: ThreatSummary, verbose: bool = False) -> str
         (suppressed if _is_noisy_low_signal(item, strength) else filtered).append(enriched)
     ranked, actors_src, actors_dst = _build_rollups(filtered)
     suppressed_ranked = _build_rollups(suppressed)[0] if suppressed else []
+    return ranked, suppressed_ranked, raw, filtered, suppressed, actors_src, actors_dst
+
+
+def concise_threats(ranked: list[dict]) -> list[dict]:
+    """The categories the default --threats view lists."""
+    return _select_concise_rollups(ranked)
+
+
+def _top_key(counter: object, exclude: str = "") -> str:
+    try:
+        items = sorted(dict(counter or {}).items(), key=lambda kv: (-int(kv[1] or 0), str(kv[0])))
+    except (TypeError, ValueError):
+        return ""
+    return next((str(k) for k, _n in items if str(k) and str(k) != exclude), "")
+
+
+def threat_findings(rollups: list[dict]) -> list[st.Finding]:
+    """Ranked threat categories as findings, in their order: title, top source
+    -> top target, ATT&CK tag, and a detail line naming the analyzer that
+    raised it, its hits and confidence. --threats and --overview print these."""
+    findings: list[st.Finding] = []
+    for r in rollups:
+        src = _top_key(r.get("src_counts"))
+        evidence = [_redact_in_text(str(e)) for e in r.get("evidence") or [] if str(e).strip()]
+        detail = _redact_in_text(str(r.get("details") or "").strip()) or (evidence[0] if evidence else "")
+        hits = int(r.get("count", 0) or 0)
+        findings.append(st.Finding(
+            severity=str(r.get("severity") or "info"),
+            title=_redact_in_text(str(r.get("summary") or "Detection")),
+            detail=st.join([str(r.get("source") or ""), st.plural(hits, "hit") if hits > 1 else "",
+                            f"{r.get('confidence')} confidence" if r.get("confidence") else "", detail]),
+            src=src,
+            dst=_top_key(r.get("dst_counts"), exclude=src),
+            attack=str(r.get("attack") or ""),
+            evidence=[e for e in evidence if e != detail],
+        ))
+    return findings
+
+
+# Detection sources whose evidence another report than their own name holds.
+_SOURCE_FLAGS = {
+    "auth": "--creds", "creds": "--creds", "credential": "--creds", "correlation": "--compromised",
+    "recon": "--scan", "carving": "--files", "c2": "--beacon", "payload": "--malware", "lateral": "--compromised",
+    "execution": "--compromised", "pivot": "--socks", "traffic": "--protocols", "dns/intel": "--dns",
+    "ot/ics": "--ot-commands", "lldp/dcp": "--lldp", "safety/sis": "--safety", "iec-101/103": "--iec101-103",
+    "controlloop": "--control-loop", "opc classic": "--opc-classic", "encrypted dns": "--encrypted-dns",
+    "voip": "--voip", "exfil": "--exfil",
+}
+
+
+def source_flag(source: object) -> str:
+    """The pcapper flag whose report holds a detection's evidence (``Kerberos``
+    -> ``--kerberos``), or "" when no single report does."""
+    first = str(source or "").split(",")[0].strip().lower()
+    if first in _SOURCE_FLAGS:
+        return _SOURCE_FLAGS[first]
+    from ..cli import _builtin_flag_map  # the CLI's own table: no second copy
+
+    flag = "--" + re.sub(r"[^a-z0-9]+", "-", first).strip("-")
+    return flag if flag in _builtin_flag_map() else ""
+
+
+def render_threats_summary(summary: ThreatSummary, verbose: bool = False) -> str:
+    rep = st.Report("Threats", summary.path)
+    ranked, suppressed_ranked, raw, filtered, suppressed, actors_src, actors_dst = rank_threats(summary)
     verdict, confidence, reasons, score = _threats_verdict(summary, filtered)
     shown = ranked if st.verbose() else _select_concise_rollups(ranked)
 
@@ -550,25 +678,10 @@ def render_threats_summary(summary: ThreatSummary, verbose: bool = False) -> str
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors[: None if st.verbose() else 8]])
 
-    rep.section("Threats", st.table(
-        ["Severity", "Detection", "Source", "Hits", "Confidence", "Top source", "Top target"] + (["Likelihood"] if st.verbose() else []),
-        [[st.badge(r["severity"]), _redact_in_text(str(r["summary"])), r["source"], st.count(r["count"]), r["confidence"],
-          _top_peer(r["src_counts"]), _top_peer(r["dst_counts"])] + ([r["likelihood"]] if st.verbose() else []) for r in shown],
-        align="lllrlll" + ("r" if st.verbose() else ""), widths=(None, 60), max_rows=None,
-    ) + ([st.more(len(ranked) - len(shown), "lower-likelihood category")] if len(ranked) > len(shown) else []))
-
-    evidence: list[str] = []
-    pad = " " * (st.BADGE_W + 4)
-    for r in shown if st.verbose() else shown[:4]:
-        context = f"{r['source']} · {st.plural(int(r['count']), 'hit')} · {r['confidence']} confidence"
-        evidence.append(f"  {st.badge(r['severity'])}  {st.strong(_redact_in_text(str(r['summary'])))}  {st.dim(context)}")
-        detail = str(r.get("details", "") or "").strip()
-        if detail and (st.verbose() or r["severity"] in {"critical", "high"}):
-            evidence.append(pad + st.dim(st.cut(_redact_in_text(detail), 150)))
-        entries = [str(e) for e in (r.get("evidence") or []) if str(e).strip() and str(e).strip() not in detail]
-        for entry in entries[: None if st.verbose() else 1]:
-            evidence.append(pad + st.dim(st.cut("- " + _redact_in_text(entry), 150)))
-    rep.section("Key evidence", evidence)
+    # The categories as findings, in rank order: who, to whom, what, and the
+    # analyzer whose report holds the evidence (every occurrence with -v).
+    rep.section("Findings", st.findings_block(threat_findings(shown), max_groups=None, keep_order=True)
+                + ([st.more(len(ranked) - len(shown), "lower-likelihood category")] if len(ranked) > len(shown) else []))
 
     hypotheses = sorted([h for h in (summary.threat_hypotheses or []) if isinstance(h, dict) and str(h.get("hypothesis", "")).strip()],
                         key=lambda h: (_confidence_rank(h.get("confidence", "-")), -_hypothesis_evidence(h.get("evidence", 0)),
@@ -610,6 +723,12 @@ def render_threats_summary(summary: ThreatSummary, verbose: bool = False) -> str
                                       if summary.first_seen is not None else ""),
                                      ("Duration", f"{summary.duration:.1f}s" if summary.duration is not None else "")])
                 + st.bullets([_redact_in_text(r) for r in reasons], max_items=None), detail=True)
+    rep.section("Ranking", st.table(
+        ["Severity", "Detection", "Source", "Hits", "Confidence", "Top source", "Top target", "Likelihood"],
+        [[st.badge(r["severity"]), _redact_in_text(str(r["summary"])), r["source"], st.count(r["count"]), r["confidence"],
+          _top_peer(r["src_counts"]), _top_peer(r["dst_counts"]), r["likelihood"]] for r in ranked],
+        align="lllrlllr", max_rows=None,
+    ), detail=True)
     rep.section("Actors", st.kv([("Likely sources", st.top(actors_src, None)), ("Likely targets", st.top(actors_dst, None))]), detail=True)
     rep.section("Storyline", st.bullets([_redact_in_text(str(s)) for s in (summary.storyline or [])], max_items=None), detail=True)
     rep.section("Suppressed", st.table(
@@ -619,4 +738,16 @@ def render_threats_summary(summary: ThreatSummary, verbose: bool = False) -> str
     ), detail=True)
     rep.section("False-positive context", st.bullets([_redact_in_text(str(b)) for b in (getattr(summary, "benign_context", None) or [])],
                                                      max_items=None), detail=True)
+
+    # Where the evidence lives: the analyzers behind the top findings, then
+    # the per-host and per-tactic views of the same detections.
+    owners: list[tuple[str, str]] = []
+    for r in shown:
+        flag = source_flag(r.get("source"))
+        if flag and flag not in (o[0] for o in owners):
+            owners.append((flag, f"the evidence for: {_redact_in_text(str(r.get('summary') or ''))}"))
+    rep.chain(*owners[:2],
+              ("--compromised", "the hosts these detections implicate") if ranked else None,
+              ("--mitre", "the detections as ATT&CK tactics and techniques") if ranked else None,
+              *owners[2:])
     return rep.render()

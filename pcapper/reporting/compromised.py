@@ -226,13 +226,22 @@ def render_compromised_summary(summary: CompromiseSummary, limit: int = 20, verb
     def _why(h) -> str:
         return " | ".join(h.evidence[:2]) if h.evidence else (h.explanation or "-")
 
-    rep.section("Hosts", st.table(
-        ["Scope", "IP", "Host", "Severity", "Score", "Detected", "Why"],
+    # Each host's "why" on a line of its own under it: the reason is the
+    # point of the row, and a column cut it to a few words.
+    table = st.table(
+        ["Scope", "IP", "Host", "Severity", "Score", "Detected"],
         [[st.bad("victim") if not _is_public_ip(h.ip) else "external", h.ip, h.hostname or "-", st.badge(h.severity), h.score,
-          st.ts(h.detection_time), _redact_in_text(_why(h))] for h in hosts],
-        align="lllllrl", widths=(None, None, 28, None, None, None, 80), max_rows=10, noun="host",
-    ) + ([st.dim("  victims are the internal assets at risk; external hosts are the infrastructure they reached, not necessarily compromised")]
-         if victims and infra else []))
+          st.ts(h.detection_time)] for h in hosts],
+        align="lllllr", widths=(None, None, 28), max_rows=10, noun="host",
+    )
+    shown = min(len(hosts), 10)
+    interleaved = table[:1]
+    for line, host in zip(table[1:1 + shown], hosts[:shown]):
+        interleaved.append(line)
+        interleaved.append(" " * 12 + st.dim(st.cut(_redact_in_text(_why(host)), st.LINE_WIDTH - 12)))
+    rep.section("Hosts", interleaved + table[1 + shown:]
+                + ([st.dim("  victims: the internal assets at risk · external: the infrastructure they reached, "
+                           "not necessarily compromised")] if victims and infra else []))
 
     names = {h.ip: h.hostname for h in summary.compromised_hosts if h.hostname and h.hostname != "-"}
     lines: list[str] = []
@@ -263,7 +272,8 @@ def render_compromised_summary(summary: CompromiseSummary, limit: int = 20, verb
         rows.append(("IOCs", st.listing([str(i) for i in (item.get("iocs") or [])], 6)))
         for label_text, value in rows:
             if value:
-                lines.append(pad + st.dim(st.cut(f"{label_text + ': ' if label_text else ''}{value}", None if st.verbose() else 140)))
+                lines.append(pad + st.dim(st.cut(f"{label_text + ': ' if label_text else ''}{value}",
+                                                 None if st.verbose() else st.LINE_WIDTH - len(pad))))
     if not st.verbose() and len(issues) > 8:
         lines.append(st.more(len(issues) - 8, "issue"))
     rep.section("Issues", lines)
@@ -319,4 +329,10 @@ def render_compromised_summary(summary: CompromiseSummary, limit: int = 20, verb
             ("high_confidence_ioc", "High-Confidence IOC Correlation"), ("benign_automation_likely", "Likely Benign Automation"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    victim = next((h.ip for h in hosts if not _is_public_ip(h.ip)), "")
+    rep.chain(
+        (f"--hostdetails -ip {victim}", "everything about the victim") if victim else None,
+        (f"--timeline -ip {victim}", "what the victim did, in order") if victim else None,
+        ("--mitre", "the techniques, stage by stage") if issues else None,
+    )
     return rep.render()

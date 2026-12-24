@@ -84,6 +84,17 @@ class HealthSummary:
     errors: list[str]
 
 
+
+def _link_scoped(ip_text: object) -> bool:
+    """Multicast or broadcast (IPv4 or IPv6): sent with TTL 1 on purpose."""
+    text = str(ip_text or "")
+    if not text:
+        return False
+    if ":" in text:
+        return text.lower().startswith("ff")
+    first = text.split(".", 1)[0]
+    return text.endswith(".255") or (first.isdigit() and 224 <= int(first) <= 239)
+
 def health_assessment(
     deterministic_checks: dict[str, list[str]],
 ) -> tuple[str, str, list[str], list[str]]:
@@ -723,20 +734,24 @@ def analyze_health(
         if IP is not None and pkt.haslayer(IP):  # type: ignore[truthy-bool]
             ip_layer = pkt[IP]  # type: ignore[index]
             ttl_val = int(getattr(ip_layer, "ttl", 0) or 0)
-            if ttl_val <= 1:
-                ttl_expired += 1
-            if ttl_val and ttl_val <= 5:
-                ttl_low += 1
+            # Multicast and broadcast leave with TTL 1 (mDNS, LLMNR, SSDP,
+            # IGMP) by design; a unicast packet arriving with TTL 1 is not.
+            if not _link_scoped(dst_ip):
+                if ttl_val <= 1:
+                    ttl_expired += 1
+                if ttl_val and ttl_val <= 5:
+                    ttl_low += 1
             tos = int(getattr(ip_layer, "tos", 0) or 0)
             dscp_counts[(tos >> 2) & 0x3F] += 1
             ecn_counts[tos & 0x03] += 1
         elif IPv6 is not None and pkt.haslayer(IPv6):  # type: ignore[truthy-bool]
             ip_layer = pkt[IPv6]  # type: ignore[index]
             hlim = int(getattr(ip_layer, "hlim", 0) or 0)
-            if hlim <= 1:
-                ttl_expired += 1
-            if hlim and hlim <= 5:
-                ttl_low += 1
+            if not _link_scoped(dst_ip):
+                if hlim <= 1:
+                    ttl_expired += 1
+                if hlim and hlim <= 5:
+                    ttl_low += 1
             tc = int(getattr(ip_layer, "tc", 0) or 0)
             dscp_counts[(tc >> 2) & 0x3F] += 1
             ecn_counts[tc & 0x03] += 1
@@ -1133,7 +1148,7 @@ def analyze_health(
                 f"{src} generated {count} SYN packets across {target_count} targets"
             )
             host_scores[src] += 2
-            host_reasons[src].append("SYN scan or exhaustion pattern")
+            host_reasons[src].append("many connection attempts (unanswered SYNs: dead services, a scan, or exhaustion)")
 
     for src, count in tcp_rst_sources.most_common(8):
         syn_count = tcp_syn_sources.get(src, 0)
@@ -1219,8 +1234,10 @@ def analyze_health(
         sequence_findings.append(
             {
                 "sequence": "recon_to_rst_disruption",
-                "confidence": "high",
-                "details": "SYN fan-out was followed by elevated RST activity",
+                # Connections that fail and the resets refusing them go
+                # together: a client retrying a dead service is both.
+                "confidence": "low",
+                "details": "many SYNs and many resets: refused or dead services retried, or a scan",
             }
         )
         deterministic_checks["sequence_degradation_chain"].append(

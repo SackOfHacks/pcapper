@@ -28,8 +28,6 @@ def _severity_for_event(item: "TimelineEvent") -> str:
     # (red); internal source is high (suspicious highlight).
     if item.category == "Remote IN":
         return "malicious" if "critical" in text else "suspicious"
-    if "handshake incomplete" in text or "final ack missing" in text:
-        return "suspicious"
     if "potential port scan" in text:
         return "suspicious"
     if "http post" in text:
@@ -52,8 +50,10 @@ def _severity_for_event(item: "TimelineEvent") -> str:
             return "malicious"
         return "suspicious"
     if "tcp connect attempt" in text:
-        for port in (445, 3389, 22, 23, 135, 139, 5985, 5986):
-            if f":{port}" in text:
+        # Remote administration; 135/139/445 are every domain member's
+        # traffic to its DC (lateral movement has its own section).
+        for port in (3389, 22, 23, 5985, 5986, 5900):
+            if f":{port} " in text or text.endswith(f":{port}"):
                 return "suspicious"
     if any(
         token in text
@@ -118,130 +118,40 @@ def _extract_domains(text: str) -> list[str]:
     return ordered
 
 
-def _event_tags(item: "TimelineEvent") -> list[str]:
-    text = f"{item.category} {item.summary} {item.details}".lower()
-    tags: list[str] = []
-    if any(
-        token in text
-        for token in (
-            "scan",
-            "recon",
-            "probe",
-            "enumeration",
-            "icmp",
-            "arp",
-            "nbns",
-            "mdns",
-        )
-    ):
-        tags.append("Recon")
-    if any(
-        token in text
-        for token in ("dns", "hostname", "domain", "netbios", "whoami", "ipconfig")
-    ):
-        tags.append("Discovery")
-    if any(
-        token in text
-        for token in (
-            "auth",
-            "login",
-            "credential",
-            "ntlm",
-            "kerberos",
-            "password",
-            "cpupassword",
-        )
-    ):
-        tags.append("Credential")
-    if any(
-        token in text
-        for token in (
-            "smb",
-            "rdp",
-            "winrm",
-            "wmic",
-            "ssh",
-            "rpc",
-            "lateral",
-        )
-    ):
-        tags.append("Lateral")
-    if any(
-        token in text
-        for token in (
-            "powershell",
-            "cmd.exe",
-            "rundll32",
-            "regsvr32",
-            "mshta",
-            "bitsadmin",
-            "wmic",
-            "schtasks",
-            "msiexec",
-        )
-    ):
-        tags.append("Execution")
-        tags.append("LOLBAS")
-    if any(token in text for token in ("beacon", "c2", "command and control")):
-        tags.append("C2")
-    if any(
-        token in text
-        for token in ("exfil", "tunnel", "dns txt", "http post", "upload")
-    ):
-        tags.append("Exfil")
-    if any(
-        token in text
-        for token in (
-            "write",
-            "writevar",
-            "vartabwrite",
-            "setpoint",
-            "operate",
-            "trip",
-            "shutdown",
-            "stop",
-            "start",
-            "plcstop",
-            "plchotstart",
-            "plccoldstart",
-            "requestdownload",
-            "downloadblock",
-            "startupload",
-            "uploadblock",
-            "setclock",
-        )
-    ) and item.category in {
-        "Modbus",
-        "DNP3",
-        "IEC-104",
-        "S7",
-        "CIP",
-        "ENIP",
-        "BACnet",
-        "OPC UA",
-        "PROFINET",
-        "Triconex/SIS",
-    }:
-        tags.append("OT Control")
-    if any(token in text for token in ("dos", "flood", "impact", "disruption")):
-        tags.append("Impact")
-    if any(
-        token in text
-        for token in (".exe", ".dll", ".ps1", ".vbs", ".bat", ".scr", ".js")
-    ):
-        tags.append("Payload")
-    if not tags:
-        return []
-    # Deduplicate while preserving order
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for tag in tags:
-        if tag in seen:
-            continue
-        seen.add(tag)
-        ordered.append(tag)
-    return ordered[:3]
+_TAG_RULES: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("Recon", re.compile(r"\b(?:port scan|host sweep|sweep|scann(?:ing|er)|enumerat(?:ion|e))\b")),
+    ("Discovery", re.compile(r"\b(?:whoami|ipconfig|systeminfo|nltest|net (?:view|group|user|localgroup)|tasklist|arp -a)\b")),
+    ("Credential", re.compile(r"\b(?:credential|password|passwd|login failed|logon failure|hash(?:es)? captured)\b")),
+    # Admin shares end in "$", after which no word boundary can follow.
+    ("Lateral", re.compile(r"\b(?:psexec|svcctl|atsvc|winrm|wsman|wmic|remote desktop|rdp session|lateral)\b"
+                           r"|\\(?:admin|c)\$")),  # IPC$ is every named-pipe session
+    ("Execution", re.compile(r"\b(?:powershell|cmd\.exe|rundll32|regsvr32|mshta|bitsadmin|schtasks|msiexec|certutil)\b")),
+    ("C2", re.compile(r"\b(?:beacon(?:ing)?|command[- ]and[- ]control|check-?in)\b")),
+    ("Exfil", re.compile(r"\b(?:exfil\w*|dns tunnel\w*|dns txt)\b")),
+    ("Impact", re.compile(r"\b(?:denial of service|flood|disruption)\b")),
+)
+_OT_CONTROL_CATEGORIES = {"Modbus", "DNP3", "IEC-104", "S7", "CIP", "ENIP", "BACnet", "OPC UA", "PROFINET", "Triconex/SIS"}
+_OT_CONTROL_RE = re.compile(
+    r"\b(?:write\w*|writevar|vartabwrite|setpoint|operate|trip|shutdown|stop|start|plcstop|plchotstart|"
+    r"plccoldstart|requestdownload|downloadblock|startupload|uploadblock|setclock)\b"
+)
+_PAYLOAD_FILE_RE = re.compile(r"\.(?:exe|dll|ps1|vbs|bat|scr|js|hta|msi)\b")
 
+
+def _event_tags(item: "TimelineEvent") -> list[str]:
+    """Phase tags for what an event's words say -- an execution tool named,
+    a credential, a beacon -- not for the protocol it rode: every ARP was
+    "Recon", every SMB or RPC exchange "Lateral", and "c2" inside a MAC
+    address made an ARP reply "C2"."""
+    text = f"{item.category} {item.summary} {item.details}".lower()
+    tags = [name for name, pattern in _TAG_RULES if pattern.search(text)]
+    if "Execution" in tags:
+        tags.append("LOLBAS")
+    if item.category in _OT_CONTROL_CATEGORIES and _OT_CONTROL_RE.search(text):
+        tags.append("OT Control")
+    if _PAYLOAD_FILE_RE.search(text):
+        tags.append("Payload")
+    return tags
 
 def _is_high_value_ot_action(item: "TimelineEvent") -> bool:
     if item.category not in {
@@ -332,6 +242,23 @@ def _ips_in_text(text: str) -> list[str]:
     return found
 
 
+# The inside of an exchange already on the list as its request: the default
+# activity view leaves these to -v.
+_HANDSHAKE_INTERNALS = {
+    "TCP SYN-ACK", "TLS ServerHello", "TLS ClientKeyExchange", "TLS ChangeCipherSpec", "TLS Certificate",
+    "TLS Finished", "TLS ServerHelloDone", "RPC bind_ack", "RPC response",
+    # A label for a connection the protocol's own row already shows.
+    "Domain service access",
+}
+_FLOW_RE = re.compile(r"^([0-9a-fA-F.:]+?)(?::\d+)? -> ([0-9a-fA-F.:]+?):(\d+)\b")
+
+
+def _clock(ts: object) -> str:
+    """HH:MM:SS of a timestamp (the date is the report's)."""
+    text = st.ts(ts)
+    return text[11:19] if len(text) >= 19 else text
+
+
 def _paint(text: str, severity: str) -> str:
     return st.bad(text) if severity == "malicious" else st.caution(text) if severity == "suspicious" else text
 
@@ -354,7 +281,8 @@ def render_timeline_summary(summary: TimelineSummary, limit: int = 200, verbose:
                 severity = "malicious"
             elif suspicious or score:
                 severity = "suspicious"
-        if event.category in ("DNS", "mDNS") and severity not in ("malicious", "suspicious"):
+        if (event.category in ("DNS", "mDNS") or (event.category == "MS Domain" and event.summary == "Domain service discovery")) \
+                and severity not in ("malicious", "suspicious"):
             lookups += 1  # a lookup VirusTotal flags stays: resolving a bad domain is an event
             continue
         detail = _redact_in_text(event.details or "")
@@ -405,14 +333,18 @@ def render_timeline_summary(summary: TimelineSummary, limit: int = 200, verbose:
         tags = st.dim("[" + "] [".join(r["tags"]) + "] ") if r["tags"] else ""
         return tags + _paint(st.cut(r["text"], width), r["severity"])
 
-    seen_notable: dict[tuple[str, str], list[dict]] = {}
+    # One row per thing that differs: each file, each POST target (grouping
+    # by event alone showed 15 file transfers as the first one, x15).
+    seen_notable: dict[tuple[str, str, str], list[dict]] = {}
     for r in notable:
-        seen_notable.setdefault((r["category"], r["text"]), []).append(r)
+        seen_notable.setdefault((r["category"], r["text"], r["detail"]), []).append(r)
+    ordered = sorted(seen_notable.values(), key=lambda g: (g[0]["severity"] != "malicious", g[0]["ts"] or 0.0))
     rep.section("Notable events", st.table(
-        ["First", "Category", "Event", "Times", "Details", "Packet"],
-        [[st.ts(group[0]["ts"]), group[0]["category"], _event_cell(group[0], 60), len(group), st.cut(group[0]["detail"], 70),
-          group[0]["packet"] if group[0]["packet"] is not None else "-"] for group in seen_notable.values()],
-        align="lllrlr", max_rows=15, noun="event",
+        ["First", "Category", "Event", "Details", "Packet"],
+        [[st.ts(group[0]["ts"]), group[0]["category"],
+          _event_cell(group[0], 26) + (st.dim(f" ×{len(group)}") if len(group) > 1 else ""),
+          st.cut(group[0]["detail"], 41), group[0]["packet"] if group[0]["packet"] is not None else "-"] for group in ordered],
+        align="llllr", max_rows=15, noun="event",
     ))
 
     activity_note: list[str] = []
@@ -425,16 +357,38 @@ def render_timeline_summary(summary: TimelineSummary, limit: int = 200, verbose:
         # Default view: identical events (same category, event and details)
         # fold into one row at their first sighting -- polling and retries
         # collapse to ×N while every distinct event keeps its place in time.
+        # Handshake internals and the reply that mirrors a request are the
+        # same exchange again: -v keeps them.
         patterns: dict[tuple[str, str, str, str], list[dict]] = {}
+        exchanges: set[tuple[str, str, str, str, str]] = set()
         for r in rows:
+            if r["text"] in _HANDSHAKE_INTERNALS and r["severity"] not in ("malicious", "suspicious"):
+                continue
+            flow = _FLOW_RE.match(r["detail"] or "")
+            if flow:
+                key = (r["category"], r["text"], flow.group(1), flow.group(2), flow.group(3))
+                if (r["category"], r["text"], flow.group(2), flow.group(1), flow.group(3)) in exchanges:
+                    continue  # the reply to a request already listed
+                exchanges.add(key)
+            if r["text"] == "UDP flow" and flow and any(
+                    o["text"] != "UDP flow" and (o["detail"] or "").startswith(f"{flow.group(1)} -> {flow.group(2)}:{flow.group(3)}")
+                    for o in rows[:200]):
+                continue  # the protocol's own row for the flow says more
             patterns.setdefault((r["category"], r["text"], r["severity"], r["detail"]), []).append(r)
+        shown = sum(len(g) for g in patterns.values())
+        def _brief(detail: str) -> str:
+            # "(SYN)" repeats the event's name, and the room is the address's.
+            return re.sub(r" \((?:SYN|SYN-ACK)\)$", "", detail or "")
+
         activity = [[st.ts(g[0]["ts"]), g[0]["category"],
-                     _event_cell(g[0], 56) + (st.dim(f" ×{len(g)}") if len(g) > 1 else ""),
-                     st.cut(g[0]["detail"], 64) + (st.dim(f" … last {st.ts(g[-1]['ts'])}") if len(g) > 1 else ""),
+                     _event_cell(g[0], 29) + (st.dim(f" ×{len(g)}") if len(g) > 1 else ""),
+                     st.cut(_brief(g[0]["detail"]), 42 if len(g) == 1 else 32)
+                     + (st.dim(f" …{_clock(g[-1]['ts'])}") if len(g) > 1 else ""),
                      g[0]["packet"] if g[0]["packet"] is not None else "-"] for g in patterns.values()]
         header = ["First", "Category", "Event", "Details", "Packet"]
         if len(patterns) < len(rows):
-            activity_note = [st.dim(f"  {len(rows)} events as {len(patterns)} distinct (repeats folded ×N; -v lists every event in order)")]
+            activity_note = [st.dim(f"  {len(rows)} events as {len(patterns)} rows ({len(rows) - shown} handshake and "
+                                    "reply events left out, repeats folded ×N; -v lists every event)")]
     rep.section("Activity", activity_note + st.table(header, activity, align="llllr", max_rows=60, noun="event"))
 
     rep.section("Stages", st.table(
@@ -471,12 +425,15 @@ def render_timeline_summary(summary: TimelineSummary, limit: int = 200, verbose:
     ))
 
     downloads = [f for f in (summary.file_downloads or []) if str(getattr(f, "dst_ip", "") or "") == str(summary.target_ip)]
+    # When and from where; the hashes are --files' (and -v's).
+    wide = st.verbose()
     rep.section("Files downloaded", st.table(
-        ["Time", "File", "Type", "Size", "From", "Host", "SHA-256 / MD5", "Packet"],
+        ["Time", "File", "Type", "Size", "From", "Host"] + (["SHA-256 / MD5"] if wide else []) + ["Packet"],
         [[st.ts(f.ts), st.bad(f.filename) if re.search(r"\.(?:exe|dll|scr|ps1|vbs|bat|js|msi|jar|elf)$", str(f.filename or ""), re.I)
           else f.filename, f.file_type or "-", st.size(f.size_bytes) if f.size_bytes is not None else "-", f"{f.src_ip} ({f.protocol})",
-          f.hostname or "-", f.sha256 or f.md5 or "-", f.packet_number if f.packet_number is not None else "-"] for f in downloads],
-        max_rows=10, noun="file",
+          f.hostname or "-"] + ([f.sha256 or f.md5 or "-"] if wide else []) + [f.packet_number if f.packet_number is not None else "-"]
+         for f in downloads],
+        widths=(None, 24, None, None, None, 20), max_rows=10, noun="file",
     ))
     if summary.vt_lookup_enabled or summary.vt_results or summary.vt_errors:
         vt_items = sorted((summary.vt_results or {}).items(), key=lambda kv: (int(kv[1].get("malicious", 0) or 0),
@@ -520,4 +477,11 @@ def render_timeline_summary(summary: TimelineSummary, limit: int = 200, verbose:
             ("evidence_provenance", "Evidence Provenance"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    host = summary.target_ip
+    rep.chain(
+        (f"--hostdetails -ip {host}", "the host's profile and findings") if host else None,
+        (f"--dnsqueries -ip {host}", "the lookups left out here") if host and queried else None,
+        ("--files", "the files in the notable events") if any(r["category"] == "File Transfer" for r in notable) else None,
+        ("--beacon", "the periodic peers, scored") if summary.beacon_candidates else None,
+    )
     return rep.render()

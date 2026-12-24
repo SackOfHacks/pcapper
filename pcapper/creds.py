@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html import unescape
 from pathlib import Path
 from typing import Optional
@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, unquote_plus, urlsplit
 from . import ads, authproto, c1222, cred_sources, dlms, rocplus
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
+from .ldap_ber import iter_ldap_messages
 from .services import COMMON_PORTS
 from .utils import (
     decode_payload,
@@ -501,6 +502,9 @@ class CredentialHit:
     username: Optional[str]
     secret: Optional[str]
     evidence: str
+    # What the server answered: "ok", "failed", "HTTP <code>", or "" when no
+    # reply said (UDP, a capture that ends first, a protocol without one).
+    outcome: str = ""
 
 
 @dataclass(frozen=True)
@@ -532,9 +536,53 @@ def _service_name(sport: Optional[int], dport: Optional[int], proto: str) -> str
         return COMMON_PORTS[sport]
     if dport is not None and dport in COMMON_PORTS:
         return COMMON_PORTS[dport]
-    if sport is not None and proto in ("TCP", "UDP"):
-        return f"{proto}/{sport}"
+    ports = [port for port in (sport, dport) if port is not None]
+    if ports and proto in ("TCP", "UDP"):
+        # Neither port is a known service: the server's is the lower one. The
+        # source port was named, and a client's is ephemeral.
+        return f"{proto}/{min(ports)}"
     return proto
+
+
+_REPLY_CODE_RE = re.compile(r"^(\d{3})[ -]")
+_TAGGED_RE = re.compile(r"^[A-Za-z0-9.]+ (OK|NO|BAD)\b", re.I)
+_HTTP_STATUS_RE = re.compile(r"^HTTP/\d(?:\.\d)? (\d{3})")
+
+
+def _auth_outcome(payload: bytes, text: str) -> str:
+    """Whether a login worked, from the server's reply to it: "ok", "failed",
+    "HTTP <code>" (a status, not a verdict), or "" when this reply does not
+    say (an FTP 331, a Telnet echo)."""
+    head = text.lstrip("\r\n")[:400]
+    code = _REPLY_CODE_RE.match(head)
+    if code:  # FTP and SMTP
+        if code.group(1) in ("230", "232", "235"):
+            return "ok"
+        if code.group(1) in ("530", "535", "534", "454"):
+            return "failed"
+        return ""
+    upper = head.upper()
+    if upper.startswith("+OK"):
+        return "ok"
+    if upper.startswith("-ERR"):
+        return "failed"
+    status = _HTTP_STATUS_RE.match(head)
+    if status:
+        return f"HTTP {status.group(1)}"
+    for line in head.splitlines():
+        tagged = _TAGGED_RE.match(line.strip())
+        if tagged and not line.startswith("*"):
+            return "ok" if tagged.group(1).upper() == "OK" else "failed"
+    if payload[:1] == b"\x30":
+        for message in iter_ldap_messages(payload):
+            if message.op == "BindResponse" and message.result_code is not None:
+                return "ok" if message.result_code == 0 else "failed"
+    low = head.lower()
+    if "login incorrect" in low or "authentication failed" in low or "access denied" in low:
+        return "failed"
+    if "last login" in low:
+        return "ok"
+    return ""
 
 
 def _transport_and_payload(pkt: Packet) -> tuple[Optional[int], Optional[int], str, bytes]:
@@ -2287,7 +2335,8 @@ def credential_severity(summary: "CredentialSummary") -> Optional[str]:
 
     Report vocabulary -- ``"critical"`` (a cleartext secret or offline-guessable
     exchange for a privileged account, or sent to a public destination),
-    ``"high"`` (an active credential attack: brute force, spray or stuffing),
+    ``"high"`` (an active credential attack: brute force, spray or stuffing;
+    or a cleartext secret the server accepted),
     ``"medium"`` (cleartext secrets, crackable hashes, or reuse, with no
     privileged/external angle), ``"low"`` (only account names, no credential
     with them) or ``None`` (nothing). A bare account name with no secret
@@ -2324,6 +2373,9 @@ def credential_severity(summary: "CredentialSummary") -> Optional[str]:
     if any(_is_material(row) for row in priv + ext):
         return "critical"
     if summary.auth_abuse_sequences:
+        return "high"
+    # A cleartext secret the server accepted is a live password, not a guess.
+    if any(hit.secret and getattr(hit, "outcome", "") == "ok" for hit in summary.hits):
         return "high"
     if summary.replay_candidates or summary.token_fanout or any_secret:
         return "medium"
@@ -2385,7 +2437,7 @@ def analyze_creds(
         src_port: Optional[int],
         dst_port: Optional[int],
         protocol: str,
-    ) -> None:
+    ) -> Optional[int]:
         nonlocal matches
         matches += 1
         kind_counts[kind] += 1
@@ -2407,6 +2459,12 @@ def analyze_creds(
                     evidence=evidence,
                 )
             )
+            return len(hits) - 1
+        return None
+
+    # A secret sent on a TCP flow waits for the server's reply on it: the
+    # reply says whether it worked. reverse flow -> (hit indices, replies read)
+    awaiting_reply: dict[tuple[object, ...], list] = {}
 
     def _scan_frame(pkt: object, packet_number: int) -> None:
         """A frame without TCP/UDP: wake the analyzers whose traffic it is
@@ -2662,12 +2720,27 @@ def analyze_creds(
                         fired_sources.add(source.name)
                         pending_sources.remove(source)
 
+            recorded: list[int] = []
             for kind, user, secret, evidence in seen:
-                _record(
+                index = _record(
                     kind, user, secret, evidence, packet_number=total_packets, ts=ts,
                     src_ip=src_ip, dst_ip=dst_ip, src_port=src_port, dst_port=dst_port,
                     protocol=protocol_label,
                 )
+                if index is not None and secret and "hashcat -m" not in evidence and not kind.endswith("Hash"):
+                    recorded.append(index)
+            if proto == "TCP":
+                waiting = awaiting_reply.get((src_ip, src_port, dst_ip, dst_port))
+                if waiting is not None and not seen:
+                    outcome = _auth_outcome(payload, text)
+                    waiting[1] += 1
+                    if outcome:
+                        for index in waiting[0]:
+                            hits[index] = replace(hits[index], outcome=outcome)
+                    if outcome or waiting[1] >= 8:  # a Telnet echo can take a few replies
+                        del awaiting_reply[(src_ip, src_port, dst_ip, dst_port)]
+                if recorded:
+                    awaiting_reply[(dst_ip, dst_port, src_ip, src_port)] = [recorded, 0]
         except Exception as exc:  # noqa: BLE001 — one malformed payload must not end the scan
             skipped_packets += 1
             if first_skip_error is None:
@@ -2754,8 +2827,10 @@ def analyze_creds(
             src = str(getattr(conv, "client_ip", "-") or "-")
             dst = str(getattr(conv, "server_ip", "-") or "-")
             dport = getattr(conv, "server_port", None)
-            attempts = [(u, p, r) for u, p, r in logins if u or p]
-            for index, (user, secret, rejected) in enumerate(attempts, 1):
+            outcomes = list(getattr(conv, "login_outcomes", ()) or ())
+            outcomes += [""] * (len(logins) - len(outcomes))
+            attempts = [(u, p, r, o) for (u, p, r), o in zip(logins, outcomes) if u or p]
+            for index, (user, secret, rejected, outcome) in enumerate(attempts, 1):
                 evidence = "telnet session transcript (reassembled)"
                 if len(attempts) > 1:
                     evidence += f", login {index} of {len(attempts)}"
@@ -2765,11 +2840,13 @@ def analyze_creds(
                 if key in existing_hit_keys:
                     continue
                 existing_hit_keys.add(key)
-                _record(
+                recorded_at = _record(
                     "Telnet Login", user, secret, evidence, packet_number=0,
                     ts=getattr(conv, "first_seen", None), src_ip=src, dst_ip=dst,
                     src_port=getattr(conv, "client_port", None), dst_port=dport, protocol="Telnet",
                 )
+                if recorded_at is not None and (outcome or rejected):
+                    hits[recorded_at] = replace(hits[recorded_at], outcome=outcome or "failed")
     except Exception as exc:
         errors.append(f"Telnet credential mining error: {exc}")
 

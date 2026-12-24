@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,6 +146,14 @@ def analyze_synchrophasor(
 
     # Read from disk, only packets on a C37.118 port are handed over (the
     # totals come from the pass), as lite records parsed from their bytes.
+    # Each Turn OFF (ts, PDC, PMU address, ID code) and when the PMU's data
+    # resumed after it, if it did; Turn ON times per ID code.
+    off_events: list[dict[str, object]] = []
+    pending_off: dict[int, dict[str, object]] = {}
+    on_times: dict[int, float] = {}
+    # Who owns each PMU stream: where its data frames go, and who sent it
+    # Turn ON or configuration requests.
+    owners: dict[int, set[str]] = {}
     stats = PassStats()
     try:
         for pkt in iter_packets(
@@ -229,7 +236,16 @@ def analyze_synchrophasor(
                     if last_seen is None or ts > last_seen:
                         last_seen = ts
                 frame_types[C37118_FRAME_TYPES[frame_type]] += 1
-                id_codes[int.from_bytes(frame[4:6], "big")] += 1
+                idcode = int.from_bytes(frame[4:6], "big")
+                id_codes[idcode] += 1
+                if frame_type == 0:  # data: the stream an OFF stops
+                    receivers = owners.setdefault(idcode, set())
+                    if dst_ip and len(receivers) < 64:
+                        receivers.add(dst_ip)
+                    waiting = pending_off.get(idcode)
+                    if waiting is not None and ts is not None and ts > float(waiting["ts"]):  # type: ignore[arg-type]
+                        waiting["resumed"] = ts
+                        pending_off.pop(idcode, None)
 
                 # A command frame needs its command field and trailing CRC.
                 if frame_type == 4 and len(frame) >= 18:
@@ -237,37 +253,72 @@ def analyze_synchrophasor(
                     cmd_name = C37118_COMMANDS.get(cmd_val, f"CMD 0x{cmd_val:04x}")
                     commands[cmd_name] += 1
                     command_sources.setdefault(src_ip or "?", Counter())[cmd_name] += 1
+                    if cmd_val == 1 and ts is not None and len(off_events) < 1000:
+                        event = {"ts": ts, "src": src_ip or "?", "dst": dst_ip or "?", "idcode": idcode, "resumed": None}
+                        off_events.append(event)
+                        pending_off[idcode] = event
+                    elif cmd_val == 2 and ts is not None:
+                        on_times[idcode] = ts
+                    if cmd_val in (2, 3, 4, 5, 6) and src_ip:
+                        owners.setdefault(idcode, set()).add(src_ip)
     except Exception as exc:
         errors.append(str(exc))
     if stats.active:
         total_packets = stats.packets
 
-    # A command to turn OFF data transmission stops the PMU stream a PDC/operator
-    # relies on — a denial-of-view against grid monitoring/protection.
-    for src, cmds in command_sources.items():
-        disruptive = [
-            C37118_COMMANDS[c]
-            for c in _C37118_DISRUPTIVE_CMDS
-            if C37118_COMMANDS[c] in cmds
-        ]
-        if disruptive:
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "Synchrophasor data-transmission disabled (denial of view)",
-                    "details": (
-                        f"{src} sent C37.118 command(s) {', '.join(disruptive)} — "
-                        "stops the PMU stream relied on by PDCs/operators for grid "
-                        "monitoring and protection (ATT&CK ICS T0804 Block Reporting "
-                        "Message / T0814 Denial of View; Industroyer technique)."
-                    ),
-                    "source": "Synchrophasor",
-                }
-            )
-    if commands:
+    # Turn OFF stops the PMU stream PDCs and operators rely on: a denial of
+    # view if it stays off. A PDC's start-up handshake (OFF, CFG-2, ON) turns
+    # it straight back on, so the grade follows what the stream did after.
+    # The stream's own PDC turns it off at start-up and teardown; anyone else
+    # turning it off is the attack.
+    foreign = [e for e in off_events if str(e["src"]) not in owners.get(int(e["idcode"]), set())]  # type: ignore[call-overload]
+    stopped = [e for e in foreign if e["resumed"] is None and not (
+        on_times.get(int(e["idcode"])) and float(on_times[int(e["idcode"])]) > float(e["ts"]))]  # type: ignore[arg-type]
+    restored = [e for e in foreign if e not in stopped]
+    if stopped:
+        first = stopped[0]
+        detections.append(
+            {
+                "severity": "high",
+                "summary": "Synchrophasor data-transmission disabled (denial of view)",
+                "details": (
+                    f"{first['src']}, which does not receive the stream, turned off PMU {first['idcode']} "
+                    f"({first['dst']})" + (f" and {len(stopped) - 1} more" if len(stopped) > 1 else "")
+                    + ": no data followed to the end of the capture. PDCs and operators lose that "
+                    "PMU's view of the grid (T0815 Denial of View; Industroyer technique)."
+                ),
+                "source": "Synchrophasor",
+                "src": first["src"],
+                "dst": first["dst"],
+                "mitre": "T0815",
+            }
+        )
+    if restored:
+        first = restored[0]
+        back = first["resumed"] or on_times.get(int(first["idcode"]))  # type: ignore[arg-type]
+        gap = float(back) - float(first["ts"]) if back else 0.0  # type: ignore[arg-type]
         detections.append(
             {
                 "severity": "warning",
+                "summary": "Synchrophasor data transmission turned off by another host, then back on",
+                "details": (
+                    f"{first['src']}, which does not receive the stream, turned off PMU {first['idcode']} "
+                    f"({first['dst']}); it was back {gap:.1f}s later"
+                    + (f" ({len(restored)} such stop(s))" if len(restored) > 1 else "")
+                    + ": a blind spot while it lasted."
+                ),
+                "source": "Synchrophasor",
+                "src": first["src"],
+                "dst": first["dst"],
+            }
+        )
+    # Requests for configuration and Turn ON are what every PDC sends: context.
+    # A command outside the standard set is worth a look.
+    unusual = {name: n for name, n in commands.items() if name not in C37118_COMMANDS.values()}
+    if commands:
+        detections.append(
+            {
+                "severity": "warning" if unusual else "info",
                 "summary": "Synchrophasor command frames observed",
                 "details": (
                     "C37.118 command frames to PMU(s): "
@@ -281,22 +332,15 @@ def analyze_synchrophasor(
             }
         )
 
-    public_endpoints = []
-    for ip_value in set(src_ips) | set(dst_ips):
-        try:
-            if ipaddress.ip_address(ip_value).is_global:
-                public_endpoints.append(ip_value)
-        except Exception:
-            continue
-    if public_endpoints:
+    from .industrial_helpers import public_exposure
+
+    exposure = public_exposure("Synchrophasor (C37.118)", set(src_ips) | set(dst_ips))
+    if exposure is not None:
         detections.append(
             {
-                "severity": "high",
-                "summary": "Synchrophasor (C37.118) exposure to public IP",
-                "details": (
-                    "C37.118 PMU/PDC traffic with public endpoint(s): "
-                    + ", ".join(sorted(public_endpoints)[:5])
-                ),
+                "severity": "high" if exposure[0] == "HIGH" else "warning",
+                "summary": exposure[1],
+                "details": exposure[2],
                 "source": "Synchrophasor",
             }
         )

@@ -183,7 +183,7 @@ def render_dns_summary(summary: DnsSummary, limit: int = 12, verbose: bool = Fal
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     if summary.zone_transfer_requests:
         rep.section("Zone transfer requests", [f"  {st.bad(', '.join(sorted(summary.zone_transfer_requests)))}"])
@@ -365,4 +365,18 @@ def render_dns_summary(summary: DnsSummary, limit: int = 12, verbose: bool = Fal
           format_bytes_as_mb(int(m.get("bytes", 0))), ", ".join(f"{ip} ({n})" for ip, n in (m.get("sources") or [])),
           st.ts(m.get("first_seen")), st.ts(m.get("last_seen"))] for m in (summary.multicast_streams or [])],
         align="lllrrlll", max_rows=None), detail=True)
+
+    # Where the rest lives: the lookups themselves, the host behind the worst
+    # finding, the encrypted resolvers a public-resolver client may use.
+    from ..utils import is_private_ip
+
+    flagged = [f for f in findings if st.sev_rank(f.severity) >= 2]
+    client = next((end for f in sorted(flagged, key=lambda f: -st.sev_rank(f.severity))
+                   for end in (f.src, f.dst) if end and is_private_ip(end) and end not in (summary.server_counts or {})), "")
+    rep.chain(
+        (f"--dnsqueries -ip {client}", "every lookup that host made, with its answers") if client
+        else ("--dnsqueries", "every lookup, with its answers"),
+        (f"--hostdetails -ip {client}", "the host behind the finding") if client else None,
+        ("--encrypted-dns", "DoH/DoT/DoQ to public resolvers") if summary.public_resolver_counts else None,
+    )
     return rep.render()

@@ -80,14 +80,27 @@ def render_ftp_summary(summary: FtpSummary, limit: int = 12, verbose: bool = Fal
                        f"port {ports}" if ports else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
-    rep.section("Credentials", st.table(
-        ["Time", "Flow", "User", "Password"],
-        [[st.ts(h.ts), st.flow(h.client_ip, h.server_ip), h.username or "-", _redact_secret(h.password)]
-         for h in sorted(summary.credential_hits, key=lambda h: h.ts or 0.0)],
-        max_rows=10, noun="login",
-    ))
+    # One row per account and server: the passwords are --creds' (and -v's),
+    # and thirty guesses are one line, not thirty.
+    if st.verbose():
+        rep.section("Credentials", st.table(
+            ["Time", "Flow", "User", "Password"],
+            [[st.ts(h.ts), st.flow(h.client_ip, h.server_ip), h.username or "-", _redact_secret(h.password)]
+             for h in sorted(summary.credential_hits, key=lambda h: h.ts or 0.0)],
+            max_rows=None, noun="login",
+        ))
+    else:
+        accounts: dict[tuple, list] = {}
+        for h in sorted(summary.credential_hits, key=lambda h: h.ts or 0.0):
+            accounts.setdefault((h.client_ip, h.server_ip, h.username or "-"), []).append(h)
+        rep.section("Credentials", st.table(
+            ["First", "Client -> server", "User", "Passwords tried"],
+            [[st.ts(hits[0].ts), st.flow(client, server), user,
+              st.count(len({h.password for h in hits}))] for (client, server, user), hits in accounts.items()],
+            align="lllr", max_rows=10, noun="account",
+        ) + ([st.dim("  the passwords: --creds (with each login's result), or -v")] if accounts else []))
 
     def _direction(text: str) -> str:
         low = str(text).lower()

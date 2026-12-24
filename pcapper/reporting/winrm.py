@@ -42,4 +42,6 @@ def render_winrm_summary(summary: WinrmSummary, limit: int = 12, verbose: bool =
             ("winrm_nonstandard_port_usage", "Non-Standard Port Usage"),
             ("winrm_public_endpoint_exposure", "Public Endpoint Exposure"),
         ]),
+        chain=[("--ntlm --kerberos", "the account the sessions authenticated as")]
+        if any(k.lower() in ("negotiate", "ntlm", "kerberos") for k in (summary.auth_schemes or {})) else [],
     )

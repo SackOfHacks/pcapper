@@ -41,14 +41,14 @@ def render_obfuscation_summary(summary) -> str:  # type: ignore[no-untyped-def]
     ]))
     if getattr(summary, "errors", None):
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     verbose = st.verbose()
     rep.section("Recovered IOCs", st.table(
-        ["Type", "Value", "Source", "Session", "Time", "Confidence"] + (["Reasoning"] if verbose else []),
-        [[a.kind, a.value, a.source_kind, a.flow_id or "-", st.ts(a.ts), a.confidence] + ([a.reasoning] if verbose else [])
+        ["Type", "Value", "Source", "Session", "Time"] + (["Confidence", "Reasoning"] if verbose else []),
+        [[a.kind, a.value, a.source_kind, a.flow_id or "-", st.ts(a.ts)] + ([a.confidence, a.reasoning] if verbose else [])
          for a in (getattr(summary, "artifacts", None) or [])],
-        widths=(None, 64, None, 48), noun="IOC",
+        widths=(None, 30, None, 42), noun="IOC",
     ))
     rep.section("Signals", st.kv([counter_line("IOCs", getattr(summary, "ioc_counts", None), 8),
                                   counter_line("Attack content", getattr(summary, "attack_counts", None), 8)]))
@@ -73,10 +73,10 @@ def render_obfuscation_summary(summary) -> str:  # type: ignore[no-untyped-def]
         return f"{susp}/{total} ({susp / total * 100:.1f}%)" if total else f"{susp}/0"
 
     rep.section("High-entropy payloads", st.table(
-        ["Time", "Session", "Len", "Entropy", "Printable", "Reasoning"] + (["Packet", "Session share", "Sample"] if verbose else []),
-        [[st.ts(h.ts), _flow(h), h.length, f"{h.entropy:.2f}", f"{h.printable_ratio:.2f}", h.reasoning or "-"]
-         + ([h.packet_index, _session_share(h), h.sample] if verbose else []) for h in summary.high_entropy_hits],
-        align="llrrrl", widths=(None, 48, None, None, None, 60), max_rows=5, noun="payload",
+        ["Time", "Session", "Len", "Entropy", "Printable", "Packet"] + (["Reasoning", "Session share", "Sample"] if verbose else []),
+        [[st.ts(h.ts), _flow(h), h.length, f"{h.entropy:.2f}", f"{h.printable_ratio:.2f}", h.packet_index]
+         + ([h.reasoning or "-", _session_share(h), h.sample] if verbose else []) for h in summary.high_entropy_hits],
+        align="llrrrr", widths=(None, 48), max_rows=5, noun="payload",
     ))
 
     def _samples(hits: list) -> list[str]:
@@ -109,4 +109,15 @@ def render_obfuscation_summary(summary) -> str:  # type: ignore[no-untyped-def]
          format_speed_bps(int(susp_bytes * 8 / dur)) if isinstance(dur, (int, float)) and dur > 0 and susp_bytes else ""),
         ("Sessions (suspicious/total)", f"{getattr(summary, 'suspicious_sessions', 0)}/{getattr(summary, 'total_sessions', 0)}"),
     ]), detail=True)
+    # The decoded strings themselves, and the sessions behind them.
+    from ..utils import is_private_ip
+
+    lead = max(stats, key=lambda sess: int(getattr(sess, "suspicious_payload_bytes", 0) or 0), default=None)
+    ends = [str(getattr(lead, "src", "") or ""), str(getattr(lead, "dst", "") or "")] if lead is not None else []
+    lead_ip = next((ip for ip in ends if ip and is_private_ip(ip)), ends[0] if ends else "")
+    rep.chain(
+        ("--secrets", "the encoded secrets (base64, hex, JWT) decoded") if getattr(summary, "base64_hits", None) else None,
+        (f"--streams -ip {lead_ip}", "the most suspicious session's packets") if lead_ip else None,
+        ("--strings", "the cleartext the same sessions carried"),
+    )
     return rep.render()

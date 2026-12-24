@@ -553,7 +553,33 @@ def analyze_arp(
                 )
             )
 
+    gateway = summary.gateway_ip
     for mac_value, ips in mac_to_ips.items():
+        claimed = {ip for ip in ips if ip and ip != "0.0.0.0"}
+        if gateway and gateway in claimed and len(claimed) >= 2 and not _is_virtual_mac(mac_value):
+            # The gateway's address and a host's on one MAC: a poisoner
+            # answering for the gateway with its own card (T1557.002).
+            others = sorted(claimed - {gateway})
+            summary.threats["ARP Spoofing"] += 1
+            summary.risk_factors["Gateway IP claimed by a host's MAC"] += 1
+            deterministic_checks["gateway_integrity"].append(
+                f"{mac_value} claims the gateway {gateway} and {', '.join(others[:4])}"
+            )
+            _add_anomaly(
+                ArpAnomaly(
+                    severity="HIGH",
+                    title="Gateway claimed by a host's MAC (ARP poisoning)",
+                    description=(
+                        f"MAC {mac_value} claims the gateway {gateway} and also {', '.join(others[:4])}: "
+                        "a host answering for the gateway, the man-in-the-middle position (T1557.002). "
+                        "Proxy ARP on the gateway itself looks alike -- check which device owns the MAC."
+                    ),
+                    src=mac_value,
+                    dst=gateway,
+                    ts=mac_first_seen.get(mac_value, start_ts or 0.0),
+                )
+            )
+            continue
         if len(ips) >= 8:
             summary.threats["Address Impersonation"] += 1
             summary.risk_factors["Single MAC claims many IPs"] += 1
@@ -654,13 +680,17 @@ def analyze_arp(
         deterministic_checks["arp_storm_flood"].append(
             f"arp traffic ratio={arp_ratio:.1%} avg={_avg_arp_pps:.1f}pps peak={_peak_arp_pps:.0f}pps"
         )
+        # A storm is a rate -- Wireshark's is 30 requests in 100 ms; a sweep's
+        # share of a quiet capture is the sweep's finding again.
+        storm = _peak_arp_pps >= 300.0
         _add_anomaly(
             ArpAnomaly(
-                severity="MEDIUM",
-                title="High ARP Traffic Share",
+                severity="MEDIUM" if storm else "INFO",
+                title="ARP storm" if storm else "High ARP Traffic Share",
                 description=(
                     f"ARP traffic ratio is {arp_ratio:.1%} of capture "
-                    f"at {_avg_arp_pps:.1f}pps avg ({_peak_arp_pps:.0f}pps peak)."
+                    f"at {_avg_arp_pps:.1f}pps avg ({_peak_arp_pps:.0f}pps peak)"
+                    + ("." if storm else ": a sweep's or a quiet capture's share, not a storm.")
                 ),
                 src="-",
                 dst="-",

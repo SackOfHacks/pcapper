@@ -1,7 +1,26 @@
+"""NFS (ONC RPC program 100003) on TCP or UDP 2049.
+
+What an investigation needs from NFS: which client, as which user, did what
+to which file, and whether the server let it. The user is the AUTH_SYS uid;
+the string beside it is the client's *machine name* (RFC 5531), its
+hostname, not an account. NFSv3 calls (RFC 1813) are decoded argument by
+argument and matched to their replies by XID. A file's name comes from the
+LOOKUP or CREATE that produced its file handle, as Wireshark's file-name
+snooping does, not from strings in the payload. READ and WRITE fold into one
+row per file with the bytes moved. NFSv4 COMPOUND calls are counted, not
+decoded.
+
+Findings key on outcomes: a setuid file left owned by root (the
+no_root_squash privilege escalation), an export that keeps client root as
+root, refused calls, and mass reads or changes. A uid 0 in a call is not one:
+Linux clients send it for every mount-time FSINFO/GETATTR, and a server
+that squashes root maps it to nobody.
+"""
+
 from __future__ import annotations
 
-
 import struct
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +37,6 @@ from .pcap_cache import PcapMeta, iter_packets
 from .utils import (
     counter_inc,
     decode_payload,
-    extract_ascii_strings,
     extract_packet_endpoints,
     memoize_analysis,
     safe_float,
@@ -28,6 +46,7 @@ from .utils import (
 RPC_CALL = 0
 RPC_REPLY = 1
 RPC_MSG_ACCEPTED = 0
+RPC_MSG_DENIED = 1
 RPC_SUCCESS = 0
 RPC_ACCEPT_STATUS = {
     0: "SUCCESS",
@@ -89,6 +108,8 @@ NFS_STATUS = {
     30: "ROFS",
     31: "MLINK",
     63: "NAMETOOLONG",
+    66: "NOTEMPTY",
+    69: "DQUOT",
     70: "STALE",
     10001: "BADHANDLE",
     10003: "BAD_COOKIE",
@@ -99,6 +120,22 @@ NFS_STATUS = {
 
 AUTH_NULL = 0
 AUTH_UNIX = 1
+
+# The operations a file timeline lists. LOOKUP, GETATTR, ACCESS, READDIR ...
+# only count (Procedures, -v): they ask, they change nothing.
+_TIMELINE_OPS = {"CREATE", "MKDIR", "SYMLINK", "MKNOD", "REMOVE", "RMDIR", "RENAME", "LINK", "SETATTR", "READ", "WRITE"}
+_NAMING_OPS = {"LOOKUP", "CREATE", "MKDIR", "SYMLINK", "MKNOD"}
+_DENIALS = {"ACCES", "PERM", "RPC_AUTH_ERROR"}
+_FH_MAX = 64  # NFS3_FHSIZE
+_NAME_MAX = 4096
+_MAX_RECORD = 1 << 24
+_MAX_PENDING = 65536
+_MAX_HANDLES = 200_000
+_MAX_FILE_OPS = 50_000
+_MAX_DISTINCT = 10_000
+# Refusals that read as someone trying files or UIDs, not one permission check.
+_DENIAL_PROBE = 10
+_BULK_FILES = 100
 
 
 @dataclass
@@ -131,6 +168,7 @@ class NfsClient:
     versions: Set[str] = field(default_factory=set)
     uids: Set[int] = field(default_factory=set)
     gids: Set[int] = field(default_factory=set)
+    # AUTH_SYS machine names: the client's hostname as it reports it.
     usernames: Set[str] = field(default_factory=set)
     packets: int = 0
     bytes: int = 0
@@ -156,6 +194,15 @@ class NfsFileOp:
     client_ip: str
     server_ip: str
     ts: Optional[float]
+    uid: Optional[int] = None
+    target: str = ""  # RENAME/LINK: the new name; SYMLINK: what it points to
+    detail: str = ""  # SETATTR/CREATE/MKDIR: the mode, owner or size set
+    mode: Optional[int] = None  # the mode the call set
+    result: str = ""  # OK, NOENT, ACCES ...; "" when no reply was seen
+    owner_uid: Optional[int] = None  # the file's owner after the call (reply attributes)
+    bytes: int = 0  # READ/WRITE: bytes moved
+    calls: int = 1  # READ/WRITE: calls folded into this row
+    last_ts: Optional[float] = None
 
 
 @dataclass
@@ -166,6 +213,7 @@ class NfsAnomaly:
     packet_index: int
     src: str
     dst: str
+    mitre: str = ""
 
 
 @dataclass
@@ -205,14 +253,21 @@ def _get_ip_pair(pkt: Packet) -> Tuple[str, str]:
     return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
 
 
-def _strip_record_marker(payload: bytes) -> bytes:
-    if len(payload) < 4:
-        return payload
-    marker = int.from_bytes(payload[:4], "big")
-    length = marker & 0x7FFFFFFF
-    if length <= len(payload) - 4:
-        return payload[4 : 4 + length]
-    return payload
+def _rpc_records(payload: bytes) -> list[bytes]:
+    """The RPC messages in a TCP segment (RFC 5531 record marking): each
+    behind a 4-byte marker (last-fragment bit, length). A record longer than
+    the segment yields its start, which holds the header and arguments. A
+    segment continuing an earlier record has no marker; an implausible
+    length ends the walk, and the reply/program checks reject the rest."""
+    records: list[bytes] = []
+    pos = 0
+    while pos + 4 <= len(payload) and len(records) < 64:
+        length = int.from_bytes(payload[pos : pos + 4], "big") & 0x7FFFFFFF
+        if length < 8 or length > _MAX_RECORD:
+            break
+        records.append(payload[pos + 4 : pos + 4 + length])
+        pos += 4 + length
+    return records
 
 
 def _rpc_align(length: int) -> int:
@@ -220,11 +275,10 @@ def _rpc_align(length: int) -> int:
 
 
 def _parse_auth_unix(blob: bytes) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+    """(machine name, uid, gid) of an AUTH_SYS credential."""
     if len(blob) < 8:
         return None, None, None
     try:
-        stamp = struct.unpack(">I", blob[0:4])[0]
-        _ = stamp
         name_len = struct.unpack(">I", blob[4:8])[0]
         offset = 8
         name = None
@@ -240,6 +294,152 @@ def _parse_auth_unix(blob: bytes) -> Tuple[Optional[str], Optional[int], Optiona
     return None, None, None
 
 
+class _Xdr:
+    """XDR (RFC 4506) from a buffer: big-endian words, and opaques and
+    strings padded to four bytes. Reading past the end raises IndexError."""
+
+    __slots__ = ("buf", "pos")
+
+    def __init__(self, buf: bytes, pos: int = 0) -> None:
+        self.buf, self.pos = buf, pos
+
+    def u32(self) -> int:
+        end = self.pos + 4
+        if end > len(self.buf):
+            raise IndexError("XDR word past the end")
+        value = int.from_bytes(self.buf[self.pos : end], "big")
+        self.pos = end
+        return value
+
+    def u64(self) -> int:
+        return (self.u32() << 32) | self.u32()
+
+    def opaque(self, limit: int) -> bytes:
+        size = self.u32()
+        if size > limit:
+            raise ValueError("XDR opaque longer than its type allows")
+        end = self.pos + size
+        if end > len(self.buf):
+            raise IndexError("XDR opaque past the end")
+        data = bytes(self.buf[self.pos : end])
+        self.pos += _rpc_align(size)
+        return data
+
+    def string(self) -> str:
+        return self.opaque(_NAME_MAX).decode("utf-8", errors="replace")
+
+    def skip(self, size: int) -> None:
+        if self.pos + size > len(self.buf):
+            raise IndexError("XDR skip past the end")
+        self.pos += size
+
+
+def _sattr3(x: _Xdr) -> dict:
+    """The attributes a SETATTR, CREATE or MKDIR sets (sattr3)."""
+    out: dict = {}
+    if x.u32():
+        out["mode"] = x.u32()
+    if x.u32():
+        out["uid"] = x.u32()
+    if x.u32():
+        out["gid"] = x.u32()
+    if x.u32():
+        out["size"] = x.u64()
+    for _ in ("atime", "mtime"):
+        if x.u32() == 2:  # SET_TO_CLIENT_TIME: an nfstime3 follows
+            x.skip(8)
+    return out
+
+
+def _fattr3(x: _Xdr) -> dict:
+    ftype, mode, _nlink, uid, gid = (x.u32() for _ in range(5))
+    size = x.u64()
+    x.skip(8 + 8 + 8 + 8 + 24)  # used, rdev, fsid, fileid, atime/mtime/ctime
+    return {"type": ftype, "mode": mode, "uid": uid, "gid": gid, "size": size}
+
+
+def _post_op_attr(x: _Xdr) -> Optional[dict]:
+    return _fattr3(x) if x.u32() else None
+
+
+def _wcc_data(x: _Xdr) -> Optional[dict]:
+    """The attributes after a change (wcc_data: pre_op_attr, post_op_attr)."""
+    if x.u32():
+        x.skip(24)  # wcc_attr: size, mtime, ctime
+    return _post_op_attr(x)
+
+
+def _nfs3_args(proc: str, x: _Xdr) -> dict:
+    """The arguments of an NFSv3 call that name or change a file."""
+    args: dict = {}
+    try:
+        if proc in ("LOOKUP", "REMOVE", "RMDIR", "CREATE", "MKDIR", "SYMLINK", "MKNOD", "RENAME"):
+            args["dir"], args["name"] = x.opaque(_FH_MAX), x.string()
+            if proc == "CREATE":
+                if x.u32() in (0, 1):  # UNCHECKED/GUARDED carry sattr3, EXCLUSIVE a verifier
+                    args["sattr"] = _sattr3(x)
+            elif proc in ("MKDIR", "SYMLINK"):
+                args["sattr"] = _sattr3(x)
+                if proc == "SYMLINK":
+                    args["target"] = x.string()
+            elif proc == "RENAME":
+                args["to_dir"], args["to_name"] = x.opaque(_FH_MAX), x.string()
+        elif proc == "LINK":
+            args["fh"] = x.opaque(_FH_MAX)
+            args["to_dir"], args["to_name"] = x.opaque(_FH_MAX), x.string()
+        elif proc == "SETATTR":
+            args["fh"] = x.opaque(_FH_MAX)
+            args["sattr"] = _sattr3(x)
+        elif proc in ("READ", "WRITE"):
+            args["fh"] = x.opaque(_FH_MAX)
+            args["offset"], args["count"] = x.u64(), x.u32()
+        elif proc != "NULL":
+            args["fh"] = x.opaque(_FH_MAX)
+    except (IndexError, ValueError):
+        args["truncated"] = True
+    return args
+
+
+def _nfs3_result(proc: str, x: _Xdr) -> dict:
+    """What an NFS3_OK reply says: the new object's handle and attributes,
+    the attributes after a change, the bytes a READ or WRITE moved."""
+    result: dict = {}
+    try:
+        if proc == "LOOKUP":
+            result["obj"] = x.opaque(_FH_MAX)
+            result["attrs"] = _post_op_attr(x)
+        elif proc in ("CREATE", "MKDIR", "SYMLINK", "MKNOD"):
+            result["obj"] = x.opaque(_FH_MAX) if x.u32() else None
+            result["attrs"] = _post_op_attr(x)
+        elif proc == "SETATTR":
+            result["attrs"] = _wcc_data(x)
+        elif proc == "READ":
+            result["attrs"] = _post_op_attr(x)
+            result["count"] = x.u32()
+        elif proc == "WRITE":
+            result["attrs"] = _wcc_data(x)
+            result["count"] = x.u32()
+    except (IndexError, ValueError):
+        pass
+    return result
+
+
+def _fh_label(fh: bytes) -> str:
+    """A handle with no name seen, as Wireshark hashes it (nfs.fh.hash)."""
+    return f"fh 0x{zlib.crc32(fh):08x}"
+
+
+def _sattr_text(sattr: dict) -> str:
+    parts = []
+    if "mode" in sattr:
+        parts.append(f"mode {sattr['mode'] & 0o7777:04o}")
+    if "uid" in sattr or "gid" in sattr:
+        parts.append(f"owner {sattr.get('uid', '-')}:{sattr.get('gid', '-')}")
+    if "size" in sattr:
+        parts.append(f"size {sattr['size']}")
+    return ", ".join(parts)
+
+
 @memoize_analysis
 def analyze_nfs(
     path: Path,
@@ -249,25 +449,8 @@ def analyze_nfs(
 ) -> NfsSummary:
     if TCP is None:
         return NfsSummary(
-            path,
-            0,
-            0,
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            [],
-            [],
-            [],
-            [],
-            [],
-            [],
-            Counter(),
-            [],
-            Counter(),
-            Counter(),
-            ["Scapy not available"],
+            path, 0, 0, Counter(), Counter(), Counter(), Counter(), Counter(),
+            [], [], [], [], [], [], Counter(), [], Counter(), Counter(), ["Scapy not available"],
         )
 
     total_packets = 0
@@ -291,6 +474,18 @@ def analyze_nfs(
     top_servers = Counter()
     errors: List[str] = []
 
+    # Calls awaiting their reply: (proc, args, uid, file-op row, version).
+    pending: Dict[Tuple[str, str, int], tuple] = {}
+    # (server, handle) -> path, and back: names learned from LOOKUP/CREATE.
+    fh_names: Dict[Tuple[str, bytes], str] = {}
+    name_fhs: Dict[Tuple[str, str], bytes] = {}
+    rw_rows: Dict[tuple, NfsFileOp] = {}
+    denied: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+    readonly: Counter[Tuple[str, str]] = Counter()
+    anon_calls: Counter[str] = Counter()
+    files_read: Dict[str, set] = defaultdict(set)
+    files_changed: Dict[Tuple[str, str], set] = defaultdict(set)  # (client, action)
+
     def _get_convo(client: str, server: str) -> NfsConversation:
         key = (client, server)
         convo = conversations.get(key)
@@ -313,6 +508,211 @@ def analyze_nfs(
             clients[ip] = cli
         return cli
 
+    def _path(server: str, dir_fh: Optional[bytes], name: Optional[str]) -> str:
+        base = fh_names.get((server, dir_fh)) if dir_fh else None
+        return f"{base}/{name}" if base and name else (name or "")
+
+    def _fh_name(server: str, fh: Optional[bytes]) -> str:
+        if not fh:
+            return ""
+        return fh_names.get((server, fh)) or _fh_label(fh)
+
+    def _learn(server: str, fh: Optional[bytes], name: str) -> None:
+        if fh and name and len(fh_names) < _MAX_HANDLES:
+            fh_names[(server, fh)] = name
+            name_fhs[(server, name)] = fh
+
+    def _changed(client: str, action: str, key: object) -> None:
+        bucket = files_changed[(client, action)]
+        if len(bucket) < _MAX_DISTINCT:
+            bucket.add(key)
+
+    def _record_op(proc: str, args: dict, client: str, server: str, uid: Optional[int], ts) -> Optional[NfsFileOp]:
+        """The file-timeline row of a call (READ/WRITE fold per file)."""
+        if proc not in _TIMELINE_OPS or args.get("truncated") and not args.get("fh") and not args.get("name"):
+            return None
+        if proc in ("READ", "WRITE"):
+            fh = args.get("fh")
+            if not fh:
+                return None
+            if proc == "READ":
+                if len(files_read[client]) < _MAX_DISTINCT:
+                    files_read[client].add((server, fh))
+            else:
+                _changed(client, "WRITE", (server, fh))
+            key = (client, server, uid, proc, fh)
+            row = rw_rows.get(key)
+            if row is None:
+                if len(files) >= _MAX_FILE_OPS:
+                    return None
+                row = NfsFileOp(action=proc, name=_fh_name(server, fh), client_ip=client, server_ip=server,
+                                ts=ts, uid=uid, calls=0)
+                rw_rows[key] = row
+                files.append(row)
+            row.calls += 1
+            row.last_ts = ts
+            if proc == "WRITE":
+                row.bytes += int(args.get("count") or 0)
+            return row
+        sattr = args.get("sattr") or {}
+        target, detail = "", ""
+        if proc == "SETATTR":
+            name = _fh_name(server, args.get("fh"))
+            detail = _sattr_text(sattr)
+            if not detail:
+                return None  # times only: a touch, not worth a row
+        elif proc == "LINK":
+            name = _fh_name(server, args.get("fh"))
+            target = _path(server, args.get("to_dir"), args.get("to_name"))
+        else:
+            name = _path(server, args.get("dir"), args.get("name"))
+            if proc == "RENAME":
+                target = _path(server, args.get("to_dir"), args.get("to_name"))
+            elif proc == "SYMLINK":
+                target = str(args.get("target") or "")
+            elif "mode" in sattr:
+                detail = f"mode {sattr['mode'] & 0o7777:04o}"
+        if proc in ("CREATE", "REMOVE", "RENAME", "SETATTR", "MKNOD", "SYMLINK", "LINK"):
+            _changed(client, proc, (server, name))
+        if len(files) >= _MAX_FILE_OPS:
+            return None
+        row = NfsFileOp(action=proc, name=name or "?", client_ip=client, server_ip=server, ts=ts, uid=uid,
+                        target=target, detail=detail, mode=sattr.get("mode"))
+        files.append(row)
+        return row
+
+    def _call(rpc: bytes, xid: int, client: str, server: str, ts, cli: NfsClient, srv: NfsServer,
+              convo: NfsConversation) -> None:
+        if len(rpc) < 40:
+            return
+        rpcvers, prog, vers, proc = struct.unpack(">4I", rpc[8:24])
+        if prog != NFS_PROGRAM or rpcvers != 2:
+            return
+        if vers == 3:
+            proc_name = NFS_V3_PROC.get(proc, f"PROC_{proc}")
+        elif vers == 4:
+            proc_name = NFS_V4_PROC.get(proc, f"PROC_{proc}")
+        else:
+            proc_name = f"PROC_{proc}"
+        label = f"NFSv{vers}"
+        counter_inc(versions, label)
+        set_add_cap(cli.versions, label)
+        set_add_cap(srv.versions, label)
+        counter_inc(procedures, proc_name)
+        counter_inc(requests, proc_name)
+        convo.requests += 1
+        counter_inc(convo.procedures, proc_name)
+
+        cred_flavor, cred_len = struct.unpack(">2I", rpc[24:32])
+        cred_blob = rpc[32 : 32 + cred_len] if 32 + cred_len <= len(rpc) else b""
+        uid: Optional[int] = None
+        if cred_flavor == AUTH_UNIX:
+            machine, uid, gid = _parse_auth_unix(cred_blob)
+            if machine:
+                set_add_cap(cli.usernames, machine)
+                counter_inc(observed_users, machine)
+            if uid is not None:
+                set_add_cap(cli.uids, uid)
+            if gid is not None:
+                set_add_cap(cli.gids, gid)
+        elif cred_flavor == AUTH_NULL and proc_name != "NULL":
+            anon_calls[client] += 1
+
+        sessions[(client, server, xid)] = NfsSession(
+            client_ip=client, server_ip=server, xid=xid, start_ts=ts, end_ts=None,
+            procedure=proc_name, status=None,
+        )
+
+        args: dict = {}
+        row: Optional[NfsFileOp] = None
+        pos = 32 + _rpc_align(cred_len)
+        if vers == 3 and pos + 8 <= len(rpc):
+            verf_len = int.from_bytes(rpc[pos + 4 : pos + 8], "big")
+            args = _nfs3_args(proc_name, _Xdr(rpc, pos + 8 + _rpc_align(verf_len)))
+            row = _record_op(proc_name, args, client, server, uid, ts)
+            if row is not None:
+                for text in (row.name, row.target):
+                    if text and not text.startswith("fh 0x"):
+                        set_add_cap(artifacts, text)
+        if len(pending) < _MAX_PENDING:
+            pending[(client, server, xid)] = (proc_name, args, uid, row, vers)
+
+    def _reply(rpc: bytes, xid: int, client: str, server: str, ts, convo: NfsConversation, tcp: bool) -> None:
+        if len(rpc) < 12:
+            return
+        key = (client, server, xid)
+        call = pending.pop(key, None)
+        if call is None and tcp:
+            return  # a segment continuing an earlier record, read as a reply
+        proc = call[0] if call else None
+        reply_stat = int.from_bytes(rpc[8:12], "big")
+        status_text: Optional[str] = None
+        result: dict = {}
+        if reply_stat == RPC_MSG_ACCEPTED and len(rpc) >= 24:
+            verifier_len = int.from_bytes(rpc[16:20], "big")
+            offset = 20 + _rpc_align(verifier_len)
+            if verifier_len <= 400 and offset + 4 <= len(rpc):
+                accept_stat = int.from_bytes(rpc[offset : offset + 4], "big")
+                if accept_stat == RPC_SUCCESS:
+                    if proc == "NULL":
+                        status_text = "OK"  # NULL returns nothing
+                    elif offset + 8 <= len(rpc):
+                        nfs_status = int.from_bytes(rpc[offset + 4 : offset + 8], "big")
+                        status_text = NFS_STATUS.get(nfs_status, f"NFS_STATUS_{nfs_status}")
+                        if nfs_status == 0 and call is not None and call[4] == 3:
+                            result = _nfs3_result(str(proc), _Xdr(rpc, offset + 8))
+                    else:
+                        status_text = "NFS_STATUS_TRUNCATED"
+                else:
+                    status_text = f"RPC_ACCEPT_{RPC_ACCEPT_STATUS.get(accept_stat, f'UNKNOWN_{accept_stat}')}"
+        elif reply_stat == RPC_MSG_DENIED and len(rpc) >= 16:
+            # AUTH_ERROR: the server refused the credential itself.
+            status_text = "RPC_AUTH_ERROR" if int.from_bytes(rpc[12:16], "big") == 1 else "RPC_MISMATCH"
+        if status_text is None:
+            return
+        counter_inc(status_codes, status_text)
+        counter_inc(responses, proc or "REPLY")
+        convo.responses += 1
+        counter_inc(convo.statuses, status_text)
+        sess = sessions.get(key)
+        if sess:
+            sess.end_ts = ts
+            sess.status = status_text
+        if call is None:
+            if status_text in _DENIALS:
+                denied[(client, server)].append("call")
+            return
+
+        proc_name, args, _uid, row, _vers = call
+        if row is not None:
+            if row.action in ("READ", "WRITE"):
+                if status_text != "OK" or not row.result:
+                    row.result = status_text
+                if row.action == "READ":
+                    row.bytes += int(result.get("count") or 0)
+            else:
+                row.result = status_text
+            attrs = result.get("attrs")
+            if attrs:
+                row.owner_uid = attrs.get("uid")
+        if status_text == "OK":
+            if proc_name in _NAMING_OPS and result.get("obj"):
+                _learn(server, result["obj"], _path(server, args.get("dir"), args.get("name")))
+            elif proc_name == "RENAME":
+                old = _path(server, args.get("dir"), args.get("name"))
+                new = _path(server, args.get("to_dir"), args.get("to_name"))
+                handle = name_fhs.pop((server, old), None)
+                if handle is not None:
+                    _learn(server, handle, new)
+        elif status_text in _DENIALS:
+            what = row.name if row is not None else (
+                _path(server, args.get("dir"), args.get("name")) or _fh_name(server, args.get("fh")))
+            entries = denied[(client, server)]
+            if len(entries) < 1000:
+                entries.append(f"{proc_name} {what}".strip())
+        elif status_text == "ROFS":
+            readonly[(client, server)] += 1
+
     try:
         for pkt in iter_packets(
             path, packets=packets, meta=meta, show_status=show_status, lite=True
@@ -328,16 +728,10 @@ def analyze_nfs(
                     continue
                 pkt = pkt.materialize()
             if TCP in pkt or UDP in pkt:
-                sport = (
-                    getattr(pkt[TCP], "sport", None)
-                    if TCP in pkt
-                    else getattr(pkt[UDP], "sport", None)
-                )
-                dport = (
-                    getattr(pkt[TCP], "dport", None)
-                    if TCP in pkt
-                    else getattr(pkt[UDP], "dport", None)
-                )
+                tcp = TCP in pkt
+                layer = pkt[TCP] if tcp else pkt[UDP]
+                sport = getattr(layer, "sport", None)
+                dport = getattr(layer, "dport", None)
                 if sport != NFS_PORT and dport != NFS_PORT:
                     continue
                 payload = b""
@@ -345,11 +739,7 @@ def analyze_nfs(
                     payload = bytes(pkt[Raw])
                 else:
                     try:
-                        payload = (
-                            bytes(pkt[TCP].payload)
-                            if TCP in pkt
-                            else bytes(pkt[UDP].payload)
-                        )
+                        payload = bytes(layer.payload)
                     except Exception:
                         payload = b""
                 if not payload:
@@ -380,215 +770,100 @@ def analyze_nfs(
                 convo.bytes += length
                 _update_time(convo, ts)
 
-                rpc_payload = _strip_record_marker(payload) if TCP in pkt else payload
-                if len(rpc_payload) < 8:
-                    continue
-
-                xid = struct.unpack(">I", rpc_payload[0:4])[0]
-                msg_type = struct.unpack(">I", rpc_payload[4:8])[0]
-
-                if msg_type == RPC_CALL and len(rpc_payload) >= 40:
-                    rpcvers = struct.unpack(">I", rpc_payload[8:12])[0]
-                    prog = struct.unpack(">I", rpc_payload[12:16])[0]
-                    vers = struct.unpack(">I", rpc_payload[16:20])[0]
-                    proc = struct.unpack(">I", rpc_payload[20:24])[0]
-
-                    if prog != NFS_PROGRAM or rpcvers != 2:
+                for rpc in (_rpc_records(payload) if tcp else [payload]):
+                    if len(rpc) < 8:
                         continue
-
-                    if vers == 3:
-                        proc_name = NFS_V3_PROC.get(proc, f"PROC_{proc}")
-                        counter_inc(versions, "NFSv3")
-                        set_add_cap(cli.versions, "NFSv3")
-                        set_add_cap(srv.versions, "NFSv3")
-                    elif vers == 4:
-                        proc_name = NFS_V4_PROC.get(proc, f"PROC_{proc}")
-                        counter_inc(versions, "NFSv4")
-                        set_add_cap(cli.versions, "NFSv4")
-                        set_add_cap(srv.versions, "NFSv4")
-                    else:
-                        proc_name = f"PROC_{proc}"
-                        counter_inc(versions, f"NFSv{vers}")
-                        set_add_cap(cli.versions, f"NFSv{vers}")
-                        set_add_cap(srv.versions, f"NFSv{vers}")
-
-                    counter_inc(procedures, proc_name)
-                    counter_inc(requests, proc_name)
-                    convo.requests += 1
-                    counter_inc(convo.procedures, proc_name)
-
-                    cred_flavor = struct.unpack(">I", rpc_payload[24:28])[0]
-                    cred_len = struct.unpack(">I", rpc_payload[28:32])[0]
-                    cred_blob = (
-                        rpc_payload[32 : 32 + cred_len]
-                        if 32 + cred_len <= len(rpc_payload)
-                        else b""
-                    )
-
-                    if cred_flavor == AUTH_UNIX:
-                        name, uid, gid = _parse_auth_unix(cred_blob)
-                        if name:
-                            set_add_cap(cli.usernames, name)
-                            counter_inc(observed_users, name)
-                        if uid is not None:
-                            set_add_cap(cli.uids, uid)
-                            if uid == 0:
-                                anomalies.append(
-                                    NfsAnomaly(
-                                        "HIGH",
-                                        "NFS Root UID",
-                                        f"Root UID used by {client}",
-                                        total_packets,
-                                        client,
-                                        server,
-                                    )
-                                )
-                        if gid is not None:
-                            set_add_cap(cli.gids, gid)
-                    elif cred_flavor == AUTH_NULL:
-                        anomalies.append(
-                            NfsAnomaly(
-                                "MEDIUM",
-                                "NFS NULL Auth",
-                                f"Null authentication from {client}",
-                                total_packets,
-                                client,
-                                server,
-                            )
-                        )
-
-                    sess = NfsSession(
-                        client_ip=client,
-                        server_ip=server,
-                        xid=xid,
-                        start_ts=ts,
-                        end_ts=None,
-                        procedure=proc_name,
-                        status=None,
-                    )
-                    sessions[(client, server, xid)] = sess
-
-                    strings = set(extract_ascii_strings(rpc_payload[32 + _rpc_align(cred_len) :]))
-                    for text in strings:
-                        if "/" in text or "." in text:
-                            set_add_cap(artifacts, text)
-                            if proc_name in {
-                                "LOOKUP",
-                                "CREATE",
-                                "REMOVE",
-                                "MKDIR",
-                                "RMDIR",
-                                "RENAME",
-                                "READ",
-                                "WRITE",
-                            }:
-                                files.append(
-                                    NfsFileOp(
-                                        action=proc_name,
-                                        name=text,
-                                        client_ip=client,
-                                        server_ip=server,
-                                        ts=ts,
-                                    )
-                                )
-
-                elif msg_type == RPC_REPLY and len(rpc_payload) >= 12:
-                    reply_stat = struct.unpack(">I", rpc_payload[8:12])[0]
-                    if reply_stat == RPC_MSG_ACCEPTED and len(rpc_payload) >= 24:
-                        verifier_len = struct.unpack(">I", rpc_payload[16:20])[0]
-                        offset = 20 + _rpc_align(verifier_len)
-                        if offset + 4 <= len(rpc_payload):
-                            accept_stat = struct.unpack(
-                                ">I", rpc_payload[offset : offset + 4]
-                            )[0]
-                            if accept_stat == RPC_SUCCESS and offset + 8 <= len(
-                                rpc_payload
-                            ):
-                                nfs_status = struct.unpack(
-                                    ">I", rpc_payload[offset + 4 : offset + 8]
-                                )[0]
-                                status_text = NFS_STATUS.get(
-                                    nfs_status, f"NFS_STATUS_{nfs_status}"
-                                )
-                            elif accept_stat == RPC_SUCCESS:
-                                status_text = "NFS_STATUS_TRUNCATED"
-                            else:
-                                rpc_status = RPC_ACCEPT_STATUS.get(
-                                    accept_stat, f"UNKNOWN_{accept_stat}"
-                                )
-                                status_text = f"RPC_ACCEPT_{rpc_status}"
-                            counter_inc(status_codes, status_text)
-                            counter_inc(responses, "REPLY")
-                            convo.responses += 1
-                            counter_inc(convo.statuses, status_text)
-
-                            sess = sessions.get((client, server, xid))
-                            if sess:
-                                sess.end_ts = ts
-                                sess.status = status_text
-
-                            if status_text == "ACCES":
-                                anomalies.append(
-                                    NfsAnomaly(
-                                        "MEDIUM",
-                                        "NFS Access Denied",
-                                        f"Access denied from {server}",
-                                        total_packets,
-                                        server,
-                                        client,
-                                    )
-                                )
-                            if status_text == "ROFS":
-                                anomalies.append(
-                                    NfsAnomaly(
-                                        "LOW",
-                                        "NFS Read-only",
-                                        f"ROFS from {server}",
-                                        total_packets,
-                                        server,
-                                        client,
-                                    )
-                                )
-
+                    xid, msg_type = struct.unpack(">2I", rpc[:8])
+                    if msg_type == RPC_CALL:
+                        _call(rpc, xid, client, server, ts, cli, srv, convo)
+                    elif msg_type == RPC_REPLY:
+                        _reply(rpc, xid, client, server, ts, convo, tcp)
     except Exception as e:
         errors.append(str(e))
 
-    # Bulk file access from one client — many distinct files read/written in a
-    # session is the signature of data harvesting/exfil or ransomware-style mass
-    # access over NFS, distinct from a handful of normal file operations.
-    read_files_by_client: Dict[str, set] = defaultdict(set)
-    write_files_by_client: Dict[str, set] = defaultdict(set)
+    # A setuid or setgid file the server left owned by root: the
+    # no_root_squash escalation (copy a shell to the export as root, chmod
+    # +s, run it on any host that mounts it). Without the reply's attributes
+    # only the caller's uid 0 says so: MEDIUM.
+    planted: Dict[Tuple[str, str], List[NfsFileOp]] = defaultdict(list)
     for op in files:
-        if op.action == "READ" and op.name:
-            read_files_by_client[op.client_ip].add(op.name)
-        elif op.action in {"WRITE", "CREATE", "REMOVE"} and op.name:
-            write_files_by_client[op.client_ip].add(op.name)
-    for client_ip, names in read_files_by_client.items():
-        if len(names) >= 100:
-            anomalies.append(
-                NfsAnomaly(
-                    "HIGH",
-                    "NFS Bulk File Access",
-                    f"{client_ip} read {len(names)} distinct files — possible "
-                    "data harvesting/exfiltration or ransomware enumeration.",
-                    total_packets,
-                    client_ip,
-                    "",
-                )
-            )
-    for client_ip, names in write_files_by_client.items():
-        if len(names) >= 100:
-            anomalies.append(
-                NfsAnomaly(
-                    "HIGH",
-                    "NFS Bulk File Modification",
-                    f"{client_ip} created/removed/wrote {len(names)} distinct "
-                    "files — possible ransomware encryption or mass tampering.",
-                    total_packets,
-                    client_ip,
-                    "",
-                )
-            )
+        if (op.action in ("SETATTR", "CREATE", "MKDIR") and op.result == "OK" and op.mode is not None
+                and op.mode & 0o6000 and (op.owner_uid == 0 or (op.owner_uid is None and op.uid == 0))):
+            planted[(op.client_ip, op.server_ip)].append(op)
+    for (client, server), ops in planted.items():
+        confirmed = any(op.owner_uid == 0 for op in ops)
+        names = ", ".join(f"{op.name} ({op.mode & 0o7777:04o})" for op in ops[:3]) + (  # type: ignore[operator]
+            f" +{len(ops) - 3}" if len(ops) > 3 else "")
+        anomalies.append(NfsAnomaly(
+            "HIGH" if confirmed else "MEDIUM",
+            "Setuid root file planted over NFS" if confirmed else "Setuid bit set over NFS by a root client",
+            names + ("; the server kept root as owner (no_root_squash)" if confirmed
+                     else "; the reply did not say who owns it"),
+            total_packets, client, server, mitre="T1548.001",
+        ))
+
+    # Root on the client stays root on the export: a file created as uid 0
+    # came back owned by uid 0 (a squashing server makes it nobody's).
+    honored = sorted({(op.client_ip, op.server_ip) for op in files
+                      if op.action in ("CREATE", "MKDIR", "SYMLINK", "MKNOD") and op.uid == 0
+                      and op.owner_uid == 0 and op.result == "OK"} - set(planted))
+    for client, server in honored:
+        anomalies.append(NfsAnomaly(
+            "LOW", "NFS export honors client root (no_root_squash)",
+            f"{client} created files as uid 0 and they stayed root's: root on any client is root on {server}'s export.",
+            total_packets, client, server,
+        ))
+
+    for (client, server), entries in denied.items():
+        probing = len(entries) >= _DENIAL_PROBE
+        top = Counter(entries).most_common(3)
+        anomalies.append(NfsAnomaly(
+            "MEDIUM" if probing else "INFO", "NFS Access Denied",
+            f"{server} refused {len(entries)} call(s) from {client}"
+            + (" (trying files or UIDs?)" if probing else "") + ": "
+            + ", ".join(text + (f" ×{n}" if n > 1 else "") for text, n in top),
+            total_packets, client, server, mitre="T1083" if probing else "",
+        ))
+    for (client, server), n in readonly.items():
+        anomalies.append(NfsAnomaly(
+            "INFO", "NFS Read-only", f"{server} refused {n} write(s) from {client}: the export is read-only.",
+            total_packets, client, server,
+        ))
+    for client, n in anon_calls.items():
+        anomalies.append(NfsAnomaly(
+            "INFO", "Anonymous (AUTH_NULL) NFS calls", f"{n} call(s) from {client} carried no credentials.",
+            total_packets, client, "",
+        ))
+
+    # Mass reads are a harvest, a backup or a build; mass renames, or writes
+    # with removals, are how ransomware leaves a share.
+    for client, handles in files_read.items():
+        if len(handles) >= _BULK_FILES:
+            anomalies.append(NfsAnomaly(
+                "MEDIUM", "NFS Bulk File Access",
+                f"{client} read {len(handles)} distinct files: data harvesting, a backup or a build?",
+                total_packets, client, "", mitre="T1039",
+            ))
+    by_client: Dict[str, Counter] = defaultdict(Counter)
+    for (client, action), keys in files_changed.items():
+        by_client[client][action] = len(keys)
+    for client, counts in by_client.items():
+        renamed, written, removed = counts.get("RENAME", 0), counts.get("WRITE", 0), counts.get("REMOVE", 0)
+        changed = sum(counts.values())
+        if renamed >= _BULK_FILES // 2 or (written >= _BULK_FILES and removed >= _BULK_FILES // 2):
+            anomalies.append(NfsAnomaly(
+                "HIGH", "NFS Bulk File Modification",
+                f"{client} wrote {written}, renamed {renamed} and removed {removed} distinct files: "
+                "the encrypt-and-rename or copy-and-delete pattern of ransomware.",
+                total_packets, client, "", mitre="T1486",
+            ))
+        elif changed >= _BULK_FILES:
+            anomalies.append(NfsAnomaly(
+                "MEDIUM", "NFS Bulk File Modification",
+                f"{client} changed {changed} distinct files ({', '.join(f'{a} {n}' for a, n in counts.most_common())}): "
+                "a build, a sync or tampering?",
+                total_packets, client, "",
+            ))
 
     return NfsSummary(
         path=path,

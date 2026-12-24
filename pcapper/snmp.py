@@ -140,6 +140,9 @@ class SnmpSummary:
     # username is cleartext even in authPriv mode, so it's a useful identity
     # artifact. Defaulted for backward-compatible construction.
     usm_users: Counter[str] = field(default_factory=Counter)
+    # Each SetRequest: ts, manager, agent, community, request_id, varbinds
+    # [(oid, value)], and the agent's answer ("noError", "noAccess" ...).
+    set_records: list[dict[str, object]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -337,7 +340,38 @@ def _parse_snmp_message(payload: bytes) -> Optional[dict[str, object]]:
         "community": community,
         "pdu": pdu_name,
         "varbinds": varbinds,
+        "request_id": int.from_bytes(_req_val, "big", signed=True) if _req_val else None,
+        "error_status": int.from_bytes(_err_val, "big") if _err_val else 0,
     }
+
+
+# OIDs an analyst knows by name (RFC 1213 system group; Cisco's config copy).
+SNMP_OID_NAMES = {
+    "1.3.6.1.2.1.1.1.0": "sysDescr", "1.3.6.1.2.1.1.2.0": "sysObjectID", "1.3.6.1.2.1.1.3.0": "sysUpTime",
+    "1.3.6.1.2.1.1.4.0": "sysContact", "1.3.6.1.2.1.1.5.0": "sysName", "1.3.6.1.2.1.1.6.0": "sysLocation",
+    "1.3.6.1.4.1.9.9.96.1.1.1.1": "ccCopyEntry", "1.3.6.1.4.1.9.2.1.55": "writeNet",
+}
+# Writing these makes a Cisco device copy its configuration to a TFTP/FTP
+# server: a configuration dump (T1602.002).
+CONFIG_COPY_OIDS = ("1.3.6.1.4.1.9.9.96.1.1.1.1.", "1.3.6.1.4.1.9.2.1.55.")
+
+
+def snmp_oid_label(oid: str) -> str:
+    """``oid`` with the name of the object (or table) it belongs to."""
+    text = str(oid or "")
+    for prefix, name in sorted(SNMP_OID_NAMES.items(), key=lambda kv: -len(kv[0])):
+        if text == prefix or text.startswith(prefix + "."):
+            return f"{name} ({text})" if text != prefix else f"{name}"
+    return text
+
+
+# RFC 3416 error-status values.
+SNMP_ERROR_STATUS = {
+    0: "noError", 1: "tooBig", 2: "noSuchName", 3: "badValue", 4: "readOnly", 5: "genErr", 6: "noAccess",
+    7: "wrongType", 8: "wrongLength", 9: "wrongEncoding", 10: "wrongValue", 11: "noCreation",
+    12: "inconsistentValue", 13: "resourceUnavailable", 14: "commitFailed", 15: "undoFailed",
+    16: "authorizationError", 17: "notWritable", 18: "inconsistentName",
+}
 
 
 def _format_mac(value: str) -> Optional[str]:
@@ -412,6 +446,8 @@ def analyze_snmp(
     protocol_counts: Counter[str] = Counter()
     version_counts: Counter[str] = Counter()
     community_counts: Counter[str] = Counter()
+    set_records: list[dict[str, object]] = []
+    pending_sets: dict[tuple, int] = {}  # (manager, agent, request id) -> set_records index
     pdu_counts: Counter[str] = Counter()
     oid_counts: Counter[str] = Counter()
     hostnames: Counter[str] = Counter()
@@ -536,6 +572,17 @@ def analyze_snmp(
                 community_counts[community] += 1
             if pdu:
                 pdu_counts[pdu] += 1
+            request_id = msg.get("request_id")
+            if pdu == "SetRequest" and len(set_records) < 500:
+                set_records.append({
+                    "ts": ts, "manager": client_ip, "agent": server_ip, "community": community,
+                    "request_id": request_id, "varbinds": list(varbinds)[:8], "result": "",
+                })
+                pending_sets[(client_ip, server_ip, request_id)] = len(set_records) - 1
+            elif pdu in ("GetResponse", "Response") and (client_ip, server_ip, request_id) in pending_sets:
+                index = pending_sets.pop((client_ip, server_ip, request_id))
+                status = int(msg.get("error_status") or 0)
+                set_records[index]["result"] = SNMP_ERROR_STATUS.get(status, f"error {status}")
 
             flow = (client_ip, server_ip)
             client_counts[client_ip] += 1
@@ -634,23 +681,57 @@ def analyze_snmp(
             "additional flows were omitted from detailed analysis."
         )
 
+    accepted = [r for r in set_records if r.get("result") == "noError"]
+    refused = [r for r in set_records if r.get("result") and r.get("result") != "noError"]
     for community in community_counts:
         if community.lower() in {"public", "private"}:
+            wrote = any(str(r.get("community", "")) == community for r in accepted)
             detections.append(
                 {
-                    "severity": "high",
+                    # A default community that wrote something is the device
+                    # handed over; one that only read is the inventory exposed.
+                    "severity": "high" if wrote else "warning",
                     "summary": "Default SNMP community string detected",
-                    "details": f"Community '{community}' observed; review access controls.",
+                    "details": f"Community '{community}' "
+                    + ("wrote to an agent (SET accepted)" if wrote else "observed for reads")
+                    + ": anyone on the path can use it (T1602.001).",
                     "source": "SNMP",
+                    "mitre": "T1602.001",
                 }
             )
 
-    if pdu_counts.get("SetRequest"):
+    copies = [r for r in set_records
+              if any(str(oid).startswith(CONFIG_COPY_OIDS) for oid, _v in (r.get("varbinds") or []))]
+    if copies:
         detections.append(
             {
                 "severity": "high",
+                "summary": "SNMP configuration copy requested",
+                "details": (
+                    f"{copies[0].get('manager')} wrote Cisco's config-copy objects on {copies[0].get('agent')}"
+                    + (f" ({len(copies)} requests)" if len(copies) > 1 else "")
+                    + ": the device sends its configuration to a TFTP/FTP server -- credentials and "
+                    "topology leave with it (T1602.002)."
+                ),
+                "source": "SNMP",
+                "mitre": "T1602.002",
+                "src": copies[0].get("manager"),
+                "dst": copies[0].get("agent"),
+            }
+        )
+    if pdu_counts.get("SetRequest"):
+        written = sorted({str(oid) for r in set_records for oid, _value in (r.get("varbinds") or [])})
+        detections.append(
+            {
+                "severity": "high" if accepted else "warning",
                 "summary": "SNMP SET operations observed",
-                "details": f"{pdu_counts.get('SetRequest')} SetRequest PDU(s) detected.",
+                "details": (
+                    f"{pdu_counts.get('SetRequest')} SetRequest(s)"
+                    + (f": {len(accepted)} accepted" if accepted else "")
+                    + (f", {len(refused)} refused" if refused else "")
+                    + (f"; OIDs {', '.join(written[:3])}" + (" ..." if len(written) > 3 else "") if written else "")
+                    + " (configuration changed on the agent; the Writes table lists them)."
+                ),
                 "source": "SNMP",
             }
         )
@@ -658,7 +739,9 @@ def analyze_snmp(
     if version_counts.get("v1"):
         detections.append(
             {
-                "severity": "warning",
+                # Posture: v1 is cleartext, as v2c is; the community findings
+                # say what that exposed.
+                "severity": "info",
                 "summary": "Legacy SNMPv1 observed",
                 "details": f"{version_counts.get('v1')} SNMPv1 message(s) detected.",
                 "source": "SNMP",
@@ -761,6 +844,7 @@ def analyze_snmp(
         last_seen=last_seen,
         duration_seconds=duration_seconds,
         usm_users=usm_users,
+        set_records=set_records,
     )
 
 
@@ -959,4 +1043,5 @@ def merge_snmp_summaries(summaries: Iterable[SnmpSummary]) -> SnmpSummary:
         last_seen=last_seen,
         duration_seconds=duration_seconds,
         usm_users=usm_users,
+        set_records=[r for one in summary_list for r in (getattr(one, 'set_records', None) or [])],
     )

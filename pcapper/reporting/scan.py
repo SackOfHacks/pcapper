@@ -117,12 +117,15 @@ def render_scan_summary(summary: ScanSummary, verbose: bool = False) -> str:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
 
     rep.section("Scanners", st.table(
-        ["Severity", "Scanner", "Scope", "Type", "Technique", "Targets", "Ports", "Open/closed/filtered", "Rate (pps)", "Start"],
+        ["Severity", "Scanner", "Scope", "Type", "Technique", "Targets", "Live", "Ports", "Open/closed", "pps", "Start"],
         [[st.badge(sev), src.scanner_ip, src.scanner_scope, src.scan_type,
-          ", ".join(t.split(" (")[0] for t in src.techniques) or src.scan_type, st.count(src.unique_targets), st.count(src.unique_ports),
-          f"{src.open_responses}/{src.closed_responses}/{src.filtered_responses}", _rate(src.packets_per_second), st.ts(src.first_seen)]
+          ", ".join(t.split(" (")[0] for t in src.techniques) or src.scan_type, st.count(src.unique_targets),
+          st.count(src.responsive_targets), st.count(src.unique_ports),
+          f"{src.open_responses}/{src.closed_responses}"
+          + (f" ({src.filtered_responses} filt.)" if src.filtered_responses else ""), _rate(src.packets_per_second),
+          st.ts(src.first_seen)[11:19] or st.ts(src.first_seen)]
          for src, sev, _r in scored],
-        align="lllllrrrrl", widths=(None, None, None, None, 48), max_rows=10, noun="scanner",
+        align="lllllrrrrrl", widths=(None, None, None, None, 22), max_rows=10, noun="scanner",
     ))
     focus: list[str] = []
     for src, sev, reasons in scored if st.verbose() else scored[:3]:
@@ -160,4 +163,13 @@ def render_scan_summary(summary: ScanSummary, verbose: bool = False) -> str:
           st.count(s.syn_packets), st.count(s.probe_packets), format_ts(s.first_seen), format_ts(s.last_seen), format_duration(s.duration_seconds)]
          for s, _l, _r in scored], align="lllllllrrlll", max_rows=None,
     ), detail=True)
+    if scored:
+        top = scored[0][0]
+        kinds = " ".join(str(t).lower() for t in (top.techniques or []))
+        rep.chain(
+            (f"--hostdetails -ip {top.scanner_ip}", "the scanning host"),
+            (f"--timeline -ip {top.scanner_ip}", "what it did before and after the scan"),
+            ("--services", "what the scan could have found") if "tcp" in kinds or "udp" in kinds or top.unique_ports else
+            ("--arp", "the hosts that answered") if "arp" in kinds else None,
+        )
     return rep.render()

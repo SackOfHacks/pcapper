@@ -1781,7 +1781,7 @@ _ICS_FLAGS: list[tuple[str, str]] = [
         "Analyze control-loop value changes (rate-of-change, oscillation, outliers).",
     ),
     ("--crimson", "Include Crimson V3 analysis (HMI/tag traffic)."),
-    ("--csp", "Include CSP analysis (ControlNet service protocol)."),
+    ("--csp", "Include CSP analysis (Allen-Bradley AB/Ethernet on TCP 2222, carrying PCCC)."),
     ("--df1", "Include Allen-Bradley DF1 analysis (serial framing)."),
     ("--dnp3", "Include DNP3 protocol analysis (Functions, Restarts, File Ops)."),
     ("--enip", "Include EtherNet/IP analysis (encapsulation, sessions, I/O)."),
@@ -1807,7 +1807,7 @@ _ICS_FLAGS: list[tuple[str, str]] = [
     ("--opc", "Include OPC UA analysis (secure channel, messages)."),
     ("--pccc", "Include PCCC analysis (AB/DF1 over IP)."),
     ("--pcworx", "Include PCWorx analysis (PLC operations)."),
-    ("--prconos", "Include ProConOS analysis (ProSoft protocol)."),
+    ("--prconos", "Include ProConOS analysis (the KW-Software/Phoenix Contact PLC runtime, TCP 20547)."),
     ("--profinet", "Include Profinet analysis (RT/PNIO, endpoints, anomalies)."),
     ("--s7", "Include Siemens S7 analysis (TPKT/COTP, jobs, anomalies)."),
     (
@@ -2509,7 +2509,7 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         ),
         (
             "--hostdetails",
-            "Deep host-centric threat hunting/forensics (services, peers, attacks, beaconing, exfil, artifacts) filtered by -ip, -name, -port, and/or -search.",
+            "Deep host-centric threat hunting/forensics (identity, network, detections, scan results, services reached with peer names, uploads, CTF flags, JA3/JA4, indicators) filtered by -ip, -name, -port, and/or -search.",
         ),
         (
             "--hostnames",

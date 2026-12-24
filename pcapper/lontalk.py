@@ -37,12 +37,15 @@ CNIP_PACKET_TYPES = {
     0x60: "Echelon proprietary", 0x7F: "Vendor specific",
 }
 NM_CODES = {
-    0x60: "Query ID", 0x61: "Respond to Query", 0x62: "Update Domain", 0x63: "Leave Domain",
-    0x64: "Update Key", 0x65: "Update Address", 0x66: "Query Address", 0x67: "Query NV Config",
-    0x68: "Update Group Address", 0x69: "Query Domain", 0x6A: "Update NV Config",
-    0x6B: "Set Node Mode", 0x6C: "Read Memory", 0x6D: "Write Memory",
-    0x6E: "Checksum Recalculate", 0x6F: "Wink/Install", 0x70: "Memory Refresh",
-    0x71: "Query SNVT", 0x72: "NV Fetch", 0x73: "Device Escape",
+    # ISO/IEC 14908-1 network-management codes (every one had been one lower,
+    # so a Read Memory read as a Write Memory).
+    0x61: "Query ID", 0x62: "Respond to Query", 0x63: "Update Domain", 0x64: "Leave Domain",
+    0x65: "Update Key", 0x66: "Update Address", 0x67: "Query Address", 0x68: "Query NV Config",
+    0x69: "Update Group Address", 0x6A: "Query Domain", 0x6B: "Update NV Config",
+    0x6C: "Set Node Mode", 0x6D: "Read Memory", 0x6E: "Write Memory",
+    0x6F: "Checksum Recalculate", 0x70: "Wink/Install", 0x71: "Memory Refresh",
+    0x72: "Query SNVT", 0x73: "NV Fetch", 0x7D: "Device Escape", 0x7E: "Router Escape",
+    0x7F: "Service Pin",
     0x51: "Query Status", 0x52: "Proxy", 0x53: "Clear Status", 0x54: "Query Transceiver Status",
 }
 NM_WRITES = {"Update Domain", "Leave Domain", "Update Key", "Update Address", "Update Group Address",

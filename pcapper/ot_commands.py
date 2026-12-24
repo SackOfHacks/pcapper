@@ -293,7 +293,22 @@ _COMMAND_RULES: dict[str, Callable[[str], bool]] = {
     "IEC-101/103": lambda command: command in _IEC101_COMMAND_NAMES or command == IEC101_OTHER_COMMANDS,
 }
 # Summaries whose commands need the analyzer's own grouping first.
+def _dnp3_command_view(summary: object) -> object:
+    """The DNP3 summary with its routine Writes (g80 restart-bit clear, g50
+    clock) taken out of the Write count: --dnp3 does not count them."""
+    from types import SimpleNamespace
+
+    commands = Counter(getattr(summary, "func_counts", None) or {})
+    routine = int(getattr(summary, "routine_writes", 0) or 0)
+    if routine and commands.get("Write"):
+        commands["Write"] = max(0, commands["Write"] - routine)
+        if not commands["Write"]:
+            del commands["Write"]
+    return SimpleNamespace(**{**vars(summary), "commands": commands}) if hasattr(summary, "__dict__") else summary
+
+
 _COMMAND_VIEWS: dict[str, Callable[[object], object]] = {
+    "DNP3": _dnp3_command_view,
     "ICCP": _iccp_command_view,
     "IEC-101/103": _iec101_103_command_view,
 }
@@ -1203,7 +1218,7 @@ def analyze_ot_commands(
 
     dnp3 = _analyze(analyze_dnp3, show_status=show_status)
     dnp3_extra = _protocol_extra("DNP3")
-    for key, count in dnp3.func_counts.items():
+    for key, count in _dnp3_command_view(dnp3).commands.items():  # type: ignore[attr-defined]
         key_text = str(key)
         if key_text.lower() in dnp3_control_names or _is_write_command(
             key_text, dnp3_extra, base_markers
@@ -1212,6 +1227,8 @@ def analyze_ot_commands(
     errors.extend(dnp3.errors or [])
     for msg in getattr(dnp3, "messages", []) or []:
         func_name = str(getattr(msg, "func_name", ""))
+        if getattr(msg, "routine", False):
+            continue  # a g80/g50 Write: --dnp3's routine housekeeping
         if func_name.lower() in dnp3_control_names or _is_write_command(
             func_name, dnp3_extra, base_markers
         ):

@@ -17,8 +17,7 @@ Credentials ──────────────────────�
   1 credential recovered from cleartext signalling
   TIME                  PROTOCOL  CONTEXT  USER    REALM  FLOW
   2021-01-01T00:01:40Z  IAX2      AUTHREP  trunk1  -      192.168.10.5 -> 192.168.10.8
-  Crack-ready IAX2
-    IAX2 MD5 challenge-response user=trunk1 challenge=483920175 md5=5f4dcc3b5aa765d61d8327deb882cf99 -- md5(challenge + secret)
+  Crack-ready IAX2: 1 line (-v prints them; --creds collects every secret)
 
 Calls ──────────────────────────────────────────────────────────────────────────
   TIME                  PROTOCOL  FROM  TO            DISPOSITION  DURATION  AUTH

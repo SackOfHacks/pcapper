@@ -301,7 +301,9 @@ def sparkline_of(values: Sequence[int]) -> str:
 
 
 def plural(n: int, word: str, many: Optional[str] = None) -> str:
-    return f"{count(n)} {word if n == 1 else (many or word + 's')}"
+    """``1 address`` / ``3 addresses``, ``2 categories``: English plurals
+    (as more() gives them), or ``many`` when the word is irregular."""
+    return f"{count(n)} {word if n == 1 else (many or _nouns(n, word))}"
 
 
 def flow(src: object, dst: object) -> str:
@@ -342,24 +344,26 @@ def top(counter: object, n: Optional[int] = 5, fmt: Callable[[object, object], s
                  for k, v in (items if n is None else items[:n])), len(items))
 
 
-def listing(items: Iterable[object], n: Optional[int] = 8) -> str:
+def listing(items: Iterable[object], n: Optional[int] = 8, width: Optional[int] = None) -> str:
     """``a, b, c, +4 more`` from a plain list (the ``top`` of lists without
-    counts); all items with -v."""
+    counts); all items with -v. ``width`` fits the list to a table column, so
+    it says "+N more" rather than being cut mid-item."""
     values = [str(i) for i in items if str(i)]
     if verbose():
         return ", ".join(values)
     return _fit((cut(v, TOP_ITEM_WIDTH) if len(v) > TOP_ITEM_WIDTH else v
-                 for v in (values if n is None else values[:n])), len(values))
+                 for v in (values if n is None else values[:n])), len(values), width)
 
 
-def _fit(parts_in: Iterable[str], total: int) -> str:
+def _fit(parts_in: Iterable[str], total: int, width: Optional[int] = None) -> str:
     """Default view: each item at most TOP_ITEM_WIDTH wide (cut by the
-    caller) and the line within TOP_LINE_WIDTH, the rest folded into
-    "+N more"."""
+    caller) and the line within ``width`` (TOP_LINE_WIDTH), the rest folded
+    into "+N more"."""
+    limit = (width - len(", +99 more")) if width else TOP_LINE_WIDTH
     parts: list[str] = []
     used = 0
     for part in parts_in:
-        if parts and used + 2 + visible_len(part) > TOP_LINE_WIDTH:
+        if parts and used + 2 + visible_len(part) > limit:
             break
         parts.append(part)
         used += (2 if used else 0) + visible_len(part)
@@ -395,7 +399,9 @@ def kv(pairs: Sequence[tuple[str, object]], indent: int = 2) -> list[str]:
         return []
     width = max(len(k) for k, _ in pairs) + 1
     pad = " " * indent
-    return [f"{pad}{dim((k + ':').ljust(width))}  {v}" for k, v in pairs]
+    # A value takes what the line has left (whole with -v, as cut() is).
+    room = max(20, LINE_WIDTH - indent - width - 2)
+    return [f"{pad}{dim((k + ':').ljust(width))}  {cut(str(v), room)}" for k, v in pairs]
 
 
 def _nouns(n: int, noun: str) -> str:
@@ -425,6 +431,7 @@ def gap(hidden: int, tail: int, noun: str = "row", *, kept: bool = True, reveal:
 
 
 TOP_ROWS = 10  # a ranked table's default view: the top and the bottom this many
+NEXT_STEPS = 3  # chained commands a report's default view suggests (-v: all)
 
 
 def table(
@@ -663,6 +670,30 @@ def finding(obj: object, attack_for: Callable[[str], str] | None = None) -> Find
     )
 
 
+def focus_host(findings: Iterable[Finding], *, exclude: Iterable[str] = ()) -> str:
+    """The internal address the material findings name most, worst first
+    (sources before targets): where a report's "the host behind the finding"
+    next step points. "" when no finding names an internal host."""
+    from ..utils import is_private_ip
+
+    from ..utils import is_valid_ip
+
+    skip = {str(x) for x in exclude}
+    score: dict[str, int] = {}
+    for f in findings:
+        rank = sev_rank(f.severity)
+        if rank < 2:
+            continue
+        for weight, end in ((2, f.src), (1, f.dst)):
+            end = str(end or "").split(":")[0] if str(end or "").count(":") == 1 else str(end or "")
+            if end and end not in skip and is_valid_ip(end):
+                score[end] = score.get(end, 0) + rank * 10 + weight
+    # An internal host first; an OT lab on routable addresses has none.
+    internal = {ip: n for ip, n in score.items() if is_private_ip(ip)}
+    pool = internal or score
+    return max(sorted(pool), key=lambda ip: pool[ip]) if pool else ""
+
+
 def worst(findings: Iterable[Finding]) -> int:
     return max((sev_rank(f.severity) for f in findings), default=-1)
 
@@ -703,18 +734,26 @@ def findings_block(
     *,
     max_groups: Optional[int] = 12,
     detail_width: int = 110,
+    keep_order: bool = False,
+    more_hint: str = "",
 ) -> list[str]:
     """Findings grouped by (severity, title), worst first. Each group is one
     aligned line (badge, title, flow, count, ATT&CK technique) and one dim line
     with its time and first detail. With -v every occurrence is listed with
-    its time, flow, detail and evidence."""
+    its time, flow, detail and evidence. ``keep_order`` keeps the order the
+    caller ranked them in (worst severity still first); ``more_hint`` names
+    where the groups the default view leaves out are listed."""
     items = list(items)
     if not items:
         return []
     groups: dict[tuple[int, str], list[Finding]] = {}
     for f in items:
         groups.setdefault((sev_rank(f.severity), f.title), []).append(f)
-    ordered = sorted(groups.items(), key=lambda kv: (-kv[0][0], -len(kv[1]), kv[0][1]))
+    if keep_order:
+        position = {key: i for i, key in enumerate(groups)}
+        ordered = sorted(groups.items(), key=lambda kv: (-kv[0][0], position[kv[0]]))
+    else:
+        ordered = sorted(groups.items(), key=lambda kv: (-kv[0][0], -len(kv[1]), kv[0][1]))
     shown = ordered if (max_groups is None or verbose()) else ordered[:max_groups]
 
     rows = []
@@ -745,7 +784,14 @@ def findings_block(
         if count_w:
             head.append(dim(f"×{len(group)}".rjust(count_w)) if len(group) > 1 else " " * count_w)
         if attack:
-            head.append(dim(attack))
+            # The label takes what the line has left: the technique's name
+            # when it fits, else its ID (the pivot; -v shows the name).
+            room = LINE_WIDTH - 2 - visible_len("  ".join(head)) - 2
+            if not verbose() and len(attack) > room:
+                tid = attack.split(" ", 1)[0]
+                attack = tid if len(tid) <= room else ""
+            if attack:
+                head.append(dim(attack))
         lines.append("  " + "  ".join(head).rstrip())
         if verbose():
             for f in sorted(group, key=lambda f: (f.ts or 0.0)):
@@ -766,7 +812,8 @@ def findings_block(
                 lines.append(indent + dim(info))
     hidden = len(ordered) - len(shown)
     if hidden > 0:
-        lines.append(more(hidden, "finding type"))
+        lines.append(dim(f"  … {count(hidden)} more {_nouns(hidden, 'finding type')} ({more_hint})") if more_hint
+                     else more(hidden, "finding type"))
     return lines
 
 
@@ -792,6 +839,9 @@ class Report:
         self._head: list[str] = []
         self._body: list[str] = []
         self._omitted: list[str] = []
+        self._next: list[tuple[str, str]] = []
+        self._chained = False  # chain() was called: the report chose its steps
+        self._findings: list[Finding] = []
 
     # -- headline -----------------------------------------------------------
     def headline(self, severity: object, text: str, scope: str = "") -> "Report":
@@ -807,9 +857,24 @@ class Report:
         return self
 
     def scope(self, text: str) -> "Report":
-        """A dim context line under the headline (counts, roles, time span)."""
-        if text:
+        """A dim context line under the headline (counts, roles, time span),
+        wrapped at its `` · `` separators to the terminal width rather than
+        cut: every part of it is a fact."""
+        if not text:
+            return self
+        room = LINE_WIDTH - len(INDENT)
+        if visible_len(text) <= room or verbose() or "\x1b" in text:
             self._head.append(INDENT + dim(text))
+            return self
+        line = ""
+        for part in text.split(" · "):
+            candidate = f"{line} · {part}" if line else part
+            if line and visible_len(candidate) > room:
+                self._head.append(INDENT + dim(line))
+                candidate = part
+            line = candidate
+        if line:
+            self._head.append(INDENT + dim(line))
         return self
 
     def note(self, label_text: str, text: str) -> "Report":
@@ -850,19 +915,70 @@ class Report:
             self._omitted.append(name.lower())
         return self
 
+    def findings(self, items: Iterable["Finding"], **kwargs: object) -> "Report":
+        """The "Findings" section, remembered: a report that names no next
+        steps of its own chains to the host its findings name most."""
+        items = list(items)
+        self._findings.extend(items)
+        return self.section("Findings", findings_block(items, **kwargs))  # type: ignore[arg-type]
+
+    # -- chaining -----------------------------------------------------------
+    def chain(self, *steps: object) -> "Report":
+        """Where the detail this report leaves out lives. Each step is a
+        ``(flags, why)`` pair (or bare flags), printed in the closing "Next"
+        section as ``pcapper <capture> FLAGS  why``: a report answers its own
+        question, and the analyst chains to the function that holds the rest
+        rather than every report repeating it. Steps without flags and repeats
+        are dropped; the default view keeps the first NEXT_STEPS, -v all."""
+        self._chained = True
+        for step in steps:
+            flags, why = (step if isinstance(step, (tuple, list)) else (step, ""))[:2]
+            flags = " ".join(str(flags or "").split())
+            if flags and all(flags != have for have, _ in self._next):
+                self._next.append((flags, str(why or "")))
+        return self
+
+    def _next_lines(self) -> list[str]:
+        if not self._chained and self._findings:
+            # The default next steps: the host behind the worst finding.
+            host = focus_host(self._findings)
+            if host:
+                self.chain((f"--hostdetails -ip {host}", "the host behind the finding"),
+                           (f"--timeline -ip {host}", "what it did before and after"))
+        if not self._next:
+            return []
+        steps = self._next if verbose() else self._next[:NEXT_STEPS]
+        prefix = "pcapper -summarize <captures>" if self.rollup else "pcapper <capture>"
+        commands = [f"{prefix} {flags}" for flags, _why in steps]
+        width = max(len(c) for c in commands)
+        out = ["", section_title("Next")]
+        room = max(16, LINE_WIDTH - 4 - width)
+        for command, (_flags, why) in zip(commands, steps):
+            out.append(f"  {command.ljust(width)}  {dim(cut(why, room))}" if why else f"  {command}")
+        return out
+
     # -- output -------------------------------------------------------------
     def lines(self) -> list[str]:
         out = title(self.name, self.capture)
         out += self._head
         out += self._body
+        out += self._next_lines()
         if self._omitted and not quiet():
             seen: list[str] = []
             for name in self._omitted:
                 if name not in seen:
                     seen.append(name)
-            if len(seen) > 7:
-                seen = seen[:6] + [f"+{len(seen) - 6} more"]
-            out += ["", f"  {dim('-v adds')}  {dim(join(seen))}"]
+            # As many section names as fit the line, then "+N more".
+            shown = seen if len(seen) <= 7 else seen[:6] + [f"+{len(seen) - 6} more"]
+            if visible_len(join(shown)) > LINE_WIDTH - len("  -v adds  "):
+                room = LINE_WIDTH - len("  -v adds  ") - len(" · +99 more")
+                shown = []
+                for name in seen:
+                    if shown and visible_len(join(shown + [name])) > room:
+                        break
+                    shown.append(name)
+                shown.append(f"+{len(seen) - len(shown)} more")
+            out += ["", f"  {dim('-v adds')}  {dim(join(shown))}"]
         return out
 
     def render(self) -> str:

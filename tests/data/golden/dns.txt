@@ -19,4 +19,7 @@ Resolvers and clients ───────────────────�
   Clients:  192.168.10.50 (6)
   Servers:  192.168.10.10 (6)
 
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --dnsqueries  every lookup, with its answers
+
   -v adds  assessment · traffic · flags and sizes · all names · tlds · false-positive context · packet lengths

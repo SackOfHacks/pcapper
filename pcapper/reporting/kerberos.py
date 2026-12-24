@@ -66,7 +66,7 @@ def render_kerberos_summary(summary: "KerberosAnalysis", limit: int = 25, verbos
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     users = _users(summary.principals)
     rep.section("Accounts", st.kv([
@@ -76,21 +76,23 @@ def render_kerberos_summary(summary: "KerberosAnalysis", limit: int = 25, verbos
     ]))
     rep.section("Service principals", counts(summary.spns, "SPN", width=80, max_rows=10, noun="SPN"))
 
-    etypes = getattr(summary, "etype_counts", None) or Counter()
-    etype_text = ""
-    if etypes:
-        from ..kerberos import _KRB_ETYPE_NAMES, _KRB_STRONG_ETYPES, _KRB_WEAK_ETYPES
+    from ..kerberos import _KRB_ETYPE_NAMES, _KRB_STRONG_ETYPES, _KRB_WEAK_ETYPES
 
-        def _etype(k: object, v: object) -> str:
-            name = f"{k} {_KRB_ETYPE_NAMES.get(k, 'unknown')}"
-            if k in _KRB_WEAK_ETYPES:
-                return st.caution(f"{name} weak ({st.count(v)})")
-            return f"{name}{'' if k in _KRB_STRONG_ETYPES else ' ?'} ({st.count(v)})"
+    def _etype(k: object, v: object, flag_weak: bool = True) -> str:
+        name = f"{k} {_KRB_ETYPE_NAMES.get(k, 'unknown')}"
+        if flag_weak and k in _KRB_WEAK_ETYPES:
+            return st.caution(f"{name} weak ({st.count(v)})")
+        return f"{name}{'' if k in _KRB_STRONG_ETYPES or k in _KRB_WEAK_ETYPES else ' ?'} ({st.count(v)})"
 
-        etype_text = st.top(etypes, 8, fmt=_etype)
+    # What the KDC issued decides crackability; what a client offers does not
+    # (every Windows client lists RC4 after AES), so the offered list is -v.
+    issued = getattr(summary, "ticket_etype_counts", None) or Counter()
+    offered = getattr(summary, "etype_counts", None) or Counter()
     rep.section("Protocol", st.kv([
         counter_line("Messages", summary.request_types, 8),
-        ("Encryption types", etype_text),
+        ("Tickets issued", st.top(issued, 8, fmt=_etype) if issued else ""),
+        ("Etypes offered", st.top(offered, 8, fmt=lambda k, v: _etype(k, v, flag_weak=False))
+         if offered and st.verbose() else ""),
         counter_line("KDC errors", summary.error_codes, 6),
     ]))
     rep.section("Request bursts", st.table(
@@ -149,4 +151,13 @@ def render_kerberos_summary(summary: "KerberosAnalysis", limit: int = 25, verbos
             ("public_kdc_exposure", "Public Kerberos exposure"), ("cross_realm_or_realm_spray", "Cross-realm spray"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+
+    host = st.focus_host(findings, exclude=getattr(summary, "servers", None) or ())
+    rep.chain(
+        ("--creds", "the roastable accounts and other recovered credentials")
+        if any("roast" in f.title.lower() for f in findings) else None,
+        (f"--hostdetails -ip {host}", "the client behind the finding") if host else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host else None,
+        ("--ntlm", "the capture's NTLM authentication") if st.material(findings) else None,
+    )
     return rep.render()

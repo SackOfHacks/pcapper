@@ -82,11 +82,32 @@ def _window(capture: dict) -> str:
     ])
 
 
+def _group_address(ip: object) -> bool:
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False
+    # Multicast and the limited broadcast only: x.y.z.255 is a host in a /23 or larger.
+    return addr.is_multicast or str(ip) == "255.255.255.255"
+
+
+def _flow_text(f: dict) -> str:
+    """``client -> server``; a server that answers to a broadcast or
+    multicast address (MELSEC, BACnet and others reply that way) reads as
+    its own replies, not as the broadcast address sending to it."""
+    client, server = f.get("client"), f.get("server")
+    if _group_address(client) and not _group_address(server):
+        return st.flow(server, client) + " (replies)"
+    return st.flow(client, server)
+
+
 def _flow_rows(flows: list, status: str, style=None) -> list[list[str]]:
     rows = []
     for f in sorted(flows, key=lambda f: (_CATEGORY_ORDER.get(str(f.get("category")), 9), -int(f.get("packets", 0) or 0))):
         mark = style(status) if style else status
-        rows.append([mark, st.flow(f.get("client"), f.get("server")), _describe(f), str(f.get("category", "-")),
+        rows.append([mark, _flow_text(f), _describe(f), str(f.get("category", "-")),
                      st.count(f.get("packets", 0)), _cadence(f)])
     return rows
 

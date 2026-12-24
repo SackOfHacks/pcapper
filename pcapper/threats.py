@@ -2747,7 +2747,15 @@ def _http_detection_evidence(item: dict[str, object], http_summary) -> list[str]
             if str(code).startswith(("4", "5")):
                 evidence.append(f"HTTP {code}: {count}")
 
-    if http_summary.host_counts:
+    # The finding's own artifacts ("103.207.42.11 /ca") before anything
+    # general.
+    if not evidence:
+        evidence.extend(str(a) for a in (item.get("artifacts") or [])[:8] if str(a).strip())
+    # The capture's busiest hosts are context only for a finding with no
+    # evidence of its own: on every finding, --mitre and --compromised read
+    # them as the finding's hosts (an Adobe updater and an OCSP responder got
+    # the C2 role beside a real check-in).
+    if http_summary.host_counts and not evidence:
         top_hosts = ", ".join(
             f"{host}({count})"
             for host, count in http_summary.host_counts.most_common(4)
@@ -2841,13 +2849,25 @@ _BRUTE_FORCE_MIN_ATTEMPTS = 20
 _BRUTE_FORCE_MAX_SECONDS_PER_ATTEMPT = 30.0
 
 
+# Services a Windows domain member reconnects to all day (a logon opens twenty
+# LDAP connections to its DC; SMB reuses sessions across connections): their
+# connection count says nothing about logins. Their brute force shows as
+# failures (LDAP invalidCredentials, SMB STATUS_LOGON_FAILURE, Kerberos
+# pre-authentication), which their own analyzers report.
+_RECONNECTING_AUTH_SERVICES = frozenset({"LDAP", "SMB"})
+
+# Ports a browser connects to across the internet: many public web servers
+# from one host is browsing, not a horizontal scan.
+_WEB_PORTS = frozenset({80, 443, 8080, 8443})
+
+
 def _brute_force_candidates(
     auth_attempts: Counter[tuple[str, str, str]],
     auth_windows: dict[tuple[str, str, str], tuple[float, float]],
 ) -> list[tuple[str, str, str, int]]:
     hits: list[tuple[str, str, str, int]] = []
     for key, count in auth_attempts.items():
-        if count < _BRUTE_FORCE_MIN_ATTEMPTS:
+        if count < _BRUTE_FORCE_MIN_ATTEMPTS or key[2] in _RECONNECTING_AUTH_SERVICES:
             continue
         window = auth_windows.get(key)
         if window is not None:
@@ -3872,8 +3892,8 @@ def analyze_threats(
         detections.append(
             {
                 "source": "SMB",
-                "severity": "high",
-                "summary": "Legacy SMBv1 usage observed",
+                "severity": "warning",
+                "summary": "SMBv1 in use",
                 "details": (
                     f"{smb_summary.versions.get('SMB1')} SMBv1 packet(s) detected "
                     "(deprecated, EternalBlue/WannaCry-exploitable; remediate, then "
@@ -4110,6 +4130,7 @@ def analyze_threats(
                     "src": art.src_ip,
                     "dst": art.dst_ip,
                     "size": art.size_bytes,
+                    "note": getattr(art, "note", "") or "",
                 }
             )
             if art.src_ip:
@@ -4155,9 +4176,12 @@ def analyze_threats(
             elif ext in {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm"}:
                 expected_type = "VIDEO"
 
-            mismatch = False
-            if expected_type and ftype not in ("UNKNOWN", expected_type):
-                mismatch = True
+            # A byte range or a cut-short transfer has the piece's magic, not
+            # the file's: an .exe fetched in BITS ranges reads as BINARY.
+            from .files import is_partial_artifact
+
+            mismatch = bool(expected_type and ftype not in ("UNKNOWN", expected_type)
+                            and not is_partial_artifact(item))
 
             detections.append(
                 {
@@ -4173,8 +4197,8 @@ def analyze_threats(
         detections.append(
             {
                 "source": "Files",
-                "severity": "high",
-                "summary": "Legacy SMBv1 usage observed",
+                "severity": "warning",
+                "summary": "SMBv1 in use",
                 "details": (
                     "Hosts observed communicating with legacy SMBv1 "
                     "(deprecated, EternalBlue/WannaCry-exploitable; remediate, then "
@@ -4680,11 +4704,18 @@ def analyze_threats(
             }
         )
 
-    horizontal_scan_hits = [
-        (src, len(targets), len(src_ports.get(src, set())))
-        for src, targets in src_targets.items()
-        if len(targets) >= 30
-    ]
+    def _scan_targets(src: str, targets: set[str]) -> set[str]:
+        # Browsing: web ports on public hosts. Internal web sweeps and any
+        # other port still count.
+        return {dst for dst in targets
+                if not (_is_public_ip(dst) and (pair_ports.get((src, dst)) or set()) <= _WEB_PORTS)}
+
+    horizontal_scan_hits = []
+    for src, targets in src_targets.items():
+        scanned = _scan_targets(src, targets)
+        if len(scanned) >= 30:
+            ports = {port for dst in scanned for port in pair_ports.get((src, dst)) or set()}
+            horizontal_scan_hits.append((src, len(scanned), len(ports)))
     if horizontal_scan_hits:
         top = sorted(
             horizontal_scan_hits, key=lambda item: (item[1], item[2]), reverse=True
@@ -4694,8 +4725,11 @@ def analyze_threats(
                 "source": "Recon",
                 "severity": "high" if top[0][1] >= 100 else "warning",
                 "summary": "Horizontal host scanning/probing detected",
-                "details": "Sources contacted many distinct targets.",
+                "details": "; ".join(f"{src} opened connections to {targets} hosts on {ports} port(s)"
+                                     for src, targets, ports in top[:3])
+                           + " (web connections to public hosts -- browsing -- not counted).",
                 "top_sources": [(src, targets) for src, targets, _ in top],
+                "attack": "T1046 Network Service Discovery",
             }
         )
 
@@ -4719,15 +4753,22 @@ def analyze_threats(
             f"{src}->{dst} {service} attempts={count}"
             for src, dst, service, count in top
         ]
+        # Connections are attempts; failures from the same source to the same
+        # service are what make them brute force.
+        failed = {key for key, count in auth_failures.items() if count >= 5}
+        corroborated = [hit for hit in top if (hit[0], hit[1], hit[2]) in failed]
         detections.append(
             {
                 "source": "Auth",
-                "severity": "high",
+                "severity": "high" if corroborated else "warning",
                 "summary": "Potential brute-force authentication attempts",
                 "details": "; ".join(
-                    f"{src}->{dst} {service} ({count} attempts)"
+                    f"{src}->{dst} {service} ({count} connections"
+                    + (f", {auth_failures[(src, dst, service)]} failures" if (src, dst, service) in failed else "")
+                    + ")"
                     for src, dst, service, count in top[:3]
-                ),
+                ) + ("" if corroborated else " -- repeated connections without observed failures"),
+                "attack": "T1110 Brute Force",
                 "top_sources": Counter(src for src, _, _, _ in top).most_common(5),
                 "top_destinations": Counter(dst for _, dst, _, _ in top).most_common(5),
                 "evidence": _dedupe_evidence(auth_evidence, limit=8),
@@ -5044,6 +5085,11 @@ def analyze_threats(
             src = str(getattr(artifact, "src", "") or "")
             dst = str(getattr(artifact, "dst", "") or "")
             confidence = str(getattr(artifact, "confidence", "") or "-")
+            # A bare name out of decoded bytes, or a technique inferred from the
+            # port a payload used, is the obfuscation report's context: not
+            # an indicator to publish (--compromised links hosts by them).
+            if confidence == "low" or (kind == "attack" and str(getattr(artifact, "source_kind", "")) == "high_entropy"):
+                continue
             obf_ioc_kind_counts[kind] += 1
             if src:
                 obf_ioc_sources[src] += 1

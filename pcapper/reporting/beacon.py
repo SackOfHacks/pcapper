@@ -249,19 +249,26 @@ def render_beacon_summary(summary: BeaconSummary, limit: int = 12, verbose: bool
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     def _port(c: object) -> str:
         port = c.src_port or c.dst_port
         return f"{c.proto}/{port}" if port else str(c.proto)
 
+    names = getattr(summary, "dst_names", None) or {}
+
+    def _name(c: object) -> str:
+        """What the destination answered to (DNS, Host): its IP rotates."""
+        known = names.get(str(c.dst_ip)) or []
+        return known[0] + (st.dim(f" +{len(known) - 1}") if len(known) > 1 else "") if known else "-"
+
     rep.section("Beacons", st.table(
-        ["Severity", "Flow", "Proto", "What", "Cadence", "Jitter", "Events", "Score", "Timeline"],
-        [[st.badge(_SEV_MAP.get(str(i.get("severity")), "info")), st.flow(c.src_ip, c.dst_ip), _port(c), i["label"],
-          f"{c.mean_interval:.0f}s" if c.mean_interval else "-", f"{c.jitter:.2f}", st.count(c.count), f"{c.score:.2f}",
-          sparkline(c.timeline)] for c, i in c2],
-        align="llllrrrrl", widths=(None, None, None, 44), max_rows=8, noun="beacon",
-    ) + [f"  {st.dim('next:')} pcapper <capture> {action}" for action in list(dict.fromkeys(i["action"] for _c, i in c2))[:3]])
+        ["Severity", "Flow", "Name", "What", "Cadence", "Jitter", "Events", "Score"] + (["Timeline"] if st.verbose() else []),
+        [[st.badge(_SEV_MAP.get(str(i.get("severity")), "info")), f"{st.flow(c.src_ip, c.dst_ip)}:{c.src_port or c.dst_port or '-'}",
+          _name(c), i["label"], f"{c.mean_interval:.0f}s" if c.mean_interval else "-", f"{c.jitter:.2f}", st.count(c.count),
+          f"{c.score:.2f}"] + ([sparkline(c.timeline)] if st.verbose() else []) for c, i in c2],
+        align="llllrrrr" + ("l" if st.verbose() else ""), widths=(None, 34, 22, 26), max_rows=8, noun="beacon",
+    ))
     posts = list(getattr(summary, "http_post_beacons", []) or [])
     rep.section("HTTP POST check-ins", st.table(
         ["Source", "Destination", "Host", "URIs", "Requests", "Bytes", "Stability", "Linked", "Risk", "Why"],
@@ -336,4 +343,13 @@ def render_beacon_summary(summary: BeaconSummary, limit: int = 12, verbose: bool
                 lines.append(f"  {st.strong(label_text)}")
                 lines += st.bullets([_redact_in_text(e) for e in evidence], max_items=None, indent=4)
         rep.section("Deterministic checks", lines)
+
+    # Where the rest lives: the beaconing host, and the check-ins' content.
+    lead = c2[0][0] if c2 else None
+    web = any((c.src_port or c.dst_port) in (80, 8080) for c, _i in c2)
+    rep.chain(
+        (f"--hostdetails -ip {lead.src_ip}", "the host that beacons") if lead else None,
+        (f"--timeline -ip {lead.src_ip}", "each check-in in time order, with what came before") if lead else None,
+        ("--http" if web else "--tls", "what the check-ins carried (URIs, user agents / SNI, certificates)") if lead else None,
+    )
     return rep.render()

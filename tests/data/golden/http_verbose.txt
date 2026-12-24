@@ -18,7 +18,7 @@ User agents ──────────────────────�
   pcapper-tests/1.0         1
 
 Clients ────────────────────────────────────────────────────────────────────────
-  CLIENT         REQUESTS  HOSTS
+  CLIENT         REQUESTS  OWN VHOST
   192.168.10.50         2  -
 
 Requests and responses ─────────────────────────────────────────────────────────
@@ -56,3 +56,7 @@ Server software ─────────────────────�
 Sessions ───────────────────────────────────────────────────────────────────────
   CLIENT         SERVER         START                        END                          DURATION  REQUESTS   SIZE  RESPONSES  METHODS  STATUSES
   192.168.10.50  93.184.216.34  2021-01-01T00:00:00.030000Z  2021-01-01T00:00:00.040000Z  10.0 ms          1  338 B  1          GET(1)   200(1)
+
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --webrequests -ip 192.168.10.50  every request that host made, in order, with headers
+  pcapper <capture> --tls                            the HTTPS the same hosts used

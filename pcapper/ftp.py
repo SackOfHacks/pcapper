@@ -762,6 +762,7 @@ def analyze_ftp(
 
     credential_hits: list[FtpCredential] = []
     cleartext_cred_seen: set[tuple[str, str]] = set()
+    cleartext_logins: list[tuple[str, str, str]] = []  # (client, server, user), one per flow
     transfers: list[FtpTransfer] = []
     detections: list[dict[str, object]] = []
     errors: list[str] = []
@@ -1002,18 +1003,7 @@ def analyze_ftp(
                 # password_counts and the auth-failure heuristics.
                 if pair not in cleartext_cred_seen:
                     cleartext_cred_seen.add(pair)
-                    detections.append(
-                        {
-                            "severity": "high",
-                            "summary": "FTP cleartext credentials observed",
-                            "details": (
-                                f"{state.client_ip} -> {state.server_ip} "
-                                f"USER {state.last_user or '-'} PASS {password} "
-                                "(cleartext; see credential list for all pairs)."
-                            ),
-                            "source": "FTP",
-                        }
-                    )
+                    cleartext_logins.append((state.client_ip, state.server_ip, state.last_user or "-"))
 
         if command == "HOST" and arg:
             counter_inc(host_counts, arg.lower())
@@ -1311,26 +1301,60 @@ def analyze_ftp(
                 )
             )
 
+    # A cleartext login per flow, graded by what the server said: a guess
+    # that failed is exposure (the attempted password may be real elsewhere);
+    # one it accepted is a live credential.
+    for client_ip, server_ip, user in cleartext_logins:
+        stats = login_attempts.get((client_ip, server_ip)) or {}
+        worked = int(stats.get("success", 0) or 0)
+        detections.append(
+            {
+                "severity": "high" if worked else "warning",
+                "summary": "FTP cleartext credentials observed",
+                "details": (
+                    f"{client_ip} -> {server_ip} USER {user}: "
+                    + (f"{worked} login(s) accepted -- a live password in the clear"
+                       if worked else "the server refused it")
+                    + " (--creds lists every pair)."
+                ),
+                "source": "FTP",
+                # An accepted login is a valid account in use; a refused one is
+                # the exposure of what was typed.
+                "mitre": "T1078" if worked else "T1040",
+                "src": client_ip,
+                "dst": server_ip,
+            }
+        )
+
     for (client_ip, server_ip), stats in login_attempts.items():
         fails = int(stats["fails"])
         success = int(stats["success"])
         user_count = len(stats["users"])
-        if fails >= 10 and success == 0:
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "FTP brute-force suspected",
-                    "details": f"{client_ip} -> {server_ip} failed logins: {fails} (users: {user_count})",
-                    "source": "FTP",
-                }
-            )
-        elif fails >= 10 and user_count >= 5:
+        if fails >= 10 and user_count >= 5:
             detections.append(
                 {
                     "severity": "high",
                     "summary": "FTP password spraying suspected",
-                    "details": f"{client_ip} -> {server_ip} failed logins: {fails} (distinct users: {user_count})",
+                    "details": f"{client_ip} -> {server_ip} failed logins: {fails} (distinct users: {user_count})"
+                    + (f", {success} succeeded" if success else ""),
                     "source": "FTP",
+                    "mitre": "T1110.003",
+                    "src": client_ip,
+                    "dst": server_ip,
+                }
+            )
+        elif fails >= 10:
+            detections.append(
+                {
+                    "severity": "high",
+                    "summary": "FTP brute-force suspected",
+                    "details": f"{client_ip} -> {server_ip} failed logins: {fails} (users: {user_count})"
+                    + (f", then {success} succeeded: the guess that worked is in the credential list" if success
+                       else ", none succeeded"),
+                    "source": "FTP",
+                    "mitre": "T1110.001",
+                    "src": client_ip,
+                    "dst": server_ip,
                 }
             )
 
@@ -1422,15 +1446,7 @@ def analyze_ftp(
                 "source": "FTP",
             }
         )
-    if checks.get("bruteforce_or_spray"):
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "Deterministic FTP auth abuse signals",
-                "details": "; ".join(checks.get("bruteforce_or_spray", [])[:3]),
-                "source": "FTP",
-            }
-        )
+    # (The deterministic brute-force/spray check restated the finding above.)
 
     return FtpSummary(
         path=path,

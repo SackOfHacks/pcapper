@@ -301,6 +301,26 @@ class BrowserHost:
         return os_version_label(self.os_major, self.os_minor)
 
 
+_VOWELS = set("AEIOU")
+
+
+def chromium_probe_names(names) -> List[str]:
+    """The random names Chromium's intranet-redirect detector looks up --
+    three of 7 to 15 letters at each start, to learn whether the network
+    answers for names that do not exist: letters only, few vowels. Fewer
+    than three such names are left alone (a real name can look random)."""
+    found = []
+    for name in names:
+        base = str(name).split("<", 1)[0].strip().upper()
+        if 7 <= len(base) <= 15 and base.isalpha() and sum(c in _VOWELS for c in base) / len(base) <= 0.3:
+            found.append(str(name))
+    return found if len(found) >= 3 else []
+
+
+def _is_broadcast(ip: str) -> bool:
+    return ip == "255.255.255.255" or ip.endswith(".255")
+
+
 @dataclass
 class NetbiosAnomaly:
     timestamp: float
@@ -393,6 +413,11 @@ class NetbiosAnalysis:
     election_events: List[Dict[str, object]] = field(default_factory=list)
     logon_requests: List[Dict[str, object]] = field(default_factory=list)
     unique_names: Set[str] = field(default_factory=set)
+    # Names asked for (NBNS name queries), who asked, and who answered: a
+    # name a host looks up is not a name it has.
+    queried_names: Counter[str] = field(default_factory=Counter)
+    name_askers: Dict[str, List[str]] = field(default_factory=dict)
+    name_responders: Dict[str, List[str]] = field(default_factory=dict)
     deterministic_checks: Dict[str, List[str]] = field(default_factory=dict)
     threat_hypotheses: List[Dict[str, object]] = field(default_factory=list)
     benign_context: List[str] = field(default_factory=list)
@@ -825,6 +850,8 @@ def analyze_netbios(
 
     name_registry: Dict[str, Set[str]] = defaultdict(set)
     response_name_registry: Dict[str, Set[str]] = defaultdict(set)
+    responder_names: Dict[str, Set[str]] = defaultdict(set)  # responder -> unique names answered
+    broadcast_queried: Set[str] = set()  # names some host asked the segment for
     src_nbns_names: Dict[str, Set[str]] = defaultdict(set)
     src_nbns_targets: Dict[str, Set[str]] = defaultdict(set)
 
@@ -1035,8 +1062,12 @@ def analyze_netbios(
                             )
                         src_nbns_names[src_ip].add(display_name)
                         src_nbns_targets[src_ip].add(dst_ip)
-                        analysis.observed_users[display_name] += 1
-                        analysis.unique_names.add(display_name)
+                        analysis.queried_names[display_name] += 1
+                        _askers = analysis.name_askers.setdefault(display_name, [])
+                        if src_ip not in _askers and len(_askers) < 8:
+                            _askers.append(src_ip)
+                        if _is_broadcast(dst_ip):
+                            broadcast_queried.add(display_name)
                         artifacts.add(display_name)
                         # NOTE: do NOT flag "multiple hosts queried the same
                         # name" as a conflict. Many hosts legitimately query
@@ -1111,6 +1142,11 @@ def analyze_netbios(
                             or entry_is_group
                             or base_name in _NBNS_GROUP_NAMES
                         )
+                        if not is_group_name:
+                            responder_names[src_ip].add(rr_name_text)
+                        _responders = analysis.name_responders.setdefault(rr_name_text, [])
+                        if src_ip not in _responders and len(_responders) < 8:
+                            _responders.append(src_ip)
                         if (
                             len(response_name_registry[rr_name_text]) > 1
                             and not is_group_name
@@ -1386,6 +1422,29 @@ def analyze_netbios(
         analysis.first_seen, analysis.last_seen = start_time, last_time
 
     # Post detections
+    # Poisoning (Responder, Inveigh): one host answering broadcast queries
+    # for names it was merely asked about -- two or more, or WPAD. A host
+    # answers for its own name, and a WINS server answers unicast queries.
+    for responder, answered in sorted(responder_names.items()):
+        asked = sorted(n for n in answered if n in broadcast_queried)
+        bases = {n.split("<", 1)[0].strip().upper() for n in asked}
+        if len(bases) >= 2 or "WPAD" in bases:
+            analysis.threat_summary["NBNS Poisoning"] += 1
+            _append_anomaly(
+                "HIGH",
+                "NBNS poisoning",
+                f"{responder} answered broadcast queries for {len(bases)} name(s): {', '.join(asked[:6])}"
+                + (" -- WPAD among them (proxy hijack)" if "WPAD" in bases else "")
+                + ". Responder-style name poisoning (T1557.001): the hosts that asked then send it their NTLM logons.",
+                responder,
+                "-",
+                0.0,
+            )
+    probes = chromium_probe_names(n for n in analysis.queried_names if n not in analysis.name_responders)
+    if probes:
+        analysis.benign_context.append(
+            f"{', '.join(probes[:6])}: random names, Chromium's intranet-redirect probe (three at each browser start)"
+        )
     for src_ip, names in src_nbns_names.items():
         if len(names) >= 30:
             analysis.scanning_sources[src_ip] += len(names)

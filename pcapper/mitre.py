@@ -1490,6 +1490,14 @@ def analyze_mitre(
             gate_reason = "analyzer ATT&CK tag"
 
         detection_severity = str(item.get("severity", "info") or "info").lower()
+        if detection_severity in {"info", "low"}:
+            # Context, not an observed technique: an informational finding's
+            # tag is a hint (periodic TLS to a telemetry service made three
+            # Microsoft hosts "C2" here).
+            checks["sequence_plausibility"].append(
+                f"Detection {idx} left unmapped: informational ({detection_severity})"
+            )
+            continue
         hit_first, hit_last = _extract_detection_times(
             item,
             threat_summary.first_seen,

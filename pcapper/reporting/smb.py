@@ -118,7 +118,7 @@ def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
         rep.note("SMBv1", f"{summary.versions['SMB1']} packets of legacy SMBv1 (EternalBlue-class exposure)")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     # A session without its own account (NTLM AUTHENTICATE) inherits the
     # client's when the client only ever showed one plausible name; domains
@@ -179,6 +179,12 @@ def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
                            fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
         ("Workstations", st.top(hosts, 8, fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
     ]))
+    rep.section("Names in payload strings (heuristic)", st.kv([
+        ("Users", st.top(_plausible_counts(getattr(summary, "string_users", None) or {}), None,
+                         fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
+        ("Domains", st.top(_plausible_counts(getattr(summary, "string_domains", None) or {}), None,
+                           fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
+    ]), detail=True)
     rep.section("Protocol", st.kv([counter_line("Status codes", summary.error_codes, 6),
                                    counter_line("Commands", summary.commands, 8)]))
 
@@ -243,4 +249,15 @@ def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
             ("smb_public_endpoint_exposure", "Public Endpoint Exposure"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+
+    # SMB carries the files, the pipes' RPC calls and the logons; each has
+    # its own report.
+    host = st.focus_host(findings)
+    rep.chain(
+        ("--files", "the files these sessions moved, hashed and extractable") if summary.files else None,
+        ("--rpc", "the DCE/RPC calls over the named pipes") if any("pipe" in str(a).lower() for a in summary.artifacts) else None,
+        (f"--hostdetails -ip {host}", "the client behind the finding") if host else None,
+        ("--ntlm", "the NTLM logons and their crackable hashes")
+        if any("NTLM" in str(getattr(s, "auth_type", "") or "").upper() for s in summary.sessions) else None,
+    )
     return rep.render()

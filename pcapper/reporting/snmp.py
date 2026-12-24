@@ -5,6 +5,7 @@ responses disclose (hostnames, addresses, services)."""
 from __future__ import annotations
 
 from ..snmp import SnmpSummary
+from ..snmp import snmp_oid_label
 from . import _style as st
 from ._common import _meaningful_plaintext_items, _redact_secret
 from ._kv import counter_line, findings_for
@@ -32,7 +33,7 @@ def render_snmp_summary(summary: SnmpSummary, limit: int = 12, verbose: bool = F
                        f"port {ports}" if ports else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     def _pdu(name: object, n: object) -> str:
         label = f"{name} ({st.count(n)})"
@@ -44,6 +45,14 @@ def render_snmp_summary(summary: SnmpSummary, limit: int = 12, verbose: bool = F
         counter_line("SNMPv3 users", getattr(summary, "usm_users", None), 8),
         ("PDU types", st.top(summary.pdu_counts, 8, fmt=_pdu)),
     ]))
+    writes = list(getattr(summary, "set_records", None) or [])
+    rep.section("Writes", st.table(
+        ["Time", "Manager -> agent", "OID", "Value", "Result"],
+        [[st.ts(r.get("ts")), st.flow(r.get("manager"), r.get("agent")), snmp_oid_label(oid), value,
+          (st.bad(str(r.get("result"))) if r.get("result") == "noError" else str(r.get("result") or "no answer"))]
+         for r in writes for oid, value in (r.get("varbinds") or [("-", "-")])],
+        widths=(None, None, 36, 24), max_rows=12, noun="write",
+    ))
     rep.section("OIDs", counts(summary.oid_counts, "OID", width=80, max_rows=10, noun="OID"))
     rep.section("Inventory", st.kv([
         counter_line("Hostnames", summary.hostnames, 8),

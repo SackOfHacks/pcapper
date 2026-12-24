@@ -179,3 +179,35 @@ def test_detection_storage_is_bounded_and_reported(
     assert len(result.detections) == 1
     assert result.detections[0]["summary"] == "GOOSE Simulation/Test Bit Set"
     assert any("detection record limit" in error for error in result.errors)
+
+
+def _stream(tmp_path: Path, name: str, frames: list[tuple[int, int, bool]]):
+    """(stNum, sqNum, boolean value) frames from one publisher, 10 ms apart,
+    padded with steady frames so a change is rare for the stream."""
+    steady = [(1, i, False) for i in range(40)]
+    pkts = []
+    for i, (st, sq, value) in enumerate(steady + frames):
+        pkt = _goose_packet(_goose_payload(all_data=_tlv(0x83, b"\x01" if value else b"\x00"), st_num=st, sq_num=sq))
+        pkt.time = T0 + i / 100
+        pkts.append(pkt)
+    return analyze_goose(_write(tmp_path, name, pkts), show_status=False)
+
+
+def _grades(result) -> dict[str, str]:
+    return {str(d["summary"]): str(d["severity"]) for d in result.detections if d["severity"] != "info"}
+
+
+def test_value_sent_one_frame_before_the_stnum_increment_is_sequencing(tmp_path: Path) -> None:
+    # The Sample_File_GOOSE pattern: new value under stNum 1, then stNum 2 carries it.
+    grades = _grades(_stream(tmp_path, "early.pcap", [(1, 40, True), (2, 0, True), (2, 1, True)]))
+    assert grades == {"GOOSE publisher sends values before raising stNum": "low"}
+
+
+def test_value_that_reverts_inside_the_state_is_manipulation(tmp_path: Path) -> None:
+    grades = _grades(_stream(tmp_path, "reverted.pcap", [(1, 40, True), (1, 41, False), (1, 42, False)]))
+    assert grades.get("GOOSE data manipulation (value changed without stNum increment)") == "high"
+
+
+def test_value_that_stays_without_an_increment_is_medium(tmp_path: Path) -> None:
+    grades = _grades(_stream(tmp_path, "kept.pcap", [(1, 40, True), (1, 41, True), (1, 42, True)]))
+    assert grades.get("GOOSE value changed without stNum increment") == "warning"

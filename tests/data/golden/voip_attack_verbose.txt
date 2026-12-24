@@ -34,7 +34,7 @@ Credentials ──────────────────────�
   2021-01-01T00:03:20.700000Z  SIP       REGISTER Digest  1001  asterisk  198.18.7.44 -> 192.168.10.5
   2021-01-01T00:03:20.720000Z  SIP       REGISTER Digest  1001  asterisk  198.18.7.44 -> 192.168.10.5
   2021-01-01T00:03:20.740000Z  SIP       REGISTER Digest  1001  asterisk  198.18.7.44 -> 192.168.10.5
-  Crack-ready SIP (SIP lines: hashcat -m 11400)
+  Crack-ready SIP (SIP lines: hashcat -m 11400): 14 lines
     $sip$*192.168.10.5*198.18.7.44*1001*asterisk*REGISTER*sip*pbx.example.com**6f1e2d3c4b5a****MD5*00000000000000000000000000000000
     $sip$*192.168.10.5*198.18.7.44*1001*asterisk*REGISTER*sip*pbx.example.com**6f1e2d3c4b5a****MD5*00000000000000000000000000000001
     $sip$*192.168.10.5*198.18.7.44*1001*asterisk*REGISTER*sip*pbx.example.com**6f1e2d3c4b5a****MD5*00000000000000000000000000000002

@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from .device_detection import append_device_fingerprints, device_fingerprints_from_text
 from .dns import vt_lookup_candidate
 from .lite import UNSUPPORTED, LitePacket
+from .skeptical import is_software_update_host
 from .pcap_cache import PcapMeta, iter_packets
 from .utils import (
     counter_inc,
@@ -74,6 +75,7 @@ _HTTP_START_RE = re.compile(
     rb"^(?:" + b"|".join(sorted(m.encode() for m in HTTP_METHODS)) + rb") \S"
     rb"|^HTTP/\S+ \d"
 )
+_WINDOWS_NT_RE = re.compile(r"Windows NT (\d+\.\d+)")
 _URI_SPLIT_RE = re.compile(r"[/?&=]")
 _HAS_ALPHA_RE = re.compile(r"[A-Za-z]")
 _HAS_DIGIT_RE = re.compile(r"\d")
@@ -1002,7 +1004,10 @@ def analyze_http(
                             },
                         )
 
-                    for chunk in _URI_SPLIT_RE.split(uri):
+                    # An OCSP GET carries its DER request base64-encoded in
+                    # the path (RFC 6960 A.1): high entropy by design.
+                    ocsp = str(host_norm or host or "").lower().startswith(("ocsp.", "status.", "crl.")) or uri.startswith("/MF")
+                    for chunk in ([] if ocsp else _URI_SPLIT_RE.split(uri)):
                         token = chunk.strip()
                         if len(token) < 24:
                             continue
@@ -1957,6 +1962,12 @@ def analyze_http(
         med = _median(deltas)
         mad = _mad(deltas, med)
         periodicity = 1.0 - min(1.0, mad / med) if med > 0 else 0.0
+        # A vendor's updater fetching ranges and a certificate check (OCSP,
+        # CRL) poll at a cadence of their own: not an implant's check-in.
+        host_name = str(host or "").lower().split(":", 1)[0]
+        if host_name and (is_software_update_host(host_name)
+                          or host_name.split(".", 1)[0].rstrip("0123456789") in ("ocsp", "crl", "oneocsp")):
+            continue
         if med >= 5 and med <= 900 and periodicity >= 0.80:
             beacon_channels.append(
                 {
@@ -1993,8 +2004,12 @@ def analyze_http(
             ),
             reverse=True,
         )
+        # Ten or more check-ins at a steady cadence is how an implant polls
+        # its C2 (--malware rates the same channel HIGH).
+        strong = any(float(row.get("periodicity", 0) or 0) >= 0.9 and int(row.get("count", 0) or 0) >= 10
+                     for row in beacon_channels)
         _append_detection(
-            "warning",
+            "high" if strong else "warning",
             "Periodic HTTP check-in behavior",
             "; ".join(
                 f"{row.get('src')}->{row.get('dst')} {row.get('method')} {row.get('uri')} count={row.get('count')} period={row.get('median_interval')}s score={row.get('periodicity')}"
@@ -2005,6 +2020,9 @@ def analyze_http(
                 f"{row.get('host')} {row.get('uri')}" for row in beacon_channels[:10]
             ],
         )
+        detections[-1]["top_sources"] = Counter(str(r.get("src")) for r in beacon_channels).most_common(3)
+        detections[-1]["top_destinations"] = Counter(str(r.get("dst")) for r in beacon_channels).most_common(3)
+        detections[-1]["attack"] = "T1071.001 Web Protocols"
 
     # 5) High-entropy URI/cookie/token indicators.
     if uri_entropy_evidence:
@@ -2071,9 +2089,13 @@ def analyze_http(
     # presents one (or a couple of) UA(s); several different browser UA strings
     # from one source is a strong malware/C2 indicator (different modules use
     # different hardcoded UAs, or the UA is rotated to evade fingerprinting).
+    # Browser strings only: a Windows host also speaks as BITS, CryptoAPI,
+    # Windows Update and the like, which no one hardcodes into an implant.
+    browser_uas = {client: sorted(ua for ua in uas if str(ua).startswith("Mozilla/"))
+                   for client, uas in client_user_agents.items()}
     multi_ua_clients = [
-        (client, sorted(uas))
-        for client, uas in client_user_agents.items()
+        (client, uas)
+        for client, uas in browser_uas.items()
         if len(uas) >= 3
     ]
     if multi_ua_clients:
@@ -2096,6 +2118,29 @@ def analyze_http(
             evidence=multi_ua_evidence,
             artifacts=[c for c, _ in multi_ua_clients[:10]],
         )
+
+    # 8c) User-Agents naming different Windows versions from one host: a host
+    # runs one OS, so a UA claiming another (Windows NT 6.1 from a Windows 10
+    # host) is a hardcoded string -- Cobalt Strike's and many loaders' default.
+    nt_mismatch: list[tuple[str, list[str]]] = []
+    for client, uas in browser_uas.items():
+        versions = sorted({m.group(1) for ua in uas for m in [_WINDOWS_NT_RE.search(str(ua))] if m})
+        if len(versions) >= 2:
+            nt_mismatch.append((client, versions))
+    if nt_mismatch:
+        client, versions = nt_mismatch[0]
+        _append_detection(
+            "warning",
+            "User-Agents claim different Windows versions",
+            (
+                f"{client} sent browser User-Agents for Windows NT {', '.join(versions)}: one host runs one "
+                "Windows, so the others are hardcoded strings (an implant's or a tool's default UA)."
+            ),
+            evidence=[{"src": c, "windows_nt": v} for c, v in nt_mismatch[:MAX_HTTP_DETECTION_EVIDENCE]],
+            artifacts=[c for c, _ in nt_mismatch[:10]],
+        )
+        detections[-1]["top_sources"] = [(c, len(v)) for c, v in nt_mismatch[:3]]
+        detections[-1]["attack"] = "T1071.001 Web Protocols"
 
     # 9) Session hijack/token replay heuristics.
     replay_tokens = [

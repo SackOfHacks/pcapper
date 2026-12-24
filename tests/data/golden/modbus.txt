@@ -3,15 +3,15 @@ MODBUS · modbus.pcap
 ════════════════════════════════════════════════════════════════════════════════
   HIGH      1 finding · state-changing commands: confirm an authorized master and change window
             6 Modbus packets · 396 B · 0.05s
-            1 master -> 1 server · unit 1 · 4 reads / 2 writes / 0 exceptions
+            1 master -> 1 server · unit 1 · 2 reads / 1 write / 0 exceptions
 
 Findings ───────────────────────────────────────────────────────────────────────
   HIGH      Modbus Coil Force (output manipulation)  192.168.10.50 -> 192.168.10.10  T0831 Manipulation of Control
-            2021-01-01T00:00:00Z  Write command (Write Single Coil) sent to Unit ID 1 [coil[3] value=0xff00]
+            2021-01-01T00:00:00Z  Write Single Coil to unit 1: 1 accepted [coil[3] value=0xff00]
 
 Writes ─────────────────────────────────────────────────────────────────────────
   192.168.10.50 -> 192.168.10.10  unit 1  Write Single Coil  coil[3]
-            1 write · 1 distinct value set · 2021-01-01T00:00:00Z
+            1 write · 1 accepted · 1 distinct value set · 2021-01-01T00:00:00Z
 
 Commands ───────────────────────────────────────────────────────────────────────
   FUNCTION                COUNT  CLASS
@@ -23,5 +23,9 @@ Endpoints ───────────────────────�
   ROLE    ADDRESS        PACKETS  BYTES  UNITS
   master  192.168.10.50        6  396 B
   server  192.168.10.10        6  396 B  1
+
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --hostdetails -ip 192.168.10.50  the host behind the finding
+  pcapper <capture> --timeline -ip 192.168.10.50     what it did before and after
 
   -v adds  traffic · register map · response times · transaction pairing · function endpoints · sizes · +2 more

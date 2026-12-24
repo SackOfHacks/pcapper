@@ -183,6 +183,12 @@ def openvpn_tcp_session_start(payload: bytes) -> bool:
     frame is a HARD_RESET (client or server). Any binary segment can parse as
     a length-prefixed "control frame" by chance (e.g. ``00 10 38``), so only a
     direction's first payload starting with a reset identifies OpenVPN."""
+    # A reset is tens to a few hundred bytes (tls-crypt-v2 keys included): a
+    # Kerberos-authenticated DCE-RPC bind (05 00 0b ...) reads as a 1,280-byte
+    # frame with opcode 1, CLIENT_HARD_RESET_V1, and the DC's dynamic RPC port
+    # was "OpenVPN".
+    if len(payload) >= 2 and int.from_bytes(payload[:2], "big") > 1024:
+        return False
     for frame in iter_openvpn_tcp_frames(payload):
         return frame.opcode in OPENVPN_CLIENT_RESET_OPCODES | OPENVPN_SERVER_RESET_OPCODES
     return False

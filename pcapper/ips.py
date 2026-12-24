@@ -2026,10 +2026,16 @@ def analyze_ips(
         )
     else:
         if tls_client_hellos > 0:
+            # A label that reads as random (host_context.dns_flags, the DNS and
+            # host reports' rule), not the entropy of the whole name: every CDN
+            # name with a number in it ("a275532918.cdn.optimizely.com") passed.
+            from .host_context import dns_flags
+
             high_entropy_sni = [
                 (sni, entropy)
                 for sni, entropy in sni_entropy.items()
                 if entropy >= 4.0 and len(sni) >= 12
+                and {"random-looking", "long (tunnel?)"} & set(dns_flags(str(sni).lower()))
             ]
             if high_entropy_sni:
                 sample = ", ".join(
@@ -2101,9 +2107,9 @@ def analyze_ips(
             if ip_category_counts.get(category, 0) > 0:
                 detections.append(
                     {
-                        "severity": "warning"
-                        if category in ("broadcast", "loopback", "unspecified")
-                        else "info",
+                        # Broadcast and 0.0.0.0 are DHCP, ARP and NetBIOS; loopback
+                        # on a wire is not.
+                        "severity": "warning" if category == "loopback" else "info",
                         "summary": f"{category.replace('_', ' ').title()} traffic observed",
                         "details": f"{ip_category_counts.get(category, 0)} packets involved in {category} addressing.",
                     }

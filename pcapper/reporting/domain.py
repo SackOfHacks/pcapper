@@ -6,6 +6,7 @@ verbatim, only its location changed.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING
 
 from ..services import COMMON_PORTS
@@ -100,15 +101,18 @@ def render_domain_summary(summary: "DomainAnalysis", limit: int = 25, verbose: b
         f"{st.count(domain_packets)} domain-service packets" if domain_packets else "",
         st.duration(summary.duration) if summary.duration else "",
     ]))
+    netbios_domains = getattr(summary, "netbios_domains", None) or {}
+    inventory = list(getattr(summary, "dc_inventory", None) or [])
     rep.scope(st.join([
-        "domain " + ", ".join(str(d) for d, _ in summary.domains.most_common(3)) if summary.domains else "",
-        "DC " + ", ".join(str(d) for d, _ in summary.dc_hosts.most_common(3)) if summary.dc_hosts else "",
+        "domain " + ", ".join(str(d) for d, _ in summary.domains.most_common(2)) if summary.domains else "",
+        "NetBIOS " + ", ".join(str(d) for d, _ in Counter(netbios_domains).most_common(2)) if netbios_domains else "",
+        st.plural(len(inventory or summary.dc_hosts), "DC") if inventory or summary.dc_hosts else "",
         f"{st.plural(len(summary.clients), 'client')} -> {st.plural(len(summary.servers), 'server')}"
         if summary.clients or summary.servers else "",
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     for title, field in (("DCSync", "dcsync_signals"), ("Kerberos abuse", "kerberos_abuse_profiles"),
                          ("NTLM relay", "ntlm_relay_signals"), ("LDAP bind risks", "ldap_bind_risks"),
@@ -134,12 +138,20 @@ def render_domain_summary(summary: "DomainAnalysis", limit: int = 25, verbose: b
          for c in campaigns if isinstance(c, dict)], max_rows=8,
     ))
     browser_roles = getattr(summary, "browser_roles", None) or {}
+    sources = getattr(summary, "domain_sources", None) or {}
     rep.section("Domain", st.kv([
-        counter_line("Domains", summary.domains, 6),
-        counter_line("Domain controllers", summary.dc_hosts, 6),
-        ("Announced workgroups", st.top(getattr(summary, "netbios_domains", None), 6)),
-    ]) + st.table(["Host", "Announced roles"],
-                  [[ip, ", ".join(roles)] for ip, roles in browser_roles.items()], max_rows=10, noun="host"))
+        ("AD domain", ", ".join(f"{d} ({', '.join(sources.get(d, [])) or 'seen'})"
+                                for d, _ in summary.domains.most_common(4))),
+        ("NetBIOS domain", st.top(netbios_domains, 4)),
+    ]) + st.table(
+        ["Domain controller", "Name", "Answers", "Clients", "Evidence"],
+        [[d.get("ip", "-"), d.get("name") or "-", ", ".join(str(a) for a in d.get("answers", []) or []) or "-",
+          d.get("clients", 0), ", ".join(str(e) for e in d.get("evidence", []) or []) or "-"] for d in inventory],
+        align="lllrl", widths=(None, 34, 30, None, 30), max_rows=8, noun="DC",
+    ))
+    rep.section("Announced roles", st.table(["Host", "Announced roles"],
+                                            [[ip, ", ".join(roles)] for ip, roles in browser_roles.items()],
+                                            max_rows=None, noun="host"), detail=True)
     rep.section("Identities", st.kv([
         ("Users", st.top(summary.users, 10, fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
         counter_line("Computers", summary.computer_names, 10),
@@ -158,6 +170,7 @@ def render_domain_summary(summary: "DomainAnalysis", limit: int = 25, verbose: b
         return f"{svc} ({name})" if name else str(svc)
 
     rep.section("Services and endpoints", st.kv([
+        counter_line("DNS domains", getattr(summary, "dns_domains", None), None),
         ("Services", st.top(summary.service_counts, None, fmt=lambda k, v: f"{_svc(k)} ({v})")),
         counter_line("Servers", summary.servers, None),
         counter_line("Clients", summary.clients, None),
@@ -180,4 +193,16 @@ def render_domain_summary(summary: "DomainAnalysis", limit: int = 25, verbose: b
         legacy: list[str] = []
         _render_deterministic_checks(legacy, summary, "Deterministic Domain Security Checks", _CHECK_LABELS)
         rep.section("Deterministic checks", legacy[2:])
+
+    # The protocol each finding is about, then the DC.
+    services = {str(k).split("/", 1)[-1] for k in (summary.service_counts or {})}
+    texts = " ".join(f"{f.title} {f.detail}" for f in findings).lower()
+    dc_ip = str(inventory[0].get("ip")) if inventory else ""
+    rep.chain(
+        ("--rpc", "the DRSUAPI calls behind the replication finding") if "dcsync" in texts or "drs" in texts else None,
+        ("--kerberos", "tickets issued: accounts, services, ciphers") if services & {"88", "464"} else None,
+        ("--ldap", "who bound, and what was searched for") if services & {"389", "3268"} else None,
+        ("--ntlm", "NTLM logons, hashes and relay evidence") if summary.ntlm_relay_signals or "ntlm" in texts else None,
+        (f"--hostdetails -ip {dc_ip}", "the domain controller") if dc_ip else None,
+    )
     return rep.render()

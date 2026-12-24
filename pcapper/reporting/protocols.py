@@ -107,7 +107,7 @@ def render_protocols_summary(summary: ProtocolSummary, verbose: bool = False) ->
         rep.scope(f"analyzer: {verdict}" + (f" ({confidence} confidence)" if confidence else ""))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     total = summary.total_packets or 0
 
@@ -180,4 +180,8 @@ def render_protocols_summary(summary: ProtocolSummary, verbose: bool = False) ->
         [[e.address, st.count(e.packets_sent), st.count(e.packets_recv), format_bytes_as_mb(e.bytes_sent + e.bytes_recv),
           ",".join(sorted(str(p) for p in e.protocols))] for e in eps],
         align="lrrrl", max_rows=None), detail=True)
+    rep.chain(
+        ("--services", "the servers behind the protocols"),
+        ("--streams", "the busiest sessions' content"),
+    )
     return rep.render()

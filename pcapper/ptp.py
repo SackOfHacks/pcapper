@@ -62,6 +62,30 @@ def _msg_type_name(value: int) -> str:
     }.get(value, f"type_{value}")
 
 
+_PTP_TIME_SOURCES = {0x10: "atomic", 0x20: "GPS", 0x30: "radio", 0x40: "PTP", 0x50: "NTP", 0x60: "hand set",
+                     0x90: "other", 0xA0: "internal oscillator"}
+_PTP_MANAGEMENT_ACTIONS = {0: "GET", 1: "SET", 2: "RESPONSE", 3: "COMMAND", 4: "ACKNOWLEDGE"}
+
+
+def _parse_announce(payload: bytes) -> Optional[dict]:
+    """grandmasterPriority1, clockClass, clockAccuracy, priority2, identity
+    and time source of an Announce (IEEE 1588-2008 section 13.5)."""
+    if len(payload) < 64:
+        return None
+    return {
+        "priority1": payload[47], "clock_class": payload[48], "accuracy": payload[49],
+        "priority2": payload[52], "gm_identity": payload[53:61].hex(),
+        "time_source": _PTP_TIME_SOURCES.get(payload[63], f"0x{payload[63]:02x}"),
+    }
+
+
+def _bmc_rank(announce: dict) -> tuple:
+    """The Best Master Clock comparison order (smaller wins): Priority 1,
+    clock class, accuracy, Priority 2, identity."""
+    return (announce["priority1"], announce["clock_class"], announce["accuracy"],
+            announce["priority2"], announce["gm_identity"])
+
+
 def _parse_ptp_message_type(payload: bytes) -> Optional[str]:
     if not payload:
         return None
@@ -145,6 +169,10 @@ def analyze_ptp(
     seq_state: dict[tuple[bytes, int, str], int] = {}
     seq_regression_seen: set[tuple[bytes, int, str]] = set()
     unicast_dsts: set[str] = set()
+    # Announced grandmasters per domain (identity -> quality, first seen,
+    # source) and Management SET/COMMAND messages per sender.
+    grandmasters: dict[int, dict[str, dict]] = {}
+    management_writes: Counter[tuple[str, str]] = Counter()
     detections: list[dict[str, object]] = []
     errors: list[str] = []
     malformed_messages: Counter[str] = Counter()
@@ -286,6 +314,16 @@ def analyze_ptp(
         msg_types[msg_type] += 1
         domain_numbers[domain] += 1
         sequence_ids[seq_id] += 1
+        if msg_type == "Announce":
+            announce = _parse_announce(payload)
+            if announce is not None:
+                gms = grandmasters.setdefault(domain, {})
+                if announce["gm_identity"] not in gms and len(gms) < 64:
+                    gms[announce["gm_identity"]] = dict(announce, first=ts, source=source_label)
+        elif msg_type == "Management" and len(payload) > 46:
+            action = _PTP_MANAGEMENT_ACTIONS.get(payload[46] & 0x0F, f"action {payload[46] & 0x0F}")
+            if action in ("SET", "COMMAND"):
+                management_writes[(source_label, action)] += 1
         seq_key = (source_port_identity, domain, msg_type)
         prev_seq = seq_state.get(seq_key)
         if prev_seq is not None:
@@ -310,6 +348,47 @@ def analyze_ptp(
 
     if stats.active:
         total_packets = stats.packets
+    # A domain has one grandmaster. A second one announced is a BMC contest:
+    # the takeover when the later clock claims the better rank (it wins and
+    # every slave follows its time).
+    for domain, gms in sorted(grandmasters.items()):
+        if len(gms) < 2:
+            continue
+        ordered = sorted(gms.values(), key=lambda g: (g["first"] is None, g["first"] or 0.0))
+        incumbent, later = ordered[0], ordered[1:]
+        takeover = [g for g in later if _bmc_rank(g) < _bmc_rank(incumbent)]
+
+        def _gm(g: dict) -> str:
+            return (f"{g['gm_identity']} from {g['source']} (priority1 {g['priority1']}, class {g['clock_class']}, "
+                    f"{g['time_source']})")
+
+        detections.append(
+            {
+                "severity": "high" if takeover else "warning",
+                "summary": "PTP rogue grandmaster (Best Master Clock takeover)" if takeover
+                else "PTP domain has more than one grandmaster",
+                "details": (
+                    f"domain {domain}: first {_gm(incumbent)}; then "
+                    + "; ".join(_gm(g) for g in later[:3])
+                    + (". The later clock claims the better rank, so it wins the election and every slave "
+                       "follows its time (T0848 Rogue Master)." if takeover else
+                       ". Two clocks announcing as grandmaster: a redundancy misconfiguration or a rogue clock.")
+                ),
+                "mitre": "T0848" if takeover else "",
+                "src": str((takeover[0] if takeover else later[0])["source"]),
+            }
+        )
+    for (source, action), count in management_writes.most_common(5):
+        detections.append(
+            {
+                "severity": "high",
+                "summary": f"PTP Management {action} (time control)",
+                "details": (f"{source} sent {count} Management {action} message(s): they change clock datasets "
+                            "(priority, domain, time) directly (T0855 Unauthorized Command Message)."),
+                "mitre": "T0855",
+                "src": source,
+            }
+        )
     errors.extend(
         f"{count} malformed PTP message(s): {reason}."
         for reason, count in sorted(malformed_messages.items())
@@ -336,9 +415,11 @@ def analyze_ptp(
     if unicast_dsts:
         detections.append(
             {
-                "severity": "warning",
+                "severity": "info",
                 "summary": "PTP Unicast Destinations",
-                "details": f"PTP unicast destinations observed: {', '.join(sorted(unicast_dsts)[:5])}.",
+                "details": (f"PTP unicast destinations observed: {', '.join(sorted(unicast_dsts)[:5])}: a unicast "
+                            "(telecom G.8265.1/G.8275.2) or hybrid profile; a Rockwell CIP Sync network is "
+                            "multicast-only."),
             }
         )
 

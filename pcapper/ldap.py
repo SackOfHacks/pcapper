@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .dns import analyze_dns
 from .ldap_ber import iter_ldap_messages
+from .ntlm import NTLM_SIG, ntlm_authenticate_identity
 from .files import analyze_files
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
@@ -265,6 +266,46 @@ def _extract_utf16le_strings(
     return extract_utf16le_strings(data, min_len, max_len)
 
 
+# The Kerberos mechanism OIDs a SPNEGO token names (RFC 4121, and Microsoft's).
+_KRB5_MECH_OIDS = (b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02", b"\x2a\x86\x48\x82\xf7\x12\x01\x02\x02")
+
+# The "data <code>" an Active Directory bind failure carries in its
+# diagnostic message (AcceptSecurityContext error, data 52e, v4563).
+_AD_BIND_DATA = {
+    "525": "no such user", "52e": "bad password", "530": "outside logon hours",
+    "531": "workstation not allowed", "532": "password expired", "533": "account disabled",
+    "534": "logon type not granted", "568": "too many SIDs", "701": "account expired",
+    "773": "must change password", "775": "account locked out",
+}
+_AD_DATA_RE = re.compile(r"(?i)\bdata ([0-9a-f]{3,4})\b")
+
+
+def _plural(n: int, noun: str) -> str:
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
+def _bind_failure(code: int, diagnostic: str) -> str:
+    """Why a bind failed: AD's sub-code when the diagnostic carries one."""
+    name = LDAP_RESULT_CODES.get(code, str(code))
+    found = _AD_DATA_RE.search(diagnostic or "")
+    if found:
+        data = found.group(1).lower()
+        return f"{_AD_BIND_DATA.get(data, name)} ({data})"
+    return name
+
+
+def _sasl_identity(payload: bytes) -> str:
+    """The account a SASL bind's token carries, as far as the wire shows it."""
+    identity = ntlm_authenticate_identity(payload)
+    if identity:
+        return f"{identity} (NTLM)"
+    if NTLM_SIG in payload:
+        return ""  # NTLM NEGOTIATE: the account comes in the bind after it
+    if any(oid in payload for oid in _KRB5_MECH_OIDS):
+        return "(Kerberos ticket)"
+    return "(in SASL token)"
+
+
 def _ldap_filter_type(query: str) -> Optional[str]:
     q = query.lower()
     if "(objectclass=" in q:
@@ -334,7 +375,8 @@ def analyze_ldap(
     public_endpoints = Counter()
     bind_buckets: dict[tuple[str, int], int] = defaultdict(int)
     bind_identities: list[dict[str, object]] = []
-    bind_identity_seen: set[tuple[str, str, int, str]] = set()
+    bind_index: dict[tuple[str, str, int, str, str], int] = {}  # bind key -> bind_identities row
+    pending_binds: dict[tuple[str, int, str, int, int], int] = {}  # (flow, messageID) -> row
     user_evidence: list[dict[str, object]] = []
     user_evidence_seen: set[tuple[str, str, int, str, str, str]] = set()
     cleartext_packets = 0
@@ -347,8 +389,8 @@ def analyze_ldap(
     diagnostics: Counter[str] = Counter()
     convos: Dict[Tuple[str, str, int, str], int] = defaultdict(int)
     artifacts: set[str] = set()
-    cleartext_ldap_seen = False
     udp_ldap_seen = False
+    early_context: List[str] = []  # benign context noted before the list exists
 
     def _mark_window(ts: Optional[float]) -> None:
         # The report window spans LDAP traffic, not every packet in scope.
@@ -380,6 +422,7 @@ def analyze_ldap(
             ldap_roles = _ldap_roles(src_ip, dst_ip, sport, dport)
             if ldap_roles is not None:
                 client_ip, server_ip, server_port = ldap_roles
+                client_port = sport if src_ip == client_ip else dport
                 _mark_window(ts)
                 counter_inc(servers, server_ip)
                 counter_inc(clients, client_ip)
@@ -387,7 +430,6 @@ def analyze_ldap(
                 counter_inc(service_counts, f"TCP/{server_port}")
                 counter_inc(convos, (client_ip, server_ip, server_port, "TCP"))
                 if server_port in LDAP_CLEAR_PORTS:
-                    cleartext_ldap_seen = True
                     cleartext_packets += 1
                 if server_port in {636, 3269}:
                     ldaps_packets += 1
@@ -420,15 +462,21 @@ def analyze_ldap(
                         # An empty name is anonymous only for a simple bind; a SASL
                         # bind (GSS-SPNEGO, Windows' default) carries the account
                         # inside its token, not in the bind name.
-                        identity = msg.dn or ("(anonymous)" if msg.auth == "simple" else "(in SASL token)")
-                        counter_inc(ldap_binds, f"{identity} [{msg.auth}]" if msg.auth else identity)
-                        bind_key = (client_ip, server_ip, server_port, identity, msg.auth)
-                        if bind_key not in bind_identity_seen:
-                            bind_identity_seen.add(bind_key)
-                            bind_identities.append({
-                                "src_ip": client_ip, "dst_ip": server_ip, "dst_port": server_port,
-                                "protocol": "TCP", "identity": identity, "auth": msg.auth, "ts": ts,
-                            })
+                        identity = msg.dn or ("(anonymous)" if msg.auth == "simple" else _sasl_identity(payload))
+                        if identity:
+                            counter_inc(ldap_binds, f"{identity} [{msg.auth}]" if msg.auth else identity)
+                            bind_key = (client_ip, server_ip, server_port, identity, msg.auth)
+                            row = bind_index.get(bind_key)
+                            if row is None and len(bind_identities) < MAX_LDAP_RECORDS:
+                                row = bind_index[bind_key] = len(bind_identities)
+                                bind_identities.append({
+                                    "src_ip": client_ip, "dst_ip": server_ip, "dst_port": server_port,
+                                    "protocol": "TCP", "identity": identity, "auth": msg.auth, "ts": ts,
+                                    "binds": 0, "ok": 0, "failed": 0, "reasons": {},
+                                })
+                            if row is not None:
+                                bind_identities[row]["binds"] = int(bind_identities[row].get("binds", 0)) + 1
+                                pending_binds[(client_ip, client_port, server_ip, server_port, msg.message_id)] = row
                         if msg.password:
                             bind_kind = "SASL PLAIN bind" if msg.sasl_user else "simple bind"
                             bind_user = msg.sasl_user or identity
@@ -499,6 +547,18 @@ def analyze_ldap(
                                                           "attr": attr, "value": value})
                         if msg.dn:
                             set_add_cap(artifacts, msg.dn)
+                    if msg.op == "BindResponse" and msg.result_code is not None and msg.result_code != 14:
+                        # 14 is saslBindInProgress: the next leg decides.
+                        row = pending_binds.pop(
+                            (client_ip, client_port, server_ip, server_port, msg.message_id), None)
+                        if row is not None:
+                            record = bind_identities[row]
+                            if msg.result_code == 0:
+                                record["ok"] = int(record.get("ok", 0)) + 1
+                            else:
+                                record["failed"] = int(record.get("failed", 0)) + 1
+                                reason = _bind_failure(msg.result_code, msg.diagnostic)
+                                record["reasons"][reason] = int(record["reasons"].get(reason, 0)) + 1
                     if msg.result_code is not None:
                         name = LDAP_RESULT_CODES.get(msg.result_code, str(msg.result_code))
                         counter_inc(response_codes, f"{msg.result_code} ({name})")
@@ -615,10 +675,11 @@ def analyze_ldap(
         "udp_sessions": sum(1 for convo in conversations if convo.proto == "UDP"),
     }
 
-    if cleartext_ldap_seen:
-        anomalies.append("Cleartext LDAP observed on TCP/389 or TCP/3268.")
+    # LDAP on 389 is Windows' default (a SASL bind, signed), and CLDAP on
+    # UDP/389 is the DC locator's ping: context, not anomalies. A password in
+    # the clear is the simple-bind finding below.
     if udp_ldap_seen:
-        anomalies.append("LDAP over UDP observed (uncommon).")
+        early_context.append("CLDAP (UDP/389): the DC locator's LDAP pings")
 
     public_servers = [ip for ip in servers.keys() if _is_public_ip(ip)]
     if public_servers:
@@ -649,6 +710,7 @@ def analyze_ldap(
             {
                 "severity": "high",
                 "summary": "Cleartext LDAP simple-bind credentials",
+                "mitre": "T1040",
                 "details": (
                     f"{len(identities)} account(s) bound with a password in the clear: {', '.join(identities[:10])} "
                     "(ATT&CK T1040 Network Sniffing)."
@@ -656,17 +718,45 @@ def analyze_ldap(
                 "source": "LDAP",
             }
         )
-    if secrets:
+    other_secrets = [k for k in secrets if not k.startswith(("simple bind ", "SASL PLAIN bind "))]
+    if other_secrets:
+        # What was found, not its value: --creds is where secrets are shown.
+        named = [k.rsplit(": ", 1)[0] if ": " in k else "a password-shaped string" for k in other_secrets]
         detections.append(
             {
                 "severity": "warning",
-                "summary": "Potential secrets/passwords in LDAP payloads",
-                "details": ", ".join([s for s, _ in secrets.most_common(5)]),
+                "summary": "Password material in LDAP traffic",
+                "details": f"{len(other_secrets)} value(s): " + ", ".join(sorted(set(named))[:5])
+                + " (--creds shows them).",
                 "source": "LDAP",
             }
         )
 
-    if any("invalidCredentials" in code for code in response_codes.keys()):
+    failed_rows = [b for b in bind_identities if int(b.get("failed", 0) or 0)]
+    if failed_rows:
+        reasons: Counter[str] = Counter()
+        failures_by_client: Counter[str] = Counter()
+        for row in failed_rows:
+            reasons.update(row.get("reasons") or {})
+            failures_by_client[str(row.get("src_ip"))] += int(row.get("failed", 0) or 0)
+        top_client, _n = failures_by_client.most_common(1)[0]
+        accounts = sorted({str(b.get("identity")) for b in failed_rows})
+        detections.append(
+            {
+                "severity": "warning",
+                "summary": "LDAP binds failed",
+                "details": (
+                    f"{sum(failures_by_client.values())} failed bind(s), "
+                    + ", ".join(f"{r} x{n}" for r, n in reasons.most_common(3))
+                    + f"; {_plural(len(accounts), 'account')}: {', '.join(accounts[:4])}"
+                    + ("" if len(accounts) <= 4 else " ...")
+                ),
+                "source": "LDAP",
+                "src": top_client,
+                "top_sources": failures_by_client.most_common(5),
+            }
+        )
+    elif any("invalidCredentials" in code for code in response_codes.keys()):
         # Report only the failure codes, not every result code — listing benign
         # results (0 success, 14 saslBindInProgress) made it look as if those
         # were credential failures.
@@ -763,34 +853,50 @@ def analyze_ldap(
             }
         )
 
-    invalid_creds = ldap_error_codes.get(
-        "invalidcredentials", 0
-    ) or ldap_error_codes.get("49 (invalidCredentials)", 0)
-    if invalid_creds and len(ldap_binds) >= 10:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Potential LDAP password spraying",
-                "details": f"Invalid credentials: {invalid_creds}, unique bind identities: {len(ldap_binds)}.",
-                "source": "LDAP",
-            }
-        )
+    # Spraying is one client failing as many accounts; brute force, many
+    # failures as one. (Distinct bind names alone counted any directory
+    # application that authenticates its users by binding.)
+    failed_accounts: Dict[str, set] = defaultdict(set)
+    failures_per_account: Counter[Tuple[str, str]] = Counter()
+    for row in bind_identities:
+        if int(row.get("failed", 0) or 0):
+            failed_accounts[str(row.get("src_ip"))].add(str(row.get("identity")))
+            failures_per_account[(str(row.get("src_ip")), str(row.get("identity")))] += int(row.get("failed", 0))
+    for client_ip, accounts in sorted(failed_accounts.items(), key=lambda kv: -len(kv[1])):
+        if len(accounts) >= 5:
+            detections.append(
+                {
+                    "severity": "high",
+                    "summary": "LDAP password spraying",
+                    "details": f"{client_ip} failed binds as {len(accounts)} accounts: {', '.join(sorted(accounts)[:5])} ...",
+                    "source": "LDAP",
+                    "src": client_ip,
+                    "mitre": "T1110.003",
+                }
+            )
+            break
+    for (client_ip, account), failures in failures_per_account.most_common(1):
+        if failures >= 10:
+            detections.append(
+                {
+                    "severity": "high",
+                    "summary": "LDAP password guessing",
+                    "details": f"{client_ip} failed {failures} binds as {account}",
+                    "source": "LDAP",
+                    "src": client_ip,
+                    "mitre": "T1110.001",
+                }
+            )
 
     bind_bursts = Counter()
     for (client_ip, _minute), count in bind_buckets.items():
         if count > bind_bursts.get(client_ip, 0):
             bind_bursts[client_ip] = count
     if bind_bursts:
-        top_burst = max(bind_bursts.values())
-        if top_burst >= 20:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "Potential LDAP brute-force (high bind rate)",
-                    "details": f"Peak binds/min observed: {top_burst}",
-                    "source": "LDAP",
-                }
-            )
+        top_client, top_burst = bind_bursts.most_common(1)[0]
+        if top_burst >= 20 and not failed_accounts:
+            # Without failures a high bind rate is a busy application.
+            early_context.append(f"{top_client} bound {top_burst} times in a minute, none failing")
 
     deterministic_checks: Dict[str, List[str]] = {
         "cleartext_ldap_exposure": [],
@@ -804,7 +910,7 @@ def analyze_ldap(
         "secret_material_exposure": [],
     }
     threat_hypotheses: List[Dict[str, object]] = []
-    benign_context: List[str] = []
+    benign_context: List[str] = list(early_context)
 
     total_ldap_packets = max(1, int(cleartext_packets + ldaps_packets))
     clear_pct = (float(cleartext_packets) / float(total_ldap_packets)) * 100.0

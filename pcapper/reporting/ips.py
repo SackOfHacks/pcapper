@@ -55,7 +55,7 @@ def render_ips_summary(summary: IpSummary, limit: int = 12, verbose: bool = Fals
                        f"{summary.tls_client_hellos} TLS ClientHellos" if summary.tls_client_hellos else ""]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     intel = list(summary.intel_findings or [])
     rep.section("Threat intel", st.table(
@@ -175,4 +175,12 @@ def render_ips_summary(summary: IpSummary, limit: int = 12, verbose: bool = Fals
             ("evidence_provenance", "Evidence provenance"),
         ])
         rep.section("Deterministic checks", legacy[2:])
+    from ..utils import is_private_ip as _private
+
+    busiest = next((ip for ip, _n in (summary.src_counts or {}).most_common() if _private(str(ip))), "")
+    rep.chain(
+        ("--compromised", "which hosts are victims, which the infrastructure they reached"),
+        (f"--hostdetails -ip {busiest}", "the busiest internal host") if busiest else None,
+        ("--certificates", "who the encrypted peers claim to be") if getattr(summary, "tls_client_hellos", 0) else None,
+    )
     return rep.render()

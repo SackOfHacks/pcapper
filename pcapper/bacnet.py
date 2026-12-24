@@ -28,10 +28,12 @@ BVLC_FUNCTIONS = {
     0x04: "Forwarded-NPDU",
     0x05: "Register-Foreign-Device",
     0x06: "Read-Foreign-Device-Table",
-    0x07: "Delete-Foreign-Device-Table",
-    0x08: "Distribute-Broadcast-To-Network",
-    0x09: "Original-Unicast-NPDU",
-    0x0A: "Original-Broadcast-NPDU",
+    0x07: "Read-Foreign-Device-Table-Ack",
+    0x08: "Delete-Foreign-Device-Table",  # Delete-Foreign-Device-Table-Entry
+    0x09: "Distribute-Broadcast-To-Network",
+    0x0A: "Original-Unicast-NPDU",
+    0x0B: "Original-Broadcast-NPDU",
+    0x0C: "Secure-BVLL",
 }
 
 BVLC_RESULT_CODES = {
@@ -418,7 +420,7 @@ def _parse_bacnet_payload(payload: bytes) -> dict[str, object]:
         )
     elif bvlc_func == 0x05 and len(body) >= 2:
         info["foreign_ttl"] = int.from_bytes(body[:2], "big")
-    elif bvlc_func == 0x07 and len(body) >= 6:
+    elif bvlc_func == 0x08 and len(body) >= 6:  # Delete-Foreign-Device-Table-Entry
         target_ip = ".".join(str(part) for part in body[:4])
         target_port = int.from_bytes(body[4:6], "big")
         info["delete_fdt_target"] = f"{target_ip}:{target_port}"
@@ -451,7 +453,10 @@ def _parse_bacnet_payload(payload: bytes) -> dict[str, object]:
         info["forwarded_port"] = origin_port
         npdu_start = 10
 
-    if bvlc_func not in {0x04, 0x08, 0x09, 0x0A}:
+    # The functions that carry an NPDU (Annex J): Forwarded, Distribute-
+    # Broadcast-To-Network, Original-Unicast and Original-Broadcast. The old
+    # set was off by one and never parsed a broadcast (Who-Is, I-Am).
+    if bvlc_func not in {0x04, 0x09, 0x0A, 0x0B}:
         return info
 
     if npdu_start + 2 > len(frame):

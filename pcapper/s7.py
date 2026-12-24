@@ -115,6 +115,9 @@ TSAP_ROLE_HINTS = {
     0x03: "S7-Basic",
     0x10: "HMI",
 }
+# Text TSAPs of S7-1200/1500 (TIA Portal): the last word names the peer.
+_TSAP_TEXT_ROLES = {"ES": "engineering station", "HMI": "HMI"}
+_S7PLUS_OPCODES = {0x31: "Request", 0x32: "Response", 0x33: "Notification"}
 
 _WRITE_FUNCTIONS = {
     "WriteVar",
@@ -421,6 +424,16 @@ class _S7State:
                     "COTP Disconnect Confirm",
                     "COTP disconnect confirm observed.",
                 )
+            elif event.cotp_type == "CR" and "(engineering station)" in str(event.dst_tsap or ""):
+                # TIA Portal: downloads, uploads, online changes and force
+                # tables run over this session, in S7comm-plus.
+                add(
+                    "MEDIUM",
+                    "S7 engineering session (TIA Portal)",
+                    f"engineering-station TSAP {str(event.dst_tsap).split('(')[0]}: program download/upload "
+                    "and online changes run over S7comm-plus, which is not decoded here. Confirm an "
+                    "authorized engineering workstation and change window.",
+                )
             elif event.cotp_type in {"CR", "CC"} and (
                 not event.src_tsap or not event.dst_tsap
             ):
@@ -562,6 +575,14 @@ class _S7State:
                 event.commands.append(
                     f"COTP:{cotp_type}:SrcTSAP={src_tsap or '?'}:DstTSAP={dst_tsap or '?'}"
                 )
+
+            # S7comm-plus (0x72): version, length, then (v1) the opcode;
+            # v2/v3 put an integrity part first. Counted, not decoded.
+            if cotp_payload and cotp_payload[0:1] == b"\x72" and len(cotp_payload) >= 4:
+                label = f"S7comm-plus:v{cotp_payload[1]}"
+                if cotp_payload[1] == 0x01 and len(cotp_payload) >= 5:
+                    label += ":" + _S7PLUS_OPCODES.get(cotp_payload[4], f"op 0x{cotp_payload[4]:02x}")
+                event.commands.append(label)
 
             if cotp_payload and cotp_payload[0:1] == b"\x32":
                 self._parse_s7_payload(
@@ -750,6 +771,10 @@ def _decode_tsap(value: bytes) -> str:
         slot = lo & 0x1F
         role_text = f"{role}," if role else ""
         return f"0x{hi:02x}{lo:02x}({role_text}rack={rack},slot={slot})"
+    if len(value) > 2 and all(0x20 <= b < 0x7F for b in value):
+        text = value.decode("ascii")
+        role = _TSAP_TEXT_ROLES.get(text.rsplit("-", 1)[-1].upper())
+        return f"{text}({role})" if role else text
     return "0x" + value.hex()
 
 

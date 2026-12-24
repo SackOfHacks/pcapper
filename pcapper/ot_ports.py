@@ -25,6 +25,7 @@ OT_PORT_PROTOCOLS: dict[int, str] = {
     320: "PTP General",
     502: "Modbus",
     789: "Crimson",
+    1200: "CODESYS",  # V2 runtime (Redpoint codesys-v2-discover)
     1217: "CODESYS",
     1502: "Triconex/SIS",
     1911: "Niagara Fox",
@@ -48,6 +49,7 @@ OT_PORT_PROTOCOLS: dict[int, str] = {
     20000: "DNP3",
     20547: "ProConOS",
     34378: "P-NET",
+    41100: "PCWorx",  # ILC 15x/17x CPU start/stop (Metasploit phoenix_command)
     34379: "P-NET",
     34380: "P-NET",
     34962: "PROFINET",

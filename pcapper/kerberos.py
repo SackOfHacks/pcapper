@@ -120,6 +120,110 @@ def _der_len(payload: bytes, pos: int) -> tuple[int, int] | None:
     return int.from_bytes(payload[pos + 1 : pos + 1 + count], "big"), pos + 1 + count
 
 
+def _der_children(buf: bytes, start: int, end: int):
+    """(tag, content start, content end) of each DER element in buf[start:end]."""
+    pos = start
+    while pos < end:
+        item = _der_len(buf, pos + 1)
+        if item is None:
+            return
+        length, content = item
+        if content + length > end:
+            return
+        yield buf[pos], content, content + length
+        pos = content + length
+
+
+def _der_seq(buf: bytes, pos: int, end: int) -> tuple[int, int] | None:
+    """(content start, content end) of the SEQUENCE at ``pos``, inside ``end``."""
+    if pos >= end or buf[pos] != 0x30:
+        return None
+    item = _der_len(buf, pos + 1)
+    if item is None or item[1] + item[0] > end:
+        return None
+    return item[1], item[1] + item[0]
+
+
+def _der_small_int(buf: bytes, start: int, end: int) -> int | None:
+    """The INTEGER inside a context tag's content buf[start:end]."""
+    if end - start >= 3 and buf[start] == 0x02 and 1 <= buf[start + 1] <= 4 and start + 2 + buf[start + 1] <= end:
+        return int.from_bytes(buf[start + 2 : start + 2 + buf[start + 1]], "big", signed=True)
+    return None
+
+
+def _krb_ticket_info(payload: bytes) -> tuple[int, str] | None:
+    """(etype, service name) of the first Ticket in a KDC-REP: the encryption
+    the KDC issued it under and the principal it is for ("MSSQLSvc/db01:1433").
+    A Ticket is [APPLICATION 1] SEQUENCE { tkt-vno [0] 5, realm [1], sname [2],
+    enc-part [3] EncryptedData { etype [0] ... } }; tkt-vno 5 anchors it."""
+    idx = payload.find(b"\x61")
+    while idx >= 0:
+        app = _der_len(payload, idx + 1)
+        if app is not None and app[1] + app[0] <= len(payload):
+            seq = _der_seq(payload, app[1], app[1] + app[0])
+            if seq is not None:
+                fields = {tag: (c0, c1) for tag, c0, c1 in _der_children(payload, seq[0], seq[1])}
+                vno = fields.get(0xA0)
+                if vno is not None and _der_small_int(payload, *vno) == 5 and 0xA3 in fields:
+                    etype = None
+                    enc = _der_seq(payload, fields[0xA3][0], fields[0xA3][1])
+                    if enc is not None:
+                        for tag, c0, c1 in _der_children(payload, *enc):
+                            if tag == 0xA0:
+                                etype = _der_small_int(payload, c0, c1)
+                                break
+                    name = ""
+                    sname = _der_seq(payload, *fields[0xA2]) if 0xA2 in fields else None
+                    if sname is not None:
+                        for tag, c0, c1 in _der_children(payload, *sname):
+                            strings = _der_seq(payload, c0, c1) if tag == 0xA1 else None
+                            if strings is not None:
+                                name = "/".join(payload[d0:d1].decode("latin-1", "ignore")
+                                                for t, d0, d1 in _der_children(payload, *strings) if t == 0x1B)
+                    if etype is not None:
+                        return etype, name
+        idx = payload.find(b"\x61", idx + 1)
+    return None
+
+
+def _kdc_rep_enc_etype(payload: bytes) -> int | None:
+    """etype of a KDC-REP's enc-part [6]: the part sealed with the client's
+    key, which an AS-REP roast cracks (not the ticket's, which is the
+    service's). AS-REP is [APPLICATION 11], TGS-REP [APPLICATION 13]:
+    SEQUENCE { pvno [0] 5, msg-type [1], ..., ticket [5], enc-part [6] }."""
+    for app_tag, msg_type in ((0x6B, 11), (0x6D, 13)):
+        idx = payload.find(bytes([app_tag]))
+        while idx >= 0:
+            app = _der_len(payload, idx + 1)
+            if app is not None and app[1] + app[0] <= len(payload):
+                seq = _der_seq(payload, app[1], app[1] + app[0])
+                if seq is not None:
+                    fields = {tag: (c0, c1) for tag, c0, c1 in _der_children(payload, seq[0], seq[1])}
+                    if (0xA0 in fields and 0xA1 in fields and 0xA6 in fields
+                            and _der_small_int(payload, *fields[0xA0]) == 5
+                            and _der_small_int(payload, *fields[0xA1]) == msg_type):
+                        enc = _der_seq(payload, *fields[0xA6])
+                        if enc is not None:
+                            for tag, c0, c1 in _der_children(payload, *enc):
+                                if tag == 0xA0:
+                                    return _der_small_int(payload, c0, c1)
+            idx = payload.find(bytes([app_tag]), idx + 1)
+    return None
+
+
+# hashcat's mode for an AS-REP by its enc-part etype (AES since hashcat
+# 7.0.0: module_32100/module_32200). 18200 rejects an AES reply outright.
+_ASREP_HASHCAT_MODES = {23: (18200, "RC4"), 17: (32100, "AES128"), 18: (32200, "AES256")}
+
+
+def asrep_crack_hint(etypes: Counter) -> str:
+    """The hashcat mode(s) for the AS-REPs seen, by their etype."""
+    known = [(e, n) for e, n in etypes.most_common() if e in _ASREP_HASHCAT_MODES]
+    if not known:
+        return "hashcat -m 18200 for RC4, -m 32100/32200 for AES128/AES256"
+    return "hashcat " + ", ".join(f"-m {_ASREP_HASHCAT_MODES[e][0]} ({_ASREP_HASHCAT_MODES[e][1]})" for e, _ in known)
+
+
 # PrincipalName ::= SEQUENCE { name-type [0] Int32, name-string [1] SEQUENCE OF
 # KerberosString }. The names on the wire are *separate* GeneralStrings
 # ("HTTP", "web01.corp.example"), never the "HTTP/web01.corp.example" text the
@@ -191,12 +295,22 @@ def _krb_realms(payload: bytes) -> list[str]:
         item = _der_len(payload, idx + 1)
         if item is not None:
             length, val_pos = item
+            # ETYPE-INFO2's salt [1] (REALM + "host" + FQDN for a computer)
+            # shares the Ticket realm's [1] tag; it follows an etype [0]
+            # INTEGER, where a Ticket's realm follows tkt-vno [0] 5.
+            is_salt = (
+                idx >= 7
+                and payload[idx - 2] == 0xA1
+                and payload[idx - 7 : idx - 3] == b"\xa0\x03\x02\x01"
+                and payload[idx - 3] != 0x05
+            )
             if (
                 2 <= length < 0x80
                 and idx >= 2
                 and payload[idx - 2] in _REALM_TAGS
                 and payload[idx - 1] == length + 2
                 and val_pos + length <= n
+                and not is_salt
             ):
                 realm = _normalize_realm(
                     payload[val_pos : val_pos + length].decode("latin-1", errors="ignore")
@@ -221,6 +335,17 @@ _PREAUTH_MARKERS = (
 def _krb_preauth_present(payload: bytes) -> bool:
     return any(marker in payload for marker in _PREAUTH_MARKERS)
 
+
+# ATT&CK technique of each Kerberos attack row.
+_ATTACK_TECHNIQUES = {
+    "Kerberoasting (TGS ticket harvesting)": "T1558.003 Kerberoasting",
+    "AS-REP roasting": "T1558.004 AS-REP Roasting",
+    "Password spray / brute-force": "T1110.003 Password Spraying",
+    "Delegation abuse (S4U)": "T1558 Steal or Forge Kerberos Tickets",
+    "Ticket forgery / pass-the-ticket": "T1550.003 Pass the Ticket",
+    "User/service enumeration via KDC errors": "T1087.002 Domain Account",
+    "Cross-realm spray/anomalous realm targeting": "T1110.003 Password Spraying",
+}
 
 # RFC 3961/4120 + Microsoft etype numbers. AES (17/18) is the modern default;
 # RC4-HMAC (23/24) and the single-DES types (1/2/3) are crackable offline and a
@@ -560,6 +685,10 @@ class KerberosAnalysis:
     deterministic_checks: Dict[str, List[str]] = field(default_factory=dict)
     attack_matrix: List[Dict[str, str]] = field(default_factory=list)
     etype_counts: Counter[int] = field(default_factory=Counter)
+    # What the KDC issued: tickets by their enc-part etype, and per client the
+    # service tickets it received under RC4/DES (crackable: a Kerberoast).
+    ticket_etype_counts: Counter[int] = field(default_factory=Counter)
+    weak_service_tickets: dict[str, dict[str, int]] = field(default_factory=dict)
     # Accounts whose AS-REP answered an AS-REQ without pre-authentication:
     # {"account", "client", "server", "ts"}. Their encrypted part is
     # offline-guessable, so --creds lists them with the other exposures.
@@ -579,6 +708,7 @@ def _build_kerberos_attack_overview(
     error_by_client: dict[str, Counter[str]],
     asrep_without_preauth: Counter[str] | None = None,
     asrep_roastable_accounts: set[str] | None = None,
+    weak_etype_clients: set[str] | None = None,
 ) -> tuple[Dict[str, List[str]], List[Dict[str, str]]]:
     checks: Dict[str, List[str]] = {
         "kerberoasting": [],
@@ -593,19 +723,21 @@ def _build_kerberos_attack_overview(
     }
     matrix: List[Dict[str, str]] = []
 
-    def _status_row(attack: str, status: str, severity: str, evidence: str) -> None:
-        matrix.append(
-            {
-                "attack": attack,
-                "status": status,
-                "severity": severity,
-                "evidence": evidence,
-            }
-        )
+    def _status_row(attack: str, status: str, severity: str, evidence: str, clients: object = None) -> None:
+        row: Dict[str, object] = {
+            "attack": attack,
+            "status": status,
+            "severity": severity,
+            "evidence": evidence,
+        }
+        if clients:
+            row["clients"] = list(clients)
+        matrix.append(row)  # type: ignore[arg-type]
 
     tgs_req = int(request_types.get("TGS-REQ", 0))
     unique_spn = len(spns)
     kerberoast_clients: list[str] = []
+    roast_ips: Counter[str] = Counter()
     for client_ip, reqs in request_types_by_client.items():
         client_tgs = int(reqs.get("TGS-REQ", 0))
         client_spns = len(spns_by_client.get(client_ip, set()))
@@ -613,18 +745,23 @@ def _build_kerberos_attack_overview(
             kerberoast_clients.append(
                 f"{client_ip}(tgs={client_tgs},spn={client_spns})"
             )
+            roast_ips[client_ip] = client_tgs
+    downgraded = sorted(ip for ip in roast_ips if ip in (weak_etype_clients or set()))
     if (tgs_req >= 50 and unique_spn >= 15) or kerberoast_clients:
         checks["kerberoasting"].append(f"TGS-REQ={tgs_req}, unique SPNs={unique_spn}")
         if kerberoast_clients:
             checks["kerberoasting"].append(
                 f"Top clients: {', '.join(kerberoast_clients[:5])}"
             )
+        if downgraded:
+            checks["kerberoasting"].append(f"RC4/DES-only requests from: {', '.join(downgraded[:5])}")
         _status_row(
             "Kerberoasting (TGS ticket harvesting)",
-            "suspicious",
-            "high",
+            "suspicious" if downgraded else "watch",
+            "high" if downgraded else "warning",
             "; ".join(checks["kerberoasting"])
             or f"TGS-REQ={tgs_req}, unique SPNs={unique_spn}",
+            clients=roast_ips.most_common(3),
         )
     elif tgs_req >= 15 and unique_spn >= 8:
         checks["kerberoasting"].append(f"TGS-REQ={tgs_req}, unique SPNs={unique_spn}")
@@ -695,7 +832,12 @@ def _build_kerberos_attack_overview(
         for client_ip, codes in error_by_client.items()
         if int(codes.get("KDC_ERR_PREAUTH_FAILED", 0)) >= 10
     ]
-    if peak_burst >= 20 or preauth_failed >= 30 or len(spray_clients) >= 2:
+    failing = Counter({
+        client_ip: int(codes.get("KDC_ERR_PREAUTH_FAILED", 0))
+        for client_ip, codes in error_by_client.items()
+        if int(codes.get("KDC_ERR_PREAUTH_FAILED", 0))
+    })
+    if preauth_failed >= 30 or len(spray_clients) >= 2 or (peak_burst >= 20 and preauth_failed >= 10):
         checks["password_spray_bruteforce"].append(
             f"Preauth failures={preauth_failed}, peak AS/TGS req/min={peak_burst}"
         )
@@ -708,6 +850,7 @@ def _build_kerberos_attack_overview(
             "suspicious",
             "high",
             "; ".join(checks["password_spray_bruteforce"]),
+            clients=failing.most_common(3),
         )
     elif preauth_failed >= 10:
         checks["password_spray_bruteforce"].append(
@@ -718,6 +861,7 @@ def _build_kerberos_attack_overview(
             "watch",
             "warning",
             checks["password_spray_bruteforce"][0],
+            clients=failing.most_common(3),
         )
     else:
         _status_row(
@@ -936,7 +1080,10 @@ def analyze_kerberos(
     spns_by_client: dict[str, set[str]] = defaultdict(set)
     realms_by_client: dict[str, set[str]] = defaultdict(set)
     error_by_client: dict[str, Counter[str]] = defaultdict(Counter)
+    der_realms: set[str] = set()  # realms the DER parse read: exact
     etype_counts: Counter[int] = Counter()  # encryption types offered across all KDC-REQs
+    ticket_etype_counts: Counter[int] = Counter()  # encryption tickets were issued under
+    weak_service_tickets: dict[str, Counter[str]] = defaultdict(Counter)  # client -> RC4/DES service tickets
     weak_only_etype_clients: Dict[str, list[int]] = {}  # client -> RC4/DES-only request list
     # (client, kdc) -> whether the last AS-REQ carried pre-authentication data;
     # an AS-REP answering a False entry is a roastable ticket hand-out.
@@ -944,6 +1091,7 @@ def analyze_kerberos(
     asrep_without_preauth: Counter[str] = Counter()
     asrep_roastable_accounts: set[str] = set()
     asrep_roastable: List[Dict[str, object]] = []
+    asrep_enc_etypes: Counter[int] = Counter()
 
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
         total_packets += 1
@@ -1025,6 +1173,7 @@ def analyze_kerberos(
         packet_krbtgt = False
         saw_asrep_preauth = False
         saw_pa_enc_timestamp = False
+        packet_realms: list[str] = []  # this packet's DER-parsed realms
 
         def _record_principal(principal: str, realm: str, kind: str) -> None:
             principals[principal] += 1
@@ -1076,6 +1225,14 @@ def analyze_kerberos(
                         weak_only_etype_clients.setdefault(
                             client_ip, crypto_etypes
                         )
+            if binary_msgtype in ("AS-REP", "TGS-REP"):
+                ticket = _krb_ticket_info(payload)
+                if ticket is not None:
+                    issued, service = ticket
+                    ticket_etype_counts[issued] += 1
+                    if (binary_msgtype == "TGS-REP" and issued in _KRB_WEAK_ETYPES
+                            and service and not service.lower().startswith("krbtgt")):
+                        weak_service_tickets[client_ip][service] += 1
             if binary_msgtype == "AS-REQ":
                 last_asreq_preauth[(client_ip, server_ip)] = _krb_preauth_present(
                     payload
@@ -1083,6 +1240,9 @@ def analyze_kerberos(
             elif binary_msgtype == "AS-REP":
                 if last_asreq_preauth.get((client_ip, server_ip)) is False:
                     asrep_without_preauth[client_ip] += 1
+                    enc_etype = _kdc_rep_enc_etype(payload)
+                    if enc_etype is not None:
+                        asrep_enc_etypes[enc_etype] += 1
                     packet_realms = _krb_realms(payload)
                     for name_type, components in _krb_principal_names(payload):
                         if name_type in (1, 10) and len(components) == 1:
@@ -1103,6 +1263,7 @@ def analyze_kerberos(
                                             "client": client_ip,
                                             "server": server_ip,
                                             "ts": ts,
+                                            "etype": enc_etype,
                                         }
                                     )
                                 asrep_roastable_accounts.add(roastable_name)
@@ -1110,6 +1271,7 @@ def analyze_kerberos(
             # Binary cname/sname/realm: the only source that works on real
             # Kerberos (see _krb_principal_names).
             packet_realms = _krb_realms(payload)
+            der_realms.update(packet_realms)
             for realm in packet_realms:
                 realms_by_client[client_ip].add(realm)
             for name_type, components in _krb_principal_names(payload):
@@ -1136,6 +1298,13 @@ def analyze_kerberos(
                     realm = packet_realms[0]
                     _record_principal(f"{user}@{realm}", realm, "CNameString")
 
+        def _string_realm_ok(realm: str, _known: tuple = tuple(packet_realms)) -> bool:
+            # The DER parse is exact; a realm read out of the printable
+            # strings must be one of the packet's own (a DER length byte 0x36
+            # reads as "6", and adjacent strings run together:
+            # "SUNBATTLEAXES.COMHOSTDESKTOP-X").
+            return not _known or realm in _known
+
         for value in candidate_strings:
             if _is_useful_kerberos_artifact(value):
                 artifacts.add(value)
@@ -1145,7 +1314,7 @@ def analyze_kerberos(
                 realm = _normalize_realm(match.group(2))
                 if not _is_plausible_principal_local(
                     user
-                ) or not _is_plausible_realm(realm):
+                ) or not _is_plausible_realm(realm) or not _string_realm_ok(realm):
                     continue
                 _record_principal(f"{user}@{realm}", realm, "UPN")
 
@@ -1156,7 +1325,7 @@ def analyze_kerberos(
                 realm = _normalize_realm(realm)
                 if _is_plausible_principal_local(user) and _is_plausible_realm(
                     realm
-                ):
+                ) and _string_realm_ok(realm):
                     _record_principal(f"{user}@{realm}", realm, "CNameString")
 
             for match in SPN_RE.finditer(value):
@@ -1168,7 +1337,7 @@ def analyze_kerberos(
                 realm = match.group(2)
                 if realm:
                     normalized_realm = _normalize_realm(realm)
-                    if _is_plausible_realm(normalized_realm):
+                    if _is_plausible_realm(normalized_realm) and _string_realm_ok(normalized_realm):
                         realms[normalized_realm] += 1
                         realms_by_client[client_ip].add(normalized_realm)
 
@@ -1247,6 +1416,26 @@ def analyze_kerberos(
             }
         )
 
+    for client_ip, tickets in sorted(weak_service_tickets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        services = sorted(tickets)
+        many = len(services) >= 3
+        detections.append(
+            {
+                "severity": "high" if many else "warning",
+                "summary": ("Kerberoasting: RC4/DES service tickets issued for several SPNs" if many
+                            else "Service ticket issued with RC4/DES (crackable offline)"),
+                "details": (
+                    f"{client_ip} received {sum(tickets.values())} service ticket(s) under RC4/DES for "
+                    f"{len(services)} SPN(s): {', '.join(services[:5])}{' +' + str(len(services) - 5) if len(services) > 5 else ''}. "
+                    "The ticket is encrypted with the service account's password hash: crackable offline "
+                    "(hashcat -m 13100)."
+                ),
+                "source": "Kerberos",
+                "attack": "T1558.003 Kerberoasting",
+                "top_sources": [(client_ip, sum(tickets.values()))],
+            }
+        )
+
     if weak_only_etype_clients:
         sample_client = next(iter(weak_only_etype_clients))
         sample_etypes = weak_only_etype_clients[sample_client]
@@ -1264,6 +1453,8 @@ def analyze_kerberos(
                     f"AS-REP-roast downgrade signature (Rubeus, Impacket)."
                 ),
                 "source": "Kerberos",
+                "attack": "T1558.003 Kerberoasting",
+                "top_sources": [(ip, 1) for ip in sorted(weak_only_etype_clients)[:3]],
             }
         )
 
@@ -1276,7 +1467,7 @@ def analyze_kerberos(
                 "details": (
                     f"{sum(asrep_without_preauth.values())} AS-REP(s) answered an AS-REQ "
                     "that carried no pre-authentication data; the encrypted part is "
-                    "crackable offline (hashcat -m 18200). "
+                    f"crackable offline ({asrep_crack_hint(asrep_enc_etypes)}). "
                     + (
                         f"Accounts: {', '.join(roastable[:10])}. "
                         if roastable
@@ -1348,17 +1539,34 @@ def analyze_kerberos(
     for (client_ip, _minute), count in bind_buckets.items():
         if count > bind_bursts.get(client_ip, 0):
             bind_bursts[client_ip] = count
-    if bind_bursts:
-        top_burst = max(bind_bursts.values())
-        if top_burst >= 20:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "Potential Kerberos brute-force (high AS/TGS request rate)",
-                    "details": f"Peak AS/TGS requests per minute: {top_burst}",
-                    "source": "Kerberos",
-                }
-            )
+    # A burst of requests is what a logon does (a Windows host asks for twenty
+    # service tickets in its first minute); it is brute force only when the
+    # bursting client's pre-authentication fails.
+    burst_failures = {
+        client_ip: int(error_by_client.get(client_ip, Counter()).get("KDC_ERR_PREAUTH_FAILED", 0))
+        for client_ip, peak in bind_bursts.items() if peak >= 20
+    }
+    brute = sorted((ip for ip, failed in burst_failures.items() if failed >= 5),
+                   key=lambda ip: (-burst_failures[ip], ip))
+    if brute:
+        top_burst = max(bind_bursts[ip] for ip in brute)
+        detections.append(
+            {
+                "severity": "warning",
+                "summary": "Potential Kerberos brute-force (high AS/TGS request rate)",
+                "details": (f"Peak AS/TGS requests per minute: {top_burst}, with "
+                            f"{sum(burst_failures[ip] for ip in brute)} failed pre-authentications"),
+                "source": "Kerberos",
+                "attack": "T1110 Brute Force",
+                "top_sources": [(ip, burst_failures[ip]) for ip in brute[:3]],
+            }
+        )
+
+    if der_realms:
+        for realm in [r for r in realms if r not in der_realms]:
+            del realms[realm]
+        for client_realms in realms_by_client.values():
+            client_realms.intersection_update(der_realms)
 
     deterministic_checks, attack_matrix = _build_kerberos_attack_overview(
         request_types=request_types,
@@ -1372,6 +1580,7 @@ def analyze_kerberos(
         error_by_client=error_by_client,
         asrep_without_preauth=asrep_without_preauth,
         asrep_roastable_accounts=asrep_roastable_accounts,
+        weak_etype_clients=set(weak_only_etype_clients),
     )
 
     attack_detection_map = {
@@ -1396,14 +1605,19 @@ def analyze_kerberos(
         severity = str(item.get("severity", "warning"))
         if status == "watch" and severity == "high":
             severity = "warning"
-        detections.append(
-            {
-                "severity": severity,
-                "summary": summary_text,
-                "details": details,
-                "source": "Kerberos",
-            }
-        )
+        detection: dict[str, object] = {
+            "severity": severity,
+            "summary": summary_text,
+            "details": details,
+            "source": "Kerberos",
+        }
+        technique = _ATTACK_TECHNIQUES.get(str(item.get("attack", "")))
+        if technique:
+            detection["attack"] = technique
+        clients = item.get("clients")
+        if isinstance(clients, list) and clients:
+            detection["top_sources"] = [(str(ip), int(n)) for ip, n in clients]
+        detections.append(detection)
 
     return KerberosAnalysis(
         path=path,
@@ -1434,5 +1648,7 @@ def analyze_kerberos(
         deterministic_checks=deterministic_checks,
         attack_matrix=attack_matrix,
         etype_counts=etype_counts,
+        ticket_etype_counts=ticket_etype_counts,
+        weak_service_tickets={client: dict(tickets) for client, tickets in weak_service_tickets.items()},
         asrep_roastable=asrep_roastable,
     )

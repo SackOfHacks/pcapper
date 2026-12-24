@@ -51,7 +51,7 @@ def render_ot_commands_summary(
 
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     if control:
         rep.section("State-changing commands", st.kv([

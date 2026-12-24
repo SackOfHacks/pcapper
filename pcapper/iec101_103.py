@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -161,6 +160,7 @@ def analyze_iec101_103(
     # (src, dst, type_id) -> count of control commands carrying an
     # Activation/Deactivation cause (the unauthorized-command surface).
     command_activations: dict[tuple[str, str, int], int] = {}
+    command_outcomes: dict[tuple[str, str], Counter[str]] = {}
     detections: list[dict[str, object]] = []
     errors: list[str] = []
     first_seen: Optional[float] = None
@@ -233,6 +233,11 @@ def analyze_iec101_103(
             ):
                 key = (src_ip, dst_ip, type_id)
                 command_activations[key] = command_activations.get(key, 0) + 1
+            elif type_id in IEC_COMMAND_TYPES and cot == 7 and len(apdu) > 8:
+                # The station's Activation Confirmation; its P/N bit says
+                # whether it took the command (keyed to the commander).
+                tally = command_outcomes.setdefault((dst_ip, src_ip), Counter())
+                tally["refused" if apdu[8] & 0x40 else "confirmed"] += 1
 
     if stats.active:
         total_packets = stats.packets
@@ -245,6 +250,10 @@ def analyze_iec101_103(
             }
         )
     if command_activations:
+        pairs = {(src, dst) for (src, dst, _tid) in command_activations}
+        confirmed = sum(command_outcomes.get(pair, Counter())["confirmed"] for pair in pairs)
+        refused = sum(command_outcomes.get(pair, Counter())["refused"] for pair in pairs)
+        refused_only = bool(refused) and not confirmed
         top = sorted(
             command_activations.items(), key=lambda kv: kv[1], reverse=True
         )[:8]
@@ -255,12 +264,15 @@ def analyze_iec101_103(
         has_reset = any(tid == 105 for (_s, _d, tid) in command_activations)
         detections.append(
             {
-                "severity": "high",
-                "summary": "IEC 101/103 Control Command (Activation)",
+                "severity": "warning" if refused_only else "high",
+                "summary": "IEC 101/103 Control Command refused" if refused_only
+                else "IEC 101/103 Control Command (Activation)",
                 "details": (
                     f"{sum(command_activations.values())} control-command activation(s) "
-                    "observed (setpoint/command/reset to controlled equipment). "
-                    "Confirm authorization and change-window."
+                    "observed (setpoint/command/reset to controlled equipment)"
+                    + (f"; the station confirmed {confirmed}" if confirmed else "")
+                    + (f", refused {refused} (ActCon NEG)" if refused else "")
+                    + ". Confirm authorization and change-window."
                 ),
                 "evidence": evidence,
                 "attack": "T0816 Device Restart/Shutdown"
@@ -279,19 +291,15 @@ def analyze_iec101_103(
                 "details": f"{unique_clients} clients contacted {unique_servers} servers (possible scanning or wide polling).",
             }
         )
-    public_endpoints = []
-    for ip_value in set(client_counts) | set(server_counts):
-        try:
-            if ipaddress.ip_address(ip_value).is_global:
-                public_endpoints.append(ip_value)
-        except ValueError:
-            continue
-    if public_endpoints:
+    from .industrial_helpers import public_exposure
+
+    exposure = public_exposure("IEC 101/103", set(client_counts) | set(server_counts))
+    if exposure is not None:
         detections.append(
             {
-                "severity": "high",
-                "summary": "IEC 101/103 Exposure to Public IP",
-                "details": f"IEC 101/103 candidate traffic observed with public endpoint(s): {', '.join(sorted(public_endpoints)[:5])}.",
+                "severity": "high" if exposure[0] == "HIGH" else "warning",
+                "summary": exposure[1],
+                "details": exposure[2],
             }
         )
 

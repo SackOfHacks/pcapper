@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover - scapy optional at runtime
     TCP = UDP = IP = Raw = None
 
 from .cip import (
+    CipSetLedger,
     CIP_ATTRIBUTE_NAMES,
     CIP_CLASS_NAMES,
     CIP_GENERAL_STATUS,
@@ -625,6 +626,9 @@ def analyze_enip(
     # CIP findings.
     enip_layer_anom_seen: set[str] = set()
     msp_bundle_seen: set[str] = set()
+    # Set_Attribute requests and their replies: one finding per target
+    # object, graded by what the device answered (shared with --cip).
+    set_ledger = CipSetLedger()
     # Per-pair malformed-frame flood detection (segmentation-safe, see note at
     # the emission site). Plus request-timestamp queues for coarse RTT pairing.
     malformed_len_pairs: Counter[str] = Counter()
@@ -1021,6 +1025,8 @@ def analyze_enip(
                 path_str,
                 cip_payload,
             ) = _parse_cip_message(parse_payload)
+            set_ledger.observe(service, bool(cip_is_request) if service is not None else False, class_id,
+                               instance_id, attribute_id, general_status, status_text, src_ip, dst_ip, ts)
             if service is not None and not service_name:
                 service_name = f"Service 0x{service & 0x7F:02x}"
 
@@ -1503,6 +1509,9 @@ def analyze_enip(
 
     except Exception as exc:
         analysis.errors.append(f"{type(exc).__name__}: {exc}")
+    for anomaly in set_ledger.anomalies():
+        if len(analysis.anomalies) < max_anomalies:
+            analysis.anomalies.append(anomaly)
     if stats.active:
         analysis.total_packets = stats.packets
         analysis.total_bytes = stats.bytes

@@ -564,6 +564,11 @@ def analyze_goose(
     stream_frames: Counter[tuple[str, str, str]] = Counter()
     within_state: Counter[tuple[str, str, str]] = Counter()
     within_samples: dict[tuple[str, str, str], str] = {}
+    # A change inside one state waits for the publisher's next frame:
+    # (stNum, new data, old data, sqNum).
+    pending_change: dict[tuple[str, str, str], tuple[int, tuple, tuple, int]] = {}
+    reverted: Counter[tuple[str, str, str]] = Counter()
+    early: Counter[tuple[str, str, str]] = Counter()
 
     def _process_frame(
         src_mac: str, dst_mac: str, payload: bytes, ts: Optional[float], routable: bool
@@ -781,7 +786,8 @@ def analyze_goose(
                             {
                                 "severity": "warning",
                                 "summary": "GOOSE Sequence Reset",
-                                "details": f"{key[0]} {key[2]} sqNum decreased {prev_sq}->{sq_num}.",
+                                "details": (f"{key[0]} {key[2]} sqNum fell {prev_sq}->{sq_num} with stNum unchanged: "
+                                            "the publisher restarted, or frames were replayed."),
                             }
                         )
                     # State advances normally restart sqNum at 0 (some stacks
@@ -825,11 +831,22 @@ def analyze_goose(
                 seen_frames[frame_key] = data_sig
             last = state_data.get(key)
             stream_frames[key] += 1
-            if last is not None and last[0] == st_num and last[1] != data_sig and data_sig:
-                within_state[key] += 1
-                within_samples.setdefault(
-                    key, f"allData changed within stNum {st_num} (sqNum {sq_num})"
-                )
+            pending = pending_change.pop(key, None)
+            if pending is not None:
+                p_st, p_new, p_old, p_sq = pending
+                if st_num > p_st:
+                    early[key] += 1  # the publisher raised stNum right after: its own value, early
+                elif st_num == p_st and data_sig == p_new:
+                    pending_change[key] = pending  # retransmitted: still waiting for the increment
+                elif st_num == p_st and data_sig == p_old:
+                    reverted[key] += 1
+                    within_samples.setdefault(
+                        key, f"allData changed and reverted within stNum {p_st} (sqNum {p_sq})")
+                else:
+                    within_state[key] += 1
+                    within_samples.setdefault(key, f"allData changed within stNum {p_st} (sqNum {p_sq})")
+            if key not in pending_change and last is not None and last[0] == st_num and last[1] != data_sig and data_sig:
+                pending_change[key] = (st_num, data_sig, last[1], sq_num)
             state_data[key] = (st_num, data_sig)
             if routable:
                 seen_sqs = routable_sq_seen.get(key)
@@ -1050,11 +1067,41 @@ def analyze_goose(
         )
     # A value change inside one state is only evidence when it is rare for the
     # stream: measurement datasets (analog values) legitimately change on
-    # every frame without an stNum increment.
-    for key, count in within_state.items():
+    # every frame without an stNum increment. A change that reverts within
+    # the state is the injection pattern; one the publisher then confirms
+    # with a new stNum is its own sequencing; one that stays is a
+    # non-compliant publisher or a spoof.
+    for key in list(pending_change):
+        within_state[key] += 1
+        within_samples.setdefault(key, f"allData changed within stNum {pending_change[key][0]}")
+    for key, count in reverted.items():
         if count <= max(1, stream_frames[key] // 20):
             manip_counts[key] += count
             manip_samples.setdefault(key, within_samples[key])
+    for key, count in within_state.most_common(10):
+        if count <= max(1, stream_frames[key] // 20):
+            add_detection(
+                {
+                    "severity": "warning",
+                    "summary": "GOOSE value changed without stNum increment",
+                    "details": (
+                        f"{key[0]} {key[2]} (APPID {key[1]}): {count} frame(s) - {within_samples.get(key, '')}, "
+                        "and stNum never rose: a non-compliant publisher, or a spoofed frame "
+                        "(T0856 Spoof Reporting Message)."
+                    ),
+                }
+            )
+    for key, count in early.most_common(5):
+        add_detection(
+            {
+                "severity": "low",
+                "summary": "GOOSE publisher sends values before raising stNum",
+                "details": (
+                    f"{key[0]} {key[2]} (APPID {key[1]}): {count} value change(s) arrived one frame before the "
+                    "stNum increment that carries them: non-compliant sequencing (IEC 61850-8-1), not injection."
+                ),
+            }
+        )
     for key, count in manip_counts.most_common(10):
         add_detection(
             {

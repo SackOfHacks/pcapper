@@ -25,7 +25,7 @@ def render_aim_summary(summary: AimSummary, limit: int = 12, verbose: bool = Fal
     rep.scope(f"{st.plural(summary.unique_clients, 'client')} -> {st.plural(summary.unique_servers, 'server')}")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     def _counts(title: str, counter: object, label_text: str, width: int) -> None:
         rep.section(title, st.table([label_text, "Seen"], [[k, st.count(v)] for k, v in (counter or {}).items()]

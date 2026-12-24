@@ -48,8 +48,11 @@ def _modbus_headline(rep: "st.Report", summary: "ModbusAnalysis", findings: list
     masters = list(getattr(summary, "masters", []) or [])
     servers = list(getattr(summary, "dst_ips", {}) or {})
     units = sorted(getattr(summary, "unit_ids", {}) or {})
-    reads = sum(cnt for name, cnt in summary.func_counts.items() if "read" in name.lower())
-    writes = int(getattr(summary, "write_count", 0))
+    # Requests, not every PDU: a request and its reply are one operation,
+    # and Read/Write Multiple Registers (FC 23) is a write.
+    requests = getattr(summary, "request_func_counts", None) or summary.func_counts
+    writes = sum(cnt for name, cnt in requests.items() if "write" in name.lower())
+    reads = sum(cnt for name, cnt in requests.items() if "read" in name.lower() and "write" not in name.lower())
     excs = int(getattr(summary, "exception_count", 0))
     severity, text = st.verdict(
         findings,
@@ -72,7 +75,7 @@ def _modbus_headline(rep: "st.Report", summary: "ModbusAnalysis", findings: list
     rep.scope(st.join([
         f"{st.plural(len(masters), 'master')} -> {st.plural(len(servers), 'server')}",
         f"unit {unit_text}" if len(units) == 1 else (f"units {unit_text}" if units else ""),
-        f"{st.count(reads)} reads / {st.count(writes)} writes / {st.count(excs)} exceptions",
+        f"{st.plural(reads, 'read')} / {st.plural(writes, 'write')} / {st.plural(excs, 'exception')}",
     ]))
     if len(masters) > 1:
         rep.note("NOTE", st.plural(len(masters), "master") + " present: validate any that is not a known SCADA/HMI/EWS")
@@ -112,8 +115,14 @@ def _write_targets(summary: "ModbusAnalysis") -> list[str]:
             st.bad(func),
             target,
         ], "  "))
+        refused = dict(rec.get("refused") or {})
+        outcome = st.join([
+            f"{st.count(rec.get('accepted'))} accepted" if rec.get("accepted") else "",
+            ", ".join(f"{st.count(n)} {k}" for k, n in sorted(refused.items(), key=lambda kv: -kv[1])),
+        ], ", ")
         lines.append(st.INDENT + st.dim(st.join([
             st.plural(int(rec.get("count") or 0), "write") if rec.get("count") else "",
+            outcome,
             st.plural(int(n_distinct), "distinct value set") if n_distinct else "",
             st.ts_range(rec.get("first"), rec.get("last")) if rec.get("first") else "",
             f"last {st.cut(values, 48)}" if values else "",
@@ -162,16 +171,18 @@ def render_modbus_summary(summary: "ModbusAnalysis", verbose: bool = False) -> s
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {err}" for err in summary.errors])
 
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Writes", _write_targets(summary))
 
+    # Each change is -v: the values written, per target with their range and
+    # writers, are --control-loop's (the Next step points there).
     if getattr(summary, "value_changes", None):
         rep.section("Value changes", st.table(
             ["Time", "Target", "Old", "New", "From"],
             [[st.ts(c.get("ts")), c.get("target", ""), c.get("old", ""), c.get("new", ""), c.get("src", "")]
              for c in summary.value_changes],
             align="llrrl",
-        ))
+        ), detail=True)
 
     if summary.func_counts:
         rows = []
@@ -316,6 +327,13 @@ def render_modbus_summary(summary: "ModbusAnalysis", verbose: bool = False) -> s
     rep.section("Flow durations", st.kv(durations), detail=True)
 
     rep.section("Write log", _write_log(summary), detail=True)
+    host = st.focus_host(findings)
+    rep.chain(
+        *([("--control-loop", "the values those writes changed, per register, and who wrote them")]
+          if getattr(summary, "value_changes", None) else []),
+        *([(f"--hostdetails -ip {host}", "the host behind the finding"),
+           (f"--timeline -ip {host}", "what it did before and after")] if host else []),
+    )
     return rep.render()
 
 

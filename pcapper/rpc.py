@@ -95,6 +95,19 @@ _RPC_HIGH_RISK_INTERFACES = {
     "df1941c5-fe89-4e79-bf10-463657acf44d": ("EFSRPC (PetitPotam coercion)", "T1187"),
 }
 
+# The operations that do what a high-risk interface is feared for (from the
+# verified opnum map below); the others query or control. An interface
+# without a verified map is graded on its bind alone (None).
+_RPC_ACTING_OPS: dict[str, tuple[set[str], str]] = {
+    "SVCCTL (remote service control)": ({"RCreateServiceW", "RCreateServiceA", "RStartServiceW", "RStartServiceA"},
+                                        "T1569.002 Service Execution"),
+    "ATSVC (scheduled task)": ({"NetrJobAdd"}, "T1053.002 At"),
+    "TSCH (scheduled task)": ({"SchRpcRegisterTask", "SchRpcRun"}, "T1053.005 Scheduled Task"),
+    "DRSUAPI (DCSync credential theft)": ({"IDL_DRSGetNCChanges"}, "T1003.006 DCSync"),
+    "EFSRPC (PetitPotam coercion)": ({"EfsRpcOpenFileRaw", "EfsRpcEncryptFileSrv", "EfsRpcDecryptFileSrv",
+                                      "EfsRpcQueryUsersOnFile"}, "T1187 Forced Authentication"),
+}
+
 SAMR_UUID = "12345778-1234-abcd-ef00-0123456789ac"
 # MS-SAMR: SamrQueryInformationUser (opnum 36), SamrQueryInformationUser2 (opnum 47)
 SAMR_QUERY_USER_OPNUMS = {36, 47}
@@ -655,6 +668,8 @@ def analyze_rpc(
     detections: list[dict[str, object]] = []
     anomalies: list[dict[str, object]] = []
     high_risk_iface_use: dict[tuple[str, str], set[str]] = defaultdict(set)
+    # (interface, technique) -> "client -> server" -> operations called
+    risky_ops: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     pending_calls: dict[tuple[str, str, str, int, int], dict[str, object]] = {}
     drs_ops: dict[tuple[str, str, str, int], list[int]] = defaultdict(list)
     unbound_ops: dict[tuple[str, str, str, int], list[int]] = defaultdict(list)
@@ -808,6 +823,9 @@ def analyze_rpc(
                 label = RPC_INTERFACES.get(iface_uuid or "", None)
                 op_map = RPC_OPNUM_MAP.get(iface_uuid or "", {})
                 op_name = op_map.get(opnum)
+                risk = _RPC_HIGH_RISK_INTERFACES.get((iface_uuid or "").lower())
+                if risk:
+                    risky_ops[(risk[0], risk[1])][f"{client_ip} -> {server_ip}"].add(op_name or f"opnum {opnum}")
                 if op_name:
                     command = f"{label or iface_uuid or 'RPC'}::{op_name}"
                 elif iface:
@@ -995,18 +1013,52 @@ def analyze_rpc(
     for (iface_label, attack_id), pairs in high_risk_iface_use.items():
         if attack_id == "T1003.006" and replicated:
             continue  # the replication finding above says more
+        ops_by_flow = risky_ops.get((iface_label, attack_id)) or {}
+        acting, technique = _RPC_ACTING_OPS.get(iface_label, (None, ""))
+        acted = {flow: sorted(ops & acting) for flow, ops in ops_by_flow.items() if acting and ops & acting}
+        seen_ops = sorted({op for ops in ops_by_flow.values() for op in ops})
+        if acted:
+            flow, ops = sorted(acted.items())[0]
+            detections.append(
+                {
+                    "severity": "high",
+                    "summary": f"{iface_label.split(' (')[0]} {', '.join(ops)} called",
+                    "details": (
+                        f"{', '.join(ops)} over {iface_label} on {len(acted)} flow(s): "
+                        f"{', '.join(sorted(acted)[:5])}. This is what PsExec / Impacket / secretsdump-style "
+                        "tooling does -- confirm it is authorized administration."
+                    ),
+                    "source": "RPC",
+                    "mitre": technique or attack_id,
+                    "src": flow.split(" -> ")[0],
+                    "dst": flow.split(" -> ")[1],
+                }
+            )
+            continue
         sample = ", ".join(sorted(pairs)[:5])
-        # DCSync (DRSUAPI) is credential theft from a DC — rate it highest.
-        severity = "high" if "DCSync" in iface_label else "warning"
+        if acting is not None and seen_ops:
+            # A mapped interface whose calls were all queries or controls:
+            # bound for what domain members and admin tools do every day.
+            detections.append(
+                {
+                    "severity": "info",
+                    "summary": f"{iface_label.split(' (')[0]} bound: queries only",
+                    "details": f"{', '.join(seen_ops[:6])} over {len(pairs)} flow(s): {sample}; none of "
+                               f"{', '.join(sorted(acting))} was called.",
+                    "source": "RPC",
+                }
+            )
+            continue
+        severity = "warning"
         detections.append(
             {
                 "severity": severity,
                 "summary": f"High-risk DCE/RPC interface: {iface_label}",
                 "details": (
                     f"Bind to {iface_label} ({attack_id}) over {len(pairs)} "
-                    f"flow(s): {sample}. This interface is used by remote-exec / "
-                    "lateral-movement / credential-theft tooling (PsExec, "
-                    "Impacket, secretsdump) — confirm it is authorized admin activity."
+                    f"flow(s): {sample}; {'no operation on it was captured' if not seen_ops else 'operations: ' + ', '.join(seen_ops[:6])}. "
+                    "This interface is used by remote-exec / lateral-movement / credential-theft tooling "
+                    "(PsExec, Impacket, secretsdump) — confirm it is authorized admin activity."
                 ),
                 "source": "RPC",
             }

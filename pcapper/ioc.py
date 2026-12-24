@@ -225,6 +225,15 @@ def analyze_iocs(
     domain_hits: Counter[str] = Counter()
     hash_hits: Counter[str] = Counter()
     detections: list[dict[str, object]] = []
+    # Who talked to each indicator: the other end of an IP match, the
+    # packet's source for a domain match.
+    contacts: dict[str, Counter[str]] = {}
+
+    def _contact(indicator: str, host: str | None) -> None:
+        if host:
+            bucket = contacts.setdefault(indicator, Counter())
+            if len(bucket) < 64 or host in bucket:
+                bucket[host] += 1
 
     total_packets = 0
     first_seen: Optional[float] = None
@@ -243,8 +252,10 @@ def analyze_iocs(
 
         if src_ip and src_ip in ips:
             ip_hits[src_ip] += 1
+            _contact(src_ip, dst_ip)
         if dst_ip and dst_ip in ips:
             ip_hits[dst_ip] += 1
+            _contact(dst_ip, src_ip)
 
         if domain_patterns:
             payload = _extract_payload(pkt)
@@ -254,6 +265,7 @@ def analyze_iocs(
                     # Cheap substring pre-filter before the boundary check.
                     if domain in text and pattern.search(text):
                         domain_hits[domain] += 1
+                        _contact(domain, src_ip)
             # DNS query/answer names are length-prefix encoded on the wire,
             # so the raw-payload search above can't see them -- match the
             # decoded names explicitly (TLS SNI is contiguous and is already
@@ -262,6 +274,7 @@ def analyze_iocs(
                 for domain, _pattern in domain_patterns:
                     if domain == dns_name or dns_name.endswith("." + domain):
                         domain_hits[domain] += 1
+                        _contact(domain, src_ip)
 
     # The file hashes come after the packet pass (which needs none of them):
     # inside a shared pass the pass then reads in the round that computes the
@@ -276,90 +289,41 @@ def analyze_iocs(
             hash_hits[md5.lower()] += 1
 
 
-    if ip_hits:
+    def _format_hit(value: str, count: int) -> str:
+        """``value (count, src=..., conf=..., mitre=...)``, and who talked to it."""
+        entry = indicator_meta.get(value) or {}
+        parts = [str(count)]
+        if entry.get("source"):
+            parts.append(f"src={entry.get('source')}")
+        if entry.get("confidence") is not None:
+            parts.append(f"conf={int(entry.get('confidence') or 0)}")
+        mitre = entry.get("mitre") or []
+        if mitre:
+            parts.append(f"mitre={','.join(str(m) for m in mitre[:3])}")
+        hosts = contacts.get(value)
+        talker = f" from {', '.join(h for h, _ in hosts.most_common(2))}" if hosts else ""
+        return f"{value} ({', '.join(parts)}){talker}"
 
-        def _format_hit(value: str, count: int) -> str:
-            entry = indicator_meta.get(value)
-            if not entry:
-                return f"{value} ({count})"
-            parts = []
-            if entry.get("source"):
-                parts.append(f"src={entry.get('source')}")
-            if entry.get("confidence") is not None:
-                parts.append(f"conf={int(entry.get('confidence') or 0)}")
-            mitre = entry.get("mitre") or []
-            if mitre:
-                parts.append(f"mitre={','.join(str(m) for m in mitre[:3])}")
-            suffix = f" ({count})"
-            if parts:
-                suffix = f" ({count}, {', '.join(parts)})"
-            return f"{value}{suffix}"
+    def _talker(hits: Counter[str]) -> str:
+        """The host behind the most matches: where Next points."""
+        tally: Counter[str] = Counter()
+        for value, _count in hits.most_common(5):
+            tally.update(contacts.get(value) or {})
+        return tally.most_common(1)[0][0] if tally else ""
 
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "IOC IP match",
-                "details": "; ".join(
-                    _format_hit(ip, count) for ip, count in ip_hits.most_common(5)
-                ),
-            }
-        )
-    if domain_hits:
-
-        def _format_hit(value: str, count: int) -> str:
-            entry = indicator_meta.get(value)
-            if not entry:
-                return f"{value} ({count})"
-            parts = []
-            if entry.get("source"):
-                parts.append(f"src={entry.get('source')}")
-            if entry.get("confidence") is not None:
-                parts.append(f"conf={int(entry.get('confidence') or 0)}")
-            mitre = entry.get("mitre") or []
-            if mitre:
-                parts.append(f"mitre={','.join(str(m) for m in mitre[:3])}")
-            suffix = f" ({count})"
-            if parts:
-                suffix = f" ({count}, {', '.join(parts)})"
-            return f"{value}{suffix}"
-
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "IOC domain match",
-                "details": "; ".join(
-                    _format_hit(dom, count) for dom, count in domain_hits.most_common(5)
-                ),
-            }
-        )
-    if hash_hits:
-
-        def _format_hit(value: str, count: int) -> str:
-            entry = indicator_meta.get(value)
-            if not entry:
-                return f"{value} ({count})"
-            parts = []
-            if entry.get("source"):
-                parts.append(f"src={entry.get('source')}")
-            if entry.get("confidence") is not None:
-                parts.append(f"conf={int(entry.get('confidence') or 0)}")
-            mitre = entry.get("mitre") or []
-            if mitre:
-                parts.append(f"mitre={','.join(str(m) for m in mitre[:3])}")
-            suffix = f" ({count})"
-            if parts:
-                suffix = f" ({count}, {', '.join(parts)})"
-            return f"{value}{suffix}"
-
-        detections.append(
-            {
-                "severity": "critical",
-                "summary": "IOC hash match",
-                "details": "; ".join(
-                    _format_hit(h, count) for h, count in hash_hits.most_common(5)
-                ),
-            }
-        )
+    for hits, severity, summary in ((ip_hits, "high", "IOC IP match"), (domain_hits, "high", "IOC domain match"),
+                                    (hash_hits, "critical", "IOC hash match")):
+        if not hits:
+            continue
+        detection: dict[str, object] = {
+            "severity": severity,
+            "summary": summary,
+            "details": "; ".join(_format_hit(value, count) for value, count in hits.most_common(5)),
+        }
+        talker = _talker(hits)
+        if talker:
+            detection["src"] = talker
+        detections.append(detection)
 
     duration = (
         (last_seen - first_seen)

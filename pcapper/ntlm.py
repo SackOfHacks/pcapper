@@ -472,6 +472,28 @@ def _extract_string(data: bytes, length: int, offset: int, unicode: bool) -> str
         return raw.hex()
 
 
+def ntlm_authenticate_identity(payload: bytes) -> str:
+    """DOMAIN\\user of the NTLMSSP AUTHENTICATE message in ``payload`` -- an
+    LDAP SASL bind, an HTTP Authorization header, an SMB session setup --
+    "(anonymous)" for a null session, "" when there is none."""
+    at = payload.find(NTLM_SIG)
+    while at >= 0:
+        data = payload[at:]
+        if len(data) >= 64 and struct.unpack("<I", data[8:12])[0] == MSG_TYPE_AUTHENTICATE:
+            dom_len, _dom_alloc, dom_off = _read_sec_buffer(data, 28)
+            user_len, _user_alloc, user_off = _read_sec_buffer(data, 36)
+            unicode = bool(struct.unpack("<I", data[60:64])[0] & NTLMSSP_NEGOTIATE_UNICODE)
+            if not user_len:
+                return "(anonymous)"
+            user = _sanitize_ntlm_user(_extract_string(data, user_len, user_off, unicode))
+            domain = _sanitize_ntlm_domain(_extract_string(data, dom_len, dom_off, unicode))
+            if user == "Unknown":
+                return ""
+            return f"{domain}\\{user}" if domain != "Unknown" else user
+        at = payload.find(NTLM_SIG, at + 1)
+    return ""
+
+
 def _build_netntlm_hash(
     user: str,
     domain: str,

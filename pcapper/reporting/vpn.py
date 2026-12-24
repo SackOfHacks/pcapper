@@ -24,7 +24,7 @@ def render_vpn_summary(summary: VpnSummary) -> str:
     rep.scope(f"{st.plural(len(summary.client_counts), 'client')} -> {st.plural(len(summary.server_counts), 'server')}")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Tunnels", st.kv([
         counter_line("Services", summary.service_counts, 6), counter_line("Protocols", summary.protocol_counts, 6),
         counter_line("Server ports", summary.server_port_counts, 6), counter_line("Handshakes", summary.handshake_counts, 6),

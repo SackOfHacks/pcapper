@@ -54,7 +54,7 @@ def render_voip_summary(summary: VoipSummary, limit: int = 12, verbose: bool = F
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
     if summary.analysis_notes:
         rep.section("Notes", st.bullets(summary.analysis_notes, max_items=8, noun="note"))
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
 
     # Deliberately unredacted: recovering these is the point of the tool, and
     # the output directory is written owner-only for exactly this reason.
@@ -78,11 +78,13 @@ def render_voip_summary(summary: VoipSummary, limit: int = 12, verbose: bool = F
         if crackable:
             modes = sorted({c.protocol for c in summary.credentials if c.crackable})
             hint = " (SIP lines: hashcat -m 11400)" if "SIP" in modes else ""
-            cred_lines.append(f"  {st.strong('Crack-ready')} {', '.join(modes)}{hint}")
-            shown = crackable if st.verbose() else crackable[:3]
-            cred_lines += [f"    {st.dim(line)}" for line in shown]
-            if len(crackable) > len(shown):
-                cred_lines.append(st.more(len(crackable) - len(shown), "crack-ready line"))
+            cred_lines.append(f"  {st.strong('Crack-ready')} {', '.join(modes)}{hint}: "
+                              + st.plural(len(crackable), "line")
+                              + ("" if st.verbose() else st.dim(" (-v prints them; --creds collects every secret)")))
+            # The lines themselves are -v's, as NTLM's are: a digest is a
+            # secret to hand on, not to read in a summary.
+            if st.verbose():
+                cred_lines += [f"    {st.dim(line)}" for line in crackable]
         rep.section("Credentials", cred_lines)
 
     keyed = [m for m in summary.media if m.cleartext_keys]

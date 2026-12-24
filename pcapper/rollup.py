@@ -734,10 +734,14 @@ def _reverse_pair(text: object) -> object:
     return text
 
 
-def _swapped(row: object, ends: tuple[str, str], mirrored: tuple[str, ...]) -> object:
+def _swapped(row: object, ends: tuple[str, str], mirrored: tuple[str, ...],
+             paired: tuple[tuple[str, str], ...] = ()) -> object:
     fields = dict(_row_fields(row) or {})
     a, b = ends
     fields[a], fields[b] = fields.get(b), fields.get(a)
+    for left, right in paired:  # per-direction counts turn with the ends
+        if left in fields and right in fields:
+            fields[left], fields[right] = fields[right], fields[left]
     for name in mirrored:
         if name in fields:
             fields[name] = _reverse_pair(fields[name])
@@ -745,7 +749,8 @@ def _swapped(row: object, ends: tuple[str, str], mirrored: tuple[str, ...]) -> o
 
 
 def merge_undirected(lists: list[list], *, ends: tuple[str, str] = ("src", "dst"),
-                     mirrored: tuple[str, ...] = ("scope_pair",)) -> list:
+                     mirrored: tuple[str, ...] = ("scope_pair",),
+                     paired: tuple[tuple[str, str], ...] = ()) -> list:
     """:func:`merge_records` for rows that are one record whichever way round
     their endpoints are (a conversation A<->B keeps the direction its first
     packet had, so another capture can hold it as B->A): a later capture's row
@@ -760,10 +765,10 @@ def merge_undirected(lists: list[list], *, ends: tuple[str, str] = ("src", "dst"
                 out.append(row)
                 continue
             forward = str(fields.get(ends[0])) <= str(fields.get(ends[1]))
-            canonical = row if forward else _swapped(row, ends, mirrored)
+            canonical = row if forward else _swapped(row, ends, mirrored, paired)
             key = _record_key(canonical)
             seen_forward = first.setdefault(key, forward)
-            out.append(row if seen_forward == forward else _swapped(row, ends, mirrored))
+            out.append(row if seen_forward == forward else _swapped(row, ends, mirrored, paired))
         oriented.append(out)
     return merge_records(oriented)
 

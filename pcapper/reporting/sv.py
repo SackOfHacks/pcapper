@@ -31,7 +31,7 @@ def render_sv_summary(summary: SvSummary, verbose: bool = False) -> str:
     ]))
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Publications", st.kv([
         counter_line("Publishers (src MAC)", summary.src_macs),
         counter_line("Groups (dst MAC)", summary.dst_macs),

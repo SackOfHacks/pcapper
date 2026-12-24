@@ -465,12 +465,17 @@ _IT_SERVICE_PORTS = {
     389: "LDAP",
     443: "HTTPS",
     445: "SMB",
+    464: "Kpasswd",
+    465: "SMTPS",
+    587: "SMTP-Submission",
     514: "Syslog",
     636: "LDAPS",
     993: "IMAPS",
     995: "POP3S",
     1433: "MSSQL",
     1521: "Oracle",
+    3268: "LDAP-GC",
+    3269: "LDAPS-GC",
     3306: "MySQL",
     3389: "RDP",
     5432: "PostgreSQL",
@@ -1051,7 +1056,9 @@ def analyze_services(
                     continue
                 k = (server_ip, server_port, "UDP")
                 if k not in services:
-                    s_name = "OpenVPN" if udp_openvpn else COMMON_PORTS.get(server_port, f"UDP/{server_port}")
+                    # UDP 443 is QUIC (HTTP/3), not HTTPS.
+                    s_name = "OpenVPN" if udp_openvpn else (
+                        "QUIC" if server_port == 443 else COMMON_PORTS.get(server_port, f"UDP/{server_port}"))
                     services[k] = ServiceAsset(
                         server_ip,
                         server_port,
@@ -1162,15 +1169,18 @@ def analyze_services(
         "HTTP": "MEDIUM",
         "POP3": "MEDIUM",
         "IMAP": "MEDIUM",
-        "LDAP": "MEDIUM",
+        # Windows signs (and seals) LDAP on 389 by SASL: readable directory
+        # traffic, a password only in a simple bind (--ldap tells them apart).
+        "LDAP": "LOW",
         "SNMP": "MEDIUM",
         "VNC": "MEDIUM",
     }
     admin_services = {"SSH", "RDP", "SMB", "VNC", "Telnet", "WinRM"}
     udp_amplifiers = {"DNS", "NTP", "SNMP"}
     for k, asset in services.items():
-        # Cleartext protocols
-        if asset.service_name in risky_cleartext:
+        # Cleartext protocols this network serves: a website the host visited
+        # serving HTTP is the site's choice (--protocols reports cleartext use).
+        if asset.service_name in risky_cleartext and not _is_public_ip(asset.ip):
             cleartext_hits[(asset.ip, asset.service_name)].add(asset.port)
 
         client_count = len(asset.clients or [])

@@ -25,7 +25,7 @@ def render_iec101_103_summary(summary: Iec101103Summary, verbose: bool = False) 
     rep.scope(f"{st.plural(len(summary.client_counts), 'client')} -> {st.plural(len(summary.server_counts), 'server')}")
     if summary.errors:
         rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Findings", st.findings_block(findings))
+    rep.findings(findings)
     rep.section("Telecontrol", st.kv([
         counter_line("ASDU types", summary.type_counts),
         counter_line("Causes of transmission", summary.cause_counts),

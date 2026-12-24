@@ -9,6 +9,8 @@ from typing import Dict, List, Optional, Tuple
 
 from .dns import analyze_dns
 from .files import analyze_files
+from .kerberos import _krb_ticket_info
+from .ldap_ber import iter_ldap_messages
 from .netbios import analyze_netbios, collect_netbios_host_intel
 from .ntlm import analyze_ntlm
 from .rpc import analyze_rpc
@@ -106,12 +108,18 @@ class DomainAnalysis:
     # even with no Kerberos/LDAP traffic (e.g. OT/DCS segments).
     netbios_domains: Counter = field(default_factory=Counter)
     browser_roles: Dict[str, List[str]] = field(default_factory=dict)
+    # The base domains of every DNS query (-v context; ``domains`` is AD's).
+    dns_domains: Counter = field(default_factory=Counter)
+    # AD domain -> what named it ("DC-locator DNS", "LDAP naming context").
+    domain_sources: Dict[str, List[str]] = field(default_factory=dict)
+    # One row per DC: ip, name, services answered, clients, evidence.
+    dc_inventory: List[Dict[str, object]] = field(default_factory=list)
 
 
 _DOMAIN_SKIP_SUFFIXES = (".in-addr.arpa", ".ip6.arpa")
 _CRED_USER_PATTERNS = [
     re.compile(
-        r"(?i)\b(user(name)?|login|uid|cn|samaccountname|userprincipalname)\b\s*[:=]\s*([^\s'\";]{2,})"
+        r"(?i)\b(user(name)?|login|uid|samaccountname|userprincipalname)\b\s*[:=]\s*([^\s'\";]{2,})"
     ),
 ]
 _CRED_PASS_PATTERNS = [
@@ -218,33 +226,64 @@ def _base_domain(name: str) -> str:
     return name
 
 
-def _extract_kerberos_message_types(payload: bytes) -> List[str]:
-    found: List[str] = []
-    if not payload:
-        return found
-    try:
-        for match in re.finditer(rb"[\xa0-\xbf]\x03\x02\x01(.)", payload):
-            msg_code = int(match.group(1)[0])
-            name = _KERBEROS_MSG_TYPES.get(msg_code)
-            if name and name not in found:
-                found.append(name)
-    except Exception:
-        return found
-    return found
+_KERBEROS_APP_TAGS = {0x6A: "AS-REQ", 0x6B: "AS-REP", 0x6C: "TGS-REQ", 0x6D: "TGS-REP", 0x7E: "KRB-ERROR"}
 
 
-def _extract_kerberos_etypes(payload: bytes) -> List[str]:
-    etypes: List[str] = []
-    if not payload:
-        return etypes
-    try:
-        for code, name in _KERBEROS_ETYPE_MAP.items():
-            marker = bytes((0x02, 0x01, code & 0xFF))
-            if marker in payload and name not in etypes:
-                etypes.append(name)
-    except Exception:
-        return etypes
-    return etypes
+def _extract_kerberos_message_types(payload: bytes, tcp: bool = False) -> List[str]:
+    """The message a Kerberos PDU is: its [APPLICATION n] tag, first on UDP
+    and after the 4-byte record marker on TCP. A continuation segment has
+    none. (Any context tag followed by a one-byte INTEGER, the old reading,
+    turned a kvno or etype into a message type.)"""
+    offset = 4 if tcp else 0
+    if len(payload) <= offset or (tcp and payload[0] != 0):
+        return []
+    name = _KERBEROS_APP_TAGS.get(payload[offset])
+    return [name] if name else []
+
+
+def _issued_ticket(payload: bytes) -> Optional[Tuple[str, str]]:
+    """(cipher, service) of the ticket a KDC reply carries: what the KDC
+    chose, where a request only lists what the client would accept."""
+    info = _krb_ticket_info(payload)
+    if info is None:
+        return None
+    etype, service = info
+    return _KERBEROS_ETYPE_MAP.get(int(etype), f"etype {int(etype)}"), str(service or "")
+
+
+_DC_LOCATOR_PREFIXES = ("_ldap._tcp.", "_kerberos._tcp.", "_kerberos._udp.", "_kpasswd._tcp.",
+                        "_kpasswd._udp.", "_gc._tcp.")
+
+
+def _dc_locator_domain(qname: str) -> str:
+    """The AD domain a DC-locator lookup is for: _ldap._tcp.dc._msdcs.corp.example,
+    _ldap._tcp.<site>._sites.corp.example and _kerberos._tcp.corp.example all
+    name corp.example."""
+    name = str(qname or "").lower().strip(".")
+    if "._msdcs." in name:
+        rest = name.split("._msdcs.", 1)[1]
+    elif name.startswith(_DC_LOCATOR_PREFIXES):
+        rest = name.split(".", 2)[2] if name.count(".") >= 2 else ""
+        if "._sites." in rest:
+            rest = rest.split("._sites.", 1)[1]
+    else:
+        return ""
+    for partition in ("domaindnszones.", "forestdnszones."):
+        if rest.startswith(partition):
+            rest = rest[len(partition):]
+    return rest if rest and not rest.startswith("_") else ""
+
+
+_DN_DC_RE = re.compile(r"(?i)\bDC=([A-Za-z0-9-]+)")
+
+
+def _dn_domain(dn: str) -> str:
+    """corp.example from "CN=x,DC=corp,DC=example" (an LDAP naming context);
+    the DNS application partitions name the same domain."""
+    parts = [part.lower() for part in _DN_DC_RE.findall(dn or "")]
+    if parts and parts[0] in ("domaindnszones", "forestdnszones"):
+        parts = parts[1:]
+    return ".".join(parts) if len(parts) >= 2 else ""
 
 
 def _extract_primary_host_label(host_obj: object) -> str:
@@ -322,8 +361,6 @@ def analyze_domain(
     src_service_hits: Dict[str, Counter[str]] = defaultdict(Counter)
     pair_ports: Dict[Tuple[str, str], set[int]] = defaultdict(set)
     pair_packets: Counter[Tuple[str, str]] = Counter()
-    ldap_simple_bind_hits: Counter[Tuple[str, str]] = Counter()
-    ldap_anonymous_bind_hits: Counter[Tuple[str, str]] = Counter()
     kerberos_targets_by_src: Dict[str, set[str]] = defaultdict(set)
     adcs_hits: Counter[str] = Counter()
     ot_identity_overlap_hits: Counter[str] = Counter()
@@ -331,7 +368,15 @@ def analyze_domain(
     dcsync_fingerprint_packets: Dict[Tuple[str, str], List[int]] = defaultdict(list)
     kerberos_msgtype_by_src: Dict[str, Counter[str]] = defaultdict(Counter)
     kerberos_etypes_by_src: Dict[str, Counter[str]] = defaultdict(Counter)
-    kerberos_spn_targets: Counter[Tuple[str, str]] = Counter()
+    # client -> services it was issued tickets for (TGS-REP), krbtgt aside
+    kerberos_service_tickets: Dict[str, set[str]] = defaultdict(set)
+    # host -> the domain services it answered (sent from the service port)
+    served_services: Dict[str, set[str]] = defaultdict(set)
+    # (client, server, mechanism, bind name, password in the clear) -> binds
+    ldap_bind_records: Counter[Tuple[str, str, str, str, bool]] = Counter()
+    ad_domains: Counter[str] = Counter()
+    ad_domain_sources: Dict[str, set[str]] = defaultdict(set)
+    adcs_web_hits: Counter[Tuple[str, str]] = Counter()
     ldap_risky_query_hits: Counter[Tuple[str, str, str]] = Counter()
     relay_chain_hints_by_src: Counter[str] = Counter()
     src_first_packet: Dict[str, int] = {}
@@ -379,22 +424,27 @@ def analyze_domain(
                     kerberos_targets_by_src[client_ip].add(server_ip)
 
             payload = bytes(getattr(tcp_layer, "payload", b""))
+            if payload and sport in DOMAIN_PORTS:
+                served_services[src_ip].add(_port_to_domain_service(sport))
             if payload and ((dport in KERBEROS_PORTS) or (sport in KERBEROS_PORTS)):
                 kerb_src = src_ip if dport in KERBEROS_PORTS else dst_ip
-                kerb_dst = dst_ip if dport in KERBEROS_PORTS else src_ip
-                for msg_type in _extract_kerberos_message_types(payload):
+                for msg_type in _extract_kerberos_message_types(payload, tcp=True):
                     kerberos_msgtype_by_src[kerb_src][msg_type] += 1
-                for etype in _extract_kerberos_etypes(payload):
-                    kerberos_etypes_by_src[kerb_src][etype] += 1
-                payload_lower = payload.lower()
-                if b"krbtgt/" in payload_lower:
-                    kerberos_spn_targets[(kerb_src, "krbtgt")] += 1
-                if (
-                    b"serviceprincipalname" in payload_lower
-                    or b"cifs/" in payload_lower
-                    or b"http/" in payload_lower
-                ):
-                    kerberos_spn_targets[(kerb_src, kerb_dst)] += 1
+                ticket = _issued_ticket(payload) if sport in KERBEROS_PORTS else None
+                if ticket is not None:
+                    kerberos_etypes_by_src[kerb_src][ticket[0]] += 1
+                    if ticket[1] and not ticket[1].lower().startswith("krbtgt"):
+                        kerberos_service_tickets[kerb_src].add(ticket[1])
+            if payload and dport in (389, 3268):
+                for msg in iter_ldap_messages(payload):
+                    if msg.op == "BindRequest":
+                        identity = msg.dn or ("(anonymous)" if msg.auth == "simple" else "")
+                        ldap_bind_records[(src_ip, dst_ip, msg.auth or "?", identity, bool(msg.password))] += 1
+                    elif msg.op == "SearchRequest":
+                        naming_context = _dn_domain(msg.dn)
+                        if naming_context:
+                            ad_domains[naming_context] += 1
+                            ad_domain_sources[naming_context].add("LDAP naming context")
 
             if payload and (
                 (dport in RPC_PORTS)
@@ -427,6 +477,9 @@ def analyze_domain(
                 url, ua = _parse_http_request(payload)
                 if url:
                     urls[url] += 1
+                    if "/certsrv" in url.lower():
+                        # AD CS web enrollment: it takes NTLM, the ESC8 relay target.
+                        adcs_web_hits[(src_ip, dst_ip)] += 1
                 if ua:
                     user_agents[ua] += 1
 
@@ -443,17 +496,10 @@ def analyze_domain(
                     value_lower = value.lower()
                     if any(token in value_lower for token in _RELAY_COERCION_HINTS):
                         relay_chain_hints_by_src[src_ip] += 1
-                    if any(
-                        token in value_lower
-                        for token in (
-                            "certsrv",
-                            "pkinit",
-                            "certipy",
-                            "adcs",
-                            "enrollment",
-                            "enrollcert",
-                        )
-                    ):
+                    # A certificate-abuse tool named in the traffic. Template and
+                    # enrollment-service lookups are every domain member's
+                    # autoenrollment ("enrollment" matched them).
+                    if "certipy" in value_lower:
                         adcs_hits[src_ip] += 1
                     if any(
                         token in value_lower
@@ -481,10 +527,6 @@ def analyze_domain(
                                 ldap_risky_query_hits[
                                     (pair_key[0], pair_key[1], reason)
                                 ] += 1
-                        if "simple" in value_lower and "bind" in value_lower:
-                            ldap_simple_bind_hits[pair_key] += 1
-                        if "anonymous" in value_lower and "bind" in value_lower:
-                            ldap_anonymous_bind_hits[pair_key] += 1
                     for pattern in _CRED_USER_PATTERNS:
                         match = pattern.search(value)
                         if match:
@@ -528,12 +570,17 @@ def analyze_domain(
                 src_service_hits[client_ip][service_name] += 1
                 pair_ports[(client_ip, server_ip)].add(server_port)
                 pair_packets[(client_ip, server_ip)] += 1
+                if payload and sport in DOMAIN_PORTS:
+                    served_services[src_ip].add(_port_to_domain_service(sport))
                 if server_port in KERBEROS_PORTS:
                     kerberos_targets_by_src[client_ip].add(server_ip)
-                    for msg_type in _extract_kerberos_message_types(payload):
+                    for msg_type in _extract_kerberos_message_types(payload, tcp=False):
                         kerberos_msgtype_by_src[client_ip][msg_type] += 1
-                    for etype in _extract_kerberos_etypes(payload):
-                        kerberos_etypes_by_src[client_ip][etype] += 1
+                    ticket = _issued_ticket(payload) if sport in KERBEROS_PORTS else None
+                    if ticket is not None:
+                        kerberos_etypes_by_src[client_ip][ticket[0]] += 1
+                        if ticket[1] and not ticket[1].lower().startswith("krbtgt"):
+                            kerberos_service_tickets[client_ip].add(ticket[1])
 
     dns_summary = _busy(
         "DNS", analyze_dns, path, show_status=False, packets=packets, meta=meta
@@ -550,14 +597,21 @@ def analyze_domain(
         errors.append(f"RPC helper failed: {exc}")
     files_summary = _busy("Files", analyze_files, path, show_status=False)
 
-    domains = Counter()
+    # The AD domain from what names it: DC-locator lookups (and the LDAP
+    # naming contexts searched, above). Every DNS query's base domain is the
+    # DNS report's, and here only -v context.
+    dns_domains = Counter()
     for qname, count in dns_summary.qname_counts.items():
         qname_lower = qname.lower().strip(".")
+        located = _dc_locator_domain(qname_lower)
+        if located:
+            ad_domains[located] += count
+            ad_domain_sources[located].add("DC-locator DNS")
         if any(qname_lower.endswith(suffix) for suffix in _DOMAIN_SKIP_SUFFIXES):
             continue
         base = _base_domain(qname_lower)
         if base:
-            domains[base] += count
+            dns_domains[base] += count
 
     dc_hosts = Counter()
     host_labels_by_ip: Dict[str, str] = {}
@@ -605,9 +659,22 @@ def analyze_domain(
         }
     )
 
-    for name in netbios_summary.unique_names:
-        if _is_plausible_computer_name(name):
-            computer_names[_clean_identity_token(name)] += 1
+    # Names a host claimed -- registered, answered for, listed in a node
+    # status reply -- and NETLOGON's querying computer. A name a host only
+    # looked up is not a computer (Chromium's three random intranet-redirect
+    # probes were listed as three).
+    for _host in (getattr(netbios_summary, "hosts", None) or {}).values():
+        for _nm in getattr(_host, "names", None) or []:
+            if int(getattr(_nm, "suffix", -1)) not in (0x00, 0x20):
+                continue
+            if str(getattr(_nm, "scope", "") or "").upper() == "GROUP":
+                continue
+            if _is_plausible_computer_name(str(_nm.name)):
+                computer_names[_clean_identity_token(str(_nm.name))] += 1
+    for _logon in getattr(netbios_summary, "logon_requests", None) or []:
+        _computer = str((_logon or {}).get("computer", "") or "")
+        if _computer and _is_plausible_computer_name(_computer):
+            computer_names[_clean_identity_token(_computer)] += 1
     for _bip, _facts in _nb_intel.items():
         _hn = str(_facts.get("hostname", "") or "").strip()
         if _hn and _is_plausible_computer_name(_hn):
@@ -700,26 +767,51 @@ def analyze_domain(
     benign_context: List[str] = []
     baseline_anomalies: List[Dict[str, object]] = []
 
+    # A domain controller, on the wire, is a host that answers both as a KDC
+    # and as the directory. The NetBIOS roster names only the DCs that
+    # announce themselves; one that did not was reported as "role drift".
+    dc_evidence: Dict[str, List[str]] = defaultdict(list)
+    for _ip in list(dc_hosts):
+        dc_evidence[_ip].append("NetBIOS")
+    for server_ip, served in served_services.items():
+        if "Kerberos" in served and "LDAP" in served:
+            dc_hosts[server_ip] += 1
+            dc_evidence[server_ip].append("answers Kerberos + LDAP")
     dc_set = set(dc_hosts.keys())
 
-    for server_ip, svc_counter in server_service_hits.items():
-        infra_services = [
-            name
-            for name in ("Kerberos", "LDAP", "SMB", "RPC")
-            if int(svc_counter.get(name, 0)) > 0
-        ]
-        if len(infra_services) >= 2 and int(servers.get(server_ip, 0)) >= 20:
-            if server_ip not in dc_set:
-                item = {
-                    "server": server_ip,
-                    "services": infra_services,
-                    "packets": int(servers.get(server_ip, 0)),
-                    "observed_as_dc": False,
-                }
-                dc_role_drift.append(item)
-                deterministic_checks["dc_role_consistency"].append(
-                    f"{server_ip} exposes multi-role domain services ({', '.join(infra_services)}) but is not flagged as a DC"
-                )
+    # Drift is a host answering as a DC that announced itself without a DC
+    # role (a rogue DC or DCShadow, T1207).
+    for server_ip in sorted(dc_set):
+        roles = browser_roles.get(server_ip) or []
+        served = served_services.get(server_ip) or set()
+        if roles and "Kerberos" in served and not any("Domain Controller" in str(r) for r in roles):
+            dc_role_drift.append(
+                {"server": server_ip, "answers": sorted(served), "announced": ", ".join(roles)}
+            )
+            deterministic_checks["dc_role_consistency"].append(
+                f"{server_ip} answers as a KDC and directory but announces itself as {', '.join(roles)}"
+            )
+
+    # Names for the DCs: NetBIOS, else the name DNS resolved to the address.
+    dc_names: Dict[str, str] = {}
+    for _ip in dc_set:
+        if host_labels_by_ip.get(_ip):
+            dc_names[_ip] = host_labels_by_ip[_ip]
+    for _qname, _answers in sorted((getattr(dns_summary, "answers_by_qname", None) or {}).items()):
+        if str(_qname).startswith("_"):
+            continue
+        for _ip in dc_set:
+            if _ip not in dc_names and _ip in (_answers or ()):
+                dc_names[_ip] = str(_qname).strip(".")
+    dc_inventory: List[Dict[str, object]] = []
+    for _ip in sorted(dc_set, key=lambda i: (-int(servers.get(i, 0)), i)):
+        dc_inventory.append({
+            "ip": _ip,
+            "name": dc_names.get(_ip, ""),
+            "answers": sorted(served_services.get(_ip) or ()),
+            "clients": len({c for (c, srv) in pair_packets if srv == _ip}),
+            "evidence": dc_evidence.get(_ip, []),
+        })
 
     for src_ip, svc_counter in src_service_hits.items():
         kerberos_hits = int(svc_counter.get("Kerberos", 0))
@@ -736,24 +828,22 @@ def analyze_domain(
                 f"{src_ip} generated {kerberos_hits} Kerberos requests across {target_count} targets"
             )
 
-    for (src_ip, dst_ip), ports in pair_ports.items():
-        if dst_ip not in dc_set or src_ip in dc_set:
+    # DCSync is DRSGetNCChanges called by a host that is not a DC: the RPC
+    # analyzer reads the opnum, on whatever port DRSUAPI was bound. (A client
+    # using RPC, SMB and LDAP against its DC -- the old signal -- is every
+    # domain member.)
+    for _session in getattr(rpc_summary, "dcsync_sessions", None) or []:
+        if not _session.get("replication") or str(_session.get("client")) in dc_set:
             continue
-        if (
-            (135 in ports or 593 in ports)
-            and 445 in ports
-            and bool(set(ports).intersection(LDAP_PORTS))
-        ):
-            signal = {
-                "src": src_ip,
-                "dc": dst_ip,
-                "ports": sorted(ports),
-                "packets": int(pair_packets.get((src_ip, dst_ip), 0)),
-            }
-            dcsync_signals.append(signal)
-            deterministic_checks["dcsync_replication_activity"].append(
-                f"{src_ip} contacted DC {dst_ip} over RPC+SMB+LDAP (ports={','.join(str(p) for p in sorted(ports))})"
-            )
+        dcsync_signals.append({
+            "src": _session.get("client"),
+            "dc": _session.get("server"),
+            "port": _session.get("server_port"),
+            "call": "DRSGetNCChanges",
+        })
+        deterministic_checks["dcsync_replication_activity"].append(
+            f"{_session.get('client')} called DRSGetNCChanges on {_session.get('server')}:{_session.get('server_port')}"
+        )
 
     for (src_ip, dst_ip), token_counts in dcsync_fingerprint_hits.items():
         if dst_ip not in dc_set:
@@ -770,52 +860,35 @@ def analyze_domain(
         packet_refs = sorted(set(dcsync_fingerprint_packets.get((src_ip, dst_ip), [])))[
             :5
         ]
+        if not int(token_counts.get("drsgetncchanges", 0)):
+            # The DRSUAPI interface named without the replication call: name
+            # translation (DsCrackNames) and endpoint-mapper lookups, which
+            # every domain member makes.
+            benign_context.append(
+                f"{src_ip}->{dst_ip} named DRSUAPI ({', '.join(evidence)}) without DRSGetNCChanges: "
+                "DsCrackNames and endpoint-mapper lookups are routine"
+            )
+            continue
         deterministic_checks["dcsync_fingerprint_evidence"].append(
             f"{src_ip}->{dst_ip} fingerprints [{', '.join(evidence)}] packets={','.join(str(v) for v in packet_refs) or '-'}"
         )
 
-    cleartext_ldap_pairs = []
-    for (src_ip, dst_ip), ports in pair_ports.items():
-        if 389 in ports:
-            cleartext_ldap_pairs.append(
-                (src_ip, dst_ip, int(pair_packets.get((src_ip, dst_ip), 0)))
-            )
-    cleartext_ldap_pairs.sort(key=lambda item: item[2], reverse=True)
-    for src_ip, dst_ip, pkt_count in cleartext_ldap_pairs[:8]:
-        item = {
-            "src": src_ip,
-            "dst": dst_ip,
-            "type": "cleartext_ldap",
-            "packets": pkt_count,
-        }
-        ldap_bind_risks.append(item)
-        deterministic_checks["ldap_bind_risk"].append(
-            f"Cleartext LDAP observed: {src_ip}->{dst_ip} packets={pkt_count}"
-        )
-
-    for (src_ip, dst_ip), count in ldap_simple_bind_hits.most_common(8):
+    # A bind risks something on the wire when it carries a password in the
+    # clear: a simple bind, or SASL PLAIN. Windows binds with GSS-SPNEGO, the
+    # account inside a Kerberos or NTLM token; LDAP on 389 is not "cleartext"
+    # for that.
+    for (src_ip, dst_ip, auth, identity, has_password), count in sorted(
+        ldap_bind_records.items(), key=lambda kv: (-kv[1], kv[0])
+    ):
+        if not has_password:
+            continue
+        kind = "simple bind" if auth == "simple" else f"{auth} bind"
         ldap_bind_risks.append(
-            {
-                "src": src_ip,
-                "dst": dst_ip,
-                "type": "simple_bind",
-                "hits": int(count),
-            }
+            {"src": src_ip, "dst": dst_ip, "bind": f"{kind}, password in the clear",
+             "account": identity or "-", "binds": int(count)}
         )
         deterministic_checks["ldap_bind_risk"].append(
-            f"Possible LDAP simple bind strings on {src_ip}->{dst_ip} hits={int(count)}"
-        )
-    for (src_ip, dst_ip), count in ldap_anonymous_bind_hits.most_common(8):
-        ldap_bind_risks.append(
-            {
-                "src": src_ip,
-                "dst": dst_ip,
-                "type": "anonymous_bind",
-                "hits": int(count),
-            }
-        )
-        deterministic_checks["ldap_bind_risk"].append(
-            f"Possible LDAP anonymous bind strings on {src_ip}->{dst_ip} hits={int(count)}"
+            f"{src_ip}->{dst_ip} {kind} with a cleartext password as {identity or '-'} x{int(count)}"
         )
     for (src_ip, dst_ip, reason), count in ldap_risky_query_hits.most_common(12):
         deterministic_checks["ldap_directory_abuse_context"].append(
@@ -847,24 +920,25 @@ def analyze_domain(
             deterministic_checks["kerberos_roast_or_cipher_risk"].append(
                 f"{src_ip} generated many TGS-REQ without visible TGS-REP responses (req={tgs_req})"
             )
+    # The tickets the KDC issued (each reply's ticket etype), not the ciphers
+    # a request offered: every Windows client still lists RC4.
     for src_ip, et_counter in kerberos_etypes_by_src.items():
         rc4 = int(et_counter.get("RC4-HMAC", 0))
         aes = int(et_counter.get("AES128", 0)) + int(et_counter.get("AES256", 0))
         if rc4 >= 5 and rc4 > aes:
             deterministic_checks["kerberos_roast_or_cipher_risk"].append(
-                f"{src_ip} Kerberos encryption skew favors RC4 (RC4={rc4}, AES={aes})"
+                f"{src_ip} was issued {rc4} RC4 tickets ({aes} AES): crackable offline"
             )
-        if (
-            int(et_counter.get("DES-CBC-MD5", 0)) > 0
-            or int(et_counter.get("DES-CBC-CRC", 0)) > 0
-        ):
+        des = sorted(k for k, v in et_counter.items() if v and k.startswith("DES"))
+        if des:
             deterministic_checks["kerberos_roast_or_cipher_risk"].append(
-                f"{src_ip} legacy DES Kerberos etype observed ({', '.join(k for k, v in et_counter.items() if v and k.startswith('DES'))})"
+                f"{src_ip} was issued DES tickets ({', '.join(des)}): an account allows DES"
             )
-    for (src_ip, spn_target), count in kerberos_spn_targets.items():
-        if count >= 8:
+    for src_ip, services in kerberos_service_tickets.items():
+        if len(services) >= 15:
             deterministic_checks["kerberos_roast_or_cipher_risk"].append(
-                f"{src_ip} repeated Kerberos SPN targeting toward {spn_target} hits={int(count)}"
+                f"{src_ip} was issued tickets for {len(services)} services (TGS burst): "
+                + ", ".join(sorted(services)[:3]) + " ..."
             )
 
     ntlm_src_counts = getattr(ntlm_summary, "src_counts", Counter())
@@ -982,9 +1056,14 @@ def analyze_domain(
             f"services={','.join(control_services)} packets={int(count)}"
         )
 
+    for (src_ip, dst_ip), count in adcs_web_hits.most_common(10):
+        deterministic_checks["adcs_or_certificate_abuse_context"].append(
+            f"{src_ip} -> {dst_ip} AD CS web enrollment (/certsrv/) x{int(count)}: "
+            "it accepts NTLM, the ESC8 relay target"
+        )
     for src_ip, count in adcs_hits.most_common(10):
         deterministic_checks["adcs_or_certificate_abuse_context"].append(
-            f"AD CS / certificate enrollment context from {src_ip} hits={int(count)}"
+            f"{src_ip} traffic names Certipy x{int(count)}"
         )
     for src_ip, count in ot_identity_overlap_hits.most_common(10):
         deterministic_checks["ot_identity_attack_surface_overlap"].append(
@@ -1137,17 +1216,6 @@ def analyze_domain(
                 "source": "Domain",
             }
         )
-    if deterministic_checks["dcsync_replication_activity"]:
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "Replication-like access pattern to Domain Controllers",
-                "details": "; ".join(
-                    deterministic_checks["dcsync_replication_activity"][:3]
-                ),
-                "source": "Domain",
-            }
-        )
     if deterministic_checks["ntlm_downgrade_or_relay_exposure"]:
         detections.append(
             {
@@ -1174,7 +1242,8 @@ def analyze_domain(
         detections.append(
             {
                 "severity": "warning",
-                "summary": "AD CS / certificate abuse context indicators",
+                "mitre": "T1649",
+                "summary": "AD CS web enrollment or certificate-abuse tooling",
                 "details": "; ".join(
                     deterministic_checks["adcs_or_certificate_abuse_context"][:3]
                 ),
@@ -1232,7 +1301,7 @@ def analyze_domain(
         detections.append(
             {
                 "severity": "warning",
-                "summary": "Kerberos roast/cipher-risk context observed",
+                "summary": "Weak Kerberos tickets issued or a TGS burst",
                 "details": "; ".join(
                     deterministic_checks["kerberos_roast_or_cipher_risk"][:3]
                 ),
@@ -1268,7 +1337,12 @@ def analyze_domain(
         first_seen=first_seen,
         last_seen=last_seen,
         total_packets=total_packets,
-        domains=domains,
+        domains=Counter({d: c for d, c in ad_domains.items()
+                         if "LDAP naming context" in ad_domain_sources.get(d, ())})
+        or ad_domains,
+        dns_domains=dns_domains,
+        domain_sources={d: sorted(src) for d, src in ad_domain_sources.items()},
+        dc_inventory=dc_inventory,
         dc_hosts=dc_hosts,
         servers=servers,
         clients=clients,

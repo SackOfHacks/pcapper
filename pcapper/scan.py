@@ -934,6 +934,10 @@ def analyze_scan(
                 if ts is not None:
                     src_first_seen[src_ip] = min(ts, src_first_seen.get(src_ip, ts))
                     src_last_seen[src_ip] = max(ts, src_last_seen.get(src_ip, ts))
+            elif op == 2 and src_ip and dst_ip and src_ip != dst_ip:
+                # The target answering the sweep: a live host, as a SYN-ACK
+                # or RST is ("ARP host sweep ... 0 live targets" over replies).
+                responsive_pairs.add((dst_ip, src_ip))
 
         _payload_tail(src_ip, dst_ip, sport, dport, payload)
 

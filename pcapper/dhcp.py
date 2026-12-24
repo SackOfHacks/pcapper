@@ -563,6 +563,7 @@ def analyze_dhcp(
     client_requested_ips: dict[str, set[str]] = defaultdict(set)
     src_unique_client_macs: dict[str, set[str]] = defaultdict(set)
     client_src_ips: Counter[str] = Counter()
+    client_ips_by_mac: dict[str, set[str]] = defaultdict(set)  # chaddr -> source addresses it used
     server_src_ips: Counter[str] = Counter()
     source_first_seen: dict[str, float] = {}
     client_first_seen: dict[str, float] = {}
@@ -855,6 +856,8 @@ def analyze_dhcp(
             if msg_type in _CLIENT_MSG_TYPES:
                 summary.client_details[chaddr] += 1
                 client_src_ips[src_ip] += 1
+                if len(client_ips_by_mac[chaddr]) < 4096:
+                    client_ips_by_mac[chaddr].add(src_ip)
                 if chaddr not in client_first_seen:
                     client_first_seen[chaddr] = ts
             if msg_type in _SERVER_MSG_TYPES:
@@ -1150,6 +1153,34 @@ def analyze_dhcp(
                 top_src,
                 "-",
                 source_first_seen.get(top_src, start_ts or 0.0),
+            )
+
+    # The same per client MAC: one card flooding from rotating source
+    # addresses is one source, not hundreds of quiet ones.
+    if summary.duration > 0:
+        mac_floods = sorted(
+            ((mac, int(count), count / summary.duration) for mac, count in summary.client_details.items()
+             if count >= 150 and count / summary.duration >= 25.0),
+            key=lambda item: -item[2],
+        )
+        if mac_floods:
+            top_mac, top_count, top_pps = mac_floods[0]
+            addresses = len(client_ips_by_mac.get(top_mac, set()))
+            summary.attacks["DHCP Flood Attack"] += len(mac_floods)
+            summary.threat_summary["DHCP Flood Attack"] += len(mac_floods)
+            summary.risk_factors["High-rate DHCP client"] += len(mac_floods)
+            deterministic_checks["starvation_exhaustion_behavior"].append(
+                f"flood_client_mac={top_mac} packets={top_count} rate={top_pps:.2f}pps source_addresses={addresses}"
+            )
+            _append_anomaly(
+                "HIGH",
+                "DHCP flood from one client",
+                f"Client {top_mac} sent {top_count} DHCP messages at {top_pps:.1f}/s"
+                + (f" from {addresses} different source addresses (spoofed)" if addresses > 5 else "")
+                + ": a flood against the DHCP server (T1499.002 when it starves the pool).",
+                top_mac,
+                "-",
+                start_ts or 0.0,
             )
 
     for client_mac, req_ips in client_requested_ips.items():

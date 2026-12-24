@@ -85,17 +85,19 @@ def _render(summary: HostnameSummary, limit: int) -> str:
     rep.section("Addresses", st.table(
         ["IP", "Hostnames", "Evidence"],
         [[ip, _list(sorted(ip_hosts[ip]), 4), st.count(n)] for ip, n in ip_evidence.most_common()],
-        align="llr", noun="address", **({"max_rows": None} if limit is None else {"max_rows": st.TOP_ROWS, "tail": st.TOP_ROWS}),
+        align="llr", widths=(None, 88), noun="address", **({"max_rows": None} if limit is None else {"max_rows": st.TOP_ROWS, "tail": st.TOP_ROWS}),
     ))
 
     def _conf(value: str) -> str:
         return st.good(value) if value == "HIGH" else st.caution(value) if value == "MEDIUM" else st.dim(value)
 
+    wide = st.verbose()
     rep.section("Evidence", st.table(
-        ["Hostname", "IP", "Method", "Protocol", "Confidence", "Seen", "Flow", "Details"],
-        [[f.hostname, f.mapped_ip or "-", f.method, f.protocol, _conf(str(f.confidence)), st.count(f.count),
-          st.flow(f.src_ip, f.dst_ip), _redact_in_text(str(f.details))] for f in findings],
-        align="lllllrll", widths=(48, None, None, None, None, None, None, 60), max_rows=15, noun="row",
+        ["Hostname", "IP", "Method", "Protocol", "Confidence", "Seen"] + (["Flow", "Details"] if wide else []),
+        [[f.hostname, f.mapped_ip or "-", f.method, f.protocol, _conf(str(f.confidence)), st.count(f.count)]
+         + ([st.flow(f.src_ip, f.dst_ip), _redact_in_text(str(f.details))] if wide else []) for f in findings],
+        align="lllllr" + ("ll" if wide else ""), widths=(None if wide else 32, None, None if wide else 28, None, None, None, None, 60),
+        max_rows=15, noun="row",
     ))
 
     rep.section("Sources", st.kv([counter_line("Protocols", summary.protocol_counts, None),
@@ -121,4 +123,10 @@ def _render(summary: HostnameSummary, limit: int) -> str:
         "HTTP Host and TLS SNI name the server a client intended and can reveal virtual-host targeting.",
         "NTLM/NetBIOS names are contextual and may reflect client/workstation naming.",
     ], max_items=None), detail=True)
+    protocols = {str(f.protocol).upper() for f in findings}
+    rep.chain(
+        ("--dnsqueries", "every lookup, answered or not"),
+        ("--netbios", "the names hosts claimed on the segment") if "NETBIOS" in protocols else None,
+        ("--dhcp", "the names hosts gave the DHCP server") if "DHCP" in protocols else None,
+    )
     return rep.render()

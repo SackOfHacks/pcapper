@@ -15,4 +15,8 @@ Conversations ──────────────────────
   SRC            DST            PROTO       PACKETS  BYTES  DURATION  PORTS
   192.168.10.50  192.168.10.10  Modbus/TCP        6  396 B     0.05s  502,44320
 
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --services  the servers behind the protocols
+  pcapper <capture> --streams   the busiest sessions' content
+
   -v adds  assessment · traffic · port-based protocols · hierarchy · endpoints
