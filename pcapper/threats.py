@@ -1123,6 +1123,30 @@ def discard_suricata_feeds(path: Path | None = None) -> None:
     forget_part_hooks(path)
 
 
+# Free space an inflated copy of a capture leaves on the temporary disk.
+_INFLATE_DISK_RESERVE = 1 << 30
+_INFLATE_CHECK_BYTES = 64 << 20
+
+
+def _inflate_to(path: Path, target: Path) -> None:
+    """Write the inflated bytes of a gzip-compressed capture to ``target``,
+    stopping before the disk is full: gzip packs up to 1,000 to 1, so a few MB
+    of capture can ask for all of it."""
+    with open_capture_file(path) as source, open(target, "wb") as out:
+        written = next_check = 0
+        while chunk := source.read(1 << 20):
+            due = written >= next_check
+            if due:  # reads may be short: a threshold, not a multiple
+                next_check = written + _INFLATE_CHECK_BYTES
+            if due and shutil.disk_usage(target.parent).free < _INFLATE_DISK_RESERVE:
+                raise OSError(
+                    f"{path.name} inflates to more than the temporary disk can hold "
+                    f"(stopped after {written >> 20} MB)"
+                )
+            out.write(chunk)
+            written += len(chunk)
+
+
 def _run_suricata_scan_file(
     path: Path,
     rules_path: Path | None = None,
@@ -1168,6 +1192,8 @@ def _run_suricata_scan_file(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=SURICATA_VERSION_TIMEOUT_SECONDS,
             )
@@ -1230,14 +1256,15 @@ def _run_suricata_scan_file(
                 if is_gzip_file(path):
                     # Suricata reads no gzip: it scans an inflated copy.
                     inflated = output_dir / "capture.inflated"
-                    with open_capture_file(path) as source, open(inflated, "wb") as target:
-                        shutil.copyfileobj(source, target, 1 << 20)
+                    _inflate_to(path, inflated)
                     command[2] = str(inflated)
                 result = subprocess.run(
                     command,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                     timeout=SURICATA_SCAN_TIMEOUT_SECONDS,
                 )

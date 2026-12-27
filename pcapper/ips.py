@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from .lite import UNSUPPORTED, LitePacket
+from .lookups import LOOKUP_ERRORS, api_request, read_json
 from .pcap_cache import PcapMeta, iter_packets
 from .tls_fingerprints import (
     _extract_alpn,
@@ -202,15 +203,15 @@ def _enrich_ips_online(
         body = json.dumps(
             [{"query": ip, "fields": fields, "lang": "en"} for ip in batch]
         ).encode("utf-8")
-        req = urllib.request.Request(
+        req = api_request(
             "http://ip-api.com/batch",
             data=body,
             headers={"Content-Type": "application/json"},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        except (urllib.error.URLError, urllib.error.HTTPError, ValueError) as exc:
+                payload = read_json(resp)
+        except LOOKUP_ERRORS as exc:
             errors.append(f"ip-api.com lookup failed: {exc}")
             break
         if not isinstance(payload, list):
@@ -1045,25 +1046,26 @@ def _geoip_lookup(
 
 
 def _fetch_json(
-    url: str, headers: dict[str, str], timeout: float = 5.0
+    url: str, secrets: dict[str, str], timeout: float = 5.0
 ) -> Optional[dict[str, object]]:
+    """The JSON object ``url`` answers with, or None; ``secrets`` are the
+    headers carrying the API key."""
     if not network_egress_allowed():
         return None
-    req = urllib.request.Request(url, headers=headers)
+    req = api_request(url, secrets=secrets, headers={"Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = resp.read()
-        return json.loads(payload.decode("utf-8", errors="ignore"))
-    except (urllib.error.URLError, urllib.error.HTTPError, ValueError):
+            payload = read_json(resp)
+    except LOOKUP_ERRORS:
         return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _abuseipdb_lookup(ip_text: str, api_key: str) -> Optional[dict[str, object]]:
     # Wire-derived text goes into a URL: percent-encode it (no path/query games).
     ip_text = urllib.parse.quote(ip_text, safe="")
     url = f"https://api.abuseipdb.com/api/v2/check?ipAddress={ip_text}&maxAgeInDays=90&verbose=true"
-    headers = {"Key": api_key, "Accept": "application/json"}
-    data = _fetch_json(url, headers)
+    data = _fetch_json(url, {"Key": api_key})
     if not data:
         return None
     payload = data.get("data")
@@ -1082,8 +1084,7 @@ def _abuseipdb_lookup(ip_text: str, api_key: str) -> Optional[dict[str, object]]
 def _otx_lookup(ip_text: str, api_key: str) -> Optional[dict[str, object]]:
     ip_text = urllib.parse.quote(ip_text, safe="")
     url = f"https://otx.alienvault.com/api/v1/indicators/IPv4/{ip_text}/general"
-    headers = {"X-OTX-API-KEY": api_key, "Accept": "application/json"}
-    data = _fetch_json(url, headers)
+    data = _fetch_json(url, {"X-OTX-API-KEY": api_key})
     if not data:
         return None
     pulse_info = data.get("pulse_info")
@@ -1101,8 +1102,7 @@ def _otx_lookup(ip_text: str, api_key: str) -> Optional[dict[str, object]]:
 def _virustotal_lookup(ip_text: str, api_key: str) -> Optional[dict[str, object]]:
     ip_text = urllib.parse.quote(ip_text, safe="")
     url = f"https://www.virustotal.com/api/v3/ip_addresses/{ip_text}"
-    headers = {"x-apikey": api_key, "Accept": "application/json"}
-    data = _fetch_json(url, headers)
+    data = _fetch_json(url, {"x-apikey": api_key})
     if not data:
         return None
     data_obj = data.get("data")

@@ -12,6 +12,7 @@ from typing import Iterable, Optional
 from .device_detection import device_fingerprints_from_text
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
+from .textscan import SuffixedRun
 from .utils import (
     extract_packet_endpoints,
     is_public_ip,
@@ -30,8 +31,9 @@ except Exception:
     UDP = IPv6 = Ether = DHCP = BOOTP = Raw = None
 
 
-_FILENAME_RE = re.compile(
-    r"[\w\-.()\[\] ]+\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|jpg|jpeg|png|gif|iso|img|tar|gz|7z|rar)",
+_FILENAME_RE = SuffixedRun(
+    r"[\w\-.()\[\] ]+",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|bat|ps1|jpg|jpeg|png|gif|iso|img|tar|gz|7z|rar)",
     re.IGNORECASE,
 )
 _PRINTABLE_RUN_RE = re.compile(r"[ -~]{6,}")

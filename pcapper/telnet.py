@@ -9,6 +9,7 @@ from typing import Optional
 from .device_detection import device_fingerprints_from_text
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
+from .textscan import SuffixedRun
 from .utils import extract_ascii_strings as _extract_ascii_strings
 from .utils import (
     counter_inc,
@@ -69,8 +70,9 @@ SUSPICIOUS_PLAINTEXT = [
     (re.compile(r"busybox|dropbear|mirai", re.IGNORECASE), "IoT malware marker"),
 ]
 
-FILE_NAME_RE = re.compile(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*\.(?:exe|bin|elf|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
+FILE_NAME_RE = SuffixedRun(
+    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
+    r"\.(?:exe|bin|elf|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
     re.IGNORECASE,
 )
 

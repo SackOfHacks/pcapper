@@ -26,6 +26,8 @@ _DEVICE_HINTS = (
 
 # "DC EXECUTE OFF IOA 1101" -> ("DC EXECUTE OFF", "IOA 1101"): a command and
 # the point it addressed.
+# Longer texts are not commands, and the search is cubic in a run of spaces.
+_MAX_COMMAND_TEXT = 400
 _TARGET_RE = re.compile(
     r"^(.*?)\s+((?:IOA|addr|address|register|reg|coil|point|index|tag|offset|object|block|db|var)\b[\s:=#]*\S+)$",
     re.IGNORECASE,
@@ -218,7 +220,7 @@ def ot_report(
     for (kind, detail, src, dst), n in other.items():
         if classify(detail) not in ("control", "dangerous"):
             continue
-        match = _TARGET_RE.match(detail)
+        match = _TARGET_RE.match(detail) if len(detail) <= _MAX_COMMAND_TEXT else None
         command, target = (match.group(1), match.group(2)) if match else (detail, "")
         key = (kind, command)
         if target and target not in targets[key]:

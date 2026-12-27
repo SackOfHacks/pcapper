@@ -11,6 +11,7 @@ from typing import Optional
 from .device_detection import device_fingerprints_from_text
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import iter_packets
+from .textscan import SuffixedRun
 from .utils import extract_packet_endpoints, memoize_analysis, safe_float, packet_length, extract_ascii_strings as _extract_ascii_strings
 from .utils import beacon_score as _beaconing_score
 from .utils import is_private_ip, is_public_ip
@@ -240,8 +241,9 @@ CBC_CIPHERS = {
 }
 ETM_MAC_SUFFIX = "-etm@openssh.com"
 
-FILE_NAME_RE = re.compile(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
+FILE_NAME_RE = SuffixedRun(
+    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
     re.IGNORECASE,
 )
 

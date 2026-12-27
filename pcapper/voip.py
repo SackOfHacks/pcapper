@@ -172,12 +172,12 @@ _START_LINE_RE = re.compile(
     r"^(?:(?P<method>[A-Z]+)\s+(?P<uri>\S+)\s+SIP/2\.0"
     r"|SIP/2\.0\s+(?P<code>\d{3})\s*(?P<reason>.*))$"
 )
-_URI_RE = re.compile(r"<([^>]+)>|(sips?:[^\s;,>]+)", re.I)
-_AUTH_PARAM_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
+_URI_RE = re.compile(r"<([^<>]+)>|(sips?:[^\s;,>]+)", re.I)
+_AUTH_PARAM_RE = re.compile(r'(?<!\w)(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
 _SIP_USER_RE = re.compile(r"sips?:([^@;>\s]+)(?:@([^;>\s,]+))?", re.I)
 _INTERNATIONAL_RE = re.compile(r"^\+?(?:00)?([1-9]\d{7,})$")
 _DTMF_RELAY_RE = re.compile(r"Signal\s*=\s*([0-9*#A-D])", re.I)
-_ENUM_RE = re.compile(r"(?:\d\.){4,}e164\.arpa", re.I)
+_ENUM_RE = re.compile(r"(?<!\d\.)(?:\d\.){4,}e164\.arpa", re.I)
 
 # Premium-rate and high-cost destination prefixes that dominate real toll-fraud
 # cases. Reported as a shape to check, never asserted as fraud.

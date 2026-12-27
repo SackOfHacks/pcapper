@@ -640,7 +640,7 @@ def test_suricata_reads_a_copy_of_the_run_s_read(
     fed = _run(path, [*flags, "-v"], monkeypatch, **env, PCAPPER_SURICATA_FEED="1")
     assert f"copy of {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()[:16]}" in fed
     assert fed == scanned
-    read_from = log.read_text().split()
+    read_from = log.read_text(encoding="utf-8").split()
     assert read_from[0] == str(path) and read_from[1].endswith("capture.fifo")
     assert len(reads) <= 1 and hash_reads == []  # one read of the capture, here, for both
     assert set(Path(tempfile.gettempdir()).glob("pcapper-suricata-*")) == workdirs  # FIFO and output removed
@@ -688,7 +688,7 @@ def test_disk_jobs_workers_take_the_one_read(tmp_path: Path, monkeypatch: pytest
     assert parallel == reference
     # One read, in this process: an analysis's (a LiteStream), or with none
     # left here the one that feeds the workers' copies (feed_tees).
-    assert marks.read_text().split() == [str(os.getpid())]
+    assert marks.read_text(encoding="utf-8").split() == [str(os.getpid())]
 
 
 def _pcapng_block(block_type: int, body: bytes) -> bytes:
@@ -821,15 +821,15 @@ def test_decrypt_lists_streams_from_a_copy_of_the_run_s_read(
     workdirs = set(Path(tempfile.gettempdir()).glob("pcapper-tshark-*"))
 
     listed = _run(path, args, monkeypatch, **env, PCAPPER_TSHARK_FEED="0")
-    listed_files = {p.name: p.read_text() for p in out_dir.rglob("*.txt")}
+    listed_files = {p.name: p.read_text(encoding="utf-8") for p in out_dir.rglob("*.txt")}
     shutil.rmtree(out_dir)
     log.unlink()
     reads = _count_reads(monkeypatch)
     fed = _run(path, args, monkeypatch, **env, PCAPPER_TSHARK_FEED="1")
-    fed_files = {p.name: p.read_text() for p in out_dir.rglob("*.txt")}
+    fed_files = {p.name: p.read_text(encoding="utf-8") for p in out_dir.rglob("*.txt")}
 
     assert fed == listed and fed_files == listed_files and len(fed_files) == 2
-    runs = [line.split() for line in log.read_text().splitlines()]
+    runs = [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
     digest = hashlib.sha256(data).hexdigest()
     assert [run[0] for run in runs] == ["list", "follow"]
     assert runs[0][1].endswith("capture.fifo") and runs[0][2:4] == [str(len(data)), digest]
@@ -945,11 +945,11 @@ def test_split_capture_suricata_reads_copies_of_the_parts(
     if disk:
         env["PCAPPER_CACHE_ENABLED"] = "0"
     scanned = _run(directory, ["--suricata", "--http", "-v"], monkeypatch, **env, PCAPPER_SURICATA_FEED="0")
-    assert [Path(line).name for line in log.read_text().split()] == [part.name for part in parts]
+    assert [Path(line).name for line in log.read_text(encoding="utf-8").split()] == [part.name for part in parts]
     log.unlink()
     fed = _run(directory, ["--suricata", "--http", "-v"], monkeypatch, **env, PCAPPER_SURICATA_FEED="1")
     assert fed == scanned
-    assert all(line.endswith("capture.fifo") for line in log.read_text().split()) and len(log.read_text().split()) == 3
+    assert all(line.endswith("capture.fifo") for line in log.read_text(encoding="utf-8").split()) and len(log.read_text(encoding="utf-8").split()) == 3
     for part in parts:
         data = part.read_bytes()
         assert f"copy of {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()[:16]}" in fed
@@ -975,7 +975,7 @@ def test_split_capture_jobs_workers_take_the_one_read(tmp_path: Path, monkeypatc
     marks = _mark_whole_reads(tmp_path, monkeypatch)
     parallel = _run(directory, flags, monkeypatch, PCAPPER_CACHE_ENABLED="0")
     assert parallel == reference
-    assert set(marks.read_text().split()) == {str(os.getpid())}  # read in this process only
+    assert set(marks.read_text(encoding="utf-8").split()) == {str(os.getpid())}  # read in this process only
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
@@ -991,7 +991,7 @@ def test_gzip_capture_is_scanned_inflated(tmp_path: Path, monkeypatch: pytest.Mo
     out = _run(path, ["--suricata", "--http", "-v"], monkeypatch, PCAPPER_SURICATA_BIN=str(_fake_suricata(tmp_path)),
                FAKE_SURICATA_LOG=str(log), PCAPPER_SURICATA_FEED=feed)
     assert f"copy of {len(plain)} bytes sha256 {hashlib.sha256(plain).hexdigest()[:16]}" in out
-    read_from = log.read_text().split()
+    read_from = log.read_text(encoding="utf-8").split()
     assert read_from[0].endswith("capture.fifo" if feed == "1" else "capture.inflated")
 
 
@@ -1089,7 +1089,7 @@ def test_jobs_workers_leave_the_parent_s_copies_alone(tmp_path: Path, monkeypatc
     reference = _run(path, ["--suricata", "--modbus", "--dns", "--icmp", "--jobs", "1"], monkeypatch, **env)
     parallel = _run(path, ["--suricata", "--modbus", "--dns", "--icmp", "--jobs", "3"], monkeypatch, **env)
     assert parallel == reference
-    assert not marks.exists(), marks.read_text()
+    assert not marks.exists(), marks.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("flags", [["--http"], []], ids=lambda f: " ".join(f) or "decrypt only")
@@ -1109,14 +1109,14 @@ def test_without_fifos_tshark_lists_from_its_standard_input(
     env = {"PCAPPER_TSHARK_BIN": str(_fake_tshark(tmp_path)), "FAKE_TSHARK_LOG": str(log)}
     args = [*flags, "--decrypt", "--tls-keylog", str(keys), "--decrypt-out", str(out_dir)]
     listed = _run(path, args, monkeypatch, **env, PCAPPER_TSHARK_FEED="0")
-    listed_files = {p.name: p.read_text() for p in out_dir.rglob("*.txt")}
+    listed_files = {p.name: p.read_text(encoding="utf-8") for p in out_dir.rglob("*.txt")}
     shutil.rmtree(out_dir)
     log.unlink()
     monkeypatch.setattr(fifo_feed, "HAVE_FIFOS", False)
     reads = _count_reads(monkeypatch)
     fed = _run(path, args, monkeypatch, **env, PCAPPER_TSHARK_FEED="1")
-    assert fed == listed and {p.name: p.read_text() for p in out_dir.rglob("*.txt")} == listed_files
-    runs = [line.split() for line in log.read_text().splitlines()]
+    assert fed == listed and {p.name: p.read_text(encoding="utf-8") for p in out_dir.rglob("*.txt")} == listed_files
+    runs = [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
     assert runs[0][:4] == ["list", "-", str(len(data)), hashlib.sha256(data).hexdigest()]
     assert len(reads) <= 1
 
@@ -1130,7 +1130,7 @@ def test_without_fifos_suricata_reads_its_file(tmp_path: Path, monkeypatch: pyte
     path = _mixed(tmp_path)
     log = tmp_path / "suricata-reads.log"
     _run(path, ["--suricata"], monkeypatch, PCAPPER_SURICATA_BIN=str(_fake_suricata(tmp_path)), FAKE_SURICATA_LOG=str(log))
-    assert log.read_text().split() == [str(path)]
+    assert log.read_text(encoding="utf-8").split() == [str(path)]
 
 
 def test_tee_sink_watchdog_stops_a_reader_that_takes_nothing() -> None:
@@ -1239,7 +1239,7 @@ def test_split_windows_hash_from_the_index_walk(tmp_path: Path, monkeypatch: pyt
     out = _run(path, ["--split", "3", "-v"], monkeypatch)
     assert hash_reads == []
     assert hashlib.sha256(path.read_bytes()).hexdigest() in out
-    windows = [line.split()[1] for line in marks.read_text().splitlines()]
+    windows = [line.split()[1] for line in marks.read_text(encoding="utf-8").splitlines()]
     assert sorted(windows) == ["0", "1", "2"], windows  # one read of each window, not two
 
 
@@ -1250,7 +1250,7 @@ def test_suricata_reads_its_file_unless_asked(tmp_path: Path, monkeypatch: pytes
     log = tmp_path / "suricata-reads.log"
     monkeypatch.delenv("PCAPPER_SURICATA_FEED", raising=False)
     _run(path, ["--suricata"], monkeypatch, PCAPPER_SURICATA_BIN=str(_fake_suricata(tmp_path)), FAKE_SURICATA_LOG=str(log))
-    assert log.read_text().split() == [str(path)]
+    assert log.read_text(encoding="utf-8").split() == [str(path)]
 
 
 def test_bpf_filter_that_cannot_be_applied_is_reported(

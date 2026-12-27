@@ -29,8 +29,8 @@ _AUTH_FAIL_RE = re.compile(r"(?i)\b(?:fail|failed|invalid|denied|incorrect|unaut
 _AUTH_SUCCESS_RE = re.compile(r"(?i)\b(?:ok|success|authenticated|logged in|230 )\b")
 _CRED_USER_RE = re.compile(r"(?i)\b(?:user(?:name)?|login|account)\s*[=:]\s*([^\s,;]+)")
 _CRED_SECRET_RE = re.compile(r"(?i)\b(?:pass(?:word)?|pwd|secret|token)\s*[=:]\s*([^\s,;]+)")
-_HELO_RE = re.compile(r"(?im)^\s*(?:EHLO|HELO)\s+([A-Za-z0-9._-]{1,255})\s*$")
-_HOST_HEADER_RE = re.compile(r"(?im)^\s*Host:\s*([A-Za-z0-9._-]{1,255})\s*$")
+_HELO_RE = re.compile(r"(?im)^[^\S\r\n]*(?:EHLO|HELO)\s+([A-Za-z0-9._-]{1,255})\s*$")
+_HOST_HEADER_RE = re.compile(r"(?im)^[^\S\r\n]*Host:\s*([A-Za-z0-9._-]{1,255})\s*$")
 _DOMAIN_RE = re.compile(r"(?i)\b([a-z0-9][a-z0-9-]{0,62}(?:\.[a-z0-9][a-z0-9-]{0,62}){1,6})\b")
 _WHITESPACE_RE = re.compile(r"\s+")
 

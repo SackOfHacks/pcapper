@@ -17,6 +17,7 @@ except ImportError:
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
+from .textscan import magic_suffixes
 from .utils import (
     counter_inc,
     decode_payload,
@@ -771,26 +772,14 @@ def analyze_smb(
             if records:
                 return records
 
-        def _scan_magic(magic: bytes) -> None:
-            start = 0
-            while True:
-                idx = payload.find(magic, start)
-                if idx == -1:
-                    break
-                records.append(payload[idx:])
-                start = idx + len(magic)
-
-        _scan_magic(SMB2_MAGIC)
-        _scan_magic(SMB1_MAGIC)
-        _scan_magic(SMB3_TRANSFORM_MAGIC)
-        return records
+        return magic_suffixes(payload, (SMB2_MAGIC, SMB1_MAGIC, SMB3_TRANSFORM_MAGIC))
 
     def _iter_smb2_commands(payload: bytes) -> List[bytes]:
         commands: List[bytes] = []
         offset = 0
         max_len = len(payload)
         while offset + 64 <= max_len:
-            if not payload[offset:].startswith(SMB2_MAGIC):
+            if not payload.startswith(SMB2_MAGIC, offset):
                 break
             next_cmd = 0
             if offset + 24 <= max_len:

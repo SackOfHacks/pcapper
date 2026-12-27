@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 
+from .textscan import SuffixedRun, magic_suffixes
 from .utils import is_public_ip as _is_public_ip
 import io
 import functools
@@ -1132,12 +1133,22 @@ def _is_lolbas_filename(name: str) -> bool:
     return False
 
 
+# What no name keeps, in a report or on disk: control characters (terminal
+# escapes, line breaks), the bidirectional overrides that make "exe.gpj" read
+# "jpg.exe", and what Windows reserves. ":" is the one that matters there:
+# "a.exe:b" writes the payload to a stream hidden behind an empty a.exe.
+_UNSAFE_NAME_RE = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff<>:\"|?*]"
+)
+_MAX_SUFFIX_LENGTH = 20
+
+
 def _normalize_filename(name: str) -> str:
     try:
-        # Strip path traversal
-        clean = Path(name).name
-        # Remove nulls and suspicious chars, keep ASCII for portability
-        clean = re.sub(r"[^A-Za-z0-9_.()\\[\\] -]", "_", clean)
+        # Strip path traversal: both separators on every system, so the same
+        # capture lists the same names wherever it is read.
+        clean = name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        clean = _UNSAFE_NAME_RE.sub("_", clean)
         clean = clean.strip(" .")
         if not clean:
             return "unknown_file"
@@ -1145,11 +1156,11 @@ def _normalize_filename(name: str) -> str:
         stem = Path(clean).stem
         if stem.upper() in WINDOWS_RESERVED_NAMES:
             clean = f"{stem}_"
-            if Path(name).suffix:
-                clean = f"{clean}{Path(name).suffix}"
+            if suffix := _UNSAFE_NAME_RE.sub("_", Path(name).suffix):
+                clean = f"{clean}{suffix}"
         # Enforce a reasonable length cap for cross-platform compatibility
         if len(clean) > MAX_FILENAME_LENGTH:
-            suffix = Path(clean).suffix
+            suffix = Path(clean).suffix[:_MAX_SUFFIX_LENGTH]
             base = Path(clean).stem
             max_stem = max(1, MAX_FILENAME_LENGTH - len(suffix))
             clean = f"{base[:max_stem]}{suffix}"
@@ -1162,9 +1173,11 @@ def _normalize_filename(name: str) -> str:
 # "out/CON" opens the console rather than creating a file.
 _WINDOWS_DEVICE_NAMES = frozenset(
     ["con", "prn", "aux", "nul"]
-    + [f"com{i}" for i in range(1, 10)]
-    + [f"lpt{i}" for i in range(1, 10)]
+    + ["conin$", "conout$"]
+    + [f"{port}{i}" for port in ("com", "lpt") for i in "0123456789\u00b9\u00b2\u00b3"]
 )
+# File systems limit a name to 255 bytes; this leaves room for "_<n>".
+_MAX_NAME_BYTES = 240
 
 
 def _local_filename(filename: str) -> Optional[str]:
@@ -1200,8 +1213,13 @@ def _local_filename(filename: str) -> Optional[str]:
     name = name.rstrip(". ")
     if not name:
         return None
-    if name.split(".")[0].lower() in _WINDOWS_DEVICE_NAMES:
+    name = _UNSAFE_NAME_RE.sub("_", name)
+    if name.split(".")[0].rstrip().lower() in _WINDOWS_DEVICE_NAMES:
         name = f"_{name}"
+    if len(name.encode("utf-8", errors="replace")) > _MAX_NAME_BYTES:
+        suffix = Path(name).suffix[:_MAX_SUFFIX_LENGTH]
+        room = _MAX_NAME_BYTES - len(suffix.encode("utf-8", errors="replace"))
+        name = name.encode("utf-8", errors="replace")[:room].decode("utf-8", errors="ignore").rstrip(". ") + suffix
     return name
 
 
@@ -1219,20 +1237,27 @@ def _safe_output_path(base_dir: Path, filename: str) -> Optional[Path]:
     return candidate
 
 
+# The last number given out per (directory, name), so the ten-thousandth
+# "index.html" does not look for the first 9,999 again.
+_LAST_NAME_NUMBER: Dict[Tuple[str, str], int] = {}
+
+
 def _unique_output_path(base_dir: Path, filename: str) -> Path:
+    """A path in ``base_dir`` that no file has yet: an artifact never
+    replaces another one."""
     candidate = base_dir / filename
     if not candidate.exists():
         return candidate
     stem = candidate.stem
     suffix = candidate.suffix
-    for idx in range(1, 10000):
+    key = (str(base_dir), filename)
+    idx = _LAST_NAME_NUMBER.get(key, 0)
+    while True:
+        idx += 1
         alt = base_dir / f"{stem}_{idx}{suffix}"
         if not alt.exists():
+            _LAST_NAME_NUMBER[key] = idx
             return alt
-    return (
-        base_dir
-        / f"{stem}_{hashlib.sha256(filename.encode('utf-8', errors='ignore')).hexdigest()[:8]}{suffix}"
-    )
 
 
 def _safe_decompress(
@@ -1277,27 +1302,39 @@ def _extract_tftp(payload: bytes) -> Optional[str]:
         return None
 
 
-def _decode_chunked(body: bytes) -> bytes:
+# RFC 9112 section 7.1: a chunk size is hex digits only. int() also takes a
+# sign, and a size of -6 moved the cursor back onto its own line: one response
+# of "-6\r\n" kept --files, and every report built on it, running for ever.
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,16}")
+
+
+def _decode_chunked(body: bytes, start: int = 0) -> tuple[bytes, int]:
+    """The chunked body at ``start`` and the offset just past it (the end of
+    ``body`` when no last chunk is found)."""
     out = bytearray()
-    idx = 0
+    idx = start
     while idx < len(body):
-        line_end = body.find(b"\r\n", idx)
+        line_end = body.find(b"\r\n", idx, idx + 4096)
         if line_end == -1:
             break
-        size_line = body[idx:line_end].split(b";", 1)[0]
-        try:
-            size_val = int(size_line.strip(), 16)
-        except Exception:
+        size_line = body[idx:line_end].split(b";", 1)[0].strip()
+        if not _CHUNK_SIZE_RE.fullmatch(size_line):
             break
-        idx = line_end + 2
+        size_val = int(size_line, 16)
         if size_val == 0:
-            break
+            # Trailer fields may follow the last chunk; an empty line ends them.
+            message_end = body.find(b"\r\n\r\n", line_end)
+            return bytes(out), len(body) if message_end == -1 else message_end + 4
+        idx = line_end + 2
         if idx + size_val > len(body):
             out.extend(body[idx:])  # Partial
             break
         out.extend(body[idx : idx + size_val])
         idx += size_val + 2
-    return bytes(out)
+    # No last chunk where one should be (a gap in the capture): resume after
+    # the next one there is.
+    terminator = body.find(b"0\r\n\r\n", max(start, min(idx, len(body))))
+    return bytes(out), len(body) if terminator == -1 else terminator + 5
 
 
 def _extract_request_filename(
@@ -1927,6 +1964,9 @@ def _http_body_note(message: Dict[str, Any], body: bytes) -> str:
     return note
 
 
+_HTTP_MESSAGE_RE = re.compile(rb"GET |POST |PUT |HEAD |DELETE |HTTP/1\.")
+
+
 def _parse_http_stream(stream: bytes, request_methods: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """The HTTP/1.x messages in one direction of a TCP stream. ``request_methods``
     are the other direction's requests, in order: HTTP/1.1 answers them in
@@ -1934,20 +1974,18 @@ def _parse_http_stream(stream: bytes, request_methods: Optional[List[str]] = Non
     messages = []
     idx = 0
     answered = 0  # final (non-1xx) responses parsed so far
-    # Simple parser looking for methods
-    methods = [b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"HTTP/1."]
-
     while idx < len(stream):
-        # Find next potential start
-        indices = [stream.find(m, idx) for m in methods]
-        indices = [i for i in indices if i != -1]
+        # Find next potential start. One search for all of them: a find() per
+        # method read on to the end of the stream for each method it does not
+        # hold, again for every message.
+        marker = _HTTP_MESSAGE_RE.search(stream, idx)
 
         # If we are strictly parsing, we should trust our position.
         # But for reassembled streams with potential drops, scanning is safer.
         # However, if we just parsed a body, we should be at the start of the next message.
-        if not indices:
+        if marker is None:
             break
-        start = min(indices)
+        start = marker.start()
 
         # header end
         header_end = stream.find(b"\r\n\r\n", start)
@@ -2025,19 +2063,7 @@ def _parse_http_stream(stream: bytes, request_methods: Optional[List[str]] = Non
                 next_idx = len(stream)
                 truncated = True
         elif is_chunked:
-            raw_body = stream[body_start:]
-            body = _decode_chunked(raw_body)
-            # Advance index logic...
-            # Since we can't easily know exactly how many raw bytes were consumed
-            # without complex parsing of chunk headers in _decode_chunked,
-            # we will try to find the "0\r\n\r\n" terminator.
-            terminator = raw_body.find(b"0\r\n\r\n")
-            if terminator != -1:
-                consumed = terminator + 5
-                next_idx = body_start + consumed
-            else:
-                # Fallback: assume rest of stream was chunks
-                next_idx = len(stream)
+            body, next_idx = _decode_chunked(stream, body_start)
         else:
             # Identity encoding, no length specified.
             # For requests (GET/HEAD), implies no body.
@@ -2079,10 +2105,9 @@ def _parse_http_stream(stream: bytes, request_methods: Optional[List[str]] = Non
             # But if next_idx wasn't updated (pass block), we force scan forward
             if idx == body_start + 1:
                 # Look for next method
-                sub_indices = [stream.find(m, body_start + 10) for m in methods]
-                sub_indices = [i for i in sub_indices if i != -1]
-                if sub_indices:
-                    idx = min(sub_indices)
+                following = _HTTP_MESSAGE_RE.search(stream, body_start + 10)
+                if following:
+                    idx = following.start()
                 else:
                     idx = len(stream)
         else:
@@ -2091,25 +2116,29 @@ def _parse_http_stream(stream: bytes, request_methods: Optional[List[str]] = Non
     return messages
 
 
+# File types and characters (brackets, parens) names in payloads come with.
+_PAYLOAD_FILENAME_RE = SuffixedRun(
+    r"[\w\-.()\[\]]+",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|rtf|bat|ps1|mkv|mp4|avi|mov|wmv|flv|webm|jpg|jpeg|png|gif|bmp|tiff|iso|img|tar|gz|7z|rar)",
+    re.IGNORECASE,
+)
+
+
 def _scan_filenames(data: bytes) -> List[str]:
     # Extract likely filenames from binary blob
     found = set()
-    # Expanded regex to capture more file types and characters (spaces, brackets, parens)
-    pattern = r"[\w\-.()\[\]]+\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|txt|rtf|bat|ps1|mkv|mp4|avi|mov|wmv|flv|webm|jpg|jpeg|png|gif|bmp|tiff|iso|img|tar|gz|7z|rar)"
 
     # UTF-16 strings
     try:
         text = data.decode("utf-16-le", errors="ignore")
-        matches = re.findall(pattern, text, re.IGNORECASE)
-        found.update(matches)
+        found.update(_PAYLOAD_FILENAME_RE.findall(text))
     except (UnicodeDecodeError, re.error):
         pass
 
     # ASCII
     try:
         text = data.decode("latin-1", errors="ignore")
-        matches = re.findall(pattern, text, re.IGNORECASE)
-        found.update(matches)
+        found.update(_PAYLOAD_FILENAME_RE.findall(text))
     except (UnicodeDecodeError, re.error):
         pass
 
@@ -2155,15 +2184,7 @@ def _iter_smb_records(payload: bytes) -> Tuple[List[bytes], bool]:
         return records, netbios_present
 
     # Fallback: scan for SMB magic headers in the raw stream
-    for magic in (b"\xfeSMB", b"\xffSMB"):
-        start = 0
-        while True:
-            idx = payload.find(magic, start)
-            if idx == -1:
-                break
-            records.append(payload[idx:])
-            start = idx + len(magic)
-    return records, netbios_present
+    return magic_suffixes(payload, (b"\xfeSMB", b"\xffSMB")), netbios_present
 
 
 def _parse_ftp_address(line: str) -> Optional[Tuple[str, int]]:
@@ -2178,7 +2199,7 @@ def _parse_ftp_address(line: str) -> Optional[Tuple[str, int]]:
         return "", int(match.group(1))
 
     # PORT/PASV h1,h2,h3,h4,p1,p2
-    match = re.search(r"(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)", line)
+    match = re.search(r"(?<!\d)(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3})(?!\d)", line)
     if not match:
         return None
     parts = [int(x) for x in match.groups()]
@@ -2356,7 +2377,8 @@ def _scan_smb2_create_filenames(stream: bytes) -> List[str]:
             flags = int.from_bytes(stream[idx + 16 : idx + 20], "little")
             is_response = (flags & 0x00000001) != 0
             if cmd == 0x05 and not is_response:
-                data = stream[idx + 64 :]
+                # The name's offset and length are 16-bit: nothing past 128 KB is read.
+                data = stream[idx + 64 : idx + 64 + 0x20000]
                 if len(data) >= 56:
                     name_offset = int.from_bytes(data[48:50], "little")
                     name_length = int.from_bytes(data[50:52], "little")
@@ -3623,7 +3645,9 @@ def _extract_der_blobs(data: bytes) -> List[bytes]:
     idx = 0
     while idx + 4 < len(data):
         if data[idx] != 0x30:
-            idx += 1
+            idx = data.find(b"\x30", idx)
+            if idx == -1:
+                break
             continue
         length_byte = data[idx + 1]
         if length_byte == 0x82 and idx + 4 < len(data):
@@ -4362,13 +4386,17 @@ def _export_with_dpkt(
             or b"\xfeSMB" in stream
             or b"\xffSMB" in stream
         ):
-            smb_records, _ = _iter_smb_records(stream)
+            smb_records, framed = _iter_smb_records(stream)
             if not smb_records:
                 smb_records = [stream]
 
             write_idx = 0
-            for record in smb_records:
-                for name in _scan_smb2_create_filenames(record):
+            for number, record in enumerate(smb_records):
+                # Unframed records each run on to the stream's end: one scan of
+                # the stream finds every name, once. A scan per record found
+                # the n-th name n times, in n times the time.
+                names = record if framed else stream if number == 0 else b""
+                for name in _scan_smb2_create_filenames(names):
                     _add_artifact(
                         FileArtifact(
                             protocol="SMB2",
@@ -4762,7 +4790,7 @@ def _export_with_dpkt(
         )
         if not candidate_name:
             alt_names = re.findall(
-                r"[A-Za-z0-9_\-]{3,}\.(?:l5x|l5k|acd|s7p|ap1[4-9]|zap|awl|scl|stu|xef|zef|xsy|gxw|gx3|gxr|cxp|smc2|bin|hex|fw|zip)",
+                r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{3,}\.(?:l5x|l5k|acd|s7p|ap1[4-9]|zap|awl|scl|stu|xef|zef|xsy|gxw|gx3|gxr|cxp|smc2|bin|hex|fw|zip)",
                 payload.decode("latin-1", errors="ignore"),
                 re.IGNORECASE,
             )
@@ -4911,8 +4939,8 @@ def _export_with_dpkt(
                     try:
                         safe_write_bytes(out_p, art.payload)
                         extracted_paths.append(out_p)
-                    except Exception:
-                        continue
+                    except Exception as exc:  # noqa: BLE001 - the others are still written
+                        errors.append(f"Could not write {out_p.name}: {type(exc).__name__}: {exc}")
 
         if view_name:
             search = view_name.lower()

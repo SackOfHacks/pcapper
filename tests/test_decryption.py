@@ -311,7 +311,7 @@ class TestFollowManyStreamsInOneRun:
         assert len(runs) == 1
         assert runs[0][runs[0].index("-c") + 1] == "9", "the follow run stops at the last frame its streams need"
         assert summary.stream_count == 3
-        texts = {path.name: path.read_text() for path in summary.outputs}
+        texts = {path.name: path.read_text(encoding="utf-8") for path in summary.outputs}
         assert texts["tls_1_c_to_d.txt"] == _follow_block(1, "body follow,tls,ascii,1\n")
 
     def test_a_timed_out_run_falls_back_to_one_stream_at_a_time(
@@ -398,4 +398,4 @@ class TestFrameBoundAndOneRunForBothProtocols:
         assert f"tls.keylog_file:{tmp_path / 'tls.keys'}" in command and f"ssh.keylog_file:{tmp_path / 'ssh.keys'}" in command
         assert command[command.index("-c") + 1] == "30"
         assert sorted(p.name for p in tls_out.iterdir()) == ["tls_0_a_to_b.txt", "tls_2_c_to_d.txt"]
-        assert (ssh_out / "ssh_5_e_to_f.txt").read_text() == _ssh_block(5, "ssh body 5\n")
+        assert (ssh_out / "ssh_5_e_to_f.txt").read_text(encoding="utf-8") == _ssh_block(5, "ssh body 5\n")

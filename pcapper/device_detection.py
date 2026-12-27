@@ -97,7 +97,7 @@ _OS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"\bRed Hat(?: Enterprise Linux)?\s*([0-9.]+)?", re.IGNORECASE),
         "Red Hat",
     ),
-    (re.compile(r"\bLinux\b(?:[^0-9]*([0-9.]+))?", re.IGNORECASE), "Linux"),
+    (re.compile(r"\bLinux\b(?:[^0-9]{0,64}([0-9.]+))?", re.IGNORECASE), "Linux"),
     (re.compile(r"\bmacOS\s*([0-9.]+)?", re.IGNORECASE), "macOS"),
     (re.compile(r"\bDarwin\s*([0-9.]+)?", re.IGNORECASE), "macOS"),
     (re.compile(r"\bAndroid\s*([0-9.]+)?", re.IGNORECASE), "Android"),

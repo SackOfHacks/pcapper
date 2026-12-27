@@ -13,6 +13,7 @@ from typing import Iterable, Optional
 from .device_detection import device_fingerprints_from_text
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import iter_packets
+from .textscan import SuffixedRun
 from .utils import (
     memoize_analysis,
     beacon_score,
@@ -44,8 +45,9 @@ MAX_EMAIL_TOTAL_MIME_BYTES = 64 * 1024 * 1024
 MAX_EMAIL_MIME_LINES_PER_MESSAGE = 100_000
 MAX_EMAIL_TOTAL_MIME_LINES = 250_000
 
-EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
-DOMAIN_RE = re.compile(r"\b([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}\b")
+# RFC 5321 limits: 254 characters an address, 253 (so 127 labels) a domain.
+EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]{1,254}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63})")
+DOMAIN_RE = re.compile(r"\b([A-Za-z0-9-]{1,63}\.){1,127}[A-Za-z]{2,63}\b")
 HELO_HOST_RE = re.compile(r"^(?:HELO|EHLO)\s+(\S+)", re.IGNORECASE)
 SUBJECT_RE = re.compile(r"^Subject:\s*(.+)$", re.IGNORECASE)
 FROM_RE = re.compile(r"^From:\s*(.+)$", re.IGNORECASE)
@@ -56,8 +58,9 @@ SMTP_RESPONSE_RE = re.compile(r"^(\d{3})(?:\s|$)")
 IMAP_LINE_RE = re.compile(r"^([A-Za-z0-9._-]+)\s+([A-Za-z]+)\s*(.*)$")
 IMAP_STATUS_RE = re.compile(r"^[A-Za-z0-9._-]+\s+(OK|NO|BAD)\b", re.IGNORECASE)
 POP3_STATUS_RE = re.compile(r"^(\+OK|-ERR)\b", re.IGNORECASE)
-FILE_NAME_RE = re.compile(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img|eml|msg)\b",
+FILE_NAME_RE = SuffixedRun(
+    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
+    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img|eml|msg)\b",
     re.IGNORECASE,
 )
 ATTACHMENT_RE = re.compile(r'filename\*?="?([^";\r\n]+)', re.IGNORECASE)
@@ -86,7 +89,7 @@ AUTH_RESULT_TOKEN_RE = re.compile(
     r"\b(spf|dkim|dmarc)\s*=\s*([A-Za-z]+)", re.IGNORECASE
 )
 RECEIVED_SPF_RE = re.compile(r"^Received-SPF:\s*([A-Za-z]+)", re.IGNORECASE)
-RETURN_PATH_RE = re.compile(r"^Return-Path:\s*<?\s*([^>\s]+)\s*>?", re.IGNORECASE)
+RETURN_PATH_RE = re.compile(r"^Return-Path:\s*(?:<\s*)?([^>\s]+)\s*>?", re.IGNORECASE)
 REPLY_TO_RE = re.compile(r"^Reply-To:\s*(.+)$", re.IGNORECASE)
 # Mail-client / sender software fingerprint (forensic context; malspam toolkits
 # such as PHPMailer/mass-mailers leave recognizable X-Mailer strings).
@@ -94,7 +97,7 @@ X_MAILER_RE = re.compile(r"^(?:X-Mailer|X-Mimeole):\s*(.+)$", re.IGNORECASE)
 USER_AGENT_HDR_RE = re.compile(r"^User-Agent:\s*(.+)$", re.IGNORECASE)
 # Originating-IP family — the true client IP a relay recorded.
 X_ORIGINATING_IP_RE = re.compile(
-    r"^X-(?:Originating|Sender|Source|Originated)-IP:\s*\[?\s*([0-9A-Fa-f:.]+)\s*\]?",
+    r"^X-(?:Originating|Sender|Source|Originated)-IP:\s*(?:\[\s*)?([0-9A-Fa-f:.]+)\s*\]?",
     re.IGNORECASE,
 )
 # First public/private IP recorded in a "Received: from ... [ip]" hop.
@@ -103,7 +106,7 @@ RECEIVED_FROM_IP_RE = re.compile(
     re.IGNORECASE,
 )
 # SMTP envelope sender (compared against the displayed From: header).
-MAIL_FROM_ADDR_RE = re.compile(r"MAIL\s+FROM:\s*<?\s*([^>\s]*)\s*>?", re.IGNORECASE)
+MAIL_FROM_ADDR_RE = re.compile(r"MAIL\s+FROM:\s*(?:<\s*)?([^>\s]*)\s*>?", re.IGNORECASE)
 # URLs in message bodies — phishing links are primary IOCs.
 URL_RE = re.compile(r"\bhttps?://[^\s\"'<>)\]}]+", re.IGNORECASE)
 IP_LITERAL_URL_RE = re.compile(r"^https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?", re.IGNORECASE)
@@ -408,7 +411,7 @@ def _looks_like_mail_text(text: str) -> bool:
     cue_hits = sum(1 for cue in MAIL_TEXT_CUES if cue in lowered)
     if cue_hits >= 1:
         return True
-    return bool(EMAIL_RE.search(text) and ("subject:" in lowered or "auth " in lowered))
+    return bool(("subject:" in lowered or "auth " in lowered) and EMAIL_RE.search(text))
 
 
 def _extract_http_context(text: str) -> dict[str, str]:
@@ -797,7 +800,7 @@ def _from_header_address(value: str) -> str:
     """Best-effort extraction of the actual mailbox from a From/Sender header
     value (``"Display Name" <user@dom>`` -> ``user@dom``)."""
     text = str(value or "")
-    angle = re.search(r"<\s*([^>\s]+@[^>\s]+)\s*>", text)
+    angle = re.search(r"<\s*([^<>\s][^<>\s@]*@[^<>\s]+)\s*>", text)
     if angle:
         return angle.group(1).strip().lower()
     found = EMAIL_RE.findall(text)
@@ -813,7 +816,7 @@ def _from_display_name_spoof(value: str) -> Optional[str]:
     if not real:
         return None
     # Display name is everything before the <real@addr> token.
-    display = re.split(r"<[^>]*>", text)[0]
+    display = re.split(r"<[^<>]*>", text)[0]
     real_domain = real.split("@")[-1]
     for addr in EMAIL_RE.findall(display):
         if addr.strip().lower() != real and addr.split("@")[-1].lower() != real_domain:

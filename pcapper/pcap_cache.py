@@ -574,7 +574,30 @@ PACKET_MEMORY_BYTES = 6000
 _ESTIMATES: dict[tuple, int | None] = {}
 
 
+def _windows_available_memory() -> int | None:
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64)
+            for name in (
+                "total_phys", "avail_phys", "total_page", "avail_page",
+                "total_virtual", "avail_virtual", "avail_extended",
+            )
+        ]
+
+    status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+            return int(status.avail_phys)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
 def _available_memory() -> int | None:
+    if os.name == "nt":
+        return _windows_available_memory()
     try:
         with open("/proc/meminfo", encoding="ascii") as handle:
             for line in handle:
@@ -3139,6 +3162,53 @@ def remember_layers(packets: list[object]) -> None:
                 store[_LAYER_MEMO_KEY] = (id(pkt), {})
 
 
+_ASN1_BYTES_INSTALLED = False
+
+
+def install_asn1_bytes() -> None:
+    """Make ``bytes()`` of a dissected ASN.1 layer (LDAP, SNMP, Kerberos) the
+    bytes it was dissected from.
+
+    scapy marks every other dissected layer as such and keeps its bytes; an
+    ASN.1 one it copied and encoded again, with every message behind it in the
+    segment, for each of them. A 60 KB segment of seven-byte LDAP messages
+    took minutes in every analysis, or ended it in a RecursionError -- and a
+    re-encoding is not what was on the wire.
+    """
+    global _ASN1_BYTES_INSTALLED
+    if _ASN1_BYTES_INSTALLED:
+        return
+    try:
+        from scapy.asn1packet import ASN1_Packet
+        from scapy.packet import NoPayload, Packet
+    except Exception:  # noqa: BLE001
+        return
+    dissect, build = ASN1_Packet.do_dissect, ASN1_Packet.do_build
+
+    def do_dissect(self, x):  # type: ignore[no-untyped-def]
+        rest = dissect(self, x)
+        self.raw_packet_cache = x[: len(x) - len(rest)]  # scapy drops it when a field is set
+        self.explicit = 1
+        return rest
+
+    def do_build(self):  # type: ignore[no-untyped-def]
+        own = self.raw_packet_cache
+        if own is None or type(self).extract_padding is not Packet.extract_padding:
+            return build(self)
+        payload = self.payload
+        if isinstance(payload, NoPayload):
+            # A field that is itself ASN.1 is handed all that is left of its
+            # parent and gives back what is not its own: only ``own`` is.
+            return own
+        if len(own) + len(payload.original) == len(self.original):
+            return self.original
+        return build(self)
+
+    ASN1_Packet.do_dissect = do_dissect
+    ASN1_Packet.do_build = do_build
+    _ASN1_BYTES_INSTALLED = True
+
+
 def install_layer_memo() -> None:
     """Route scapy's Packet.getlayer / haslayer through the per-packet table
     for packets remember_layers() marked; every other call is unchanged."""
@@ -3309,3 +3379,6 @@ def get_reader(
         empty = PacketListReader([], None)
         status = build_statusbar(path, enabled=show_status)
         return empty, status, empty, 0, file_type or "unknown"
+
+
+install_asn1_bytes()

@@ -67,7 +67,7 @@ def test_decoded_powershell_stays_under_its_row_in_the_bottom_block() -> None:
 
 def _run(*args: str) -> str:
     out = subprocess.run([sys.executable, "-m", "pcapper", *args, "--no-color", "--no-status"],
-                         capture_output=True, text=True, timeout=600, cwd=Path(__file__).resolve().parents[1])
+                         capture_output=True, text=True, encoding="utf-8", timeout=600, cwd=Path(__file__).resolve().parents[1])
     assert out.returncode == 0, out.stderr[-1500:]
     return re.sub(r"\x1b\[[0-9;]*m", "", out.stdout)
 

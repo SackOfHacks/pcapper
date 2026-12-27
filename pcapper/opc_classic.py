@@ -621,18 +621,21 @@ def _feed(state: _Direction, seq: int, payload: bytes) -> list[bytes]:
         state.buffer = b""
     state.buffer += payload
     pdus: list[bytes] = []
-    while len(state.buffer) >= 16:
-        head = state.buffer
+    data = state.buffer
+    pos = 0  # a cursor: re-slicing the buffer copied its rest once per PDU
+    while len(data) - pos >= 16:
+        head = data[pos : pos + 16]
         if not _looks_like_pdu_start(head):
-            state.buffer = b""
+            pos = len(data)
             state.synced = False
             break
         little = bool(head[4] & 0x10)
         frag_len = struct.unpack_from("<H" if little else ">H", head, 8)[0]
-        if len(head) < frag_len:
+        if len(data) - pos < frag_len:
             break
-        pdus.append(head[:frag_len])
-        state.buffer = head[frag_len:]
+        pdus.append(data[pos : pos + frag_len])
+        pos += frag_len
+    state.buffer = data[pos:]
     if len(state.buffer) > _MAX_BUFFER:
         state.buffer = b""
         state.synced = False

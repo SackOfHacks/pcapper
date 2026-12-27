@@ -70,7 +70,7 @@ LDAP_DNSHOST_RE = re.compile(r"(?i)\bdnshostname\s*[:=]\s*([A-Za-z0-9._-]{2,253}
 KERBEROS_SPN_RE = re.compile(
     r"(?i)\b(?:host|cifs|ldap|http|termsrv|mssqlsvc)/([A-Za-z0-9._-]{2,253})"
 )
-SIP_URI_HOST_RE = re.compile(r"(?i)\bsips?:[^@\s;>]+@([A-Za-z0-9._-]{2,253})")
+SIP_URI_HOST_RE = re.compile(r"(?i)\bsips?:[^@\s;>]{1,256}@([A-Za-z0-9._-]{2,253})")
 RDP_COOKIE_RE = re.compile(r"(?i)\bcookie:\s*mstshash=([^\r\n\x00]{1,256})")
 HTTP_REQUEST_LINE_RE = re.compile(
     r"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+(\S+)(?:\s+HTTP/[\d.]+)?[ \t]*(?:\r?\n|$)",

@@ -4,7 +4,6 @@ from .utils import shannon_entropy as _shannon_entropy, packet_length
 
 import base64
 import ipaddress
-import json
 import re
 import time
 import urllib.error
@@ -20,6 +19,7 @@ from .device_detection import append_device_fingerprints, device_fingerprints_fr
 from .dns import vt_lookup_candidate
 from .lite import UNSUPPORTED, LitePacket
 from .skeptical import is_software_update_host
+from .lookups import api_request, read_json, vt_attributes
 from .pcap_cache import PcapMeta, iter_packets
 from .utils import (
     counter_inc,
@@ -463,13 +463,12 @@ def _vt_lookup_domain(
         return None, f"VT lookup skipped for {domain}: network egress is disabled."
     # Wire-derived name: percent-encode so it cannot rewrite the request path.
     vt_url = "https://www.virustotal.com/api/v3/domains/" + urllib.parse.quote(domain, safe="")
-    headers = {"x-apikey": api_key}
-    req = urllib.request.Request(vt_url, headers=headers)
+    req = api_request(vt_url, secrets={"x-apikey": api_key})
     try:
         with urllib.request.urlopen(req, timeout=VT_TIMEOUT) as resp:
             if resp.status != 200:
                 return None, f"VT lookup failed for {domain}: HTTP {resp.status}"
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            payload = read_json(resp)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None, None
@@ -479,7 +478,7 @@ def _vt_lookup_domain(
     except Exception as exc:
         return None, f"VT lookup failed for {domain}: {type(exc).__name__}: {exc}"
 
-    attrs = payload.get("data", {}).get("attributes", {})
+    attrs = vt_attributes(payload)
     stats = attrs.get("last_analysis_stats", {}) or {}
     result = {
         "target": domain,
@@ -503,13 +502,12 @@ def _vt_lookup_url(
         return None, f"VT lookup skipped for {url}: network egress is disabled."
     url_id = _vt_url_id(url)
     vt_url = f"https://www.virustotal.com/api/v3/urls/{url_id}"
-    headers = {"x-apikey": api_key}
-    req = urllib.request.Request(vt_url, headers=headers)
+    req = api_request(vt_url, secrets={"x-apikey": api_key})
     try:
         with urllib.request.urlopen(req, timeout=VT_TIMEOUT) as resp:
             if resp.status != 200:
                 return None, f"VT lookup failed for {url}: HTTP {resp.status}"
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            payload = read_json(resp)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None, None
@@ -519,7 +517,7 @@ def _vt_lookup_url(
     except Exception as exc:
         return None, f"VT lookup failed for {url}: {type(exc).__name__}: {exc}"
 
-    attrs = payload.get("data", {}).get("attributes", {})
+    attrs = vt_attributes(payload)
     stats = attrs.get("last_analysis_stats", {}) or {}
     result = {
         "target": url,

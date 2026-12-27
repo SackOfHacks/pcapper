@@ -46,7 +46,8 @@ def _decode_option_value(opt_number: int, opt_value: bytes) -> str:
         return ""
     if opt_number in {7, 11, 15}:
         return opt_value.decode("utf-8", errors="ignore")
-    if opt_number in {6, 12, 14, 17, 23, 27, 28, 60}:
+    # At most four bytes each (RFC 7252 section 5.10); longer is not a number.
+    if opt_number in {6, 12, 14, 17, 23, 27, 28, 60} and len(opt_value) <= 8:
         return str(int.from_bytes(opt_value, "big"))
     return opt_value.hex()
 

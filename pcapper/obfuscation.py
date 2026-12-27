@@ -83,7 +83,7 @@ HEX_RE = re.compile(r"[0-9A-Fa-f]{80,}")
 URL_RE = re.compile(r"(?i)\bhttps?://[^\s\"'<>]{6,}")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 DOMAIN_RE = re.compile(
-    r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b"
+    r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,127}[a-z]{2,63}\b"
 )
 EMAIL_RE = re.compile(r"(?i)\b[a-z0-9._%+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,63}\b")
 HASH_RE = re.compile(r"\b[A-Fa-f0-9]{32,64}\b")

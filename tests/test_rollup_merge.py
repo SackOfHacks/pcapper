@@ -58,7 +58,7 @@ def test_ctf_rollup_uses_the_ctf_report(tmp_path) -> None:
         paths.append(str(_write(tmp_path, name, [pkt])))
     env = dict(os.environ, PCAPPER_CACHE_ENABLED="0")
     out = subprocess.run([sys.executable, "-m", "pcapper", *paths, "--ctf", "-summarize", "--no-color"],
-                         capture_output=True, text=True, env=env, timeout=600).stdout
+                         capture_output=True, text=True, encoding="utf-8", env=env, timeout=600).stdout
     text = re.sub(r"\x1b\[[0-9;]*m", "", out)
     assert "CTF · all captures" in text and "ROLLUP" not in text
     assert "flag{r0llup_m3rg3d}" in text and "one.pcap" in text

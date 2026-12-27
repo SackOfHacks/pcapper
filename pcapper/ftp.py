@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .textscan import SuffixedRun
 from .utils import is_public_ip as _is_public_ip, packet_length
 import ipaddress
 import os
@@ -102,7 +103,7 @@ _FTP_RISKY_EXTS = {
 SUSPICIOUS_SITE_SUBCMDS = {"EXEC", "SYSTEM", "CHMOD", "CPFR", "CPTO"}
 
 FTP_RESPONSE_RE = re.compile(r"^(?P<code>\d{3})(?P<sep>[ -])(?P<msg>.*)$")
-HOSTNAME_RE = re.compile(r"([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+HOSTNAME_RE = SuffixedRun(r"[A-Za-z0-9.-]+", r"\.[A-Za-z]{2,}")
 
 MAX_FTP_UNIQUE = int(os.getenv("PCAPPER_MAX_FTP_UNIQUE", "50000"))
 

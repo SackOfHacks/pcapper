@@ -155,36 +155,38 @@ class _CodesysTCPReassembler:
 
     def _complete_frames(self, data: bytes) -> tuple[list[bytes], bytes]:
         frames: list[bytes] = []
-        while data:
-            start = data.find(CODESYS_TCP_MAGIC)
+        pos = 0
+        end = len(data)
+        while pos < end:
+            start = data.find(CODESYS_TCP_MAGIC, pos)
             if start < 0:
                 suffix_len = next(
                     (
                         size
                         for size in range(
-                            min(len(data), len(CODESYS_TCP_MAGIC) - 1), 0, -1
+                            min(end - pos, len(CODESYS_TCP_MAGIC) - 1), 0, -1
                         )
                         if CODESYS_TCP_MAGIC.startswith(data[-size:])
                     ),
                     0,
                 )
-                if len(data) > suffix_len:
+                if end - pos > suffix_len:
                     self._report_framing()
                 return frames, data[-suffix_len:] if suffix_len else b""
-            if start:
+            if start > pos:
                 self._report_framing()
-                data = data[start:]
-            if len(data) < 8:
-                return frames, data
-            frame_length = int.from_bytes(data[4:8], "little")
+                pos = start
+            if end - pos < 8:
+                return frames, data[pos:]
+            frame_length = int.from_bytes(data[pos + 4 : pos + 8], "little")
             if frame_length < 8 or frame_length > _MAX_TCP_FRAME_SIZE:
                 self._report_framing()
-                data = data[1:]
+                pos += 1
                 continue
-            if len(data) < frame_length:
-                return frames, data
-            frames.append(data[:frame_length])
-            data = data[frame_length:]
+            if end - pos < frame_length:
+                return frames, data[pos:]
+            frames.append(data[pos : pos + frame_length])
+            pos += frame_length
         return frames, b""
 
     def _report_framing(self) -> None:

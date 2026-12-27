@@ -608,7 +608,7 @@ def test_jobs_default_is_automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_simple_step_table_matches_step_loop() -> None:
     """The steps a shared pass prefetches must call exactly
     analyze_x(path, show_status=..., packets=..., meta=...) in the step loop."""
-    src = Path(cli.__file__).read_text()
+    src = Path(cli.__file__).read_text(encoding="utf-8")
     start = src.index("        for step in ordered_steps:")
     end = src.index("        if forced_view_for_path:", start)
     loop = src[start:end]

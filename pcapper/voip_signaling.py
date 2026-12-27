@@ -447,8 +447,8 @@ PROVISIONING_PATTERNS = [
     (re.compile(r"cfg[0-9a-f]{12}(\.xml)?", re.I), "Grandstream config"),
     (re.compile(r"spa\$?[0-9A-F]{12}\.xml", re.I), "Linksys/Sipura config"),
     (re.compile(r"\b[0-9A-F]{12}\.(?:cfg|xml|tuz|boot)\b", re.I), "MAC-named config"),
-    (re.compile(r"snom\d+[-_].*\.(?:xml|htm)", re.I), "Snom config"),
-    (re.compile(r"polycom.*\.cfg|\b\d{12}-directory\.xml", re.I), "Polycom config"),
+    (re.compile(r"snom\d+[-_].{0,256}\.(?:xml|htm)", re.I), "Snom config"),
+    (re.compile(r"polycom.{0,256}\.cfg|\b\d{12}-directory\.xml", re.I), "Polycom config"),
     (re.compile(r"/provisioning/|/provision/|/phone/cfg", re.I), "provisioning path"),
 ]
 
