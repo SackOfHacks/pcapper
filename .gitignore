@@ -7,6 +7,9 @@
 # ignored unless a rule below un-ignores it. To ship a new kind of file, add
 # it here on purpose.
 #
+# Every allow rule starts with `/`. Without it `!README.md` would match in any
+# directory, including a case folder that holds one.
+#
 # Check with:  git ls-files | git check-ignore --stdin --no-index   (prints nothing)
 #              git status --ignored                                  (shows what is held back)
 
@@ -16,41 +19,46 @@
 !*/
 
 # 2. Repository metadata and documentation
-!.gitignore
-!.gitattributes
-!.mailmap
-!.github/**/*.yml
-!.github/**/*.yaml
-!LICENSE
-!README.md
-!SECURITY.md
-!CHANGELOG.md
-!docs/**/*.md
+!/.gitignore
+!/.gitattributes
+!/.mailmap
+!/.github/dependabot.yml
+!/.github/workflows/*.yml
+!/LICENSE
+!/README.md
+!/SECURITY.md
+!/CHANGELOG.md
+!/docs/reference.md
 
 # 3. Packaging (pyproject.toml is the only dependency manifest)
-!pyproject.toml
+!/pyproject.toml
 
-# 4. Source: the package and its shipped data tables
-!pcapper/**/*.py
-!pcapper/*.json
+# 4. Source: the two packages pyproject.toml lists, and the shipped data tables
+#    by name (a `pcapper/*.json` rule would also let a JSON report through)
+!/pcapper/*.py
+!/pcapper/reporting/*.py
+!/pcapper/codesys_opcodes.json
+!/pcapper/enip_mappings.json
+!/pcapper/niagara_opcodes.json
+!/pcapper/siemens_mappings.json
 
 # 5. Tests: code, golden output, and the SYNTHETIC capture fixtures generated
 #    by tests/make_fixtures.py (no real traffic). A real capture must never be
 #    added here; put it under .local_tests/ (ignored) instead.
-!tests/**/*.py
-!tests/data/golden/*.txt
-!tests/data/carve_gap.pcap
-!tests/data/carve_wrap.pcap
-!tests/data/dns.pcap
-!tests/data/http.pcap
-!tests/data/mixed.pcap
-!tests/data/mixed.pcapng
-!tests/data/modbus.pcap
-!tests/data/tls.pcap
-!tests/data/truncated.pcap
-!tests/data/voip.pcap
-!tests/data/voip_attack.pcap
-!tests/data/voip_multiproto.pcap
+!/tests/*.py
+!/tests/data/golden/*.txt
+!/tests/data/carve_gap.pcap
+!/tests/data/carve_wrap.pcap
+!/tests/data/dns.pcap
+!/tests/data/http.pcap
+!/tests/data/mixed.pcap
+!/tests/data/mixed.pcapng
+!/tests/data/modbus.pcap
+!/tests/data/tls.pcap
+!/tests/data/truncated.pcap
+!/tests/data/voip.pcap
+!/tests/data/voip_attack.pcap
+!/tests/data/voip_multiproto.pcap
 
 # 6. Belt and braces. Everything below is already ignored by rule 1; these
 #    rules exist so that a future, too-broad allow entry (say `!tests/data/*`)
