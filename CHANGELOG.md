@@ -10,6 +10,7 @@ Every change adds its entry under **Unreleased**. A release adds its `## X.Y.Z â
 
 - **The `.gitignore` allow-list matches the repository root only.** `!README.md`, `!LICENSE` and `!pyproject.toml` matched in every directory, and `!pcapper/*.json` let a JSON report through, so a case folder inside the checkout could be committed in part. Every allow rule is now anchored and the data tables are named one by one; `tests/test_repo_hygiene.py` checks both the tracked files and a list of strays.
 - **`pcapper/bench.py` is gone**: a developer micro-benchmark that nothing used.
+- **The README is rewritten** as an introduction to the tool; the development and pull request notes moved to `CONTRIBUTING.md`.
 
 ## 3.7.0 â€” 2026-12-24
 

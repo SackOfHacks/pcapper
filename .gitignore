@@ -28,6 +28,7 @@
 !/README.md
 !/SECURITY.md
 !/CHANGELOG.md
+!/CONTRIBUTING.md
 !/docs/reference.md
 
 # 3. Packaging (pyproject.toml is the only dependency manifest)

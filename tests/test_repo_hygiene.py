@@ -24,6 +24,7 @@ ALLOWED_FILES = {
         ".gitignore",
         ".mailmap",
         "CHANGELOG.md",
+        "CONTRIBUTING.md",
         "LICENSE",
         "README.md",
         "SECURITY.md",
