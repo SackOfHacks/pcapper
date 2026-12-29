@@ -44,6 +44,14 @@ def _silence_scapy_crypto_deprecations() -> None:
 _silence_scapy_crypto_deprecations()
 
 
+# --- scapy's EtherCAT layer (always on) ---------------------------------------
+# scapy.all loads it, and it takes the padding behind a frame's last datagram for
+# one more datagram: an error line for nearly every short frame of an ordinary
+# EtherCAT network. pcapper reads these frames itself.
+logging.getLogger("scapy.runtime").addFilter(
+    lambda record: not str(record.msg).endswith("unknown or invalid DLPDU type"))
+
+
 # --- Early quiet-mode hook ---------------------------------------------------
 # Scapy emits cryptography-version-mismatch errors and other module-loading
 # warnings on stderr at IMPORT time (i.e., before any pcapper code runs).

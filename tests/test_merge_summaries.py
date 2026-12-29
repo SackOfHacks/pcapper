@@ -35,7 +35,12 @@ EXTRA_ARGS = {
 SKIP = {
     "merge_mac_lookup_summaries", "merge_ip_lookup_summaries", "merge_rules_summaries", "merge_mitre_summaries",
     "merge_size_buckets",  # a histogram helper, not a summary merge
+    "merge_decrypt_summaries",  # needs tshark and keys: tests/test_decryption.py
 }
+
+
+# The course over time is told for one capture only, and a hash is that of one file (PcapSummary.captures has them).
+EACH_ITS_OWN = {("health", "slices"), ("analyzer", "hash_sha256"), ("analyzer", "hash_sha1")}
 
 
 def _is_default(value: object) -> bool:
@@ -86,7 +91,7 @@ def test_merge_carries_every_populated_field(stem: str, merge_name: str) -> None
 
     dropped = []
     for field in dataclasses.fields(merged):
-        if field.name == "path":
+        if field.name == "path" or (stem, field.name) in EACH_ITS_OWN:
             continue
         merged_value = getattr(merged, field.name, None)
         input_values = [getattr(item, field.name, None) for item in inputs]

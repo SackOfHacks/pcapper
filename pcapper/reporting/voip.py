@@ -1,210 +1,114 @@
-"""Rendered output for phone-over-IP analysis (SIP/SDP, SCCP, MGCP, MEGACO,
-IAX2, H.323, RTP/RTCP/SRTP, T.38, STUN/TURN, provisioning).
-
-Ordered the way a VoIP investigation runs: what was recovered (credentials,
-keys, digits, audio), who called whom, who registered, then the devices.
-Media quality, negotiated SDP detail, STUN and hypotheses are -v material.
-"""
+"""Rendered output for calls over IP: what speaks against somebody, the calls
+and how each ended, which phone is registered where, the sound, keys and texts
+that went with them, and what each host says it is."""
 
 from __future__ import annotations
 
-from ..utils import format_bytes_as_mb, format_duration
-from ..voip import VoipSummary
+from collections import Counter
+
+from ..utils import plural
+from ..voip import RtpStream, VoipCall, VoipSummary
 from . import _style as st
-from ._common import _redact_in_text, _render_deterministic_checks
-from ._kv import counter_line, findings_for
+from ._kv import findings_for
 
-CHECK_LABELS = [
-    ("voip_scanning_or_enumeration", "Scanning / extension enumeration"),
-    ("voip_authentication_attacks", "Authentication attack"),
-    ("voip_credential_exposure", "Credential exposure"),
-    ("voip_provisioning_exposure", "Provisioning exposure"),
-    ("voip_media_key_exposure", "Media key exposure"),
-    ("voip_toll_fraud_indicators", "Toll-fraud indicators"),
-    ("voip_registration_hijack", "Registration hijacking"),
-    ("voip_unsignaled_or_hijacked_media", "Unsignalled / hijacked media"),
-    ("voip_dtmf_or_sensitive_digits", "Sensitive digits / content"),
-    ("voip_internet_exposure", "Internet exposure"),
-    ("voip_transport_or_dos_abuse", "Transport hygiene / DoS"),
-]
+_LINE = st.LINE_WIDTH - 4
+_WAV_CODECS = ("PCMU", "PCMA")
 
 
-def render_voip_summary(summary: VoipSummary, limit: int = 12, verbose: bool = False) -> str:
-    if not summary:
-        return ""
-    rep = st.Report("VoIP", summary.path)
-    findings = findings_for(summary, ot=False)
-    if not summary.protocols and not st.material(findings):
-        return rep.absent("phone-over-IP traffic", summary.errors)
-    rows_max = None if (st.verbose() or verbose) else limit
+def _result(call: VoipCall) -> str:
+    return st.good(call.result) if call.result == "answered" else st.bad(call.result) if "refused" in call.result else call.result
 
-    severity, text = st.verdict(
-        findings,
-        high="high-severity VoIP activity: treat recovered credentials, keys and digits as evidence",
-        medium="VoIP activity to review",
+
+def _call_table(calls: list[VoipCall]) -> list[str]:
+    return st.table(
+        ["Time", "From", "To", "Result", "Talk", "Logon", "Protocol", "Keys"],
+        [[st.ts(call.first_seen), call.from_user or "-", call.to_user or "-", _result(call),
+          st.duration(call.talk_seconds) if call.talk_seconds is not None else "-",
+          call.logon or "-", call.protocol, call.digits or "-"] for call in calls],
+        align="llllr", noun="call", spare=("Talk", "Logon", "Keys"), widths=(None, 40, 40, None, None, None, None, 32),
+        beneath=[st.cut(st.join([f"packet {call.packet:,}", st.flow(call.caller, call.callee), call.program,
+                                 f"id {call.call_id}" if call.call_id and st.verbose() else ""]),
+                        None if st.verbose() else _LINE) for call in calls],
     )
+
+
+def _sound_table(streams: list[RtpStream], calls: dict[str, VoipCall]) -> list[str]:
+    def about(row: RtpStream) -> str:
+        if call := calls.get(row.call_id):
+            return f"{call.from_user or call.caller} → {call.to_user or call.callee}"
+        return "announced, call not captured" if row.call_id else "none announced it"
+
+    return st.table(
+        ["Start", "Flow", "Codec", "Length", "Packets", "Lost", "Jitter", "Call"],
+        [[st.ts(row.first_seen), st.flow(f"{row.src_ip}:{row.src_port}", f"{row.dst_ip}:{row.dst_port}"),
+          row.codec + (" in SRTP" if row.encrypted else ""),
+          st.duration((row.last_seen or 0.0) - (row.first_seen or 0.0)), st.count(row.packet_count),
+          st.count(row.lost_count) if row.lost_count else "-",
+          f"{row.jitter_ms:.1f} ms", about(row)] for row in streams],
+        align="lllrrrrl", noun="stream", spare=("Lost",), below={"Call": [about(row) for row in streams]},
+        beneath=[row.audio_path for row in streams],
+    )
+
+
+def render_voip_summary(summary: VoipSummary, verbose: bool = False) -> str:
+    rep = st.Report("VoIP", summary.path)
+    findings = findings_for(summary)
+    if not summary.protocols:
+        return rep.absent("calls over IP (SIP, Skinny, IAX2, H.323, MGCP, MEGACO, RTP)", summary.errors)
+    severity, text = st.verdict(findings, high="calls to investigate", medium="calls to review")
+    first, last = summary.first_seen, summary.last_seen
     rep.headline(severity, text, st.join([
-        st.plural(len(summary.calls), "call"),
-        st.plural(len(summary.registrations), "registration"),
-        f"{st.count(summary.signaling_packets)} signalling / {st.count(summary.rtp_packets)} RTP packets",
-        st.duration(summary.duration_seconds) if summary.duration_seconds is not None else "",
+        plural(len(summary.calls), "call") if summary.calls else "no calls",
+        plural(len(summary.registrations), "registration") if summary.registrations else "",
+        f"{plural(len(summary.streams), 'stream')} of sound" if summary.streams else "",
+        st.duration(last - first) if first is not None and last is not None else "", st.ts_range(first, last) if first is not None else "",
     ]))
-    rep.scope(st.top(summary.protocols, 6))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    if summary.analysis_notes:
-        rep.section("Notes", st.bullets(summary.analysis_notes, max_items=8, noun="note"))
+    rep.scope(st.join([
+        f"Messages: {st.top(summary.protocols, 6)}",
+        f"calls {st.top(Counter(call.result for call in summary.calls), 4)}" if len(summary.calls) > 1 else "",
+    ]))
+    rep.errors(summary.errors)
     rep.findings(findings)
-
-    # Deliberately unredacted: recovering these is the point of the tool, and
-    # the output directory is written owner-only for exactly this reason.
-    if summary.credentials:
-        cred_lines = [f"  {st.bad(st.plural(len(summary.credentials), 'credential'))} recovered from cleartext signalling"]
-        if st.verbose():
-            cred_rows = [[st.ts(c.ts), c.protocol, c.context, c.username or "-", c.realm or "-",
-                          st.flow(c.src_ip, c.dst_ip), ""] for c in summary.credentials]
-        else:  # identical credentials (a brute-force run) collapse to one row
-            groups: dict = {}
-            for c in summary.credentials:
-                key = (c.protocol, c.context, c.username or "-", c.realm or "-", st.flow(c.src_ip, c.dst_ip))
-                groups.setdefault(key, []).append(c)
-            cred_rows = [[st.ts(min((x.ts for x in g if x.ts), default=None)), *key, f"×{len(g)}" if len(g) > 1 else ""]
-                         for key, g in groups.items()]
-        cred_lines += st.table(
-            ["Time", "Protocol", "Context", "User", "Realm", "Flow", ""],
-            cred_rows, max_rows=rows_max, widths=(None, None, 18, 22, 20), noun="credential",
-        )
-        crackable = [c.crackable for c in summary.credentials if c.crackable]
-        if crackable:
-            modes = sorted({c.protocol for c in summary.credentials if c.crackable})
-            hint = " (SIP lines: hashcat -m 11400)" if "SIP" in modes else ""
-            cred_lines.append(f"  {st.strong('Crack-ready')} {', '.join(modes)}{hint}: "
-                              + st.plural(len(crackable), "line")
-                              + ("" if st.verbose() else st.dim(" (-v prints them; --creds collects every secret)")))
-            # The lines themselves are -v's, as NTLM's are: a digest is a
-            # secret to hand on, not to read in a summary.
-            if st.verbose():
-                cred_lines += [f"    {st.dim(line)}" for line in crackable]
-        rep.section("Credentials", cred_lines)
-
-    keyed = [m for m in summary.media if m.cleartext_keys]
-    if keyed:
-        rep.section("Cleartext media keys", [
-            f"  {st.bad('SRTP master keys sent in the clear')} (a=crypto inline): anyone with this capture can decrypt the media"
-        ] + [f"    {m.address}:{m.port}  {m.crypto_suites[0] if m.crypto_suites else '?'}  inline:{m.cleartext_keys[0]}"
-             for m in (keyed if st.verbose() else keyed[:4])])
-
-    if summary.calls:
-        call_lines = st.table(
-            ["Time", "Protocol", "From", "To", "Disposition", "Duration", "Auth"],
-            [[st.ts(c.first_seen), c.protocol, c.from_user or c.caller_ip or "-", c.to_user or c.callee_ip or "-",
-              c.disposition, f"{c.duration_seconds:.1f}s" if c.duration_seconds is not None else "-",
-              "yes" if c.authenticated else ("challenged" if c.challenged else "no")] for c in summary.calls],
-            align="lllllrl", max_rows=rows_max, widths=(None, None, 26, 26), noun="call",
-        )
-        shown_calls = summary.calls if rows_max is None else summary.calls[:rows_max]
-        call_lines += [f"  {st.caution('digits')} {c.call_id[:40]}: {c.dtmf}" for c in shown_calls if c.dtmf]
-        rep.section("Calls", call_lines)
-
+    rep.section("Calls", _call_table(summary.calls))
     rep.section("Registrations", st.table(
-        ["Protocol", "Account", "Attempts", "OK", "Challenged", "Failed", "Sources"],
-        [[r.protocol, r.aor, st.count(r.attempts), st.count(r.successes), st.count(r.challenges),
-          st.bad(str(r.failures)) if r.failures else "0", ", ".join(r.source_ips)] for r in summary.registrations],
-        align="llrrrrl", max_rows=rows_max, widths=(None, 40, None, None, None, None, 34), noun="registration",
+        ["Account", "Phone", "Server", "Protocol", "Accepted", "Refused", "Unanswered", "Program"],
+        [[row.account or "-", row.client, row.server, row.protocol, st.count(row.accepted_count),
+          st.bad(st.count(row.refused_count)) if row.refused_count else "-",
+          st.count(row.unanswered_count) if row.unanswered_count else "-", row.program or "-"] for row in summary.registrations],
+        align="llllrrrl", noun="registration", spare=("Refused", "Unanswered", "Program"), keep=("Account",),
     ))
-
-    if summary.dtmf:
-        rep.section("Keypad digits (DTMF)", [
-            f"  {st.dim('Often IVR PINs, calling-card, account or card numbers.')}"
-        ] + st.table(
-            ["Carrier", "Source", "Destination", "Stream", "Digits"],
-            [[d.protocol, d.source, d.destination, d.stream, st.caution(d.digits)] for d in summary.dtmf],
-            max_rows=rows_max, widths=(None, 24, 24, 14),
-        ))
-
-    if summary.provisioning:
-        rep.section("Provisioning fetches", st.table(
-            ["Transport", "Client", "Server", "File", "Classification"],
-            [[p.transport, p.client_ip, p.server_ip, p.filename, p.classification or "-"] for p in summary.provisioning],
-            max_rows=rows_max, widths=(None, None, None, 40),
-        ) + [f"  {st.dim('Phone configuration files carry the SIP password in cleartext; TFTP needs no authentication.')}"])
-
-    if summary.extracted_audio:
-        rep.section("Extracted audio", st.bullets(summary.extracted_audio, max_items=10, noun="file"))
-
-    if summary.messages:
-        rep.section("In-band messages", st.table(
-            ["Time", "Kind", "Flow", "Body"],
-            [[st.ts(m.ts), f"{m.protocol} {m.kind}", st.flow(m.src_ip, m.dst_ip), _redact_in_text(m.body)]
-             for m in summary.messages],
-            max_rows=8, widths=(None, None, None, 120), noun="message",
-        ))
-
-    rep.section("Devices and software", st.kv([
-        counter_line("Devices", summary.devices, 5),
-        counter_line("User-Agents", summary.user_agents, 5),
-        counter_line("Servers", summary.servers, 5),
-    ]))
-
-    # ---- reference material (-v) ----------------------------------------
-    rep.section("Traffic", st.kv([
-        ("Total packets", st.count(summary.total_packets)),
-        ("Signalling packets", st.count(summary.signaling_packets)),
-        ("RTP packets", st.count(summary.rtp_packets)),
-        ("RTP bytes", format_bytes_as_mb(summary.rtp_bytes) if summary.rtp_bytes else ""),
-        ("RTCP packets", st.count(summary.rtcp_packets) if summary.rtcp_packets else ""),
-        ("STUN/TURN packets", st.count(summary.stun_packets) if summary.stun_packets else ""),
-        ("T.38 fax packets", st.count(summary.t38_packets) if summary.t38_packets else ""),
-        ("Duration", format_duration(summary.duration_seconds) if summary.duration_seconds is not None else ""),
-        counter_line("Protocols", summary.protocols, None),
-        ("SIP transport", ", ".join(f"{n} ({c})" for n, c in sorted(summary.transport_counts.items()))),
-        counter_line("Signalling ports", summary.server_ports, None),
-    ]), detail=True)
-
-    def _keying(m) -> str:  # type: ignore[no-untyped-def]
-        return (st.bad("CLEARTEXT KEY") if m.cleartext_keys else "DTLS-SRTP" if m.dtls_fingerprint
-                else "SDES" if m.crypto_suites else "none")
-
-    rep.section("RTP streams", st.table(
-        ["Source", "Destination", "SSRC", "Codec", "Packets", "Loss", "Jitter", "Flags"],
-        [[f"{s.src_ip}:{s.src_port}", f"{s.dst_ip}:{s.dst_port}", f"0x{s.ssrc:08x}", s.codec, st.count(s.packets),
-          f"{s.loss_percent}%", f"{s.jitter_ms:.1f}ms",
-          ",".join(f for f, on in (("SRTP", s.encrypted), ("unsignalled", not s.signaled),
-                                   ("DTMF", bool(s.dtmf_digits)), ("wav", bool(s.audio_path))) if on) or "-"]
-         for s in summary.rtp_streams],
-        align="llllrrrl", max_rows=None,
+    rep.section("Sound", _sound_table(summary.streams, {call.call_id: call for call in summary.calls if call.call_id}))
+    rep.section("Keys pressed", st.table(
+        ["Time", "Flow", "By", "Keys"], [[st.ts(row.ts), st.flow(row.src, row.dst), row.carrier, row.digits] for row in summary.digits], noun="row",
+        keep=("Keys",)))
+    rep.section("Text messages", st.table(
+        ["Time", "From", "To", "Text"], [[st.ts(row.ts), row.from_user or row.src, row.to_user or row.dst, row.text] for row in summary.texts],
+        noun="message"))
+    rep.section("Phone settings", st.table(
+        ["Packet", "Phone", "Server", "By", "File", "What it is"],
+        [[st.count(row.packet), row.client, row.server, row.protocol, row.name, row.kind] for row in summary.phone_configs], align="r", noun="file"))
+    rep.section("Hosts", st.table(
+        ["Host", "Speaks", "Messages", "Program", "Names"],
+        [[row.address, ", ".join(name for name, _n in row.protocols.most_common()), st.count(row.message_count), st.several(row.programs) or "-",
+          st.listing([name for name, _n in row.names.most_common()], 4) or "-"] for row in summary.hosts],
+        align="llr", noun="host", spare=("Program", "Names"),
+    ))
+    rep.section("Public addresses", st.table(
+        ["Host", "Seen from outside as", "Answers"], [[host, seen, st.count(n)] for (host, seen), n in summary.public_addresses.most_common()],
+        align="llr", noun="address"))
+    rep.section("Sound offered", st.table(
+        ["Kind", "Profile", "Endpoint", "Direction", "Codecs", "Keys"],
+        [[row.media_type, row.transport, f"{row.address}:{row.port}" if row.port else "refused", row.direction, ", ".join(row.codecs) or "-",
+          "sent in clear" if row.cleartext_keys else "by DTLS" if row.dtls_fingerprint else "-"] for row in summary.media],
+        max_rows=None, spare=("Keys",),
     ), detail=True)
-    rep.section("Negotiated media (SDP)", st.table(
-        ["Type", "Profile", "Endpoint", "Direction", "Codecs", "Keying"],
-        [[m.media_type, m.transport or "-", f"{m.address}:{m.port}", m.direction, ", ".join(m.codecs), _keying(m)]
-         for m in summary.media],
-        max_rows=None,
-    ), detail=True)
-    rep.section("Parties", st.kv([
-        counter_line("Called", summary.to_users, None),
-        counter_line("Callers", summary.from_users, None),
-    ]), detail=True)
-    rep.section("STUN, ENUM and RTCP", st.kv([
-        counter_line("STUN/TURN attributes", summary.stun_mapped_addresses, None),
-        ("ENUM lookups", ", ".join(sorted(summary.enum_lookups))),
-        counter_line("RTCP CNAMEs", summary.rtcp_cnames, None),
-    ]), detail=True)
-
-    hypotheses = [h for h in (getattr(summary, "threat_hypotheses", None) or []) if isinstance(h, dict)]
-    hyp_lines: list[str] = []
-    for h in hypotheses:
-        hyp_lines.append(f"  {st.caution('•')} {h.get('hypothesis', '')}")
-        if h.get("rationale"):
-            hyp_lines.append(f"      {st.dim('why: ' + str(h['rationale']))}")
-        if h.get("next_step"):
-            hyp_lines.append(f"      {st.dim('next: ' + str(h['next_step']))}")
-    rep.section("Threat hypotheses", hyp_lines, detail=True)
-    rep.section("False-positive context", st.bullets(
-        [str(v) for v in (getattr(summary, "benign_context", None) or []) if str(v).strip()], max_items=None,
-    ), detail=True)
-
-    if st.analysis_sections() and getattr(summary, "deterministic_checks", None):
-        legacy: list[str] = []
-        _render_deterministic_checks(legacy, summary, "Deterministic VoIP Security Checks", CHECK_LABELS)
-        rep.section("Deterministic checks", legacy[2:])
+    host = st.focus_host(findings)
+    writable = any(row.codec.upper().startswith(_WAV_CODECS) and not row.encrypted for row in summary.streams)
+    rep.chain(
+        ("--voip-out calls/", "writes the sound of the calls as WAV") if writable and not summary.extracted_audio else None,
+        ("--creds", "the logons, and the keys of encrypted sound" if any(row.cleartext_keys for row in summary.media)
+         else "the logons that can be guessed offline")
+        if summary.credentials or any(row.cleartext_keys for row in summary.media) else None,
+        (f"--timeline -ip {host}", "what else this host did") if host else None,
+    )
     return rep.render()

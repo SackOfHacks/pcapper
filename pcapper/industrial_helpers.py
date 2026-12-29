@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import bisect
-from collections import Counter, OrderedDict, defaultdict
+import re
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Generator, Iterable
+from typing import TYPE_CHECKING, Callable, Generator, Iterable
 
-from .ot_ports import foreign_service_reply
-from .utils import is_private_ip as _is_private_ip
-from .utils import is_public_ip as _is_public_ip
+from .ot_ports import on_server_port
+from .transport import sender_serves
+from .process_values import ProcessValue, ValueWrite
+from .utils import cut_short, is_private_ip as _is_private_ip, plural, read_ber_length, some, transport_of
+from .utils import is_public_ip as _is_public_ip, is_unicast_host_ip
 from .utils import packet_length
 
 try:
@@ -19,33 +22,11 @@ except ImportError:  # pragma: no cover - scapy optional at runtime
     TCP = UDP = IP = Raw = Ether = Padding = None
 
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PassStats, PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, safe_float
+from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
+from .utils import extract_packet_endpoints, safe_float, tcp_ack_of
 
-DEFAULT_KEYWORDS = {
-    "user",
-    "username",
-    "login",
-    "pass",
-    "password",
-    "token",
-    "apikey",
-    "secret",
-    "auth",
-    "cmd",
-    "command",
-    "write",
-    "read",
-    "upload",
-    "download",
-    "file",
-    "start",
-    "stop",
-    "set",
-    "get",
-    "exec",
-}
-
+if TYPE_CHECKING:
+    from .ot_acts import OtAction, OtOperation, OtReader, Talk
 
 @dataclass
 class IndustrialArtifact:
@@ -64,67 +45,78 @@ class IndustrialAnomaly:
     src: str
     dst: str
     ts: float
-    # Optional ATT&CK-for-ICS technique id (e.g. "T0855") and supporting
+    # Optional ATT&CK-for-ICS technique id (e.g. "T1692.001") and supporting
     # evidence strings. Defaulted so existing positional constructors keep
     # working; analyzers populate them to enrich the IR/triage output.
     attack: str = ""
     evidence: list[str] = field(default_factory=list)
+    told_by: str = ""  # the report that raises the finding, where another one repeats it
+    # Every host at an end that has several, the busiest first; src and dst
+    # are empty then.
+    top_sources: list[tuple[str, int]] = field(default_factory=list)
+    top_destinations: list[tuple[str, int]] = field(default_factory=list)
 
 
-def public_exposure(protocol_name: str, endpoints: Iterable[object]) -> tuple[str, str, str] | None:
-    """(severity, title, description) for an OT protocol seen with public
-    endpoints, or None. Crossing from private to public addresses is HIGH
-    (exposure or remote access); with every endpoint public the capture
-    cannot tell an internet-exposed device from a network numbered in public
-    space (utilities and labs own such blocks): MEDIUM, to check."""
-    seen = {str(ip) for ip in endpoints if ip}
-    public = sorted(ip for ip in seen if _is_public_ip(ip))
-    if not public:
+def exposure_anomaly(protocol: str, flows: Iterable[tuple[str, str, int, float | None]]) -> IndustrialAnomaly | None:
+    """The finding for an OT protocol that is spoken with public addresses,
+    from (client, server, packets, first time) rows. Between a private and a public
+    address it is HIGH, exposure or remote access. With both ends public the
+    capture cannot tell a device on the internet from a network numbered in
+    public space, as utilities and labs do: MEDIUM, to check."""
+    crossing: list[tuple[str, str, int, float | None]] = []
+    outside: list[tuple[str, str, int, float | None]] = []
+    for flow in flows:
+        public = [_is_public_ip(address) for address in flow[:2]]
+        if all(public):
+            outside.append(flow)
+        elif any(public) and _is_private_ip(flow[0 if public[1] else 1]):
+            crossing.append(flow)
+    clients: Counter[str] = Counter()
+    servers: Counter[str] = Counter()
+    for client, server, count, _first in crossing or outside:
+        clients[client] += count
+        servers[server] += count
+    if not clients:
         return None
-    shown = ", ".join(public[:5])
-    if any(_is_private_ip(ip) for ip in seen):
-        return ("HIGH", f"{protocol_name} Exposure to Public IP",
-                f"{protocol_name} traffic observed with public endpoint(s): {shown}.")
-    return ("MEDIUM", f"{protocol_name} on Public Addresses",
-            f"Every {protocol_name} endpoint is a public address ({shown}): an internet-exposed device, "
-            "or a network numbered in public space. Check whether these addresses are routed to the internet.")
+    first = min((ts for *_ends, ts in crossing or outside if ts is not None), default=0.0)
+    found = IndustrialAnomaly("MEDIUM", f"{protocol} on public addresses",
+                              "devices on the internet, or a network numbered in public space: check whether the addresses are routed",
+                              next(iter(clients)) if len(clients) == 1 else "", next(iter(servers)) if len(servers) == 1 else "", first,
+                              attack="T0883", top_sources=clients.most_common(), top_destinations=servers.most_common())
+    if crossing:
+        public_hosts = [address for address in [*clients, *servers] if _is_public_ip(address)]
+        found.severity, found.title = "HIGH", f"{protocol} exposure to a public IP"
+        found.description = f"{plural(len(public_hosts), 'public address')}: {some(public_hosts)}"
+    return found
 
 
-def append_public_exposure_anomaly(
-    analysis: "IndustrialAnalysis",
-    protocol_name: str,
-    *,
-    max_anomalies: int = 200,
-) -> None:
-    """Flag an OT protocol observed talking to a public/Internet endpoint.
+def unusual_port_anomalies(
+    protocol: str, step: str | tuple[str, ...], path: Path, flows: Iterable["IndustrialFlow"], home: frozenset[tuple[str, int]]
+) -> list[IndustrialAnomaly]:
+    """The protocol proven on a port it does not normally use: a port forwarded
+    to a device, a gateway, a honeypot, or commands kept from a monitor that
+    goes by ports. ``home`` holds its usual (transport, port) pairs; a port the
+    user declared with --decode-as is no surprise either."""
+    from .port_overrides import overrides
 
-    Shared by the OT protocol analyzers (was a byte-identical ~12-line block
-    copy-pasted across ~25 modules). Carries the ATT&CK-for-ICS technique and
-    evidence so every OT protocol reports the exposure consistently.
-
-    Mutates ``analysis`` in place. That is safe only because
-    :func:`analyze_port_protocol` / :func:`analyze_ethertype_protocol` return
-    a fresh object on every call (they are deliberately *not* memoized); the
-    outer ``analyze_<protocol>`` function that owns the object is the one
-    memoized, after all post-processing has run.
-    """
-    endpoints = set(analysis.src_ips) | set(analysis.dst_ips)
-    public_endpoints = [ip for ip in endpoints if _is_public_ip(ip)]
-    exposure = public_exposure(protocol_name, endpoints)
-    if exposure is not None and len(analysis.anomalies) < max_anomalies:
-        severity, title, description = exposure
-        analysis.anomalies.append(
-            IndustrialAnomaly(
-                severity=severity,
-                title=title,
-                description=description,
-                src="*",
-                dst="*",
-                ts=0.0,
-                attack="T0883 Internet Accessible Device",
-                evidence=[f"public endpoint(s): {', '.join(sorted(public_endpoints)[:8])}"],
-            )
-        )
+    steps = (step,) if isinstance(step, str) else step
+    origins = {(o.transport.upper(), o.port): o.origin for o in overrides(path) if o.step in steps}
+    found: dict[tuple[str, int], tuple[Counter[str], Counter[str], list[float]]] = {}
+    for flow in flows:
+        place = (flow.transport, flow.port)
+        if home and flow.transport and place not in home and origins.get(place) != "user":
+            clients, devices, times = found.setdefault(place, (Counter(), Counter(), []))
+            clients[flow.client] += flow.packets
+            devices[flow.server] += flow.packets
+            times.append(flow.first_seen or 0.0)
+    rows = []
+    for (transport, port), (clients, devices, times) in found.items():
+        basis = origins.get((transport, port), "").removeprefix("auto: ")
+        rows.append(IndustrialAnomaly(
+            "MEDIUM", f"{protocol} on an unusual port", f"{transport} port {port}: {basis or 'proven by its messages'}",
+            next(iter(clients)) if len(clients) == 1 else "", next(iter(devices)) if len(devices) == 1 else "", min(times), attack="T1571",
+            top_sources=clients.most_common() if len(clients) > 1 else [], top_destinations=devices.most_common() if len(devices) > 1 else []))
+    return rows
 
 
 @dataclass
@@ -136,8 +128,23 @@ class IndustrialCommandEvent:
 
 
 @dataclass
+class IndustrialFlow:
+    """What a client and a device exchanged on one of the device's ports."""
+
+    client: str
+    server: str
+    port: int  # the device's; 0 below IP
+    transport: str  # "TCP", "UDP"; empty below IP
+    packets: int = 0
+    bytes: int = 0
+    first_seen: float | None = None
+    last_seen: float | None = None
+
+
+@dataclass
 class IndustrialAnalysis:
     path: Path
+    protocol: str = ""
     duration: float = 0.0
     # When the capture's traffic starts and ends: -summarize spans them (a
     # duration alone could only be added up, as if the captures never overlapped).
@@ -157,11 +164,19 @@ class IndustrialAnalysis:
     ports: Counter[int] = field(default_factory=Counter)
     commands: Counter[str] = field(default_factory=Counter)
     service_endpoints: dict[str, Counter[str]] = field(default_factory=dict)
+    flows: list[IndustrialFlow] = field(default_factory=list)
     packet_size_buckets: list["SizeBucket"] = field(default_factory=list)
     payload_size_buckets: list["SizeBucket"] = field(default_factory=list)
     command_events: list[IndustrialCommandEvent] = field(default_factory=list)
     artifacts: list[IndustrialArtifact] = field(default_factory=list)
     anomalies: list[IndustrialAnomaly] = field(default_factory=list)
+    # From the protocols whose answers are read, too (:class:`.ot_acts.OtReader`).
+    operations: list["OtOperation"] = field(default_factory=list)
+    actions: list["OtAction"] = field(default_factory=list)
+    # What was written to or switched, "10.0.0.5 station 3 point 7", by how often.
+    targets: Counter[str] = field(default_factory=Counter)
+    values: list[ProcessValue] = field(default_factory=list)  # of the process: those written or moved
+    value_writes: list[ValueWrite] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -175,69 +190,23 @@ class SizeBucket:
     pct: float
 
 
-def cleared_analysis(analysis: IndustrialAnalysis) -> IndustrialAnalysis:
-    """A fresh result keeping only the capture-level facts of ``analysis``.
-
-    Used when a protocol analyzer decides its match was low-confidence (a port
-    collision, a few ambiguous packets) and must report "not present" without
-    losing the total packet/byte counts, duration and any errors. Building a
-    new object — rather than clearing every counter on the old one in place —
-    keeps the result independent of anything else still holding the original.
-    """
-    return IndustrialAnalysis(
-        path=analysis.path,
-        duration=analysis.duration,
-        first_seen=analysis.first_seen,
-        last_seen=analysis.last_seen,
-        total_packets=analysis.total_packets,
-        total_bytes=analysis.total_bytes,
-        errors=list(analysis.errors),
-    )
+def absorb(target: IndustrialAnalysis, other: IndustrialAnalysis) -> None:
+    """Add another layer of the same protocol, read in the same pass (PROFINET's
+    cyclic frames and its RPC), to ``target``."""
+    for name in ("protocol_packets", "protocol_bytes", "requests", "responses"):
+        setattr(target, name, getattr(target, name) + getattr(other, name))
+    for name in ("src_ips", "dst_ips", "client_ips", "server_ips", "sessions", "ports", "commands", "targets"):
+        getattr(target, name).update(getattr(other, name))
+    for command, endpoints in other.service_endpoints.items():
+        target.service_endpoints.setdefault(command, Counter()).update(endpoints)
+    for name in ("flows", "command_events", "artifacts", "anomalies", "operations", "actions", "values", "value_writes", "errors"):
+        getattr(target, name).extend(getattr(other, name))
+    for name in ("packet_size_buckets", "payload_size_buckets"):
+        setattr(target, name, merge_size_buckets([getattr(target, name), getattr(other, name)]))
 
 
 CommandParser = Callable[[bytes], Iterable[str]]
-ArtifactParser = Callable[[bytes], Iterable[tuple[str, str]]]
-AnomalyDetector = Callable[
-    [bytes, str, str, float, Iterable[str]], Iterable[IndustrialAnomaly]
-]
 SignatureMatcher = Callable[[bytes], bool]
-PayloadReassembler = Callable[[object, "_Matched"], bytes]
-
-# Ephemeral/dynamic source-port floor (Linux 32768+, Windows 49152+). A flow is
-# treated as OT-protocol traffic only when the OT port is the server side: the
-# destination, or the source paired with an ephemeral destination (a response).
-# This prevents an ephemeral source port that merely equals an OT port number
-# from misclassifying unrelated traffic as OT.
-_PORT_SERVER_EPHEMERAL_MIN = 32768
-
-
-def _format_ascii(payload: bytes, limit: int = 200) -> str:
-    if not payload:
-        return ""
-    text = payload[:limit].decode("utf-8", errors="ignore")
-    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
-    return " ".join(cleaned.split())
-
-
-def _keyword_artifacts(payload: bytes, keywords: set[str]) -> list[tuple[str, str]]:
-    text = _format_ascii(payload)
-    if not text:
-        return []
-    lowered = text.lower()
-    hits = [kw for kw in keywords if kw in lowered]
-    if not hits:
-        return []
-    detail = text[:160]
-    return [("keyword", f"{', '.join(sorted(hits))}: {detail}")]
-
-
-def _default_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    return _keyword_artifacts(payload, DEFAULT_KEYWORDS)
-
-
-def default_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    return _default_artifacts(payload)
-
 
 _SIZE_BUCKETS: tuple[tuple[int, int, str], ...] = (
     (0, 19, "0-19"),
@@ -332,48 +301,10 @@ def _bucketize(values: list[int]) -> list[SizeBucket]:
     ]
 
 
-def _default_anomalies(
-    payload: bytes,
-    src_ip: str,
-    dst_ip: str,
-    ts: float,
-    commands: Iterable[str],
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    lowered = _format_ascii(payload).lower()
-    if any(
-        token in lowered
-        for token in ("password", "passwd", "token", "apikey", "secret")
-    ):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="Possible credential material",
-                description="Potential credential keywords observed in payload.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if any(
-        cmd.lower().startswith("write") or "write" in cmd.lower() for cmd in commands
-    ):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="Write/Control Operation",
-                description="Write or control-related operation observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    return anomalies
-
-
-@dataclass(frozen=True)
+@dataclass
 class _Matched:
-    """One packet the protocol claims: endpoints, ports, payload and role."""
+    """One packet the protocol claims: endpoints, ports, payload and role,
+    and its number in the capture."""
 
     src: str
     dst: str
@@ -383,128 +314,105 @@ class _Matched:
     is_request: bool
     is_response: bool
     session_key: str
+    transport: str = ""
+    number: int = 0
 
 
-class TPKTTCPReassembler:
-    def __init__(self, protocol_name: str) -> None:
-        self.protocol_name = protocol_name
-        self._streams: OrderedDict[
-            tuple[str, str, int, int], tuple[int, bytes]
-        ] = OrderedDict()
-        self.errors: list[str] = []
+_S7_ROSCTR = frozenset({1, 2, 3, 7})  # Job, Ack, Ack_Data, Userdata
+_S7PLUS_VERSIONS = frozenset({1, 2, 3, 0xFE})
+_SESSION_SPDUS = frozenset({0x09, 0x0A, 0x0C, 0x0D, 0x0E, 0x19})  # FINISH DISCONNECT REFUSE CONNECT ACCEPT ABORT
+_MMS_PDUS = range(0xA0, 0xAE)
+# Names of objects that only ICCP (TASE.2) has, and names after IEC 61850-8-1:
+# "XCBR1$CO$Pos$Oper", with what kind of data it is behind the first "$".
+_ICCP_NAMES = re.compile(
+    rb"Bilateral_Table_ID|Supported_Features|TASE\.?2_Version|Next_DSTransfer_Set|Transfer_Set_Name|DSConditions_Detected|"
+    rb"Event_Code_Detected|Transfer_Set_Time_Stamp|Transfer_Report_N?ACK|Info_Mess_Header|IM_Transfer_Set")
+_IEC61850_NAMES = re.compile(rb"\w\$(?:ST|MX|SP|SV|CF|DC|SG|SE|SR|OR|BL|EX|CO|US|MS|RP|BR|LG|GO)(?!\w)")
 
-    def __call__(self, packet: object, match: object) -> bytes:
-        payload = bytes(getattr(match, "payload", b"") or b"")
-        if TCP is None:
-            return payload
-        seq_flags = _tcp_seq_flags(packet)
-        if seq_flags is None:
-            return payload
-        sequence, flags = seq_flags
 
-        key = (
-            str(getattr(match, "src", "?")),
-            str(getattr(match, "dst", "?")),
-            int(getattr(match, "sport", 0)),
-            int(getattr(match, "dport", 0)),
-        )
-        previous = self._streams.pop(key, None)
-        if flags & 0x02 and previous is not None:
-            self._report_incomplete()
-            previous = None
+def _opens_osi_message(data: bytes, size: int) -> bool:
+    """Whether a COTP data unit of ``size`` bytes, of which ``data`` is the
+    captured start, opens with an ISO 8327 session message or a bare MMS PDU:
+    a known first byte followed by a length that fits."""
+    if data[:4] == b"\x01\x00\x01\x00":  # GIVE TOKENS, DATA TRANSFER
+        return True
+    if data[0] in _SESSION_SPDUS:
+        return data[1] == 0xFF or abs(data[1] + 2 - size) <= 2
+    if data[0] in _MMS_PDUS:
+        length, start = read_ber_length(data, 1)
+        return start + length == size
+    return False
 
-        if not payload:
-            if previous is not None and flags & 0x05:
-                self._report_incomplete()
-            elif previous is not None:
-                self._streams[key] = previous
-            return b""
 
-        original_length = len(payload)
-        if previous is not None:
-            expected, buffered = previous
-            delta = (sequence - expected + (1 << 31)) % (1 << 32) - (1 << 31)
-            if delta < 0:
-                overlap = -delta
-                if overlap >= len(payload):
-                    self._streams[key] = previous
-                    return b""
-                payload = payload[overlap:]
-            elif delta > 0:
-                self._report_gap()
-                buffered = b""
-            payload = buffered + payload
+def tpkt_carries(payload: bytes) -> str:
+    """What the COTP data units in some TCP payload carry: ``"S7"`` (S7comm or
+    S7comm-plus), ``"ICCP"`` or ``"MMS"`` by the names in it, ``"OSI"`` when
+    it is a user of the ISO session layer that could be either, or ``""`` when
+    nothing in it says."""
+    pos = 0
+    while payload[pos : pos + 2] == b"\x03\x00" and len(payload) >= pos + 7:
+        length = int.from_bytes(payload[pos + 2 : pos + 4], "big")
+        if length < 7:
+            break
+        start = pos + 5 + payload[pos + 4]
+        data = payload[start : pos + length]
+        if payload[pos + 5] & 0xF0 == 0xF0 and len(data) >= 2:
+            if (data[0] == 0x32 and data[1] in _S7_ROSCTR) or (data[0] == 0x72 and data[1] in _S7PLUS_VERSIONS):
+                return "S7"
+            if _opens_osi_message(data, pos + length - start):
+                return "ICCP" if _ICCP_NAMES.search(payload) else "MMS" if _IEC61850_NAMES.search(payload) else "OSI"
+        pos += length
+    return ""
 
-        frames, remainder = self._complete_frames(payload)
-        if remainder and not flags & 0x05:
-            if len(self._streams) >= _MAX_TPKT_TCP_STREAMS:
-                self._streams.popitem(last=False)
-                self._report_limit()
-            self._streams[key] = (
-                (sequence + original_length + int(bool(flags & 0x02))) & 0xFFFFFFFF,
-                remainder,
-            )
-        elif remainder:
-            self._report_incomplete()
-        return b"".join(frames)
 
-    def _complete_frames(self, data: bytes) -> tuple[list[bytes], bytes]:
-        # A cursor, not ``data = data[n:]``: that copied the rest once per
-        # frame, a gigabyte for one 64 KB segment of two-byte headers.
-        frames: list[bytes] = []
-        pos = 0
-        end = len(data)
-        while pos < end:
-            start = data.find(b"\x03\x00", pos)
-            if start < 0:
-                remainder = b"\x03" if data.endswith(b"\x03") else b""
-                if end - pos > len(remainder):
-                    self._report_framing()
-                return frames, remainder
-            if start > pos:
-                self._report_framing()
-                pos = start
-            if end - pos < 4:
-                return frames, data[pos:]
-            frame_length = int.from_bytes(data[pos + 2 : pos + 4], "big")
-            if frame_length < 7:
-                self._report_framing()
-                pos += 2
-                continue
-            if end - pos < frame_length:
-                return frames, data[pos:]
-            frames.append(data[pos : pos + frame_length])
-            pos += frame_length
-        return frames, b""
+class _ConnectionGate:
+    """Lets through the packets of a shared port's connections that carry one
+    protocol. S7, MMS and ICCP all use tcp/102, so the port alone made one
+    connection count as S7 and as MMS, and S7 bytes read as MMS services.
 
-    def _report(self, message: str) -> None:
-        if message not in self.errors:
-            self.errors.append(message)
+    The first payload that says what a connection carries decides it. Until
+    then its packets wait, so the handshake before it counts as well and the
+    capture is still read once. A connection that never says is S7's, and one
+    of the ISO session layer without a telling name is MMS's."""
 
-    def _report_framing(self) -> None:
-        self._report(
-            f"Malformed {self.protocol_name} TPKT framing; invalid bytes or length discarded."
-        )
+    _MAX_WAITING = 64  # packets of one connection
+    _MAX_CONNECTIONS = 1024
+    _TAKES = {"S7": ("S7", ""), "MMS": ("MMS", "OSI"), "ICCP": ("ICCP",)}
 
-    def _report_gap(self) -> None:
-        self._report(
-            f"{self.protocol_name} TCP sequence gap discarded an incomplete TPKT frame."
-        )
+    def __init__(self, protocol: str) -> None:
+        self.takes = self._TAKES[protocol]
+        self.open = ("",) if protocol == "S7" else ("", "OSI")  # what leaves it undecided
+        self.carries: dict[frozenset, str] = {}
+        self.waiting: OrderedDict[frozenset, list[tuple[object, _Matched]]] = OrderedDict()
+        self.hints: dict[frozenset, str] = {}
 
-    def _report_incomplete(self) -> None:
-        self._report(
-            f"{self.protocol_name} TCP stream ended with an incomplete TPKT frame."
-        )
+    def admit(self, pkt: object, match: _Matched) -> list[tuple[object, _Matched]]:
+        """The packets that can be analysed now that ``pkt`` was seen."""
+        ends = frozenset(((match.src, match.sport), (match.dst, match.dport)))
+        kind = self.carries.get(ends)
+        if kind is not None:
+            return [(pkt, match)] if kind in self.takes else []
+        if not match.payload:
+            return []
+        queue = self.waiting.setdefault(ends, [])
+        queue.append((pkt, match))
+        kind = tpkt_carries(b"".join(m.payload for _, m in queue if (m.src, m.sport) == (match.src, match.sport)))
+        if kind:
+            self.hints[ends] = kind
+        if kind not in self.open or len(queue) >= self._MAX_WAITING:
+            return self._decide(ends)
+        if len(self.waiting) > self._MAX_CONNECTIONS:
+            return self._decide(next(iter(self.waiting)))
+        return []
 
-    def _report_limit(self) -> None:
-        self._report(
-            f"{self.protocol_name} TCP stream limit reached; oldest partial stream discarded."
-        )
+    def _decide(self, ends: frozenset) -> list[tuple[object, _Matched]]:
+        kind = self.carries[ends] = self.hints.pop(ends, "")
+        queue = self.waiting.pop(ends)
+        return queue if kind in self.takes else []
 
-    def finish(self) -> None:
-        if self._streams:
-            self._report_incomplete()
-            self._streams.clear()
+    def finish(self) -> list[tuple[object, _Matched]]:
+        """The packets of the connections that never said what they carry."""
+        return [item for ends in list(self.waiting) for item in self._decide(ends)]
 
 
 def _strip_padding(layer: object) -> bytes:
@@ -591,9 +499,11 @@ def _record_payload(pkt: object, record: list) -> bytes:
     payload = record[4]
     if payload is None:
         layer = record[3]
-        if layer is None:  # lite packet: its own bytes, unless scapy dissects further
-            payload = pkt.lite_payload()  # type: ignore[attr-defined]
-            if payload is None:
+        if layer is None:  # lite packet: its own bytes
+            whole = pkt.wire_payload()  # type: ignore[attr-defined]
+            if whole is not None:
+                payload = whole[0]
+            else:
                 layer = pkt.materialize().getlayer(TCP if record[0] else UDP)  # type: ignore[attr-defined]
         if payload is None:
             payload = _strip_padding(layer.payload) if layer is not None else b""
@@ -628,29 +538,14 @@ def _tcp_seq_flags(pkt: object) -> tuple[int, int] | None:
     return int(getattr(tcp, "seq", 0)), int(getattr(tcp, "flags", 0))
 
 
-def _extract_transport(pkt: object) -> tuple[bool, str, str, int, int, bytes]:
-    """``(has_transport, src, dst, sport, dport, payload)`` for a TCP/UDP packet.
-
-    Kept for the analyzers with their own packet loop (cip, enip,
-    ot_commands). Shares the per-packet transport record, padding stripped.
-    """
-    record = _transport_record(pkt)
-    if record is None:
-        return False, "?", "?", 0, 0, b""
-    payload = _record_payload(pkt, record)
-    src, dst = _record_endpoints(pkt, record)
-    return True, src, dst, record[1], record[2], payload
-
-
 def _match_ports(
     pkt: object,
     tcp_ports: set[int],
     udp_ports: set[int],
     signature_matcher: SignatureMatcher | None,
-    cache: dict | None = None,
-    require_signature: bool = False,
 ) -> _Matched | None:
-    """Port/signature classification for TCP- and UDP-carried protocols."""
+    """Port/signature classification for TCP- and UDP-carried protocols. One
+    that has its ports on UDP alone is not looked for in TCP."""
     record = _transport_record(pkt)
     if record is None:
         return None
@@ -658,21 +553,17 @@ def _match_ports(
     server_ports = tcp_ports if is_tcp else udp_ports
 
     # Classify by port only when the OT port is the *server* side: the
-    # destination (client -> server) or the source with an ephemeral
+    # destination (client -> server) or the source with a client-port
     # destination (server -> client response). A bare "sport or dport in
     # ports" test misclassifies any flow whose ephemeral source port happens
     # to equal an OT port number. Signature matches are always honored.
-    matches_port = (dport in server_ports and not foreign_service_reply(sport, server_ports)) or (
-        sport in server_ports and dport >= _PORT_SERVER_EPHEMERAL_MIN
-    )
-    if not matches_port and signature_matcher is None:
+    matches_port = on_server_port(sport, dport, server_ports)
+    if not matches_port and (signature_matcher is None or not server_ports and (tcp_ports or udp_ports)):
         return None  # no payload work for the ~all packets that cannot match
     payload = _record_payload(pkt, record)
     matches_sig = bool(signature_matcher and payload and signature_matcher(payload))
     if not matches_port and not matches_sig:
         return None
-    if require_signature and not matches_sig:
-        return None  # a sub-protocol of a shared port (UMAS on Modbus/502)
 
     src, dst = _record_endpoints(pkt, record)
     return _Matched(
@@ -684,6 +575,7 @@ def _match_ports(
         is_request=dport in server_ports,
         is_response=sport in server_ports,
         session_key=f"{src}:{sport} -> {dst}:{dport}",
+        transport="TCP" if is_tcp else "UDP",
     )
 
 
@@ -701,11 +593,9 @@ def _port_prefilter(
             return False
         sport, dport = lite[1], lite[2]
         server_ports = tcp_ports if lite[0] else udp_ports
-        if (dport in server_ports and not foreign_service_reply(sport, server_ports)) or (
-            sport in server_ports and dport >= _PORT_SERVER_EPHEMERAL_MIN
-        ):
+        if on_server_port(sport, dport, server_ports):
             return True
-        if signature_matcher is None:
+        if signature_matcher is None or not server_ports and (tcp_ports or udp_ports):
             return False
         # A signature can only match a non-empty payload (or one only scapy
         # can produce: payload_start -1).
@@ -721,9 +611,15 @@ def _ethertype_prefilter(ethertype: int) -> Callable[[object], bool]:
     return keep
 
 
+def is_group_mac(address: str) -> bool:
+    """A multicast or broadcast address of Ethernet."""
+    return address[1:2] in tuple("13579bdfBDF") and address[2:3] == ":"
+
+
 def _match_ethertype(pkt: object, ethertype: int) -> _Matched | None:
     """EtherType classification for L2 protocols (GOOSE, SV, PROFINET RT, …).
-    Endpoints are MAC addresses; every frame counts as a request."""
+    Endpoints are MAC addresses, and who asks is for the reader to say, else
+    the one who spoke first."""
     if type(pkt) is LitePacket:
         lite = pkt.lite_ether(ethertype)
         if lite is None:
@@ -732,7 +628,7 @@ def _match_ethertype(pkt: object, ethertype: int) -> _Matched | None:
             src, dst, payload = lite
             return _Matched(
                 src=src, dst=dst, sport=0, dport=0, payload=payload,
-                is_request=True, is_response=False, session_key=f"{src} -> {dst}",
+                is_request=False, is_response=False, session_key=f"{src} -> {dst}",
             )
         pkt = pkt.materialize()
     ether = pkt.getlayer(Ether) if Ether is not None else None  # type: ignore[attr-defined]
@@ -747,18 +643,17 @@ def _match_ethertype(pkt: object, ethertype: int) -> _Matched | None:
         payload_layer = getattr(payload_layer, "payload", None)
     if inner_type != ethertype:
         return None
-    payload = _strip_padding(payload_layer) if payload_layer is not None else b""
+    # What the frame holds, whatever scapy makes of it (the same as from a light record).
+    payload = getattr(payload_layer, "original", b"") or _strip_padding(payload_layer)
     return _Matched(
         src=src, dst=dst, sport=0, dport=0, payload=payload,
-        is_request=True, is_response=False, session_key=f"{src} -> {dst}",
+        is_request=False, is_response=False, session_key=f"{src} -> {dst}",
     )
 
 
-_ANOMALY_CAP = 200
-_ARTIFACT_CAP = 200
 _COMMAND_EVENT_CAP = 5000
+_FLOW_CAP = 20_000
 _VLAN_ETHERTYPES = {0x8100, 0x88A8, 0x9100}
-_MAX_TPKT_TCP_STREAMS = 256
 
 
 class _PassEnd:
@@ -770,59 +665,134 @@ class _PassEnd:
         self.stats = stats
 
 
+def _sides(
+    match: _Matched, spoke: dict[frozenset, tuple[str, str, int]], reader: "OtReader | None" = None
+) -> tuple[str, str, int]:
+    """Client, device and the device's port: by what the packet says, by the
+    protocol's port, else (both ends use it, or neither) by who spoke first.
+    Where a device answers from ports of its own (``reader.one_port``), all
+    that it says counts under the port that it is asked on."""
+    by_port = match.is_request != match.is_response
+    asks = reader.role(match.payload) if reader is not None and match.payload and not (reader.by_port and by_port) else None
+    if asks is None and by_port:
+        asks = match.is_request
+    ends = frozenset(((match.src, match.sport), (match.dst, match.dport)))
+    if asks is not None:
+        # Among equals either end may use a port of its own: the other tells the protocol then.
+        port = match.dport if (match.is_request if by_port else asks) else match.sport
+        sides = (match.src, match.dst, port) if asks else (match.dst, match.src, port)
+        if reader is not None and reader.one_port:
+            return (*sides[:2], reader.one_port)
+        if not by_port:
+            spoke[ends] = sides
+        return sides
+    if ends not in spoke:
+        answers = not match.is_request and sender_serves(match.sport, match.dport)
+        spoke[ends] = (match.dst, match.src, match.sport) if answers else (match.src, match.dst, match.dport)
+    return spoke[ends]
+
+
+def _talk(match: _Matched, sides: tuple[str, str, int], reader: "OtReader") -> tuple["Talk", bool]:
+    """The connection of a packet, and whether its client sent the packet."""
+    from .ot_acts import Talk
+
+    client, server, port = sides
+    if reader.one_port:
+        return Talk(client, 0, server, port), match.src == client if client != server else bool(reader.role(match.payload))
+    asks = match.src == client if client != server else match.dport == port
+    return Talk(client, match.sport if match.dport == port else match.dport, server, port), asks
+
+
+def _heard(reader: "OtReader", pkt: object, match: _Matched, talk: tuple["Talk", bool], ts: float) -> list[str]:
+    """The names of the messages that a packet brings to light."""
+    segment = transport_of(pkt)
+    return reader.feed(match.payload, *talk, (match.number, ts), segment[5] if segment and segment[0] else None, segment[8] if segment else 0)
+
+
 def _industrial_steps(
     path: Path,
     protocol_name: str,
     *,
     classify: Callable[[object], "_Matched | None"],
     command_parser: CommandParser | None,
-    artifact_parser: ArtifactParser | None,
-    anomaly_detector: AnomalyDetector | None,
-    enable_enrichment: bool,
-    scanning_check: bool,
-    payload_reassembler: PayloadReassembler | None = None,
+    step: str = "",
+    home: frozenset[tuple[str, int]] = frozenset(),
+    reader: "OtReader | None" = None,
+    gate: _ConnectionGate | None = None,
+    within: str = "",
+    passed: PassStats | None = None,
 ) -> Generator[None, object, IndustrialAnalysis]:
     """One protocol's share of an industrial pass: a generator that is sent
     every packet the pass hands it, then a :class:`_PassEnd`, and returns the
-    protocol's analysis (see :func:`_industrial_passes`)."""
-    analysis = IndustrialAnalysis(path=path)
-    # Collapse identical per-packet detector findings (same title/src/dst/detail)
-    # to one — OT detectors that emit an anomaly per packet otherwise flood the
-    # cap with thousands of identical entries (e.g. one "Control Object
-    # Operation" per DNP3 packet) and bury the distinct findings.
-    seen_anomalies: set[tuple[str, str, str, str]] = set()
-    seen_artifacts: set[str] = set()
+    protocol's analysis (see :func:`_industrial_passes`). ``passed`` counts
+    the packets that went by."""
+    analysis = IndustrialAnalysis(path=path, protocol=protocol_name)
     start_time = None
     last_time = None
     payload_sizes: list[int] = []
     packet_sizes: list[int] = []
-    session_last_ts: dict[str, float] = {}
-    session_intervals: dict[str, list[float]] = defaultdict(list)
-    session_endpoints: dict[str, tuple[str, str]] = {}
-    src_requests: Counter[str] = Counter()
-    src_responses: Counter[str] = Counter()
-    src_dst_bytes: dict[str, Counter[str]] = defaultdict(Counter)
-    detector = anomaly_detector or _default_anomalies
+    spoke: dict[frozenset, tuple[str, str, int]] = {}
+    flows: dict[tuple[str, str, int, str], IndustrialFlow] = {}
     skipped = 0
     first_error: str | None = None
 
+    stats = None
+    ready: deque[tuple[object, _Matched]] = deque()  # held back by the gate, now due
     while True:
-        pkt = yield
-        if type(pkt) is _PassEnd:
-            stats = pkt.stats
+        if ready:
+            pkt, match = ready.popleft()
+            pkt_len = packet_length(pkt)
+            ts = safe_float(getattr(pkt, "time", 0))
+        elif stats is not None:
             break
-        analysis.total_packets += 1
-        pkt_len = packet_length(pkt)
-        analysis.total_bytes += pkt_len
-        ts = safe_float(getattr(pkt, "time", 0))
-        if start_time is None:
-            start_time = ts
-        last_time = ts
+        else:
+            pkt = yield
+            if type(pkt) is _PassEnd:
+                stats = pkt.stats
+                if gate is not None:
+                    ready.extend(gate.finish())
+                continue
+            analysis.total_packets += 1
+            pkt_len = packet_length(pkt)
+            analysis.total_bytes += pkt_len
+            ts = safe_float(getattr(pkt, "time", 0))
+            if start_time is None or last_time is None:
+                start_time = last_time = ts
+            elif ts < start_time:
+                start_time = ts
+            elif ts > last_time:
+                last_time = ts
+            match = None
 
         try:
-            match = classify(pkt)
             if match is None:
+                match = classify(pkt)
+                if match is None:
+                    continue
+                match.number = frame_number(pkt, passed.position(analysis.total_packets) if passed is not None else analysis.total_packets)
+                if gate is not None:
+                    ready.extend(gate.admit(pkt, match))
+                    continue
+
+            if reader is not None and reader.waiting:
+                segment = _tcp_seq_flags(pkt)
+                if segment is not None and segment[1] & 0x10:
+                    reader.acknowledged(*_talk(match, _sides(match, spoke, reader), reader), tcp_ack_of(pkt) or 0)
+
+            # A bare ACK, SYN or FIN carries no message: it is TCP's, not a
+            # packet (nor a "request") of the protocol.
+            if not match.payload and not cut_short(pkt):
+                segment = _tcp_seq_flags(pkt) if reader is not None else None
+                if segment is not None and segment[1] & 0x02:
+                    reader.opened(*_talk(match, _sides(match, spoke, reader), reader), segment[0])  # type: ignore[union-attr, arg-type]
                 continue
+
+            commands = []
+            if within:  # only what holds this protocol's messages counts
+                talk = _talk(match, _sides(match, spoke, reader), reader)  # type: ignore[arg-type]
+                commands = _heard(reader, pkt, match, talk, ts)  # type: ignore[arg-type]
+                if not commands and not reader.begun(match.payload, *talk):  # type: ignore[union-attr]
+                    continue
 
             analysis.protocol_packets += 1
             analysis.protocol_bytes += pkt_len
@@ -833,44 +803,35 @@ def _industrial_steps(
                 analysis.ports[match.sport] += 1
             if match.dport:
                 analysis.ports[match.dport] += 1
-            payload = match.payload
-            parser_payload = (
-                payload_reassembler(pkt, match)
-                if payload_reassembler is not None
-                else payload
-            )
+            payload_sizes.append(len(match.payload))
+            packet_sizes.append(pkt_len)
+            client, server, port = _sides(match, spoke, reader)
+            if match.src == client:
+                analysis.requests += 1
+            else:
+                analysis.responses += 1
+            for hosts, address in ((analysis.client_ips, client), (analysis.server_ips, server)):
+                if is_unicast_host_ip(address) if match.transport else not is_group_mac(address):  # a group address is no host
+                    hosts[address] += 1
+            flow = flows.get((client, server, port, match.transport))
+            if flow is None and len(flows) < _FLOW_CAP:
+                flow = flows[client, server, port, match.transport] = IndustrialFlow(
+                    client, server, port, match.transport, first_seen=ts, last_seen=ts)
+            if flow is not None:
+                flow.packets += 1
+                flow.bytes += pkt_len
+                flow.first_seen, flow.last_seen = min(flow.first_seen, ts), max(flow.last_seen, ts)
 
-            if enable_enrichment:
-                payload_sizes.append(len(payload))
-                packet_sizes.append(pkt_len)
-                key = match.session_key
-                session_endpoints.setdefault(key, (match.src, match.dst))
-                if key in session_last_ts and ts is not None:
-                    interval = ts - session_last_ts[key]
-                    if interval >= 0:
-                        session_intervals[key].append(interval)
-                if ts is not None:
-                    session_last_ts[key] = ts
-                if match.is_request and not match.is_response:
-                    analysis.requests += 1
-                    analysis.client_ips[match.src] += 1
-                    analysis.server_ips[match.dst] += 1
-                    src_requests[match.src] += 1
-                elif match.is_response and not match.is_request:
-                    analysis.responses += 1
-                    analysis.client_ips[match.dst] += 1
-                    analysis.server_ips[match.src] += 1
-                    src_responses[match.src] += 1
-                if payload:
-                    src_dst_bytes[match.src][match.dst] += len(payload)
-
-            commands = list(command_parser(parser_payload)) if command_parser else []
+            if reader is None:
+                commands = list(command_parser(match.payload)) if command_parser else []
+            elif not within:
+                commands = _heard(reader, pkt, match, _talk(match, (client, server, port), reader), ts)
             if commands:
                 analysis.commands.update(commands)
                 # Attribute command endpoints to the request (client -> server)
                 # direction only, so a service isn't listed as both "A -> B" and
                 # "B -> A" for one request/response exchange.
-                if enable_enrichment and (match.is_request or not match.is_response):
+                if match.is_request or not match.is_response:
                     for cmd in commands:
                         endpoints = analysis.service_endpoints.setdefault(str(cmd), Counter())
                         endpoints[f"{match.src} -> {match.dst}"] += 1
@@ -879,36 +840,6 @@ def _industrial_steps(
                         analysis.command_events.append(
                             IndustrialCommandEvent(ts=ts, src=match.src, dst=match.dst, command=str(cmd))
                         )
-
-            artifacts = (
-                _default_artifacts(parser_payload)
-                if artifact_parser is None
-                else list(artifact_parser(parser_payload))
-            )
-            for kind, detail in artifacts:
-                key = f"{kind}:{detail}"
-                if key in seen_artifacts:
-                    continue
-                seen_artifacts.add(key)
-                if len(analysis.artifacts) < _ARTIFACT_CAP:
-                    analysis.artifacts.append(
-                        IndustrialArtifact(kind=kind, detail=detail, src=match.src, dst=match.dst, ts=ts)
-                    )
-
-            for anomaly in detector(
-                parser_payload, match.src, match.dst, ts, commands
-            ):
-                akey = (
-                    str(getattr(anomaly, "title", "")),
-                    str(getattr(anomaly, "src", "")),
-                    str(getattr(anomaly, "dst", "")),
-                    str(getattr(anomaly, "description", "")),
-                )
-                if akey in seen_anomalies:
-                    continue
-                seen_anomalies.add(akey)
-                if len(analysis.anomalies) < _ANOMALY_CAP:
-                    analysis.anomalies.append(anomaly)
         except Exception as exc:  # noqa: BLE001 — one bad packet must not end the pass
             skipped += 1
             if first_error is None:
@@ -917,95 +848,30 @@ def _industrial_steps(
     if stats.active:
         analysis.total_packets = stats.packets
         analysis.total_bytes = stats.bytes
-        if stats.first is not None:
-            start_time = safe_float(getattr(stats.first, "time", 0))
-            last_time = safe_float(getattr(stats.last, "time", 0))
+        if stats.earliest is not None:
+            start_time = safe_float(getattr(stats.earliest, "time", 0))
+            last_time = safe_float(getattr(stats.latest, "time", 0))
     if skipped:
         analysis.errors.append(
-            f"{skipped} packet(s) skipped by the {protocol_name} parser "
+            f"{plural(skipped, 'packet')} skipped by the {protocol_name} parser "
             f"(first error: {first_error}); counts are lower bounds."
         )
     if start_time is not None and last_time is not None:
         analysis.duration = last_time - start_time
         analysis.first_seen, analysis.last_seen = start_time, last_time
 
-    if enable_enrichment:
-        analysis.packet_size_buckets = _bucketize(packet_sizes)
-        analysis.payload_size_buckets = _bucketize(payload_sizes)
-
-        if scanning_check:
-            for src, dsts in src_dst_bytes.items():
-                unique_dsts = len(dsts)
-                req_count = src_requests.get(src, 0)
-                resp_count = src_responses.get(src, 0)
-                if unique_dsts >= 20 and req_count > resp_count * 2 and len(analysis.anomalies) < _ANOMALY_CAP:
-                    sample_dsts = ", ".join(
-                        str(d) for d, _b in sorted(dsts.items(), key=lambda kv: kv[1], reverse=True)[:6]
-                    )
-                    analysis.anomalies.append(
-                        IndustrialAnomaly(
-                            severity="MEDIUM",
-                            title=f"{protocol_name} Scanning/Probing",
-                            description=f"Source contacted {unique_dsts} endpoints with low response rate.",
-                            src=src, dst="*", ts=0.0,
-                            attack="T0846 Remote System Discovery",
-                            evidence=[
-                                f"{unique_dsts} unique destinations",
-                                f"requests={req_count} responses={resp_count}",
-                                f"top dst: {sample_dsts}",
-                            ],
-                        )
-                    )
-
-        for session_key, intervals in session_intervals.items():
-            if len(intervals) < 6:
-                continue
-            avg = sum(intervals) / len(intervals)
-            if avg <= 0:
-                continue
-            variance = sum((x - avg) ** 2 for x in intervals) / len(intervals)
-            cv = (variance**0.5) / avg
-            if cv <= 0.2 and 1.0 <= avg <= 300.0:
-                # Endpoints come from the session record, not from re-parsing
-                # the "src:port -> dst:port" key, which cut IPv6 addresses at
-                # their first colon.
-                src_ip, dst_ip = session_endpoints.get(session_key, ("?", "?"))
-                # Low-jitter regular intervals are normal SCADA polling; only an
-                # EXTERNAL destination makes periodic OT traffic a beacon/C2 lead.
-                if not _is_public_ip(dst_ip):
-                    continue
-                if len(analysis.anomalies) < _ANOMALY_CAP:
-                    analysis.anomalies.append(
-                        IndustrialAnomaly(
-                            severity="LOW",
-                            title=f"Possible {protocol_name} Beaconing",
-                            description=f"Regular interval traffic (~{avg:.2f}s) observed.",
-                            src=src_ip, dst=dst_ip, ts=0.0,
-                            attack="T0869 Standard Application Layer Protocol",
-                            evidence=[
-                                f"mean interval ~{avg:.2f}s (CV={cv:.2f}, n={len(intervals)})",
-                                f"external destination {dst_ip}",
-                            ],
-                        )
-                    )
-
-        for src, dsts in src_dst_bytes.items():
-            for dst, byte_count in dsts.items():
-                if byte_count >= 5_000_000 and _is_public_ip(dst) and len(analysis.anomalies) < _ANOMALY_CAP:
-                    analysis.anomalies.append(
-                        IndustrialAnomaly(
-                            severity="MEDIUM",
-                            title=f"Possible {protocol_name} Data Exfiltration",
-                            description=f"{byte_count} bytes sent to public IP.",
-                            src=src, dst=dst, ts=0.0,
-                            attack="T0883 Internet Accessible Device",
-                            evidence=[f"{byte_count:,} bytes to public IP {dst}"],
-                        )
-                    )
-
+    analysis.packet_size_buckets = _bucketize(packet_sizes)
+    analysis.payload_size_buckets = _bucketize(payload_sizes)
+    analysis.flows = sorted(flows.values(), key=lambda row: (-row.packets, row.client, row.server, row.port))
+    if reader is not None:
+        reader.disown(analysis)
+    exposed = exposure_anomaly(protocol_name, [(row.client, row.server, row.packets, row.first_seen) for row in analysis.flows])
+    for anomaly in [*([exposed] if exposed is not None else []), *unusual_port_anomalies(protocol_name, step, path, analysis.flows, home)]:
+        anomaly.told_by = within
+        analysis.anomalies.append(anomaly)
+    if reader is not None:
+        reader.finish(analysis)
     return analysis
-
-
 
 
 def _industrial_passes(
@@ -1020,9 +886,8 @@ def _industrial_passes(
     for one or several protocols over one read of the capture.
 
     ``classify`` decides whether a packet belongs to the protocol and returns
-    its endpoints/payload/role; everything after that — counters, command and
-    artifact extraction, per-packet anomaly detection with de-duplication,
-    size buckets, cadence (beaconing) and exfiltration checks — is shared.
+    its endpoints/payload/role; everything after that — counters, size buckets
+    and who talked to whom — is shared.
     Was two ~250-line copies that had already drifted apart.
 
     A packet that raises inside a protocol parser is counted and skipped;
@@ -1042,10 +907,11 @@ def _industrial_passes(
     """
     steps = []
     filters = []
+    stats = PassStats()
     for spec in specs:
         spec = dict(spec)
         filters.append(spec.pop("prefilter", None))
-        gen = _industrial_steps(path, **spec)
+        gen = _industrial_steps(path, passed=stats, **spec)
         next(gen)
         steps.append(gen)
     if len(filters) == 1:
@@ -1058,7 +924,6 @@ def _industrial_passes(
             return False
     else:
         combined = None
-    stats = PassStats()
     single = len(steps) == 1
     for pkt in iter_packets(
         path,
@@ -1094,15 +959,13 @@ def analyze_port_protocol(
     udp_ports: set[int] | None = None,
     signature_matcher: SignatureMatcher | None = None,
     command_parser: CommandParser | None = None,
-    artifact_parser: ArtifactParser | None = None,
-    anomaly_detector: AnomalyDetector | None = None,
-    enable_enrichment: bool = False,
     show_status: bool = True,
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
-    payload_reassembler: PayloadReassembler | None = None,
+    reader: "OtReader | None" = None,
     port_key: str | None = None,
-    signature_required: bool = False,
+    within: str = "",
+    connection_carries: str = "",
 ) -> IndustrialAnalysis:
     """Analyse a TCP/UDP-carried OT protocol. Returns a fresh object every
     call (not memoized) so callers may post-process it in place.
@@ -1110,6 +973,8 @@ def analyze_port_protocol(
     ``port_key`` names the analyzer step (``"s7"``, ``"fins"`` ...) so ports
     registered with ``--decode-as`` (or by payload-structure auto-detection)
     are matched as server ports exactly like the protocol's registered ones.
+    A ``reader`` sees whole messages, and each request with its answer;
+    ``command_parser`` only names what a packet holds.
     """
     spec = port_protocol_spec(
         path,
@@ -1118,12 +983,10 @@ def analyze_port_protocol(
         udp_ports=udp_ports,
         signature_matcher=signature_matcher,
         command_parser=command_parser,
-        artifact_parser=artifact_parser,
-        anomaly_detector=anomaly_detector,
-        enable_enrichment=enable_enrichment,
-        payload_reassembler=payload_reassembler,
+        reader=reader,
         port_key=port_key,
-        signature_required=signature_required,
+        within=within,
+        connection_carries=connection_carries,
     )
     return analyze_protocols_together(path, [spec], show_status=show_status, packets=packets, meta=meta)[0]
 
@@ -1136,17 +999,18 @@ def port_protocol_spec(
     udp_ports: set[int] | None = None,
     signature_matcher: SignatureMatcher | None = None,
     command_parser: CommandParser | None = None,
-    artifact_parser: ArtifactParser | None = None,
-    anomaly_detector: AnomalyDetector | None = None,
-    enable_enrichment: bool = False,
-    payload_reassembler: PayloadReassembler | None = None,
+    reader: "OtReader | None" = None,
     port_key: str | None = None,
-    signature_required: bool = False,
+    within: str = "",
+    connection_carries: str = "",
 ) -> dict:
     """What :func:`analyze_port_protocol` analyses, for
-    :func:`analyze_protocols_together`. ``signature_required`` claims a packet
-    on a registered port only when its payload also matches the signature
-    (a protocol sharing another's port, as UMAS shares Modbus/TCP 502)."""
+    :func:`analyze_protocols_together`. ``within`` names the protocol whose
+    messages carry this one's (Modbus, for UMAS): only packets that hold a
+    message for which ``reader.ours`` stands count, and what there is to tell
+    about the connection itself is told by that other protocol's analysis.
+    ``connection_carries`` ("S7", "MMS" or "ICCP") claims a TPKT connection
+    only when it carries that protocol (see :func:`tpkt_carries`)."""
     if TCP is None and UDP is None:
         return {"unavailable": "Scapy unavailable (TCP/UDP missing)"}
     from .port_overrides import extra_ports
@@ -1155,42 +1019,15 @@ def port_protocol_spec(
     udp_set = set(udp_ports or ()) | extra_ports(port_key, "udp", path)
     return {
         "protocol_name": protocol_name,
-        "classify": lambda pkt: _match_ports(pkt, tcp_set, udp_set, signature_matcher,
-                                             require_signature=signature_required),
+        "classify": lambda pkt: _match_ports(pkt, tcp_set, udp_set, signature_matcher),
+        "within": within,
+        "gate": _ConnectionGate(connection_carries) if connection_carries else None,
         "prefilter": _port_prefilter(tcp_set, udp_set, signature_matcher),
         "command_parser": command_parser,
-        "artifact_parser": artifact_parser,
-        "anomaly_detector": anomaly_detector,
-        "enable_enrichment": enable_enrichment,
-        "scanning_check": True,
-        "payload_reassembler": payload_reassembler,
+        "step": port_key or "",
+        "home": frozenset({("TCP", port) for port in tcp_ports or ()} | {("UDP", port) for port in udp_ports or ()}),
+        "reader": reader,
     }
-
-
-def analyze_ethertype_protocol(
-    path: Path,
-    protocol_name: str,
-    ethertype: int,
-    command_parser: CommandParser | None = None,
-    artifact_parser: ArtifactParser | None = None,
-    anomaly_detector: AnomalyDetector | None = None,
-    enable_enrichment: bool = False,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> IndustrialAnalysis:
-    """Analyse an EtherType-carried (L2) OT protocol. Returns a fresh object
-    every call (not memoized) so callers may post-process it in place."""
-    spec = ethertype_protocol_spec(
-        path,
-        protocol_name,
-        ethertype,
-        command_parser=command_parser,
-        artifact_parser=artifact_parser,
-        anomaly_detector=anomaly_detector,
-        enable_enrichment=enable_enrichment,
-    )
-    return analyze_protocols_together(path, [spec], show_status=show_status, packets=packets, meta=meta)[0]
 
 
 def ethertype_protocol_spec(
@@ -1199,12 +1036,9 @@ def ethertype_protocol_spec(
     ethertype: int,
     *,
     command_parser: CommandParser | None = None,
-    artifact_parser: ArtifactParser | None = None,
-    anomaly_detector: AnomalyDetector | None = None,
-    enable_enrichment: bool = False,
+    reader: "OtReader | None" = None,
 ) -> dict:
-    """What :func:`analyze_ethertype_protocol` analyses, for
-    :func:`analyze_protocols_together`."""
+    """A protocol right on Ethernet, for :func:`analyze_protocols_together`."""
     if Ether is None:
         return {"unavailable": "Scapy unavailable (Ether missing)"}
     return {
@@ -1212,10 +1046,7 @@ def ethertype_protocol_spec(
         "classify": lambda pkt: _match_ethertype(pkt, ethertype),
         "prefilter": _ethertype_prefilter(ethertype),
         "command_parser": command_parser,
-        "artifact_parser": artifact_parser,
-        "anomaly_detector": anomaly_detector,
-        "enable_enrichment": enable_enrichment,
-        "scanning_check": False,
+        "reader": reader,
     }
 
 

@@ -238,7 +238,7 @@ class TestWhatIsNoMessage:
         wire.client(get("/1"))
         wire.server(b"HTTP/1.1 200\r\nServer: nginx\r\nContent-Length: 0\r\n\r\n")
         (request,) = wire.summary().requests
-        assert (request.response_code, request.response_name) == (200, "-")
+        assert (request.response_code, request.response_name) == (200, "")
 
 
 class TestConversations:

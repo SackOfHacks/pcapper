@@ -1,21 +1,17 @@
-"""Service endpoints proven from payload by the protocol analyzers.
+"""Which protocol a port really carries, proven by its messages.
 
-``--protocols`` and ``--services`` name traffic from a port table: a VNC
-repeater on 5500, or VNC moved to any other port, was "TCP/5500" while
-``--vnc`` had read the RFB handshake off the same flow. This module hands
-those reports what the protocol analyses proved, keyed by the endpoint that
-serves it (the listening side), so a label follows the protocol, not the
-port. The port table stays the fallback for everything not listed here.
-
-Only payload evidence counts: a flow ``--vnc`` tracks because of its port
-alone (5900 with no RFB seen) is not "confirmed".
-"""
+``--protocols`` names traffic by the server's port. A viewer or a TLS server on
+a port of its own is then just "TCP", and something else on port 443 is
+"HTTPS". What ``--services`` heard there goes before the port."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from .pcap_cache import PcapMeta
+from .port_overrides import HOME_PORTS, overrides
+from .services import analyze_services, port_name
 from .utils import call_with_packet_view
 from .vnc import analyze_vnc
 
@@ -26,20 +22,25 @@ def confirmed_tcp_endpoints(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> dict[tuple[str, int], str]:
-    """``{(server_ip, server_port): label}`` for TCP services a protocol
-    analysis proved from payload in ``path``."""
+    """``{(server address, port): protocol}`` of the servers whose messages
+    tell more than their port."""
     found: dict[tuple[str, int], str] = {}
-    try:
-        summary = call_with_packet_view(analyze_vnc, path, show_status=False, packets=packets, meta=meta)
-    except Exception:  # noqa: BLE001 - a label source must never break --protocols
-        return found
-    for conv in getattr(summary, "conversations", None) or []:
-        if not (conv.server_banner or conv.client_banner or conv.repeater_id):
+    view: dict[str, object] = {"packets": packets, "meta": meta, "show_status": False}
+    for asset in call_with_packet_view(analyze_services, path, **view).assets:
+        if asset.protocol != "TCP":
             continue
-        # The listening side: the viewer / repeater of a reverse connection,
-        # the desktop otherwise.
-        if conv.reverse:
-            found[(conv.client_ip, int(conv.client_port))] = "VNC"
-        else:
-            found[(conv.server_ip, int(conv.server_port))] = "VNC"
+        if asset.service_name.startswith("not "):  # what its port is for
+            found[asset.ip, asset.port] = "TCP"
+        elif any(asset.heard):
+            found[asset.ip, asset.port] = asset.service_name
+    for conv in call_with_packet_view(analyze_vnc, path, **view).conversations:
+        if conv.reverse:  # the viewer (or a repeater) listens
+            found[conv.client_ip, conv.client_port] = "VNC"
     return found
+
+
+def moved_ports(path: Path) -> dict[tuple[bool, int], Optional[str]]:
+    """``{(is TCP, port): protocol}`` of the ports whose messages prove an OT
+    protocol, or that --decode-as declares."""
+    return {(one.transport == "tcp", one.port): port_name(HOME_PORTS[one.step], one.transport == "tcp")
+            for one in overrides(path) if one.step in HOME_PORTS}

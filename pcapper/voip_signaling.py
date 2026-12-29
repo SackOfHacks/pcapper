@@ -1,20 +1,10 @@
-"""Non-SIP VoIP call control: SCCP, MGCP, MEGACO/H.248, IAX2, H.323, UNISTIM.
+"""How telephones talk besides SIP: Cisco's Skinny (SCCP), MGCP and
+MEGACO/H.248 to gateways, IAX2 between Asterisk servers, H.323.
 
-SIP is not the whole story. A real enterprise capture routinely carries Cisco
-Skinny between handsets and CallManager, MGCP or MEGACO down to the gateways,
-H.323 on older video and trunk equipment, and IAX2 between Asterisk boxes. A
-VoIP analyzer that only reads SIP misses the call entirely on those networks.
-
-Each decoder here is deliberately targeted rather than complete: it recovers the
-fields that matter to an investigation — who registered, who dialled what, which
-digits were pressed, and any credential material — and ignores the rest of the
-protocol. Where a protocol is ASN.1-encoded (H.323), the approach is to identify
-the message and pull printable identifiers out of it rather than to implement a
-PER decoder.
-
-Split from :mod:`pcapper.voip` so each decoder can be tested against synthetic
-bytes without a capture file.
-"""
+Each reader takes what an investigation asks for -- who registered, who
+dialled what, which keys were pressed, the logons -- and leaves the rest. H.323
+is ASN.1 in packed encoding: its messages are named, and names and numbers
+picked out as printable text."""
 
 from __future__ import annotations
 
@@ -167,9 +157,6 @@ def looks_like_sccp(payload: bytes) -> bool:
 
 # --- MGCP -------------------------------------------------------------------
 MGCP_PORTS = frozenset({2427, 2727})
-MGCP_VERBS = frozenset(
-    {"CRCX", "MDCX", "DLCX", "RQNT", "NTFY", "AUEP", "AUCX", "RSIP", "EPCF"}
-)
 _MGCP_START = re.compile(
     r"^(?:(?P<verb>[A-Z]{4})\s+(?P<txn>\d+)\s+(?P<endpoint>\S+)\s+MGCP\s+"
     r"|(?P<code>\d{3})\s+(?P<rtxn>\d+))"
@@ -203,11 +190,6 @@ def parse_mgcp(text: str) -> Optional[dict]:
         if digits:
             result["digits"] = "".join(digits)
     return result
-
-
-def looks_like_mgcp(text: str) -> bool:
-    head = text[:5].strip()
-    return head[:4] in MGCP_VERBS or bool(re.match(r"^\d{3}\s+\d+", text[:12]))
 
 
 # --- MEGACO / H.248 ---------------------------------------------------------
@@ -245,29 +227,24 @@ def parse_megaco(text: str) -> Optional[dict]:
 # --- IAX2 -------------------------------------------------------------------
 IAX2_PORT = 4569
 
-IAX2_SUBCLASS_NEW = 0x01
-IAX2_FRAME_IAX = 0x06
+IAX2_FRAME_CONTROL, IAX2_FRAME_IAX = 0x04, 0x06
+IAX2_CONTROL_SUBCLASSES = {0x01: "HANGUP", 0x03: "RINGING", 0x04: "ANSWER", 0x05: "BUSY"}  # RFC 5456 8.3
 
 IAX2_IAX_SUBCLASSES = {
-    0x01: "NEW", 0x02: "PING", 0x03: "PONG", 0x04: "ACK", 0x05: "HANGUP",
-    0x06: "REJECT", 0x07: "ACCEPT", 0x08: "AUTHREQ", 0x09: "AUTHREP",
-    0x0A: "INVAL", 0x0B: "LAGRQ", 0x0C: "LAGRP", 0x0D: "REGREQ",
-    0x0E: "REGAUTH", 0x0F: "REGACK", 0x10: "REGREJ", 0x11: "REGREL",
-    0x12: "VNAK", 0x13: "DPREQ", 0x14: "DPREP", 0x15: "DIAL",
-    0x16: "TXREQ", 0x1F: "TXMEDIA", 0x20: "TRANSFER",
+    0x01: "NEW", 0x02: "PING", 0x03: "PONG", 0x04: "ACK", 0x05: "HANGUP", 0x06: "REJECT", 0x07: "ACCEPT", 0x08: "AUTHREQ", 0x09: "AUTHREP",
+    0x0A: "INVAL", 0x0B: "LAGRQ", 0x0C: "LAGRP", 0x0D: "REGREQ", 0x0E: "REGAUTH", 0x0F: "REGACK", 0x10: "REGREJ", 0x11: "REGREL", 0x12: "VNAK",
+    0x13: "DPREQ", 0x14: "DPREP", 0x15: "DIAL", 0x16: "TXREQ", 0x17: "TXCNT", 0x18: "TXACC", 0x19: "TXREADY", 0x1A: "TXREL", 0x1B: "TXREJ",
+    0x1C: "QUELCH", 0x1D: "UNQUELCH", 0x1E: "POKE", 0x1F: "PAGE", 0x20: "MWI", 0x21: "UNSUPPORTED", 0x22: "TRANSFER", 0x26: "TXMEDIA",
+    0x28: "CALLTOKEN",
 }
 
-# Information elements that carry identity or secrets.
+# The information elements that name somebody or belong to a logon (RFC 5456
+# 8.6; the numbers as Wireshark has them, too).
 IAX2_IES = {
-    0x01: "CALLED_NUMBER", 0x02: "CALLING_NUMBER", 0x04: "CALLING_NAME",
-    0x05: "CALLED_CONTEXT", 0x06: "USERNAME", 0x07: "PASSWORD",
-    0x08: "CAPABILITY", 0x09: "FORMAT", 0x0A: "LANGUAGE", 0x0B: "VERSION",
-    0x0E: "DNID", 0x0F: "AUTHMETHODS", 0x10: "CHALLENGE", 0x11: "MD5_RESULT",
-    0x12: "RSA_RESULT", 0x13: "APPARENT_ADDR", 0x14: "REFRESH",
-    0x15: "DPSTATUS", 0x16: "CALLNO", 0x17: "CAUSE", 0x18: "IAX_UNKNOWN",
-    0x19: "MSGCOUNT", 0x1A: "AUTOANSWER", 0x1B: "MUSICONHOLD",
-    0x1C: "TRANSFERID", 0x1D: "RDNIS", 0x26: "DEVICETYPE",
-    0x27: "SERVICEIDENT", 0x28: "FIRMWAREVER", 0x2F: "OSPTOKEN",
+    0x01: "CALLED_NUMBER", 0x02: "CALLING_NUMBER", 0x03: "CALLING_ANI", 0x04: "CALLING_NAME", 0x05: "CALLED_CONTEXT", 0x06: "USERNAME",
+    0x07: "PASSWORD", 0x08: "CAPABILITY", 0x09: "FORMAT", 0x0A: "LANGUAGE", 0x0B: "VERSION", 0x0D: "DNID", 0x0E: "AUTHMETHODS", 0x0F: "CHALLENGE",
+    0x10: "MD5_RESULT", 0x11: "RSA_RESULT", 0x12: "APPARENT_ADDR", 0x13: "REFRESH", 0x16: "CAUSE", 0x1C: "RDNIS", 0x20: "DEVICETYPE",
+    0x21: "SERVICEIDENT", 0x22: "FIRMWAREVER",
 }
 
 
@@ -281,12 +258,14 @@ def parse_iax2(payload: bytes) -> Optional[dict]:
     and ``AUTHREP`` the MD5 of challenge+password, so the pair is an offline
     cracking candidate, and plaintext ``PASSWORD`` IEs still occur in the wild.
     """
-    if len(payload) < 12:
+    if len(payload) < 4 or payload[0] & 0x80 and len(payload) < 12:
         return None
     if not payload[0] & 0x80:
         return {"kind": "mini"}
     frame_type = payload[10]
     subclass = payload[11]
+    if not 1 <= frame_type <= 12:  # RFC 5456 8.2
+        return None
     result: dict = {
         "kind": "full",
         "source_call": int.from_bytes(payload[0:2], "big") & 0x7FFF,
@@ -294,9 +273,8 @@ def parse_iax2(payload: bytes) -> Optional[dict]:
         "frame_type": frame_type,
         "subclass": subclass,
         "name": (
-            IAX2_IAX_SUBCLASSES.get(subclass, f"0x{subclass:02x}")
-            if frame_type == IAX2_FRAME_IAX
-            else f"frametype{frame_type}"
+            IAX2_IAX_SUBCLASSES.get(subclass, f"0x{subclass:02x}") if frame_type == IAX2_FRAME_IAX
+            else IAX2_CONTROL_SUBCLASSES.get(subclass, "CONTROL") if frame_type == IAX2_FRAME_CONTROL else f"frametype{frame_type}"
         ),
         "ies": {},
     }
@@ -322,16 +300,6 @@ def parse_iax2(payload: bytes) -> Optional[dict]:
     return result
 
 
-def looks_like_iax2(payload: bytes, sport: int, dport: int) -> bool:
-    if IAX2_PORT not in (sport, dport):
-        return False
-    if len(payload) < 4:
-        return False
-    if payload[0] & 0x80:
-        return len(payload) >= 12
-    return True
-
-
 # --- H.323 ------------------------------------------------------------------
 H225_PORT = 1720
 H225_RAS_PORTS = frozenset({1718, 1719})
@@ -346,98 +314,107 @@ Q931_MESSAGE_TYPES = {
     0x7B: "INFORMATION", 0x7D: "STATUS",
 }
 
-# RAS message names in the order of the H.225.0 RasMessage CHOICE. The index is
-# the first byte of the PER encoding, which is enough to name the message
-# without a full ASN.1 decoder.
+# RAS messages by their number (H.225.0 RasMessage); those from 25 on came with
+# later versions and are encoded another way.
+_RAS_FIRST = 25
 RAS_MESSAGES = [
-    "gatekeeperRequest", "gatekeeperConfirm", "gatekeeperReject",
-    "registrationRequest", "registrationConfirm", "registrationReject",
-    "unregistrationRequest", "unregistrationConfirm", "unregistrationReject",
-    "admissionRequest", "admissionConfirm", "admissionReject",
-    "bandwidthRequest", "bandwidthConfirm", "bandwidthReject",
-    "disengageRequest", "disengageConfirm", "disengageReject",
-    "locationRequest", "locationConfirm", "locationReject",
-    "infoRequest", "infoRequestResponse", "nonStandardMessage",
-    "unknownMessageResponse", "requestInProgress", "resourcesAvailableIndicate",
-    "resourcesAvailableConfirm", "infoRequestAck", "infoRequestNak",
+    "gatekeeperRequest", "gatekeeperConfirm", "gatekeeperReject", "registrationRequest", "registrationConfirm", "registrationReject",
+    "unregistrationRequest", "unregistrationConfirm", "unregistrationReject", "admissionRequest", "admissionConfirm", "admissionReject",
+    "bandwidthRequest", "bandwidthConfirm", "bandwidthReject", "disengageRequest", "disengageConfirm", "disengageReject",
+    "locationRequest", "locationConfirm", "locationReject", "infoRequest", "infoRequestResponse", "nonStandardMessage", "unknownMessageResponse",
+    "requestInProgress", "resourcesAvailableIndicate", "resourcesAvailableConfirm", "infoRequestAck", "infoRequestNak",
     "serviceControlIndication", "serviceControlResponse",
 ]
 
-_E164_RE = re.compile(rb"[0-9*#]{4,20}")
-_ALIAS_RE = re.compile(rb"[\x20-\x7e]{4,40}")
+_NUMBER_RE = re.compile(rb"[0-9*#+]{1,32}")
+# An H.323 name in the PER of H.225.0: its kind (h323-ID), its length less one,
+# itself in UTF-16. The identifiers that a gatekeeper deals out look like names,
+# but have another octet before their length.
+_NAME_RE = re.compile(rb"\x40([\x00-\x7f])((?:\x00[\x20-\x7e]){1,128})")
+
+
+def _names_in(data: bytes) -> list[str]:
+    return list(dict.fromkeys(
+        name[1 : 2 * size[0] + 2 : 2].decode("ascii").strip() for size, name in _NAME_RE.findall(data) if len(name) >= 2 * size[0] + 2))[:6]
+
+
+def _product_in(data: bytes) -> str:
+    """The program and its version: the first two texts with their length, less
+    one, before them."""
+    texts: list[str] = []
+    at = 1
+    while at < len(data) and len(texts) < 2:
+        size = data[at - 1] + 1
+        text = data[at : at + size]
+        if 4 <= size <= 64 and len(text) == size and all(32 <= octet < 127 or octet >= 0xA0 for octet in text) and text[:1].isalnum():
+            texts.append(text.decode("latin-1"))
+            at += size
+        at += 1
+    return " ".join(texts)
+
+
+def _elements(body: bytes) -> dict[int, bytes]:
+    """The information elements of a Q.931 message, the first of each kind."""
+    found: dict[int, bytes] = {}
+    at = 0
+    while at < len(body):
+        kind = body[at]
+        if kind & 0x80:  # one octet, with its value
+            at += 1
+            continue
+        wide = kind == 0x7E  # user to user: H.225.0 gives it two octets of length
+        start = at + (3 if wide else 2)
+        size = int.from_bytes(body[at + 1 : start], "big")
+        found.setdefault(kind, body[start : start + size])
+        at = start + size
+    return found
+
+
+def _party_number(value: bytes) -> str:
+    """The digits of a party number, behind one or two octets on its kind."""
+    match = _NUMBER_RE.match(value, 1 if value[:1] >= b"\x80" else 2)
+    return match[0].decode("ascii") if match else ""
 
 
 def parse_q931(payload: bytes) -> Optional[dict]:
-    """Identify a Q.931/H.225 message and pull identifiers out of the user data.
-
-    H.225 is ASN.1 PER inside a Q.931 user-user information element. Rather than
-    decode PER, this names the Q.931 message type — which is a fixed offset —
-    and scrapes printable aliases and E.164 digit strings out of the remainder.
-    Enough to answer "who called whom" without a megabyte of generated decoder.
-    """
-    # TPKT: version 3, reserved 0, 16-bit length.
+    """A call control message of H.323: Q.931 in a TPKT. The numbers are plain
+    elements; the names stand in the H.225.0 part, whose PER this doesn't
+    decode."""
     if len(payload) >= 4 and payload[0] == 0x03 and payload[1] == 0x00:
         payload = payload[4:]
-    if len(payload) < 5 or payload[0] != 0x08:  # Q.931 protocol discriminator
+    if len(payload) < 5 or payload[0] != 0x08:  # Q.931's protocol discriminator
         return None
-    call_ref_len = payload[1] & 0x0F
-    offset = 2 + call_ref_len
-    if offset >= len(payload):
-        return None
-    message_type = payload[offset]
-    name = Q931_MESSAGE_TYPES.get(message_type)
+    at = 2 + (payload[1] & 0x0F)
+    name = Q931_MESSAGE_TYPES.get(payload[at]) if at < len(payload) else None
     if name is None:
         return None
-    body = payload[offset + 1 :]
-    aliases = []
-    for match in _ALIAS_RE.finditer(body):
-        text = match.group(0).decode("ascii", errors="replace").strip()
-        if len(text) >= 4 and not text.isdigit():
-            aliases.append(text)
-    numbers = [m.group(0).decode("ascii") for m in _E164_RE.finditer(body)]
+    elements = _elements(payload[at + 1 :])
     return {
-        "message": name,
-        "aliases": aliases[:6],
-        "numbers": numbers[:6],
+        "message": name, "calling": _party_number(elements.get(0x6C, b"")), "called": _party_number(elements.get(0x70, b"")),
+        "display": elements.get(0x28, b"").decode("latin-1").strip("\x00 "), "names": _names_in(elements.get(0x7E, b"")),
     }
 
 
-def parse_ras(payload: bytes) -> Optional[dict]:
-    """Name an H.225 RAS message from the leading CHOICE index."""
-    if not payload:
+# H.225.0's own object identifier (itu-t recommendation h 2250 0), which every
+# request that begins an exchange names.
+_H225_OID = b"\x00\x08\x91\x4a\x00"
+
+
+def parse_ras(payload: bytes, known: bool = False) -> Optional[dict]:
+    """An H.225.0 RAS message by the number it begins with. That alone proves
+    nothing: the protocol names itself in it, or is ``known`` between the two
+    hosts."""
+    if not payload or not known and _H225_OID not in payload[:16]:
         return None
-    index = payload[0] >> 3
-    if index >= len(RAS_MESSAGES):
+    first = payload[0]
+    index = _RAS_FIRST + (first & 0x3F) if first & 0x80 else first >> 2 & 0x1F
+    if index >= len(RAS_MESSAGES) or not first & 0x80 and index >= _RAS_FIRST:
         return None
-    aliases = [
-        m.group(0).decode("ascii", errors="replace").strip()
-        for m in _ALIAS_RE.finditer(payload[1:])
-    ]
-    return {
-        "message": RAS_MESSAGES[index],
-        "aliases": [a for a in aliases if len(a) >= 4][:6],
-    }
-
-
-def looks_like_tpkt(payload: bytes) -> bool:
-    return len(payload) >= 4 and payload[0] == 0x03 and payload[1] == 0x00
-
-
-# --- UNISTIM (Nortel / Avaya) ----------------------------------------------
-UNISTIM_PORT = 5000
-
-
-def looks_like_unistim(payload: bytes, sport: int, dport: int) -> bool:
-    """UNISTIM has no magic; require the registered port and a plausible header."""
-    if UNISTIM_PORT not in (sport, dport) or len(payload) < 5:
-        return False
-    return payload[0] in (0x00, 0x01, 0x02, 0x03)
+    return {"message": RAS_MESSAGES[index], "names": _names_in(payload[1:]), "product": _product_in(payload[16:])}
 
 
 # --- provisioning -----------------------------------------------------------
-# Phone configuration files are the single richest credential source in a VoIP
-# capture: they contain the SIP account password in cleartext, and phones fetch
-# them over TFTP or plain HTTP at boot.
+# Phones fetch their settings, the SIP password among them, when they start.
 PROVISIONING_PATTERNS = [
     (re.compile(r"SEP[0-9A-F]{12}\.cnf(\.xml)?", re.I), "Cisco phone config"),
     (re.compile(r"SIP[0-9A-F]{12}\.cnf(\.xml)?", re.I), "Cisco SIP phone config"),
@@ -449,7 +426,6 @@ PROVISIONING_PATTERNS = [
     (re.compile(r"\b[0-9A-F]{12}\.(?:cfg|xml|tuz|boot)\b", re.I), "MAC-named config"),
     (re.compile(r"snom\d+[-_].{0,256}\.(?:xml|htm)", re.I), "Snom config"),
     (re.compile(r"polycom.{0,256}\.cfg|\b\d{12}-directory\.xml", re.I), "Polycom config"),
-    (re.compile(r"/provisioning/|/provision/|/phone/cfg", re.I), "provisioning path"),
 ]
 
 TFTP_PORT = 69

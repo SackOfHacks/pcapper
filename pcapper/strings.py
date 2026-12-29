@@ -1,787 +1,423 @@
+"""The readable text in a capture, whatever protocol carried it: links, paths,
+mail addresses, host names and what else somebody wrote, each with how often it
+was sent, by whom to whom and in which packet first; and which conversations are
+in clear text at all. A tool to look with: it finds nothing by itself. What
+random bytes happen to spell is left out, markup and protocol headers come last,
+and encrypted connections are passed over."""
+
 from __future__ import annotations
 
-from .utils import is_public_ip as _is_public_ip, extract_ascii_strings as _extract_ascii_strings
-from .utils import extract_utf16le_strings as _extract_utf16le_strings
-import hashlib
-import os
 import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Callable, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP
-    from scapy.packet import Packet, Raw
-except Exception:  # pragma: no cover
-    IP = TCP = UDP = Raw = None  # type: ignore
+from .pcap_cache import PcapMeta
+from .payloads import Line, Payloads, TextLines
+from .rollup import rollup_path
+from .services import port_name
+from .utils import KNOWN_TLDS, env_int, is_unicast_host_ip, is_valid_ip, memoize_analysis, plausible_domain
 
-from .pcap_cache import PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, plausible_domain, ranked_slice, transport_payload
+MAX_STRINGS = env_int("PCAPPER_MAX_STRINGS", 200_000, minimum=100)
+MAX_TEXT_FLOWS = 50_000
+_LONGEST = 500  # characters kept of one text
+_PAIRS = 50  # of hosts, remembered for one text
+_SAMPLES = 3
 
-SUSPICIOUS_PATTERNS = [
-    # A word of its own with a value: "ClearTextPassword = 0" (a Group Policy
-    # setting) and "password: 0" are not a password.
-    (re.compile(r"\bpass(?:word|wd)\s*[:=]\s*(?![01]\b|true\b|false\b)[^\s\"'&;,]{3,}", re.IGNORECASE),
-     "Credential exposure"),
-    (re.compile(r"api[_-]?key\s*[:=]", re.IGNORECASE), "API key exposure"),
-    (re.compile(r"secret\s*[:=]", re.IGNORECASE), "Secret exposure"),
-    (re.compile(r"authorization:\s*bearer\s+", re.IGNORECASE), "Bearer token"),
-    (re.compile(r"token\s*[:=]", re.IGNORECASE), "Token exposure"),
-    (
-        re.compile(r"BEGIN (RSA|EC|DSA) PRIVATE KEY", re.IGNORECASE),
-        "Private key material",
-    ),
-    (re.compile(r"ssh-rsa|ssh-ed25519", re.IGNORECASE), "SSH key material"),
-    (
-        re.compile(r"/bin/(sh|bash)|cmd\.exe|powershell", re.IGNORECASE),
-        "Command execution",
-    ),
-    (re.compile(r"curl\s+http|wget\s+http", re.IGNORECASE), "Download/exfil tooling"),
-    # A request for a program or script (not every request: --http reads those).
-    (re.compile(r"^(?:GET|POST)\s+\S*\.(?:exe|dll|scr|ps1|hta|vbs|jar|msi|bat|cmd|lnk)(?:[?#\s]|$)", re.IGNORECASE),
-     "Executable requested"),
-]
+TEXT, PATH, LINK, MAIL, HOST = KINDS = ("text", "path", "link", "mail", "host")
+WRITTEN, MARKUP, CODED = range(3)  # how much a text tells: words, markup and headers, names that are no words
 
-# The next DER element's tag (0x30, "0") and a length byte after a URL a
-# certificate carries: "http://ocsp.digicert.com0:", ".../root.crl07".
+_HUMP_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+_VOWEL_RE = re.compile(r"[aeiouAEIOU]")
+_NO_CONSONANT_RE = re.compile(r"[aeiouyAEIOUY]")
+_REQUEST_RE = re.compile(r"[A-Z][A-Z-]{2,15} \S+ (?:HTTP|SIP|RTSP)/\d")
+_OTHER_LETTERS_RE = re.compile(r"[^\W\d_a-zA-Z]")
+_MARKUP_RE = re.compile(
+    r"</|/>|<!|<[A-Za-z]{1,12}[ >]|&[a-z]{2,6};|^\s*(?:[<{}\[\]*]|//|/\*)|[;{,]\s*$|\)\s*\{|\{\w[\w-]*:|\);|=>|&&|\|\||[!=]=="
+    r"|\b(?:if|for|while|switch|catch|function) ?\(|\bfunction\b|\b(?:var|let|const) \w+ *=|\d(?:px|em|pt)\b|^[a-z-]{4,24}: ?[\w#. -]{1,30}$"
+)
+# Text in Base64 that is padded, and the sections of a program.
+_CODED_RE = re.compile(r"(?:[A-Za-z0-9+/]{4})*[A-Za-z0-9+/]{2,3}={1,2}"
+                       r"|[@`]?\.(?:text|[ripe]?data|reloc|rsrc|bss|tls|CRT|didat|ndata|sdata|gfids|debug\w*)")
+_HEADER_RE = re.compile(
+    r"(?i)(?:accept(?:-\w+)*|age|allow|alt-svc|authorization|cache-control|connection|content-[\w-]+|cookie|date|dnt|etag|expect|expires|host"
+    r"|if-[\w-]+|keep-alive|last-modified|location|mime-version|origin|p3p|pragma|proxy-[\w-]+|range|referer|sec-[\w-]+|server|set-cookie"
+    r"|strict-transport-security|te|timing-allow-origin|trailer|transfer-encoding|upgrade(?:-insecure-requests)?|user-agent|vary|via|www-authenticate"
+    r"|x-[\w-]+|access-control-[\w-]+|received|return-path|message-id|references|in-reply-to|dkim-signature|call-id|cseq|contact|max-forwards"
+    r"|cf-[\w-]+|report-to|nel|server-timing|accept-ranges|nt|nts|usn|st|man|mx|soapaction) ?:"
+    r"|(?:HTTP|SIP)/\d(?:\.\d)? \d{3}"
+)
+_SCHEMES = ("https?|wss?|ftps?|sftp|tftp|ldaps?|smb|cifs|nfs|file|rtsp|rtmp|sips?|ssh|telnet|git|svn|ircs?|mqtts?|amqps?|redis"
+            "|mongodb(?:\\+srv)?|postgres(?:ql)?"
+            "|mysql|jdbc:\\w+|tcp|udp|opc\\.tcp|coaps?|vnc|rdp|gopher|s3|gs|socks[45]?|stratum(?:\\+\\w+)?"
+            "|vbscript|ms-[a-z]+|market|intent|android-app|chrome-extension")
+_LINK_RE = re.compile(rf"(?ai)(?:{_SCHEMES})://[\x21\x23-\x26\x28-\x3b\x3d\x3f-\x5b\x5d\x5f\x61-\x7a\x7e]{{3,}}")
+_MAIL_RE = re.compile(r"(?<![\w.%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@((?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24})(?![\w-]|\.\w)")
+_HOST_RE = re.compile(r"(?<![\w@./\\:%=-])(?:[A-Za-z0-9_-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![\w\\(@=-]|\.\w)")
+_COMMAND_RE = re.compile(r"^[A-Z]{3,4} ")  # to a file server
+_REPLY_RE = re.compile(r"^\d{3}-")  # of a mail or file server
+_SALT_RE = re.compile(r"(?i)\.[a-z]{2,8}host[\w-]+\.")  # realm and name of a machine in one, as Kerberos salts its key
+_NAME = r"[^\\/:*?\"<>|\t\r\n]"
+_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9])[A-Za-z]:\\(?:{_NAME}{{1,120}}\\)*{_NAME}{{1,120}}"
+    rf"|(?<!\\)\\\\[\w.$-]{{1,63}}\\{_NAME}{{1,120}}(?:\\{_NAME}{{1,120}})*"
+    rf"|\b(?:HKEY_[A-Z_]{{5,24}}|HK(?:LM|CU|CR|CC|U))\\{_NAME}{{1,120}}(?:\\{_NAME}{{1,120}})*"
+    rf"|%[A-Za-z]{{3,20}}(?:\(x86\))?%\\{_NAME}{{1,120}}(?:\\{_NAME}{{1,120}})*"
+)
+_UNIX_PATH_RE = re.compile(
+    r"(?<![\w/.:~%=-])/(?:etc|usr|var|home|root|tmp|opt|bin|sbin|dev|proc|sys|mnt|srv|lib|lib64|boot|Users|Applications|Library|Volumes|sdcard)"
+    r"(?:/[\w.@+,~-]+)+/?"
+)
+# Not the control words of rich text ("\pard\sl100\ql").
+_RELATIVE_RE = re.compile(r"(?!\\(?:pard?|rtf|[bfi]\d*|sb|sa|fs|cf|ltr\w*|li|fi|q[cjl])[\d\\])\\?(?:[\w .$()&,-]{1,80}\\)+[\w .$()&,-]{1,80}")
+_FILE_RE = re.compile(
+    r"(?i)(?<![\w.\\/-])(?:^[\w()-]+(?: [\w()-]+){1,5}|[\w()-][\w.()-]{0,60}[\w)]|\w)\.(?:exe|dll|sys|scr|ps1|bat|cmd|vbs|vbe|jse|hta|lnk|jar|msi"
+    r"|docm?|docx|xlsm?|xlsx|pptx?|pdf|rtf|zip|rar|7z|iso"
+    r"|txt|csv|log|cfg|conf|ini|sql|bak|pem|pfx|p12|kdbx|ovpn|rdp|pcap|apk|elf|bin|hex|l5x|acd|ap1[1-9]|s7p|project)(?![\w.])"
+)
+# What is in the traffic of every network: the mailslots and pipes of Windows,
+# the libraries that a program loads, the lists of a certification authority.
+_COMMON_RE = re.compile(
+    r"(?i)\\(?:mailslot|pipe)\\.*|[\w-]+\.(?:dll|drv)"
+    r"|https?://(?:(?:crl\d*|ocsp|cacerts?|aia|pki|certs?)\.[^/]+(?:/.*)?|.*(?:/pki(?:ops)?/.*|/cps/?|\.(?:crl|crt|cer|p7c)|/repository/?.*))"
+)
+_ENDING_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,4}$")
+_ENDS_AT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,4}(?=[ ,;)\]]|$)|  ")  # a name's ending, or a column's
+# The next element of a certificate behind a link in it: its tag, 0x30, reads as
+# "0", and its length may read as a character ("http://ocsp.example.com0C").
 _DER_TAIL_RE = re.compile(r"(?<=[A-Za-z])0[^A-Za-z0-9/]?[^/]?$")
+# XML vocabularies are named by addresses that nobody opens.
+_VOCABULARIES = ("www.w3.org", "schemas.", "ns.adobe.com", "purl.org", "docs.oasis-open.org", "xmlns.", "iptc.org", "www.aiim.org", "ogp.me",
+                 "xml.org")
+# Country codes that are endings of files, too: a name of two parts says too little.
+_LIKE_FILES = frozenset({"md", "sh", "rs", "so", "py", "pl", "cc", "ml", "mk", "pm", "ps", "app", "la", "ac", "am", "in", "id", "name", "top", "do",
+                         "is",
+                         "to", "me", "run", "media", "bar", "link", "click", "code", "help", "how", "map", "zip", "mov"})
 
 
-_TLS_PORTS = {443, 465, 636, 853, 989, 990, 993, 995, 3269, 5061, 6697, 8443}
-
-
-def clean_url(url: str) -> str:
-    """A URL without the DER bytes a certificate leaves after it; "" for a
-    fragment a segment boundary cut ("http://ww")."""
-    url = _DER_TAIL_RE.sub("", url)
-    host = url.split("://", 1)[-1].split("/", 1)[0]
-    return url if "." in host and not host.endswith(".") else ""
-
-URL_PATTERN = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
-EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]{1,254}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}")
-# Non-capturing: with a group, findall() returns the group's last repetition
-# ("www.adobe.com" -> "adobe."), which was every domain this listed.
-DOMAIN_PATTERN = re.compile(r"\b(?:[A-Za-z0-9-]{1,63}\.){1,127}[A-Za-z]{2,63}\b")
-FLAG_PATTERN = re.compile(r"\b(?:flag|ctf|picoctf)\{[^}]{1,220}\}", re.IGNORECASE)
-BASE64_LONG_PATTERN = re.compile(r"\b(?:[A-Za-z0-9+/]{40,}={0,2})\b")
-HEX_BLOB_PATTERN = re.compile(r"\b(?:0x)?[A-Fa-f0-9]{32,}\b")
-JWT_PATTERN = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}\.[A-Za-z0-9._-]{8,}\b"
-)
-AWS_KEY_PATTERN = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
-NTLM_HASH_PATTERN = re.compile(r"\b[A-Fa-f0-9]{32}:[A-Fa-f0-9]{32}\b")
-PRIVATE_KEY_PATTERN = re.compile(
-    r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP) PRIVATE KEY", re.IGNORECASE
-)
-CRED_USER_PATTERN = re.compile(
-    r"\b(?:user(?:name)?|login|uid|account)\s*[:=]\s*([^\s;,&]{1,128})", re.IGNORECASE
-)
-CRED_PASS_PATTERN = re.compile(
-    r"\b(?:password|passwd|pass|pwd)\s*[:=]\s*([^\s;,&]{1,128})", re.IGNORECASE
-)
-EXFIL_PATTERN = re.compile(
-    r"\b(?:multipart/form-data|content-disposition:\s*attachment|/upload|/exfil|/dump|ftp put|stor\s+|scp\s+)\b",
-    re.IGNORECASE,
-)
-C2_PATTERN = re.compile(
-    r"\b(?:beacon|callback|c2|cnc|reverse[_ -]?shell|meterpreter|powershell\s+-enc|scheduledtask|schtasks)\b",
-    re.IGNORECASE,
-)
-# A bare LOLBin name ("cmd", "powershell") matches far too much benign text —
-# CSS classes like `.btest-cmd`, prose, identifiers. Over raw cleartext we
-# require real execution context: an explicit `.exe`, a command-line switch, or
-# a known invocation form. This keeps Cobalt-Strike/loader command lines while
-# dropping web/doc noise.
-LOL_PATTERN = re.compile(
-    r"(?:"
-    r"(?:powershell|cmd|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|wmic)\.exe"
-    r"|\bpowershell(?:\.exe)?\s+(?:-|/)[A-Za-z]"            # powershell -enc / -nop / -w
-    r"|\b-enc(?:odedcommand)?\s+[A-Za-z0-9+/]{16,}"          # encoded PS payload
-    r"|\bIEX\b|\bInvoke-Expression\b|\bDownloadString\b"
-    r"|\bcmd(?:\.exe)?\s+/[ckCK]\b"                          # cmd /c | /k
-    r"|\bcertutil\s+(?:-|/)\w"                                # certutil -urlcache / -decode
-    r"|\brundll32\s+\S+,"                                    # rundll32 dll,Export
-    r"|\bregsvr32\s+(?:-|/)\w"                               # regsvr32 /s /i:
-    r"|\bbitsadmin\s+(?:-|/)\w"
-    r"|\bmshta\s+(?:https?:|vbscript:|javascript:)"
-    r")",
-    re.IGNORECASE,
-)
-OT_WRITE_PATTERN = re.compile(
-    r"\b(?:write\s+(?:single|multiple)\s+(?:coil|register)|function\s*(?:05|06|15|16)|programdownload|programupload|set_attribute|operate|select before operate|force)\b",
-    re.IGNORECASE,
-)
-OT_PROTO_PATTERN = re.compile(
-    # Protocol names: bare "sv", "cip", "mms" and "goose" are in random text
-    # and English ("sv=$").
-    r"\b(?:modbus|dnp3|iec[- ]?104|s7comm|siemens s7|bacnet|profinet|ethernet/ip|enip|opc ua|iec 61850|sampled values)\b",
-    re.IGNORECASE,
-)
-MALWARE_FILE_PATTERN = re.compile(
-    r"\b[^\s]{1,120}\.(?:exe|dll|ps1|vbs|js|hta|bat|scr|lnk|jar)\b", re.IGNORECASE
-)
-try:
-    MAX_PAYLOAD_SCAN = int(os.getenv("PCAPPER_STRINGS_MAX_BYTES", "16384"))
-except Exception:
-    MAX_PAYLOAD_SCAN = 16384
-if MAX_PAYLOAD_SCAN < 0:
-    MAX_PAYLOAD_SCAN = 0
-
-
-@dataclass(frozen=True)
-class StringArtifact:
+@dataclass
+class FoundString:
     value: str
-    count: int
+    kind: str
+    rank: int = WRITTEN
+    count: int = 0
+    src: str = ""
+    src_port: int = 0
+    dst: str = ""
+    dst_port: int = 0
+    protocol: str = ""
+    from_server: Optional[bool] = None
+    packet: int = 0  # 0 in a merged report
+    first_seen: Optional[float] = None
+    pairs: set[tuple[str, str]] = field(default_factory=set)  # of hosts between which it went
+
+    @property
+    def ends(self) -> tuple:
+        return self.src, self.src_port, self.dst, self.dst_port, self.protocol
 
 
-def string_digest(text: str) -> int:
-    """A stable 8-byte digest of ``text`` (``hash()`` differs per process)."""
-    return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
+@dataclass
+class TextFlow:
+    """What a client and a server's port told each other in clear."""
+
+    client: str
+    server: str
+    port: int
+    protocol: str
+    service: str = ""
+    string_count: int = 0
+    text_bytes: int = 0
+    payload_bytes: int = 0
+    first_seen: Optional[float] = None
+    samples: list[str] = field(default_factory=list)  # the rarest of its texts
 
 
 @dataclass(frozen=True)
 class StringsSummary:
     path: Path
-    total_packets: int
-    strings_found: int
-    unique_strings: int
-    top_strings: List[StringArtifact]
-    bottom_strings: List[StringArtifact]
-    suspicious_strings: List[StringArtifact]
-    suspicious_details: List[Dict[str, object]]
-    urls: List[StringArtifact]
-    emails: List[StringArtifact]
-    domains: List[StringArtifact]
-    client_strings: Dict[str, List[StringArtifact]]
-    server_strings: Dict[str, List[StringArtifact]]
-    anomalies: List[str]
-    deterministic_checks: Dict[str, List[str]]
-    threat_hypotheses: List[Dict[str, object]]
-    ot_findings: List[str]
-    ctf_indicators: List[str]
-    errors: List[str]
-    # How many distinct values each ranking had (urls/emails/domains keep
-    # their top and their true bottom; top/bottom_strings 20 each).
-    ranking_totals: Dict[str, int] = field(default_factory=dict)
-    # How many strings each listed host had in all: what hosts are ranked by.
-    client_string_totals: Dict[str, int] = field(default_factory=dict)
-    server_string_totals: Dict[str, int] = field(default_factory=dict)
-    # Every distinct string, as an 8-byte digest: -summarize counts the
-    # strings the captures have between them (adding unique counts counted
-    # each recurring string once per capture). Not exported.
-    string_digests: frozenset = field(default_factory=frozenset, repr=False, compare=False,
-                                      metadata={"export": False})
-    # URLs read out of TLS payloads: certificates' (CRL, OCSP, issuer) URLs.
-    tls_urls: List[str] = field(default_factory=list)
+    total_packets: int = 0
+    payload_packets: int = 0
+    strings_found: int = 0
+    unique_strings: int = 0
+    strings: list[FoundString] = field(default_factory=list)  # the rarest first, by kind
+    flows: list[TextFlow] = field(default_factory=list)
+    sealed: Counter[str] = field(default_factory=Counter)  # what is encrypted, and so passed over
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+    def of(self, kind: str) -> list[FoundString]:
+        return [row for row in self.strings if row.kind == kind]
 
 
-def _get_ip_pair(pkt: Packet) -> Tuple[str, str]:
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
-
-
-_JS_JUNK_VALUES = {
-    "[]", "{}", "''", '""', "null", "true", "false", "undefined", "none",
-    "nil", "function", "function()", "0", "1", "-", "...",
-}
-
-
-def _plausible_secret_value(value: str) -> bool:
-    """Heuristic: does a captured password value look like a real secret rather
-    than JavaScript/JSON scaffolding (empty array, object literal, function,
-    template placeholder)? Used to suppress `username:`/`password:` matches in
-    benign web content."""
-    v = (value or "").strip().strip("'\"")
-    if len(v) < 3 or len(v) > 128:
+def _is_word(text: str) -> bool:
+    """Three letters and more that can be spoken."""
+    if not 3 <= len(text) <= 20 or not _VOWEL_RE.search(text):
         return False
-    if v.lower() in _JS_JUNK_VALUES:
-        return False
-    if v[0] in "[{(<":  # JS array/object/JSX/template start
-        return False
-    if v.startswith("${") or v.startswith("{{") or v.startswith("%"):  # template var
-        return False
-    return True
+    return max(map(len, _NO_CONSONANT_RE.split(text))) <= (3 if len(text) < 6 else 4 if len(text) < 10 else 6)
 
 
-def _match_suspicious(value: str) -> Optional[str]:
-    for pattern, reason in SUSPICIOUS_PATTERNS:
-        if pattern.search(value):
-            return reason
-    return None
+def words_in(text: str) -> list[str]:
+    """The words of a text, those of a name in CamelCase too."""
+    return [word for word in _HUMP_RE.findall(text) if _is_word(word)]
 
 
-def _append_check(
-    checks: Dict[str, List[str]], key: str, evidence: str, max_items: int = 20
-) -> None:
-    bucket = checks.setdefault(key, [])
-    if evidence in bucket:
-        return
-    if len(bucket) >= max_items:
-        return
-    bucket.append(evidence)
+def reads(text: str) -> bool:
+    """Whether somebody wrote it: words make up half of it. Random bytes spell
+    three letters often, but hardly five with a vowel, or two such words."""
+    shown = len(text) - text.count(" ") - text.count("\t")
+    words = words_in(text)
+    foreign = len(_OTHER_LETTERS_RE.findall(text))
+    letters = sum(map(len, words)) + foreign
+    return letters * 2 >= shown and (len(words) >= 2 and letters >= 7 or any(len(word) >= 5 for word in words) or foreign >= 4
+                                     and foreign * 2 >= shown)
+
+
+def _rank(text: str) -> int:
+    if _REQUEST_RE.match(text):
+        return WRITTEN
+    if not reads(text) or _CODED_RE.fullmatch(text):
+        return CODED
+    return MARKUP if _MARKUP_RE.search(text) or _HEADER_RE.match(text) else WRITTEN
+
+
+def _names_something(text: str) -> bool:
+    """A name that is no word ("PLC_S71200"), if it is sent more than once."""
+    known = sum(char.isalnum() for char in text)
+    return len(text) >= 5 and known * 5 >= len(text) * 4 and len(set(text)) >= 4 and any(char.isalpha() for char in text)
+
+
+def clean_link(link: str) -> str:
+    """The link without what stood behind it; "" for a piece of one, and for the
+    name of an XML vocabulary."""
+    link = _DER_TAIL_RE.sub("", link.rstrip(".,;:!?*'"))
+    while link.endswith((")", "]")) and link.count(link[-1]) > link.count("(" if link[-1] == ")" else "["):
+        link = link[:-1]
+    try:
+        host = urlsplit(link).hostname or ""
+    except ValueError:
+        return ""
+    if host.startswith(_VOCABULARIES):
+        return ""
+    whole = is_valid_ip(host) or "." not in host or host.rpartition(".")[2] in KNOWN_TLDS
+    return link if host and whole and not host.startswith("ww.") else ""
+
+
+def _host_names(text: str) -> Iterator[str]:
+    for found in _HOST_RE.finditer(text):
+        name = _REPLY_RE.sub("", found.group())
+        labels = name.lower().split(".")
+        if plausible_domain(name) and not (len(labels) == 2 and (labels[-1] in _LIKE_FILES or len(labels[0]) < 2)) and not (
+                labels[0] in ("com", "org", "net", "io") or labels[-1] == "net" and name[-3:] != "net") and not _SALT_RE.search(name):
+            yield name.lower()
+
+
+def _paths(text: str, rank: int) -> Iterator[str]:
+    found = _PATH_RE.search(text)
+    while found:
+        path = found.group()
+        end = _ENDS_AT_RE.search(path)
+        path = (path[: end.end() if end.group().strip() else end.start()] if end else path).rstrip(" .,;'")
+        yield path
+        found = _PATH_RE.search(text, found.start() + max(len(path), 1))
+    if rank == WRITTEN:
+        for found in _UNIX_PATH_RE.finditer(text):
+            yield found.group().rstrip(".,")
+        if "\\" in text and _RELATIVE_RE.fullmatch(text) and (text[0] == "\\" or text.count("\\") > 1 or _ENDING_RE.search(text)):
+            yield text.strip()
+        elif "\\" not in text and "/" not in text:
+            for named in _FILE_RE.finditer(_COMMAND_RE.sub("", text)):
+                yield named.group()
+
+
+def _parts(text: str, rank: int) -> Iterator[tuple[str, str]]:
+    """What a line names, by kind."""
+    if "://" in text:
+        for found in _LINK_RE.finditer(text):
+            link = clean_link(found.group())
+            if link:
+                yield LINK, link
+        text = _LINK_RE.sub(" ", text)
+    if "@" in text and not text[:12].lower().startswith(("message-id", "references", "in-reply-to")):
+        for found in _MAIL_RE.finditer(text):
+            if plausible_domain(found[1].lower()):
+                yield MAIL, found.group()
+        text = _MAIL_RE.sub(" ", text)
+    if "." in text and (rank == WRITTEN or text[:5].lower() == "host:"):
+        for name in _host_names(text):
+            yield HOST, name
+    if "\\" in text or rank == WRITTEN and ("/" in text or "." in text):
+        for path in _paths(text, rank):
+            yield PATH, path
+
+
+class _Reader:
+    def __init__(self, from_server: Callable[[tuple], Optional[bool]]) -> None:
+        self.from_server = from_server
+        self.lines: dict[str, FoundString] = {}
+        self.flows: dict[tuple, TextFlow] = {}
+        self.found = 0
+        self.passed = 0  # strings beyond the limit
+        self.full = False
+
+    def line(self, line: Line) -> None:
+        text = line.text.strip()
+        if len(text) < 4:
+            return
+        row = self.lines.get(text)
+        if row is None:
+            if len(self.lines) >= MAX_STRINGS and not (self.passed or self._forget()):
+                self.passed = 1
+            elif self.passed:
+                self.passed += 1
+            rank = _rank(text)
+            row = FoundString(text, TEXT, rank, 0, *line.ends, self.from_server(line.ends), line.packet, line.ts)
+            if not self.passed:
+                self.lines[text] = row
+        self.found += 1
+        row.count += 1
+        if len(row.pairs) < _PAIRS:
+            row.pairs.add((min(line.ends[0], line.ends[2]), max(line.ends[0], line.ends[2])))
+        if row.rank != CODED:
+            self._flow(line, len(text))
+
+    def _forget(self) -> bool:
+        """Make room: what is no word and came only once."""
+        once = [text for text, row in self.lines.items() if row.rank == CODED and row.count == 1]
+        for text in once:
+            del self.lines[text]
+        return len(once) * 10 >= MAX_STRINGS
+
+    def _flow(self, line: Line, size: int) -> None:
+        row = self.flow_of(line.ends)
+        if row is None:
+            if len(self.flows) >= MAX_TEXT_FLOWS:
+                self.full = True
+                return
+            src, sport, dst, dport, protocol = line.ends
+            serves = self.from_server(line.ends)
+            if serves and not is_unicast_host_ip(dst):  # a device that answers everybody
+                key = (src, dst, sport, protocol)
+            else:
+                key = (dst, src, sport, protocol) if serves else (src, dst, dport, protocol)
+            row = self.flows[key] = TextFlow(*key, first_seen=line.ts)
+        row.string_count += 1
+        row.text_bytes += size
+
+    def flow_of(self, ends: tuple) -> Optional[TextFlow]:
+        src, sport, dst, dport, protocol = ends
+        return self.flows.get((src, dst, dport, protocol)) or self.flows.get((dst, src, sport, protocol)) or self.flows.get((src, dst, sport,
+            protocol))
+
+    def rows(self) -> list[FoundString]:
+        """What was read, sorted by kind, each once."""
+        found: dict[tuple[str, str], FoundString] = {}
+        for text, row in self.lines.items():
+            if row.rank == CODED and (row.count < 2 or not _names_something(text)):
+                continue
+            whole = False
+            for kind, value in _parts(text, row.rank) if row.rank != CODED else ():
+                whole = whole or len(value) >= len(text) - 2
+                known = found.get((kind, value))
+                if known is None:
+                    level = MARKUP if _COMMON_RE.fullmatch(value) else WRITTEN
+                    found[kind, value] = replace(row, value=value[:_LONGEST], kind=kind, rank=level, pairs=set(row.pairs))
+                else:
+                    _join(known, row)
+            if not whole:
+                found[TEXT, text] = replace(row, value=text if len(text) <= _LONGEST else f"{text[:_LONGEST]}… ({len(text):,} characters)")
+        rows = ranked(found.values(), self.flow_of)
+        for row in sorted((row for row in rows if row.rank == WRITTEN), key=lambda row: (len(row.pairs), " " not in row.value, row.count,
+                                                                                         row.first_seen or 0.0, row.packet)):
+            flow = self.flow_of(row.ends)
+            if flow is not None and len(flow.samples) < _SAMPLES and not any(row.value in text for text in flow.samples):
+                flow.samples.append(row.value)
+        return rows
+
+
+def _join(row: FoundString, other: FoundString) -> None:
+    row.count += other.count
+    row.pairs.update(other.pairs)
+    if (other.first_seen or 0.0) < (row.first_seen or 0.0):
+        row.src, row.src_port, row.dst, row.dst_port, row.protocol = other.ends
+        row.from_server = other.from_server
+        row.packet, row.first_seen = other.packet, other.first_seen
+
+
+def ranked(rows: Iterable[FoundString], flow_of: Callable[[tuple], Optional[TextFlow]]) -> list[FoundString]:
+    """The rarest first: what the fewest pairs of hosts told each other, and of
+    that what comes from the conversations with the least to read."""
+
+    def talk(row: FoundString) -> int:
+        flow = flow_of(row.ends)
+        return flow.string_count if flow else 0
+
+    return sorted(rows, key=lambda row: (KINDS.index(row.kind), row.rank, len(row.pairs), talk(row), row.count, row.first_seen or 0.0, row.packet,
+                                         row.value))
 
 
 @memoize_analysis
-def analyze_strings(
-    path: Path,
-    show_status: bool = True,
-    max_unique: int = 5000,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> StringsSummary:
-    if TCP is None:
-        return StringsSummary(
-            path=path,
-            total_packets=0,
-            strings_found=0,
-            unique_strings=0,
-            top_strings=[],
-            bottom_strings=[],
-            suspicious_strings=[],
-            suspicious_details=[],
-            urls=[],
-            emails=[],
-            domains=[],
-            client_strings={},
-            server_strings={},
-            anomalies=["Scapy not available"],
-            deterministic_checks={},
-            threat_hypotheses=[],
-            ot_findings=[],
-            ctf_indicators=[],
-            errors=[],
-        )
-
-    total_packets = 0
-    string_counter: Counter[str] = Counter()
-    suspicious_counter: Counter[str] = Counter()
-    suspicious_reasons: Dict[str, Set[str]] = defaultdict(set)
-    suspicious_srcs: Dict[str, Counter[str]] = defaultdict(Counter)
-    suspicious_dsts: Dict[str, Counter[str]] = defaultdict(Counter)
-    url_counter: Counter[str] = Counter()
-    tls_urls: Set[str] = set()
-    email_counter: Counter[str] = Counter()
-    domain_counter: Counter[str] = Counter()
-    client_map: Dict[str, Counter[str]] = defaultdict(Counter)
-    server_map: Dict[str, Counter[str]] = defaultdict(Counter)
-    errors: List[str] = []
-
+def analyze_strings(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> StringsSummary:
+    payloads = Payloads(path, TextLines, packets=packets, meta=meta, show_status=show_status)
+    read, errors = _Reader(payloads.from_server), []
     try:
-        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
-            total_packets += 1
-            payload = b""
-            transport = pkt[TCP] if TCP in pkt else pkt[UDP] if UDP in pkt else None
-            if transport is not None:
-                # The whole payload: on a port scapy dissects, Raw is only the tail.
-                payload = transport_payload(transport)
-            elif Raw in pkt:
-                payload = bytes(pkt[Raw])
-            ports = {int(getattr(transport, "sport", 0) or 0), int(getattr(transport, "dport", 0) or 0)} if transport is not None else set()
-
-            if not payload:
-                continue
-            if MAX_PAYLOAD_SCAN == 0:
-                continue
-            if len(payload) > MAX_PAYLOAD_SCAN:
-                payload = payload[:MAX_PAYLOAD_SCAN]
-
-            src, dst = _get_ip_pair(pkt)
-
-            for value in _extract_ascii_strings(payload) + _extract_utf16le_strings(
-                payload
-            ):
-                if not value:
-                    continue
-                if len(string_counter) < max_unique or value in string_counter:
-                    string_counter[value] += 1
-                    client_map[src][value] += 1
-                    server_map[dst][value] += 1
-
-                reason = _match_suspicious(value)
-                if reason:
-                    suspicious_counter[value] += 1
-                    suspicious_reasons[value].add(reason)
-                    suspicious_srcs[value][src] += 1
-                    suspicious_dsts[value][dst] += 1
-
-                for url in URL_PATTERN.findall(value):
-                    url = clean_url(url)
-                    if url:
-                        url_counter[url] += 1
-                        if ports & _TLS_PORTS:  # all a TLS session shows in clear is its certificates
-                            tls_urls.add(url)
-                for email in EMAIL_PATTERN.findall(value):
-                    email_counter[email] += 1
-                for domain in DOMAIN_PATTERN.findall(value):
-                    if plausible_domain(domain):  # not "element.value" or "n.push"
-                        domain_counter[domain.lower()] += 1
-
-    except Exception as e:
-        errors.append(str(e))
-
-    anomalies: List[str] = []
-    if suspicious_counter:
-        anomalies.append("Suspicious string indicators detected.")
-    if any(key.lower().startswith("bearer ") for key in string_counter.keys()):
-        anomalies.append("Bearer tokens observed in cleartext.")
-
-    def _top_artifacts(counter: Counter[str], limit: int = 15) -> List[StringArtifact]:
-        return [StringArtifact(value=k, count=v) for k, v in counter.most_common(limit)]
-
-    def _ranked_artifacts(counter: Counter[str], keep: int = 5000) -> List[StringArtifact]:
-        """Most to least frequent, with the true bottom kept when cut."""
-        return [StringArtifact(value=k, count=v) for k, v in ranked_slice(counter.most_common(), keep)]
-
-    def _bottom_artifacts(
-        counter: Counter[str], limit: int = 15
-    ) -> List[StringArtifact]:
-        items = sorted(counter.items(), key=lambda kv: (kv[1], kv[0]))[:limit]
-        return [StringArtifact(value=k, count=v) for k, v in items]
-
-    # Hosts with the most strings, ties by address; the totals ranked by are
-    # kept so a rollup ranks the hosts the same way.
-    client_ranked = sorted(client_map.items(), key=lambda item: (-sum(item[1].values()), item[0]))[:5]
-    client_strings = {ip: _top_artifacts(counter, 8) for ip, counter in client_ranked}
-    client_string_totals = {ip: sum(counter.values()) for ip, counter in client_ranked}
-    server_ranked = sorted(server_map.items(), key=lambda item: (-sum(item[1].values()), item[0]))[:5]
-    server_strings = {ip: _top_artifacts(counter, 8) for ip, counter in server_ranked}
-    server_string_totals = {ip: sum(counter.values()) for ip, counter in server_ranked}
-
-    suspicious_details: List[Dict[str, object]] = []
-    for value, count in suspicious_counter.most_common(20):
-        reasons = sorted(suspicious_reasons.get(value, set()))
-        top_src = suspicious_srcs.get(value, Counter()).most_common(3)
-        top_dst = suspicious_dsts.get(value, Counter()).most_common(3)
-        suspicious_details.append(
-            {
-                "value": value,
-                "count": count,
-                "reasons": reasons,
-                "top_sources": top_src,
-                "top_destinations": top_dst,
-            }
-        )
-
-    for item in suspicious_details:
-        reasons = ", ".join(item.get("reasons", [])) or "Unknown reason"
-        top_src = (
-            ", ".join(f"{ip}({count})" for ip, count in item.get("top_sources", []))
-            or "-"
-        )
-        top_dst = (
-            ", ".join(
-                f"{ip}({count})" for ip, count in item.get("top_destinations", [])
-            )
-            or "-"
-        )
-        anomalies.append(
-            f"Suspicious string: {item.get('value', '-')}; reason: {reasons}; src: {top_src}; dst: {top_dst}"
-        )
-
-    deterministic_checks: Dict[str, List[str]] = {
-        "cleartext_credentials": [],
-        "token_or_key_exposure": [],
-        "private_key_material": [],
-        "command_execution_or_lolbin": [],
-        "download_stager_or_exfil": [],
-        "c2_or_beacon_markers": [],
-        "malware_or_payload_filenames": [],
-        "ot_ics_protocol_markers": [],
-        "ot_ics_control_write_ops": [],
-        "ctf_flag_or_challenge_markers": [],
-        "obfuscation_or_encoded_blobs": [],
-        "external_ioc_indicators": [],
-    }
-    ot_findings: List[str] = []
-    ctf_indicators: List[str] = []
-    credential_user_counter: Counter[str] = Counter()
-    credential_pass_counter: Counter[str] = Counter()
-
-    for value, count in string_counter.items():
-        text = str(value)
-        lowered = text.lower()
-        evidence = f"{text[:160]} (count={count})"
-
-        user_match = CRED_USER_PATTERN.search(text)
-        pass_match = CRED_PASS_PATTERN.search(text)
-        # A bare `username:` field name is ubiquitous in JS/JSON/HTML and is NOT
-        # a credential exposure — the sensitive half is the password VALUE. Only
-        # fire the check when a plausible password value is present (not JS junk
-        # like `[]`, `{}`, a function, or an empty/templated value).
-        pass_value = pass_match.group(1).strip().strip("'\"") if pass_match else ""
-        has_real_pass = _plausible_secret_value(pass_value)
-        if has_real_pass:
-            _append_check(deterministic_checks, "cleartext_credentials", evidence)
-            if user_match:
-                credential_user_counter[user_match.group(1)] += count
-            credential_pass_counter[pass_value] += count
-        if (
-            AWS_KEY_PATTERN.search(text)
-            or JWT_PATTERN.search(text)
-            or NTLM_HASH_PATTERN.search(text)
-        ):
-            _append_check(deterministic_checks, "token_or_key_exposure", evidence)
-        if PRIVATE_KEY_PATTERN.search(text):
-            _append_check(deterministic_checks, "private_key_material", evidence)
-        if (
-            LOL_PATTERN.search(text)
-            or "/bin/sh" in lowered
-            or "powershell -enc" in lowered
-        ):
-            _append_check(deterministic_checks, "command_execution_or_lolbin", evidence)
-        # A bare URL is not a stager indicator — every HTML page / Referer /
-        # JSON body contains one. Require an actual download/exfil pattern.
-        if EXFIL_PATTERN.search(text):
-            _append_check(deterministic_checks, "download_stager_or_exfil", evidence)
-        if C2_PATTERN.search(text):
-            _append_check(deterministic_checks, "c2_or_beacon_markers", evidence)
-        if MALWARE_FILE_PATTERN.search(text):
-            _append_check(
-                deterministic_checks, "malware_or_payload_filenames", evidence
-            )
-        if OT_PROTO_PATTERN.search(text):
-            _append_check(deterministic_checks, "ot_ics_protocol_markers", evidence)
-            if len(ot_findings) < 20 and text not in ot_findings:
-                ot_findings.append(text[:200])
-        if OT_WRITE_PATTERN.search(text):
-            _append_check(deterministic_checks, "ot_ics_control_write_ops", evidence)
-        if FLAG_PATTERN.search(text):
-            _append_check(
-                deterministic_checks, "ctf_flag_or_challenge_markers", evidence
-            )
-            if len(ctf_indicators) < 20 and text not in ctf_indicators:
-                ctf_indicators.append(text[:200])
-        if BASE64_LONG_PATTERN.search(text) or HEX_BLOB_PATTERN.search(text):
-            _append_check(
-                deterministic_checks, "obfuscation_or_encoded_blobs", evidence
-            )
-
-    for url_item in url_counter:
-        try:
-            parsed = urlsplit(url_item)
-            host = (parsed.hostname or "").strip()
-            if host and _is_public_ip(host):
-                _append_check(
-                    deterministic_checks,
-                    "external_ioc_indicators",
-                    f"URL with public IP host: {url_item}",
-                )
-        except Exception:
-            continue
-
-    if credential_user_counter:
-        top_users = ", ".join(
-            f"{u}({c})" for u, c in credential_user_counter.most_common(5)
-        )
-        anomalies.append(f"Cleartext username markers discovered: {top_users}")
-    if credential_pass_counter:
-        top_pass = ", ".join(
-            f"{p}({c})" for p, c in credential_pass_counter.most_common(5)
-        )
-        anomalies.append(f"Cleartext password markers discovered: {top_pass}")
-
-    threat_hypotheses: List[Dict[str, Any]] = []
-    if (
-        deterministic_checks["cleartext_credentials"]
-        and deterministic_checks["command_execution_or_lolbin"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Credential theft with possible post-auth command execution",
-                "confidence": "high",
-                "evidence_count": len(deterministic_checks["cleartext_credentials"])
-                + len(deterministic_checks["command_execution_or_lolbin"]),
-            }
-        )
-    if (
-        deterministic_checks["download_stager_or_exfil"]
-        and deterministic_checks["c2_or_beacon_markers"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Potential staged malware delivery or callback activity",
-                "confidence": "medium",
-                "evidence_count": len(deterministic_checks["download_stager_or_exfil"])
-                + len(deterministic_checks["c2_or_beacon_markers"]),
-            }
-        )
-    if (
-        deterministic_checks["ot_ics_protocol_markers"]
-        and deterministic_checks["ot_ics_control_write_ops"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "OT/ICS control-plane write/programming activity observed",
-                "confidence": "high",
-                "evidence_count": len(deterministic_checks["ot_ics_protocol_markers"])
-                + len(deterministic_checks["ot_ics_control_write_ops"]),
-            }
-        )
-    if deterministic_checks["ctf_flag_or_challenge_markers"]:
-        threat_hypotheses.append(
-            {
-                "hypothesis": "CTF flag/challenge markers present in cleartext strings",
-                "confidence": "medium",
-                "evidence_count": len(
-                    deterministic_checks["ctf_flag_or_challenge_markers"]
-                ),
-            }
-        )
-
+        for line in payloads:
+            read.line(line)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    errors += payloads.errors
+    if read.passed:
+        errors.append(f"More than {MAX_STRINGS:,} different strings: {read.passed:,} later ones are counted, not listed (PCAPPER_MAX_STRINGS).")
+    if read.full:
+        errors.append(f"More than {MAX_TEXT_FLOWS:,} conversations with text: only the first are listed.")
+    strings = read.rows()
+    for ends, size in payloads.sizes.items():
+        flow = read.flow_of(ends)
+        if flow is not None:
+            flow.payload_bytes += size
+    for flow in read.flows.values():
+        flow.service = port_name(flow.port, flow.protocol == "TCP") or "" if flow.port else flow.protocol
     return StringsSummary(
-        path=path,
-        total_packets=total_packets,
-        strings_found=sum(string_counter.values()),
-        unique_strings=len(string_counter),
-        string_digests=frozenset(string_digest(text) for text in string_counter),
-        top_strings=_top_artifacts(string_counter, 20),
-        bottom_strings=_bottom_artifacts(string_counter, 20),
-        suspicious_strings=_top_artifacts(suspicious_counter, 20),
-        suspicious_details=suspicious_details,
-        urls=_ranked_artifacts(url_counter),
-        tls_urls=sorted(tls_urls)[:2000],
-        emails=_ranked_artifacts(email_counter),
-        domains=_ranked_artifacts(domain_counter),
-        ranking_totals={"urls": len(url_counter), "emails": len(email_counter), "domains": len(domain_counter),
-                        "strings": len(string_counter)},
-        client_strings=client_strings,
-        server_strings=server_strings,
-        client_string_totals=client_string_totals,
-        server_string_totals=server_string_totals,
-        anomalies=anomalies,
-        deterministic_checks=deterministic_checks,
-        threat_hypotheses=threat_hypotheses,
-        ot_findings=ot_findings,
-        ctf_indicators=ctf_indicators,
-        errors=errors,
+        path=path, total_packets=payloads.packets, payload_packets=payloads.payloads, strings_found=read.found,
+        unique_strings=sum(row.kind == TEXT for row in strings), strings=strings,
+        flows=sorted(read.flows.values(), key=lambda row: (-row.text_bytes, row.client, row.server, row.port)),
+        sealed=payloads.passed_over, errors=errors, first_seen=payloads.first_seen, last_seen=payloads.last_seen,
     )
 
 
-def merge_strings_summaries(summaries: List[StringsSummary]) -> StringsSummary:
-    if not summaries:
-        return StringsSummary(
-            path=Path("ALL_PCAPS"),
-            total_packets=0,
-            strings_found=0,
-            unique_strings=0,
-            top_strings=[],
-            bottom_strings=[],
-            suspicious_strings=[],
-            suspicious_details=[],
-            urls=[],
-            emails=[],
-            domains=[],
-            client_strings={},
-            server_strings={},
-            anomalies=[],
-            deterministic_checks={},
-            threat_hypotheses=[],
-            ot_findings=[],
-            ctf_indicators=[],
-            errors=[],
-        )
-
-    def _counter_from_artifacts(items: List[StringArtifact]) -> Counter[str]:
-        counter: Counter[str] = Counter()
-        for item in items:
-            counter[item.value] += int(item.count)
-        return counter
-
-    def _to_artifacts(counter: Counter[str], limit: int) -> List[StringArtifact]:
-        return [StringArtifact(value=k, count=v) for k, v in counter.most_common(limit)]
-
-    total_packets = sum(item.total_packets for item in summaries)
-    strings_found = sum(item.strings_found for item in summaries)
-    # Distinct strings across the captures, from their digests; the largest
-    # capture's count when a summary carries none.
-    if all(item.string_digests or not item.unique_strings for item in summaries):
-        unique_strings = len(frozenset().union(*(item.string_digests for item in summaries)))
-    else:
-        unique_strings = max(item.unique_strings for item in summaries)
-
-    top_counter: Counter[str] = Counter()
-    bottom_counter: Counter[str] = Counter()
-    suspicious_counter: Counter[str] = Counter()
-    url_counter: Counter[str] = Counter()
-    email_counter: Counter[str] = Counter()
-    domain_counter: Counter[str] = Counter()
-    client_counters: Dict[str, Counter[str]] = defaultdict(Counter)
-    server_counters: Dict[str, Counter[str]] = defaultdict(Counter)
-    client_totals: Counter[str] = Counter()
-    server_totals: Counter[str] = Counter()
-
-    detail_map: Dict[str, Dict[str, object]] = {}
-    anomalies: List[str] = []
-    seen_anomalies: Set[str] = set()
-    deterministic_checks: Dict[str, List[str]] = {}
-    threat_rollup: Dict[str, Dict[str, object]] = {}
-    ot_findings: List[str] = []
-    seen_ot: Set[str] = set()
-    ctf_indicators: List[str] = []
-    seen_ctf: Set[str] = set()
-    errors: List[str] = []
-
-    confidence_rank = {"low": 1, "medium": 2, "high": 3}
-
-    for summary in summaries:
-        top_counter.update(_counter_from_artifacts(summary.top_strings))
-        bottom_counter.update(_counter_from_artifacts(summary.bottom_strings))
-        suspicious_counter.update(_counter_from_artifacts(summary.suspicious_strings))
-        url_counter.update(_counter_from_artifacts(summary.urls))
-        email_counter.update(_counter_from_artifacts(summary.emails))
-        domain_counter.update(_counter_from_artifacts(summary.domains))
-
-        for ip, items in summary.client_strings.items():
-            client_counters[ip].update(_counter_from_artifacts(items))
-            client_totals[ip] += int((summary.client_string_totals or {}).get(ip, sum(a.count for a in items)))
-        for ip, items in summary.server_strings.items():
-            server_counters[ip].update(_counter_from_artifacts(items))
-            server_totals[ip] += int((summary.server_string_totals or {}).get(ip, sum(a.count for a in items)))
-
-        for item in summary.suspicious_details:
-            value = str(item.get("value", ""))
-            if not value:
+def merge_strings_summaries(summaries: Iterable[StringsSummary]) -> StringsSummary:
+    items = list(summaries)
+    strings: dict[tuple[str, str], FoundString] = {}
+    flows: dict[tuple, TextFlow] = {}
+    for item in items:
+        for row in item.strings:
+            known = strings.get((row.kind, row.value))
+            if known is None:
+                strings[row.kind, row.value] = replace(row, packet=0, pairs=set(row.pairs))
+            else:
+                _join(known, row)
+                known.packet = 0
+        for flow in item.flows:
+            key = (flow.client, flow.server, flow.port, flow.protocol)
+            if key not in flows:
+                flows[key] = replace(flow)
                 continue
-            bucket = detail_map.setdefault(
-                value,
-                {
-                    "value": value,
-                    "count": 0,
-                    "reasons": set(),
-                    "top_sources": Counter(),
-                    "top_destinations": Counter(),
-                },
-            )
-            bucket["count"] = int(bucket.get("count", 0)) + int(item.get("count", 0))
-            reasons = item.get("reasons", []) or []
-            if isinstance(reasons, list):
-                cast_reasons = bucket.get("reasons")
-                if isinstance(cast_reasons, set):
-                    cast_reasons.update(str(r) for r in reasons if str(r).strip())
-
-            src_counter = bucket.get("top_sources")
-            if isinstance(src_counter, Counter):
-                for src, count in item.get("top_sources", []) or []:
-                    src_counter[str(src)] += int(count)
-
-            dst_counter = bucket.get("top_destinations")
-            if isinstance(dst_counter, Counter):
-                for dst, count in item.get("top_destinations", []) or []:
-                    dst_counter[str(dst)] += int(count)
-
-        for text in summary.anomalies:
-            value = str(text)
-            if value not in seen_anomalies:
-                seen_anomalies.add(value)
-                anomalies.append(value)
-
-        for key, evidence_list in summary.deterministic_checks.items():
-            bucket = deterministic_checks.setdefault(key, [])
-            for evidence in evidence_list:
-                if evidence not in bucket:
-                    bucket.append(evidence)
-
-        for hypothesis in summary.threat_hypotheses:
-            name = str(hypothesis.get("hypothesis", "")).strip()
-            if not name:
-                continue
-            existing = threat_rollup.get(name)
-            current_conf = str(hypothesis.get("confidence", "medium")).lower()
-            current_count = int(hypothesis.get("evidence_count", 0) or 0)
-            if existing is None:
-                threat_rollup[name] = {
-                    "hypothesis": name,
-                    "confidence": current_conf,
-                    "evidence_count": current_count,
-                }
-                continue
-            existing["evidence_count"] = int(existing.get("evidence_count", 0)) + current_count
-            prev_conf = str(existing.get("confidence", "medium")).lower()
-            if confidence_rank.get(current_conf, 2) > confidence_rank.get(prev_conf, 2):
-                existing["confidence"] = current_conf
-
-        for finding in summary.ot_findings:
-            value = str(finding)
-            if value and value not in seen_ot and len(ot_findings) < 20:
-                seen_ot.add(value)
-                ot_findings.append(value)
-
-        for indicator in summary.ctf_indicators:
-            value = str(indicator)
-            if value and value not in seen_ctf and len(ctf_indicators) < 20:
-                seen_ctf.add(value)
-                ctf_indicators.append(value)
-
-        errors.extend(summary.errors)
-
-    suspicious_details: List[Dict[str, object]] = []
-    for value, bucket in sorted(
-        detail_map.items(),
-        key=lambda kv: int(kv[1].get("count", 0)),
-        reverse=True,
-    )[:20]:
-        reasons = sorted(str(r) for r in (bucket.get("reasons") or set()))
-        src_counter = bucket.get("top_sources")
-        dst_counter = bucket.get("top_destinations")
-        suspicious_details.append(
-            {
-                "value": value,
-                "count": int(bucket.get("count", 0)),
-                "reasons": reasons,
-                "top_sources": (
-                    src_counter.most_common(3) if isinstance(src_counter, Counter) else []
-                ),
-                "top_destinations": (
-                    dst_counter.most_common(3) if isinstance(dst_counter, Counter) else []
-                ),
-            }
-        )
-
-    # Hosts ranked by all their strings across the captures, as the analyzer
-    # ranks them (the listed top eight alone ranked them differently).
-    client_hosts = sorted(client_counters, key=lambda ip: (-client_totals[ip], ip))[:5]
-    server_hosts = sorted(server_counters, key=lambda ip: (-server_totals[ip], ip))[:5]
-    client_strings = {ip: _to_artifacts(client_counters[ip], 8) for ip in client_hosts}
-    server_strings = {ip: _to_artifacts(server_counters[ip], 8) for ip in server_hosts}
-
-    threat_hypotheses = sorted(
-        threat_rollup.values(),
-        key=lambda item: int(item.get("evidence_count", 0)),
-        reverse=True,
-    )
-
+            same = flows[key]
+            same.string_count += flow.string_count
+            same.text_bytes += flow.text_bytes
+            same.payload_bytes += flow.payload_bytes
+            same.samples = list(dict.fromkeys(same.samples + flow.samples))[:_SAMPLES]
+            same.first_seen = min((ts for ts in (same.first_seen, flow.first_seen) if ts is not None), default=None)
+    rows = ranked(strings.values(), lambda ends: flows.get((ends[0], ends[2], ends[3], ends[4])) or flows.get((ends[2], ends[0], ends[1], ends[4])))
     return StringsSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        strings_found=strings_found,
-        unique_strings=unique_strings,
-        string_digests=frozenset().union(*(item.string_digests for item in summaries)),
-        top_strings=_to_artifacts(top_counter, 20),
-        # The rarest 20, rarest first, as the analyzer keeps them (most_common
-        # picked the most common of the captures' rare strings, in reverse).
-        bottom_strings=[StringArtifact(value=k, count=v)
-                        for k, v in sorted(bottom_counter.items(), key=lambda kv: (kv[1], kv[0]))[:20]],
-        suspicious_strings=_to_artifacts(suspicious_counter, 20),
-        suspicious_details=suspicious_details,
-        urls=[StringArtifact(value=k, count=v) for k, v in ranked_slice(url_counter.most_common(), 5000)],
-        emails=[StringArtifact(value=k, count=v) for k, v in ranked_slice(email_counter.most_common(), 5000)],
-        domains=[StringArtifact(value=k, count=v) for k, v in ranked_slice(domain_counter.most_common(), 5000)],
-        ranking_totals={
-            "urls": max([len(url_counter)] + [int((s.ranking_totals or {}).get("urls", 0)) for s in summaries]),
-            "emails": max([len(email_counter)] + [int((s.ranking_totals or {}).get("emails", 0)) for s in summaries]),
-            "domains": max([len(domain_counter)] + [int((s.ranking_totals or {}).get("domains", 0)) for s in summaries]),
-            "strings": unique_strings,
-        },
-        client_strings=client_strings,
-        server_strings=server_strings,
-        client_string_totals={ip: client_totals[ip] for ip in client_hosts},
-        server_string_totals={ip: server_totals[ip] for ip in server_hosts},
-        anomalies=anomalies,
-        deterministic_checks=deterministic_checks,
-        threat_hypotheses=threat_hypotheses,
-        ot_findings=ot_findings,
-        ctf_indicators=ctf_indicators,
-        errors=errors,
+        path=rollup_path(len(items)), total_packets=sum(item.total_packets for item in items),
+        payload_packets=sum(item.payload_packets for item in items),
+        strings_found=sum(item.strings_found for item in items), unique_strings=sum(row.kind == TEXT for row in rows), strings=rows,
+        flows=sorted(flows.values(), key=lambda row: (-row.text_bytes, row.client, row.server, row.port)),
+        sealed=sum((item.sealed for item in items), Counter()),
+        errors=list(dict.fromkeys(error for item in items for error in item.errors)),
+        first_seen=min((item.first_seen for item in items if item.first_seen is not None), default=None),
+        last_seen=max((item.last_seen for item in items if item.last_seen is not None), default=None),
     )

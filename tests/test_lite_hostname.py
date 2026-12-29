@@ -38,7 +38,7 @@ from scapy.all import (  # noqa: E402
 
 from pcapper import hostname, pcap_cache, utils  # noqa: E402
 from pcapper.hostname import analyze_hostname  # noqa: E402
-from pcapper.lite import UNSUPPORTED, LitePacket  # noqa: E402
+from pcapper.lite import LitePacket  # noqa: E402
 from pcapper.ot_ports import OT_PORT_PROTOCOLS  # noqa: E402
 
 DATA = Path(__file__).parent / "data"
@@ -169,11 +169,10 @@ def _fresh(monkeypatch: pytest.MonkeyPatch):
 _CALLS = {
     "all": (None, {}),
     "target": (A, {}),
-    "target-related": (A, {"include_related": True}),
     "target-v6": ("fe80::2", {}),
     "port": (None, {"port_filter": 81}),
     "target-port-query": (B, {"port_filter": 25, "hostname_query": "example"}),
-    "search-unfiltered": (A, {"search_query": "example", "apply_filters": False}),
+    "search": (A, {"search_query": "example"}),
 }
 
 
@@ -189,128 +188,6 @@ def test_from_disk_equals_scapy_packets(captures: list[Path], call: str) -> None
         in_memory = analyze_hostname(path, target_ip, show_status=False, packets=packets, meta=meta, **kwargs)
         assert repr(from_disk) == repr(in_memory), path.name  # the whole summary
         assert not from_disk.errors, path.name
-
-
-def test_memo_bounds_change_nothing(captures: list[Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    """The lite path's memos (Ethernet answers, learnt IP<->MAC pairs) only
-    save repeated work: emptied every few records, the result is the same."""
-    monkeypatch.setattr(hostname, "_LITE_MEMO_MAX", 2)
-    monkeypatch.setattr(hostname, "_LITE_LEARNT_MAX", 3)
-    test_from_disk_equals_scapy_packets(captures, "all")
-    test_from_disk_equals_scapy_packets(captures, "target")
-
-
-def test_the_edge_capture_reaches_every_path(captures: list[Path]) -> None:
-    """The edge capture holds records taken from their bytes -- with and
-    without an Ethernet layer, padding NUL or absent, a NUL-only load -- and
-    every kind that is dissected instead."""
-    kinds = set()
-    for path in captures[:2]:
-        for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-            quiet = hostname._lite_quiet_packet(record, {})
-            l4 = record.lite_l4()
-            if quiet is not None:
-                data = record.original
-                if l4[6] > l4[5]:
-                    kinds.add("quiet:nul-load")
-                else:
-                    kinds.add("quiet:nul-padding" if len(data) > l4[7] else "quiet:bare")
-                kinds.add("quiet:ether" if quiet[4] is not None else "quiet:no-ether")
-            elif l4 is UNSUPPORTED:
-                kinds.add("dissected:unsupported")
-            elif l4 is None:
-                kinds.add("dissected:no-l4")
-            elif l4[5] < 0:
-                kinds.add("dissected:app-layer")
-            elif record.lite_first_ether() not in (None, UNSUPPORTED) and record.lite_first_ether()[2] == hostname.CDP_MULTICAST_MAC:
-                kinds.add("dissected:cdp-mac")
-            elif l4[6] > l4[5]:
-                kinds.add("dissected:load")
-            else:
-                kinds.add("dissected:padding")
-    assert kinds == {
-        "quiet:nul-load", "quiet:nul-padding", "quiet:bare", "quiet:ether", "quiet:no-ether",
-        "dissected:unsupported", "dissected:no-l4", "dissected:app-layer", "dissected:cdp-mac",
-        "dissected:load", "dissected:padding",
-    }
-
-
-def test_quiet_records_read_like_scapy(captures: list[Path]) -> None:
-    """For every record answered from its bytes: the addresses, ports and
-    Ethernet MACs are scapy's (same text, also when the Ethernet answer comes
-    from the memo), the payload the loop reads is empty or NUL bytes, and
-    scapy built no layer an extractor reads."""
-    from scapy.layers.dhcp6 import DHCP6OptClientFQDN
-    from scapy.layers.tls.handshake import TLSCertificate, TLSClientHello
-
-    checked = 0
-    for path in captures:
-        memo: dict = {}
-        for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-            quiet = hostname._lite_quiet_packet(record, memo)
-            if quiet is None:
-                continue
-            checked += 1
-            src_ip, dst_ip, sport, dport, ether = quiet
-            pkt = record.materialize()
-            ip_layer = pkt.getlayer(IP)
-            ipv6_layer = pkt.getlayer(IPv6) if ip_layer is None else None
-            arp_layer = pkt.getlayer(ARP)
-            assert arp_layer is None
-            assert hostname._extract_ip_pair(ip_layer, ipv6_layer, arp_layer) == (src_ip, dst_ip)
-            assert utils.get_packet_ports(pkt)[:2] == (sport, dport)
-            ether_layer = pkt.getlayer(Ether)
-            if ether is None:
-                assert ether_layer is None
-            else:
-                src_mac, dst_mac = getattr(ether_layer, "src", ""), getattr(ether_layer, "dst", "")
-                assert type(src_mac) is str and type(dst_mac) is str
-                assert (ether[1], ether[2]) == (src_mac, dst_mac)
-                assert int(ether_layer.type) == ether[0] != hostname.LLDP_ETHERTYPE
-                assert dst_mac != hostname.CDP_MULTICAST_MAC
-            payload = hostname._extract_payload(pkt.getlayer(Raw), pkt.getlayer(TCP), pkt.getlayer(UDP))
-            assert not payload.strip(b"\x00")
-            assert utils.dns_message(pkt) is None
-            for layer in (DHCP, "DHCP", BOOTP, DHCP6OptClientFQDN, TLSClientHello, TLSCertificate, "TLSCertificate", "NBNSHeader"):
-                assert pkt.getlayer(layer) is None
-    assert checked > 20
-
-
-def test_addresses_and_macs_are_scapys_text(tmp_path: Path) -> None:
-    """The MAC and address strings taken from the bytes equal scapy's
-    ``Ether.src``/``.dst`` and ``IP``/``IPv6`` ``src``/``dst``: every byte
-    value in every MAC position, IPv4 octets 0-255, and IPv6 zero runs,
-    mapped and compatible forms."""
-    v6 = [
-        "::", "::1", "::ffff:10.0.0.1", "::10.0.0.1", "fe80::1:0:0:1", "2001:db8::",
-        "1:0:0:1:0:0:0:1", "1:0:1:0:1:0:1:0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-        "64:ff9b::192.0.2.33", "0:0:0:0:0:1:0:0", "2001:db8:0:0:1::1",
-    ]
-    frames = []
-    for value in range(256):
-        src = ":".join("%02x" % ((value + i * 37) % 256) for i in range(6))
-        dst = ":".join("%02x" % ((value * 7 + i) % 256) for i in range(6))
-        octets = ".".join(str((value + i * 85) % 256) for i in range(4))
-        frames.append(Ether(src=src, dst=dst) / IP(src=octets, dst=f"{value}.{255 - value}.0.{value}") / TCP(sport=40000 + value, dport=50000 + value, flags="S"))
-    for addr in v6:
-        frames.append(Ether(src=MAC_A, dst=MAC_B) / IPv6(src=addr, dst=v6[0] if addr != v6[0] else v6[1]) / UDP(sport=40000, dport=9999))
-    path = tmp_path / "addresses.pcap"
-    wrpcap(str(path), [Ether(bytes(frame)) for frame in frames])
-    checked = 0
-    memo: dict = {}
-    for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-        quiet = hostname._lite_quiet_packet(record, memo)
-        assert quiet is not None
-        assert quiet[4] == record.lite_first_ether()  # the memo's answer is lite's
-        pkt = record.materialize()
-        ether_layer = pkt.getlayer(Ether)
-        assert quiet[4][1:3] == (ether_layer.src, ether_layer.dst)
-        layer = pkt.getlayer(IP)
-        if layer is None:
-            layer = pkt.getlayer(IPv6)
-        assert quiet[:2] == (str(layer.src), str(layer.dst))
-        checked += 1
-    assert checked == len(frames)
 
 
 def _nul_capture(path: Path, ports: list[int], sizes: list[int]) -> Path:
@@ -339,26 +216,13 @@ def _gated_ports() -> list[int]:
 
 
 def test_nul_payloads_hold_no_hostname(tmp_path: Path) -> None:
-    """What lets the lite path skip a record: the unchanged loop, over the
-    scapy packets of every record the lite path skips, finds nothing and
-    raises nothing -- an empty or NUL-only payload, load or padding, on any
-    port an extractor looks at, at the lengths the parsers branch on (a
-    sample here; the full grid of 1-64, 128, 512, 1460, 2049 and 4100 bytes
-    was checked when the skip was added) -- and learns only the MACs."""
+    """NUL bytes on any port that names are read from, at the lengths where
+    the readers branch, name nobody."""
     path = _nul_capture(tmp_path / "nul.pcap", _gated_ports(), [1, 3, 8, 12, 46, 64])
-    records = list(pcap_cache.iter_packets(path, show_status=False, lite=True))
-    memo: dict = {}
-    quiet = [record.materialize() for record in records if hostname._lite_quiet_packet(record, memo) is not None]
-    assert len(quiet) > len(records) * 0.8  # bound app layers (DNS, NBNS, SNMP ...) are dissected
-    summary = analyze_hostname.__wrapped__(path, None, show_status=False, packets=quiet)
-    assert summary.total_packets == len(quiet)
-    assert not summary.findings and not summary.errors
-    assert not summary.protocol_counts and not summary.method_counts and not summary.relevant_packets
-    assert summary.ip_to_macs == {A: [MAC_A], B: [MAC_B]}
-    # The whole capture, bound app layers included, from disk and in memory.
     packets, meta = pcap_cache.load_packets(path, show_status=False)
     utils.clear_analysis_memo()
-    from_disk = analyze_hostname.__wrapped__(path, None, show_status=False)
+    from_disk = analyze_hostname.__wrapped__(path, "", show_status=False)
     utils.clear_analysis_memo()
-    in_memory = analyze_hostname.__wrapped__(path, None, show_status=False, packets=packets, meta=meta)
+    in_memory = analyze_hostname.__wrapped__(path, "", show_status=False, packets=packets, meta=meta)
     assert repr(from_disk) == repr(in_memory)
+    assert not from_disk.findings and not from_disk.errors

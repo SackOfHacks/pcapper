@@ -16,7 +16,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import urllib.request
 from email.message import Message
 from pathlib import Path
@@ -24,9 +23,10 @@ from pathlib import Path
 import pytest
 from scapy.all import IP, TCP, Ether, Raw, wrpcap  # type: ignore
 
-from pcapper import files, ips, lookups, threats, utils
+from pcapper import files, ips, lookups, suricata, utils
 from pcapper.files import _decode_chunked, _local_filename, _parse_http_stream, _unique_output_path
-from pcapper.textscan import SuffixedRun, magic_suffixes
+from pcapper.smb import analyze_smb
+from pcapper.textscan import SuffixedRun
 from pcapper.webrequests import analyze_webrequests
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,19 +47,19 @@ class TestChunkedBodies:
     @pytest.mark.parametrize("size", [b"-6", b"+5", b"0x5", b"1_0", b"", b"-0", b"\xb2"])
     def test_a_size_that_is_not_hex_digits_ends_the_body(self, size: bytes) -> None:
         """int(b"-6", 16) moved the cursor back onto its own line, for ever."""
-        body, _end = _within(5, lambda: _decode_chunked(size + b"\r\nabcdefgh"))
-        assert body == b""
+        body, _end, whole = _within(5, lambda: _decode_chunked(size + b"\r\nabcdefgh"))
+        assert (body, whole) == (b"", False)
 
     def test_body_and_the_offset_after_it(self) -> None:
         stream = b"HEAD" + b"5;x=y\r\nhello\r\nA\r\n0123456789\r\n0\r\n\r\nHTTP/1.1 "
-        body, end = _decode_chunked(stream, 4)
-        assert body == b"hello0123456789"
+        body, end, whole = _decode_chunked(stream, 4)
+        assert (body, whole) == (b"hello0123456789", True)
         assert stream[end:] == b"HTTP/1.1 "
 
     def test_trailer_fields_belong_to_the_message(self) -> None:
         stream = b"3\r\nabc\r\n0\r\nExpires: 0\r\n\r\nNEXT"
-        body, end = _decode_chunked(stream)
-        assert (body, stream[end:]) == (b"abc", b"NEXT")
+        body, end, whole = _decode_chunked(stream)
+        assert (body, stream[end:], whole) == (b"abc", b"NEXT", True)
 
     def test_a_terminator_inside_the_data_does_not_end_it(self) -> None:
         """The end used to be looked up by text: data holding "0\\r\\n\\r\\n"
@@ -91,54 +91,43 @@ class TestLinearSearches:
         text = unit * (1_000_000 // len(unit)) + "\n.exe"
         _within(20, lambda: self.MATCHER.findall(text))
 
-    def test_smb_records_are_budgeted(self) -> None:
-        """64 KB of nothing but magics was half a gigabyte of records."""
-        payload = b"\xfeSMB" * 16384
-        records = magic_suffixes(payload, (b"\xfeSMB", b"\xffSMB"))
-        assert len(records) == 16384
-        assert sum(map(len, records)) < 40 * len(payload)
-
-    def test_a_long_smb_stream_is_not_copied_per_record(self) -> None:
-        payload = (b"\xfeSMB" + b"\0" * 65_532) * 160  # 10 MB, 160 writes
-        records = magic_suffixes(payload, (b"\xfeSMB", b"\xffSMB"))
-        assert len(records) == 160
-        assert sum(map(len, records)) < 90 * 1024 * 1024
-
     def test_an_unframed_smb_stream_names_each_file_once(self, tmp_path: Path) -> None:
         def create(name: str) -> bytes:
             raw = name.encode("utf-16le")
             body = bytearray(56)
-            body[48:50] = (64 + 56).to_bytes(2, "little")
-            body[50:52] = len(raw).to_bytes(2, "little")
-            return b"\xfeSMB" + b"\0" * 8 + b"\x05\0" + b"\0" * 50 + bytes(body) + raw
+            body[:2] = (57).to_bytes(2, "little")
+            body[44:46] = (64 + 56).to_bytes(2, "little")  # MS-SMB2 2.2.13: NameOffset, NameLength
+            body[46:48] = len(raw).to_bytes(2, "little")
+            return b"\xfeSMB" + b"\x40\0" + b"\0" * 6 + b"\x05\0" + b"\0" * 50 + bytes(body) + raw
 
         packets = [
             Ether() / IP(src="10.0.0.5", dst="10.0.0.9")
             / TCP(sport=50000, dport=445, flags="PA", seq=1) / Raw(b"tail" + create("a.docx") + create("b.docx") + create("c.docx"))
         ]
         wrpcap(str(tmp_path / "smb.pcap"), packets)
-        found = files.analyze_files(tmp_path / "smb.pcap", show_status=False).artifacts
-        names = [a.filename for a in found if a.protocol == "SMB2"]
-        assert {n: names.count(n) for n in set(names)}.keys() == {"a.docx", "b.docx", "c.docx"}
-        assert names.count("a.docx") == names.count("c.docx")
-
-    def test_ordinary_smb_records_keep_their_whole_rest(self) -> None:
-        payload = b"tail\xfeSMBone\xfeSMBtwo\xffSMBold"
-        assert magic_suffixes(payload, (b"\xfeSMB", b"\xffSMB")) == [
-            b"\xfeSMBone\xfeSMBtwo\xffSMBold", b"\xfeSMBtwo\xffSMBold", b"\xffSMBold",
-        ]
+        names = [op.filename for op in analyze_smb(tmp_path / "smb.pcap", show_status=False).files]
+        assert sorted(names) == ["a.docx", "b.docx", "c.docx"]
 
     def test_text_scanners_survive_a_run_of_one_character(self) -> None:
-        from pcapper import arp, dhcp, email, icmp, netbios, rdp, ssh, syslog, telnet, vnc, winrm
+        from pcapper import arp, icmp
 
         payload = "a" * 400_000
         for module, name in (
-            (arp, "_FILENAME_RE"), (dhcp, "_FILENAME_RE"), (icmp, "_PAYLOAD_FILENAME_RE"),
-            (netbios, "_PAYLOAD_FILENAME_RE"), (files, "_PAYLOAD_FILENAME_RE"), (email, "FILE_NAME_RE"),
-            (rdp, "FILE_NAME_RE"), (ssh, "FILE_NAME_RE"), (syslog, "FILE_NAME_RE"),
-            (telnet, "FILE_NAME_RE"), (vnc, "FILE_NAME_RE"), (winrm, "FILE_NAME_RE"),
+            (arp, "_FILENAME_RE"), (icmp, "_FILENAME_RE"),
         ):
             assert _within(10, lambda m=module, n=name: getattr(m, n).findall(payload)) == []
+
+    @pytest.mark.parametrize(("module", "port"), [
+        ("ftp", 21), ("ssh", 22), ("telnet", 23), ("email", 25), ("socks", 1080), ("rdp", 3389), ("voip", 5060), ("vnc", 5900), ("winrm", 5985)])
+    @pytest.mark.parametrize("byte", [b"a", b"\r", b"\n", b"\xff", b"\x03", b"\0"])
+    def test_a_session_of_one_character(self, tmp_path, module, port, byte) -> None:
+        import importlib
+
+        from ot_talk import save, tcp
+
+        path = save(tmp_path, tcp(port, [("c", byte * 1400), ("d", byte * 1400)] * 280))
+        analyze = getattr(importlib.import_module(f"pcapper.{module}"), f"analyze_{module}")
+        assert _within(10, lambda: analyze(path, show_status=False).errors) == []
 
 
 class TestNamesFromTheWire:
@@ -326,12 +315,12 @@ class TestPlatforms:
         with gzip.open(source, "wb") as handle:
             handle.write((ROOT / "tests" / "data" / "dns.pcap").read_bytes())
         target = tmp_path / "out.pcap"
-        threats._inflate_to(source, target)
+        suricata._inflate_to(source, target)
         assert target.read_bytes() == (ROOT / "tests" / "data" / "dns.pcap").read_bytes()
         usage = type("Usage", (), {"free": 0})()
-        monkeypatch.setattr(threats.shutil, "disk_usage", lambda _path: usage)
+        monkeypatch.setattr(suricata.shutil, "disk_usage", lambda _path: usage)
         with pytest.raises(OSError, match="inflates to more"):
-            threats._inflate_to(source, target)
+            suricata._inflate_to(source, target)
 
     def test_the_disk_is_checked_again_whatever_a_read_returns(self, tmp_path: Path, monkeypatch) -> None:
         class ShortReads(io.BytesIO):
@@ -340,32 +329,12 @@ class TestPlatforms:
 
         free = iter([1 << 40, 1 << 40, 0])
         usage = type("Usage", (), {"free": property(lambda _self: next(free))})
-        monkeypatch.setattr(threats, "open_capture_file", lambda _path: ShortReads(b"x" * 100_000))
-        monkeypatch.setattr(threats, "_INFLATE_CHECK_BYTES", 5_000)
-        monkeypatch.setattr(threats.shutil, "disk_usage", lambda _path: usage())
+        monkeypatch.setattr(suricata, "open_capture_file", lambda _path: ShortReads(b"x" * 100_000))
+        monkeypatch.setattr(suricata, "_INFLATE_CHECK_BYTES", 5_000)
+        monkeypatch.setattr(suricata.shutil, "disk_usage", lambda _path: usage())
         with pytest.raises(OSError, match="inflates to more"):
-            threats._inflate_to(tmp_path / "x.gz", tmp_path / "out.pcap")
+            suricata._inflate_to(tmp_path / "x.gz", tmp_path / "out.pcap")
         assert (tmp_path / "out.pcap").stat().st_size < 15_000
-
-
-def test_frame_splitters_do_not_copy_the_rest_per_frame() -> None:
-    from pcapper.codesys import CODESYS_TCP_MAGIC, _CodesysTCPReassembler
-    from pcapper.industrial_helpers import TPKTTCPReassembler
-
-    splitter = TPKTTCPReassembler("S7")
-    whole = b"\x03\x00\x00\x07\x02\xf0\x80"
-    started = time.perf_counter()
-    frames, rest = splitter._complete_frames(b"junk" + b"\x03\x00\x00\x00" * 500_000 + whole * 3 + b"\x03\x00\x00")
-    assert frames == [whole] * 3
-    assert rest == b"\x03\x00\x00"
-
-    codesys = _CodesysTCPReassembler()
-    frame = CODESYS_TCP_MAGIC + (12).to_bytes(4, "little") + b"data"
-    bad = CODESYS_TCP_MAGIC + b"\0\0\0\0"
-    frames, rest = codesys._complete_frames(b"x" + bad * 200_000 + frame * 2 + frame[:-1])
-    assert frames == [frame] * 2
-    assert rest == frame[:-1]
-    assert time.perf_counter() - started < 20
 
 
 def test_streams_verbose_renders(capsys, monkeypatch) -> None:
@@ -377,49 +346,30 @@ def test_streams_verbose_renders(capsys, monkeypatch) -> None:
     assert "TCP STREAMS" in capsys.readouterr().out
 
 
-def test_kerberos_reports_its_detections(tmp_path: Path) -> None:
-    """A loop variable replaced the client counter: --kerberos ended in a
-    TypeError on every capture it had something to say about."""
-    from pcapper.kerberos import analyze_kerberos
-    from pcapper.reporting.kerberos import render_kerberos_summary
-
-    packets = [
-        Ether() / IP(src="10.0.0.5", dst="10.0.0.9") / TCP(sport=41000 + n, dport=88, flags="PA", seq=1)
-        / Raw(b"user KDC_ERR_PREAUTH_FAILED AS-REQ user%d@EXAMPLE.COM" % n)
-        for n in range(60)
-    ]
-    wrpcap(str(tmp_path / "krb.pcap"), packets)
-    summary = analyze_kerberos(tmp_path / "krb.pcap", show_status=False)
-    assert summary.clients == {"10.0.0.5": 60}
-    assert summary.detections
-    assert "1 client" in render_kerberos_summary(summary, verbose=True)
-
-
-def test_an_overlong_coap_integer_is_shown_as_bytes() -> None:
-    """Python refuses to print an integer of more than 4,300 digits."""
-    from pcapper.coap import _decode_option_value
-
-    assert _decode_option_value(6, b"\x01\x00") == "256"
-    assert _decode_option_value(6, b"\xff" * 5000) == "ff" * 5000
-
-
 def test_one_long_cell_does_not_pad_every_row() -> None:
     """A 7 MB capture's CoAP table was 474 MB, nearly all of it spaces."""
     from pcapper.reporting import _style as st
+    from pcapper.reporting import set_verbose_output
 
     rows = [["x" * 50_000, "end"]] + [["short", "end"]] * 1000
-    lines = st.table(["Option", "Last"], rows, max_rows=None)
+    assert max(map(len, st.table(["Option", "Last"], rows, max_rows=None))) <= st.LINE_WIDTH
+    set_verbose_output(True)
+    try:
+        lines = st.table(["Option", "Last"], rows, max_rows=None)
+    finally:
+        set_verbose_output(False)
     assert sum(map(len, lines)) < 500_000
-    assert "x" * 50_000 in lines[1]  # shown whole
+    assert "x" * 50_000 in lines[1]  # -v shows it whole
 
 
-def test_flag_and_sip_searches_are_bounded() -> None:
+def test_flag_and_name_searches_are_bounded() -> None:
+    from pcapper import hostname
     from pcapper.ctf import FLAG_PATTERNS
-    from pcapper.hostname import SIP_URI_HOST_RE
 
     assert FLAG_PATTERNS[0].findall("x flag{abcd} y") == ["flag{abcd}"]
     _within(20, lambda: [p.findall("flag{" * 40_000) for p in FLAG_PATTERNS])
-    _within(20, lambda: SIP_URI_HOST_RE.findall("sip:" * 50_000))
+    hostile = (b"\r\nVia: SIP/2.0/UDP " * 9_000, b"\r\nLOCATION: http://" * 9_000, b"opc.tcp://" * 20_000, b"a." * 90_000)
+    _within(20, lambda: [search.findall(data) for search in (hostname._VIA, hostname._DESCRIPTION, hostname._OPC_UA, hostname._SYSLOG) for data in hostile])
 
 
 class TestAsn1Layers:

@@ -3,7 +3,7 @@ HTTP/2 out of OT streams, and --files reports OT protocol file transfers.
 
 - services.COMMON_PORTS named only some of the ports pcapper's OT analyzers
   decode: --services printed "TCP/48898" where --protocols said ADS/AMS.
-- services/hosts/exfil/beacon each kept a hand-written OT port set that
+- services/hosts/beacon each kept a hand-written OT port set that
   drifted from ot_ports.OT_PORT_PROTOCOLS (4000 was "OPC / various", not ROC
   Plus).
 - _looks_like_http2 took any 9 bytes that parse as a frame header for HTTP/2,
@@ -17,12 +17,12 @@ import hashlib
 
 import pytest
 
-from pcapper import beacon, exfil, hosts, scan, services
+from pcapper import beacon, scan, services
 from pcapper.ot_ports import COAP_PORTS, OT_PORT_PROTOCOLS, PTP_PORTS
+from ot_talk import dnp3
 from test_review_batches import _tcp, _udp, _write
 
 pytest.importorskip("scapy.all")
-pytest.importorskip("dpkt")
 
 MASTER, OUTSTATION = "10.20.0.10", "10.20.0.20"
 
@@ -67,14 +67,12 @@ def test_registry_covers_the_ports_ot_analyzers_decode() -> None:
 def test_ot_port_sets_are_derived_from_the_registry() -> None:
     registry = frozenset(OT_PORT_PROTOCOLS)
     assert services._OT_SERVICE_PORTS == registry - PTP_PORTS - COAP_PORTS
-    assert hosts._HOST_OT_PORTS == services._OT_SERVICE_PORTS
     assert scan._OT_SERVICE_PORTS is services._OT_SERVICE_PORTS
-    assert exfil.OT_PORTS == beacon.OT_PORTS == registry - PTP_PORTS
+    assert beacon.OT_PORTS == registry - PTP_PORTS
     assert 4000 in services._OT_SERVICE_PORTS and 48898 in beacon.OT_PORTS
 
 
 def test_services_names_the_ads_port_like_protocols_does(tmp_path) -> None:
-    from pcapper.protocols import KNOWN_PORTS
     from pcapper.services import analyze_services
 
     client, plc = "192.168.1.99", "192.168.1.8"
@@ -85,10 +83,11 @@ def test_services_names_the_ads_port_like_protocols_does(tmp_path) -> None:
         _tcp(client, plc, 49179, 48898, b"\x00\x00\x20\x00\x00\x00" + b"\x01" * 32, seq=101),
         _tcp(plc, client, 48898, 49179, b"\x00\x00\x28\x00\x00\x00" + b"\x02" * 40, seq=501),
         _udp(client, plc, 48899, 48899, b"\x03\x66\x14\x71" + b"\x00" * 20),
+        _udp(plc, client, 48899, 48899, b"\x03\x66\x14\x71" + b"\x00" * 20),  # a port that was only asked is no service
     ]
     summary = analyze_services(_write(tmp_path, "ads.pcap", packets), show_status=False)
     names = {(a.port, a.protocol): a.service_name for a in summary.assets}
-    assert names[(48898, "TCP")] == KNOWN_PORTS[48898] == "ADS/AMS"
+    assert names[(48898, "TCP")] == services.port_name(48898, True) == "ADS/AMS"
     assert names[(48899, "UDP")] == "ADS/AMS"
 
 
@@ -155,7 +154,8 @@ def test_files_still_carves_real_h2c(tmp_path) -> None:
     from pcapper.files import analyze_files
 
     body = b"cleartext http/2 body " * 8
-    client = PREFACE + _h2_frame(4, 0, 0, b"") + _h2_frame(1, 5, 1, b"\x82\x86\x84")
+    # :method GET, :scheme http, :path /notes.txt (RFC 7541 6.2.2), :status 200
+    client = PREFACE + _h2_frame(4, 0, 0, b"") + _h2_frame(1, 5, 1, b"\x82\x86\x04\x0a/notes.txt")
     server = (
         SERVER_SETTINGS
         + _h2_frame(4, 1, 0, b"")
@@ -168,7 +168,7 @@ def test_files_still_carves_real_h2c(tmp_path) -> None:
     ]
     summary = analyze_files(_write(tmp_path, "h2c.pcap", packets), show_status=False)
     h2 = [a for a in summary.artifacts if a.protocol == "HTTP2"]
-    assert [a.filename for a in h2] == ["http2_stream_1_2.bin"]
+    assert [(a.filename, a.sha256) for a in h2] == [("notes.txt", hashlib.sha256(body).hexdigest())]
     assert h2[0].size_bytes == len(body)
     assert h2[0].sha256 == hashlib.sha256(body).hexdigest()
 
@@ -177,24 +177,12 @@ def test_files_still_carves_real_h2c(tmp_path) -> None:
 
 
 def _dnp3_frames(fragment: bytes, src: int, dst: int) -> bytes:
-    from pcapper.dnp3 import _crc16_dnp
-
-    def frame(user: bytes) -> bytes:
-        header = b"\x05\x64" + bytes([len(user) + 5, 0x44]) + dst.to_bytes(2, "little") + src.to_bytes(2, "little")
-        out = header + _crc16_dnp(header).to_bytes(2, "little")
-        for off in range(0, len(user), 16):
-            block = user[off : off + 16]
-            out += block + _crc16_dnp(block).to_bytes(2, "little")
-        return out
-
+    """A fragment in as many link frames as it needs."""
     pieces = [fragment[off : off + 249] for off in range(0, len(fragment), 249)]
-    out = b""
-    for n, piece in enumerate(pieces):
-        header = n & 0x3F
-        header |= 0x40 if n == 0 else 0
-        header |= 0x80 if n == len(pieces) - 1 else 0
-        out += frame(bytes([header]) + piece)
-    return out
+    first, last = 0x40, 0x80
+    return b"".join(
+        dnp3(bytes([(first if n == 0 else 0) | (last if n == len(pieces) - 1 else 0) | n & 0x3F]) + piece, to=dst, by=src, control=0xC4 if src == 3 else 0x44)
+        for n, piece in enumerate(pieces))
 
 
 def _g70(variation: int, obj: bytes) -> bytes:
@@ -270,10 +258,12 @@ def test_dnp3_file_read_is_carved(tmp_path) -> None:
     assert art.sha256 == hashlib.sha256(content).hexdigest()
     assert art.packet_index == 1
     assert art.note == (
-        "DNP3 file read (upload from outstation) /etc/rtu/config.ini; 2 block(s), "
+        "DNP3 file read (upload from outstation) /etc/rtu/config.ini; 2 blocks, "
         f"{len(content)} B carved; packets 1,2,3,4,5,6,7,8"
     )
-    assert any(d["summary"] == "OT protocol file transfers observed" for d in summary.detections)
+    [finding] = summary.detections
+    assert (finding["severity"], finding["summary"]) == ("warning", "File read from an OT device")
+    assert (finding["src"], finding["dst"]) == (OUTSTATION, MASTER)
 
 
 def test_dnp3_file_write_and_extract(tmp_path) -> None:
@@ -427,7 +417,7 @@ def test_mms_file_read_is_carved_across_cotp_segments(tmp_path) -> None:
     assert (art.src_ip, art.dst_ip) == (server, client)
     assert art.size_bytes == len(content)
     assert art.sha256 == hashlib.sha256(content).hexdigest()
-    assert "2 FileRead(s)" in art.note
+    assert "2 FileReads" in art.note
 
 
 def test_mms_directory_delete_and_unfinished_read(tmp_path) -> None:
@@ -447,7 +437,7 @@ def test_mms_directory_delete_and_unfinished_read(tmp_path) -> None:
     )
     arts, _summary = _ot_artifacts(capture, "MMS")
     notes = {a.note.split(";")[0]: a for a in arts}
-    listing = notes["[no content] MMS file directory /LOGS/: 1 entries (/LOGS/events.log (4096 B))"]
+    listing = notes["[no content] MMS file directory /LOGS/: 1 entry (/LOGS/events.log (4096 B))"]
     assert listing.sha256 is None and (listing.src_ip, listing.dst_ip) == (client, server)
     assert "[no content] MMS file delete /LOGS/events.log" in notes
     read = notes["[not carved] MMS file read /CFG/ied.cid"]
@@ -531,5 +521,4 @@ def test_bacnet_read_without_end_of_file_is_not_carved(tmp_path) -> None:
     ]
     arts, _summary = _ot_artifacts(_write(tmp_path, "bacnet_partial.pcap", packets), "BACnet")
     assert len(arts) == 1 and arts[0].payload is None and arts[0].sha256 is None
-    assert arts[0].note.startswith("[not carved] BACnet AtomicReadFile")
-    assert "end of file not reached" in arts[0].note
+    assert arts[0].note.startswith("[not carved] BACnet file read, file 3; end of file not reached")

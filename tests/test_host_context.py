@@ -32,8 +32,8 @@ def _capture(tmp_path: Path) -> Path:
     from scapy.layers.l2 import ARP, Ether
 
     pkts = []
-    # An ARP sweep of 30 addresses; only the gateway answers.
-    for i in range(1, 31):
+    # An ARP sweep of 40 addresses; only the gateway answers.
+    for i in range(1, 41):
         pkts.append(Ether(src=HOST_MAC, dst="ff:ff:ff:ff:ff:ff") / ARP(op=1, hwsrc=HOST_MAC, psrc=HOST, pdst=f"10.0.0.{i + 10}"))
     pkts.append(Ether(src=GW_MAC, dst=HOST_MAC) / ARP(op=2, hwsrc=GW_MAC, psrc=GW, hwdst=HOST_MAC, pdst=HOST))
     # Ordinary neighbours resolving the gateway: the baseline the sweep threshold adapts to.
@@ -91,9 +91,9 @@ def test_hostdetails_tells_the_hosts_story(tmp_path: Path) -> None:
     assert f"{RESOLVER} (public)" in network and "bypasses internal DNS logging" in network
 
     scan = _section(out, "Found by this host's scan")
-    # 30 ARP targets + the web server it opened; with a scan detection both
+    # 40 ARP targets + the web server it opened; with a scan detection both
     # the ARP answer and the open TCP port are the scan's result.
-    assert "asked 31 addresses; 2 hosts answered" in scan
+    assert "asked 41 addresses; 2 hosts answered" in scan
     assert re.search(rf"{re.escape(GW)}\s+{GW_MAC}.*ARP reply", scan)
     assert re.search(rf"{re.escape(WEB)}\s+-\s+TCP open\s+80\s", scan)
 
@@ -103,18 +103,16 @@ def test_hostdetails_tells_the_hosts_story(tmp_path: Path) -> None:
     assert "www.example.com" in reached or DGA in reached  # the peer is named
 
     activity = _section(out, "Activity")
-    assert DGA in activity and "random-looking" in activity and f"--dnsqueries -ip {HOST} lists them" in activity
+    assert "2 lookups of 2 names" in activity and f"--dnsqueries -ip {HOST} lists them" in activity and "1 request to 1 server: www.example.com" in activity
 
     assert FLAG in _section(out, "CTF flags")
 
     assert "Timeline ─" not in out  # the chronology is --timeline -ip's
 
-    # The sweep is a MEDIUM detection by this host; the verdict may not read
-    # "no strong signal" under the MEDIUM headline it sets.
-    assert re.search(r"ARP Sweep Activity", _section(out, "Detections"))
-    # The capture's ARP storm (HIGH) only mentions the host: it does not rate it.
+    # The sweep is a MEDIUM finding about this host. The capture's ARP storm only mentions it in its text.
+    assert re.search(r"ARP sweep", _section(out, "Findings"))
     headline = out.splitlines()[4]
-    assert "MEDIUM" in headline and "low signal" in headline and "no strong signal" not in headline
+    assert "MEDIUM" in headline and "a single sign of a compromise" in headline
 
 
 def test_verbose_adds_fingerprints_and_indicators(tmp_path: Path) -> None:
@@ -129,19 +127,22 @@ def test_verbose_adds_fingerprints_and_indicators(tmp_path: Path) -> None:
 
 # --- the pieces ---------------------------------------------------------------
 
-def test_dns_flags_tell_dga_from_words() -> None:
-    assert "random-looking" in hc.dns_flags(DGA)
-    assert "abused TLD" in hc.dns_flags(DGA)
-    assert hc.dns_flags("evoke-windowsservices-tas.msedge.net") == []  # hyphenated words
-    assert hc.dns_flags("settings-win.data.microsoft.com") == []
-    assert "long (tunnel?)" in hc.dns_flags("a" * 45 + ".example.com")
+def test_a_name_is_listed_once() -> None:
+    from pcapper.hostdetails import _distinct_names
+
+    assert _distinct_names({"DESKTOP-7", "desktop-7.corp.example", "NAS", "nas"}) in (["desktop-7.corp.example", "NAS"], ["desktop-7.corp.example", "nas"])
+
+
+def test_a_peer_asked_for_by_its_address_has_no_name() -> None:
+    tls = SimpleNamespace(conversations=[SimpleNamespace(sni=WEB, client_ip=HOST, server_ip=WEB)])
+    assert hc.peer_name_map([WEB], SimpleNamespace(ip_hostnames={}), tls, HOST) == {}
 
 
 def test_network_context_finds_resolvers_and_lease() -> None:
     dhcp = SimpleNamespace(host_leases=[SimpleNamespace(client_ip=HOST, client_mac=HOST_MAC, server=GW, lease_seconds=1800,
                                                         lease_start=T0, hostname="mac-1")],
                            vendor_classes_by_ip={HOST: Counter({"MSFT 5.0": 2})}, vendor_classes_by_mac={})
-    arp = SimpleNamespace(conversations=[], gateway_ip=GW, gateway_mac_candidates=Counter({GW_MAC: 3}))
+    arp = SimpleNamespace(conversations=[], gateway_ip=GW, gateway_mac=GW_MAC)
     queries = [{"src_ip": HOST, "dst_ip": RESOLVER, "protocol": "DNS"}, {"src_ip": HOST, "dst_ip": "224.0.0.251", "protocol": "mDNS"}]
     net = hc.network_context(HOST, [HOST_MAC], queries, arp, dhcp, SimpleNamespace(ip_mac_counts={}))
     assert net["gateway"] == GW and net["gateway_mac"] == GW_MAC
@@ -195,10 +196,9 @@ def test_merge_keeps_the_context(tmp_path: Path) -> None:
     one = _summary(tmp_path)
     merged = merge_hostdetails_summaries([one, one])
     assert merged.network.get("gateway") == GW
-    assert merged.discovery["arp_asked"] == 30
+    assert merged.discovery["arp_asked"] == 40
     assert [h["ip"] for h in merged.discovery["hosts"]] == [h["ip"] for h in one.discovery["hosts"]]
     assert GW in [h["ip"] for h in merged.discovery["hosts"]]
     assert merged.peer_names.get(WEB) == one.peer_names.get(WEB)
     assert merged.ctf_findings
-    dga = next(r for r in merged.dns_lookups if r["name"] == DGA)
-    assert dga["count"] == 2 * next(r for r in one.dns_lookups if r["name"] == DGA)["count"]
+    assert len(merged.dns_queries) == len(one.dns_queries) == 2  # the same moment is one lookup

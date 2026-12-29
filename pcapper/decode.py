@@ -1,524 +1,425 @@
+"""One text tried against the usual encodings, several of them deep, and with a
+key against XOR, AES and RSA. What comes out readable leads; the rest is only
+listed, for nearly every encoding makes something of any text."""
+
 from __future__ import annotations
 
 import base64
+import binascii
 import bz2
 import html
-import json
 import lzma
 import quopri
 import re
 import zlib
-from dataclasses import dataclass
-from typing import Callable
-from urllib.parse import unquote, unquote_plus
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterator, Optional, Union
+from urllib.parse import unquote_to_bytes
+
+from .ctf import flags_in
+from .file_types import NO_SIGNATURE, detect_file_type_bytes
+from .secrets import web_token
+from .strings import reads
+from .utils import plural
 
 try:
-    from cryptography.hazmat.primitives import hashes, padding as sym_padding
-    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as rsa_padding
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    from cryptography.hazmat.primitives.serialization import (
-        load_der_private_key,
-        load_pem_private_key,
-    )
+    from cryptography.hazmat.primitives.serialization import load_der_private_key, load_pem_private_key
 except Exception:  # pragma: no cover
-    hashes = sym_padding = asym_padding = Cipher = algorithms = modes = None  # type: ignore[assignment]
+    hashes = rsa_padding = RSAPrivateKey = Cipher = algorithms = modes = None  # type: ignore[assignment,misc]
     load_der_private_key = load_pem_private_key = None  # type: ignore[assignment]
+
+# A kilobyte of input can unpack to gigabytes.
+MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+_DEEP = 4
+_SHOWN = 2000  # characters of a result
+_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_HEX_RE = re.compile(r"(?:(?:0x|\\x)?[0-9A-Fa-f]{2}[\s:,;-]*)+")
+_ENGLISH = {letter: share for letter, share in zip(
+    "etaoinshrdlcumwfgypbvkjxqz", (12.7, 9.1, 8.2, 7.5, 7.0, 6.7, 6.3, 6.1, 6.0, 4.3, 4.0, 2.8, 2.8, 2.4, 2.4, 2.2, 2.0, 2.0, 1.9, 1.5, 1.0, 0.8, 0.2,
+                                   0.2, 0.1, 0.1))}
+# Backwards English has vowels in the right places, too: only its words tell.
+_WORDS = frozenset("""
+    a about access account after again all also am an and another answer any anyone are as ask at attack away back bank be because been before
+    being between both but by bye call can change check click close code come command could data day dear delete did do does done door down each
+    email end even every execute few file find first flag for found free friend from full get give go going good got great had hand has have he
+    hello help her here hi him his home house how i if in information inside into is it its just keep key kind know last left less life like line
+    link little live local log login long look made make man manager many may me meet meeting message might money more morning most move much must
+    my name need network never new next night no not nothing now number of off office old on once one only open or order other our out over own
+    page part party password pay people phone place plan please point problem program public put question read right room run same say second
+    secret security see send sent server service set she should show side since small so some something soon start state station still stop such
+    system take tell than thank that the their them then there these they thing think this those three through time to today tomorrow tonight too
+    transfer turn two under until up update us use used user using very wait want was way we week welcome well went were what when where which
+    while who why will windows with without work world would write wrong year yes yet you your admin root shell test cmd powershell http https www
+    com net org
+""".split())
+_LONG_WORD_RE = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
+_NAMED_RE = re.compile(r"(?i)\b(?:https?|ftp)://\w|\bwww\.\w|\w\.(?:com|net|org|exe|dll|ps1|bat|txt|php|html?)\b")
 
 
 @dataclass(frozen=True)
 class DecodeResult:
-    format_name: str
-    value: str
-    success: bool
+    encoding: str  # "Base64 in hex": the outermost last
+    text: str  # in hex where it is none
+    readable: bool
+    file_type: str = ""  # of what begins as a file does
+    size: int = 0  # its bytes
 
 
 @dataclass(frozen=True)
 class DecodeSummary:
     source: str
-    results: list[DecodeResult]
+    reads: bool = False  # as it is
+    results: list[DecodeResult] = field(default_factory=list)  # the readable ones first, then files
+    errors: list[str] = field(default_factory=list)
 
 
-def _normalize_text(value: bytes | str) -> str:
-    if isinstance(value, bytes):
-        try:
-            text = value.decode("utf-8")
-        except Exception:
-            text = value.decode("latin-1", errors="replace")
-    else:
-        text = str(value)
-    return text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-def _looks_printable(text: str) -> bool:
-    if not text:
-        return False
-    printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
-    return (printable / max(len(text), 1)) >= 0.85
-
-
-def _render_text(value: bytes | str, max_chars: int = 400) -> str:
-    if isinstance(value, bytes):
-        if not value:
-            return ""
-        text = _normalize_text(value)
-        if _looks_printable(text):
-            return text[:max_chars]
-        return value[: max_chars // 2].hex()
-    text = _normalize_text(value)
-    return text[:max_chars]
-
-
-def _maybe_b64decode(token: str, *, urlsafe: bool = False) -> bytes:
-    raw = token.strip()
-    if not raw:
-        raise ValueError("empty input")
-    if re.search(r"\s", raw):
-        raw = "".join(raw.split())
-    padding = "=" * ((4 - (len(raw) % 4)) % 4)
-    data = (raw + padding).encode("ascii")
-    if urlsafe:
-        return base64.urlsafe_b64decode(data)
-    return base64.b64decode(data, validate=False)
-
-
-def _decode_hex(token: str) -> bytes:
-    cleaned = re.sub(r"[^0-9a-fA-F]", "", token)
-    if not cleaned:
-        raise ValueError("no hex chars")
-    if len(cleaned) % 2:
-        cleaned = "0" + cleaned
-    return bytes.fromhex(cleaned)
-
-
-def _decode_ascii_numbers(token: str, *, base: int) -> str:
-    parts = [item for item in re.split(r"[\s,;:|]+", token.strip()) if item]
-    if not parts:
-        raise ValueError("no numeric tokens")
-    chars: list[str] = []
-    for part in parts:
-        value = int(part, base)
-        if value < 0 or value > 0x10FFFF:
-            raise ValueError("invalid codepoint")
-        chars.append(chr(value))
-    return "".join(chars)
-
-
-def _decode_binary(token: str) -> str:
-    parts = [item for item in re.split(r"[\s,;:|]+", token.strip()) if item]
-    if not parts:
-        raise ValueError("no binary tokens")
-    chars: list[str] = []
-    for part in parts:
-        if not re.fullmatch(r"[01]{7,8}", part):
-            raise ValueError("invalid binary token")
-        chars.append(chr(int(part, 2)))
-    return "".join(chars)
-
-
-def _rot(text: str, shift: int) -> str:
-    out: list[str] = []
-    for ch in text:
-        if "a" <= ch <= "z":
-            out.append(chr((ord(ch) - ord("a") + shift) % 26 + ord("a")))
-        elif "A" <= ch <= "Z":
-            out.append(chr((ord(ch) - ord("A") + shift) % 26 + ord("A")))
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _atbash(text: str) -> str:
-    out: list[str] = []
-    for ch in text:
-        if "a" <= ch <= "z":
-            out.append(chr(ord("z") - (ord(ch) - ord("a"))))
-        elif "A" <= ch <= "Z":
-            out.append(chr(ord("Z") - (ord(ch) - ord("A"))))
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _decode_jwt_payload(token: str) -> str:
-    parts = token.strip().split(".")
-    if len(parts) < 2:
-        raise ValueError("not jwt-like")
-    payload = _maybe_b64decode(parts[1], urlsafe=True)
-    data = json.loads(payload.decode("utf-8", errors="strict"))
-    return json.dumps(data, indent=2, sort_keys=True)
-
-
-# Every decompressor is bounded: a 1 KB input can expand to gigabytes and the
-# decoder runs on operator-supplied text with no other guard.
-MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+# --- Bytes and text ---------------------------------------------------------
 
 
 def _bounded_zlib(data: bytes, wbits: int) -> bytes:
-    decompressor = zlib.decompressobj(wbits)
-    out = decompressor.decompress(data, MAX_DECOMPRESSED_BYTES)
-    if decompressor.unconsumed_tail:
-        raise ValueError(f"decompressed output exceeds {MAX_DECOMPRESSED_BYTES} bytes")
+    unpack = zlib.decompressobj(wbits)
+    out = unpack.decompress(data, MAX_DECOMPRESSED_BYTES)
+    if unpack.unconsumed_tail:
+        raise ValueError(f"unpacks to more than {plural(MAX_DECOMPRESSED_BYTES, 'byte')}")
     return out
 
 
-def _bounded_stream(decompressor, data: bytes) -> bytes:
-    out = decompressor.decompress(data, MAX_DECOMPRESSED_BYTES)
-    if not decompressor.eof and len(out) >= MAX_DECOMPRESSED_BYTES:
-        raise ValueError(f"decompressed output exceeds {MAX_DECOMPRESSED_BYTES} bytes")
-    return out
+def _unpacked(data: bytes) -> tuple[bytes, str]:
+    """What a compressed text holds, and how it was compressed."""
+    try:
+        if data[:2] == b"\x1f\x8b":
+            return _bounded_zlib(data, 16 + zlib.MAX_WBITS), "gzip"
+        if data[:1] == b"\x78" and len(data) > 2 and int.from_bytes(data[:2], "big") % 31 == 0:
+            return _bounded_zlib(data, zlib.MAX_WBITS), "zlib"
+        if data[:3] == b"BZh":
+            return bz2.BZ2Decompressor().decompress(data, MAX_DECOMPRESSED_BYTES), "bzip2"
+        if data[:6] == b"\xfd7zXZ\0" or data[:3] == b"\x5d\0\0":
+            return lzma.LZMADecompressor().decompress(data, MAX_DECOMPRESSED_BYTES), "xz"
+    except (OSError, ValueError, EOFError, zlib.error, lzma.LZMAError):
+        pass
+    return data, ""
 
 
-def _gzip_decompress_raw(text: str) -> bytes:
-    return _bounded_zlib(text.encode("latin-1", errors="ignore"), 16 + zlib.MAX_WBITS)
+def _plain(text: str) -> bool:
+    return bool(text) and sum(char.isprintable() or char in "\r\n\t" for char in text) >= 0.95 * len(text)
 
 
-def _zlib_decompress_raw(text: str) -> bytes:
-    return _bounded_zlib(text.encode("latin-1", errors="ignore"), zlib.MAX_WBITS)
+def _text(data: bytes) -> str:
+    """Bytes as text, in the alphabet that fits; nothing where none does."""
+    wide = len(data) >= 4 and not len(data) % 2
+    order = "utf-16-le" if wide and not any(data[1:40:2]) else "utf-16-be" if wide and not any(data[:40:2]) else ""
+    for alphabet in filter(None, (order, "utf-8")):
+        try:
+            text = data.decode(alphabet)
+        except UnicodeDecodeError:
+            continue
+        if _plain(text):
+            return text
+    return ""
 
 
-def _gzip_decompress_b64(text: str) -> bytes:
-    payload = _maybe_b64decode(text, urlsafe=False)
-    return _bounded_zlib(payload, 16 + zlib.MAX_WBITS)
+def _as_text(data: bytes) -> str:
+    """What bytes hold: text, with the few of it that are none in hex; or hex."""
+    shown = sum(0x20 <= byte < 0x7F for byte in data)
+    return _text(data) or ("".join(chr(byte) if 0x20 <= byte < 0x7F else f"\\x{byte:02x}" for byte in data) if shown * 4 >= len(data) * 3
+                           else data.hex(" "))
 
 
-def _zlib_decompress_b64(text: str) -> bytes:
-    payload = _maybe_b64decode(text, urlsafe=False)
-    return _bounded_zlib(payload, zlib.MAX_WBITS)
+def _known(text: str, least: int = 1) -> int:
+    """How many of its letters belong to common words."""
+    return sum(len(word) for word in re.split(r"[\s=&,;:/_.!?'\"()-]+", text.lower()) if len(word) >= least and word in _WORDS)
 
 
-def _gzip_decompress_hex(text: str) -> bytes:
-    return _bounded_zlib(_decode_hex(text), 16 + zlib.MAX_WBITS)
+def _speaks(text: str) -> bool:
+    """Whether a text stands the right way round: common words make up a quarter
+    of it, or it holds a link, the name of a file or a flag."""
+    return _plain(text) and (_known(text) * 4 >= len(text) - text.count(" ") or _known(text, 4) >= 8
+                             or bool(flags_in(text) or _NAMED_RE.search(text)))
 
 
-def _zlib_decompress_hex(text: str) -> bytes:
-    return _bounded_zlib(_decode_hex(text), zlib.MAX_WBITS)
+def _tells(text: str) -> bool:
+    return _speaks(text) or _plain(text) and (reads(text) or bool(re.search(r"[{\[]\s*\"|\w+=\w|\w+://\w|\{\w{4,}\}", text)))
 
 
-def _bz2_decompress_raw(text: str) -> bytes:
-    return _bounded_stream(bz2.BZ2Decompressor(), text.encode("latin-1", errors="ignore"))
+# --- Encodings --------------------------------------------------------------
 
 
-def _bz2_decompress_b64(text: str) -> bytes:
-    return _bounded_stream(bz2.BZ2Decompressor(), _maybe_b64decode(text))
+def _percent(text: str) -> bytes:
+    spaces = "%20" not in text and re.search(r"\w\+\w", text)  # a form writes "+" for them
+    return unquote_to_bytes(text.replace("+", " ") if spaces else text)
 
 
-def _bz2_decompress_hex(text: str) -> bytes:
-    return _bounded_stream(bz2.BZ2Decompressor(), _decode_hex(text))
+def _base64(text: str) -> bytes:
+    text = "".join(text.split()).rstrip("=").replace("-", "+").replace("_", "/")
+    if len(text) < 2 or len(text) % 4 == 1:
+        raise ValueError("no Base64")
+    return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
 
 
-def _lzma_decompress_raw(text: str) -> bytes:
-    return _bounded_stream(lzma.LZMADecompressor(), text.encode("latin-1", errors="ignore"))
+def _base32(text: str) -> bytes:
+    text = "".join(text.split()).rstrip("=")
+    return base64.b32decode(text + "=" * (-len(text) % 8), casefold=True)
 
 
-def _lzma_decompress_b64(text: str) -> bytes:
-    return _bounded_stream(lzma.LZMADecompressor(), _maybe_b64decode(text))
+def _base58(text: str) -> bytes:
+    number = 0
+    for char in text.strip():
+        number = number * 58 + _BASE58.index(char)
+    zeros = len(text.strip()) - len(text.strip().lstrip("1"))
+    return bytes(zeros) + number.to_bytes((number.bit_length() + 7) // 8, "big")
 
 
-def _lzma_decompress_hex(text: str) -> bytes:
-    return _bounded_stream(lzma.LZMADecompressor(), _decode_hex(text))
+def _hex(text: str) -> bytes:
+    if not _HEX_RE.fullmatch(text.strip()):
+        raise ValueError("no hex")
+    return bytes.fromhex(re.sub(r"0x|\\x|[\s:,;-]", "", text))
 
 
-def _decode_base58(text: str) -> bytes:
-    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    raw = text.strip()
-    if not raw:
-        raise ValueError("empty base58")
-    num = 0
-    for ch in raw:
-        idx = alphabet.find(ch)
-        if idx < 0:
-            raise ValueError("invalid base58")
-        num = num * 58 + idx
-    out = b"" if num == 0 else num.to_bytes((num.bit_length() + 7) // 8, "big")
-    leading_zeros = len(raw) - len(raw.lstrip("1"))
-    return (b"\x00" * leading_zeros) + out
+def _numbers(base: int, digits: str) -> Callable[[str], bytes]:
+    def decode(text: str) -> bytes:
+        parts = re.split(r"[\s,;:|]+", text.strip())
+        if len(parts) == 1 and base == 2 and len(text.strip()) % 8 == 0:
+            parts = re.findall(".{8}", text.strip())
+        if not all(re.fullmatch(digits, part) for part in parts):
+            raise ValueError("no such numbers")
+        return bytes(int(part, base) for part in parts)
+
+    return decode
+
+
+def _shifted(text: str, by: int) -> str:
+    return "".join(chr((ord(char) - start + by) % 26 + start) if char.isascii() and char.isalpha() else char
+                   for char in text for start in (97 if char.islower() else 65,))
+
+
+def _likeness(text: str) -> float:
+    """How far the letters of a text are from those of English: less is nearer."""
+    counts = Counter(char for char in text.lower() if char in _ENGLISH)
+    total = sum(counts.values()) or 1
+    return sum((100 * counts[letter] / total - share) ** 2 / share for letter, share in _ENGLISH.items())
+
+
+def _caesar(text: str) -> tuple[int, str]:
+    return max(((by, _shifted(text, -by)) for by in range(1, 26)), key=lambda row: (_known(row[1]), -_likeness(row[1])))
 
 
 def _rot47(text: str) -> str:
-    out: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if 33 <= code <= 126:
-            out.append(chr(33 + ((code - 33 + 47) % 94)))
-        else:
-            out.append(ch)
-    return "".join(out)
+    return "".join(chr(33 + (ord(char) - 33 + 47) % 94) if 33 <= ord(char) <= 126 else char for char in text)
 
 
-def _decode_hex_text(text: str, encoding: str) -> str:
-    return _decode_hex(text).decode(encoding, errors="replace")
+def _atbash(text: str) -> str:
+    return "".join(chr(219 - ord(char)) if "a" <= char <= "z" else chr(155 - ord(char)) if "A" <= char <= "Z" else char for char in text)
 
 
-def _decode_b64_text(text: str, encoding: str) -> str:
-    return _maybe_b64decode(text).decode(encoding, errors="replace")
+# (name, what the text must look like, how it is undone)
+_ENCODINGS: tuple[tuple[str, "re.Pattern[str]", Callable[[str], Union[bytes, str]]], ...] = tuple((name, re.compile(shape, re.DOTALL), undo) for name,
+                                                                                                  shape, undo in (
+    ("percent signs", r".*%[0-9A-Fa-f]{2}.*", _percent),
+    ("HTML entities", r".*&(?:#\d+|#x[0-9A-Fa-f]+|\w{2,8});.*", html.unescape),
+    ("quoted-printable", r".*=[0-9A-F]{2}.*", lambda text: quopri.decodestring(text.encode("latin-1", "ignore"))),
+    ("escapes", r".*\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|[0-7]{3}).*",
+     lambda text: text.encode("latin-1", "backslashreplace").decode("unicode_escape")),
+    ("binary numbers", r"[01\s,;:|]{8,}", _numbers(2, "[01]{7,8}")),
+    ("decimal numbers", r"\d{2,3}(?:[\s,;:|]+\d{2,3})+", _numbers(10, r"\d{1,3}")),
+    ("octal numbers", r"[0-7]{2,3}(?:[\s,;:|]+[0-7]{2,3})+", _numbers(8, "[0-7]{2,3}")),
+    ("hex", r"[\s0-9A-Fa-fx\\:,;-]{4,}", _hex),
+    ("Base32", r"[A-Za-z2-7\s]{8,}=*\s*", _base32),
+    ("Base64", r"[A-Za-z0-9+/_\s-]{4,}={0,2}\s*", _base64),
+    ("Base58", rf"\s*[{_BASE58}]{{8,}}\s*", _base58),
+    ("Base85", r"\s*[!-~]{5,}\s*", lambda text: base64.b85decode(text.strip())),
+    ("Ascii85", r"\s*[!-~]{5,}\s*", lambda text: base64.a85decode(text.strip(), adobe=text.strip().startswith("<~"))),
+    ("Punycode", r"\s*(?:[\w-]+\.)*xn--[\w-]+(?:\.[\w-]+)*\s*", lambda text: text.strip().encode("ascii").decode("idna")),
+))
 
 
-def _decode_punycode(text: str) -> str:
-    raw = text.strip()
-    if not raw:
-        raise ValueError("empty input")
-    return raw.encode("ascii").decode("punycode")
-
-
-def _aes_key_candidates(key_text: str) -> list[bytes]:
-    candidates: list[bytes] = []
-    if key_text:
-        candidates.append(key_text.encode("latin-1", errors="ignore"))
-    try:
-        candidates.append(_decode_hex(key_text))
-    except Exception:
-        pass
-    try:
-        candidates.append(_maybe_b64decode(key_text))
-    except Exception:
-        pass
-    unique: list[bytes] = []
-    seen: set[bytes] = set()
-    for item in candidates:
-        if not item or item in seen:
+def _undone(text: str) -> Iterator[tuple[str, Union[str, bytes]]]:
+    """(name, result) of every encoding that a text can be read as; what is no
+    text comes in bytes."""
+    for name, shape, undo in _ENCODINGS:
+        if not shape.fullmatch(text):
             continue
-        if len(item) in {16, 24, 32}:
-            seen.add(item)
-            unique.append(item)
-    return unique
-
-
-def _ciphertext_candidates(source: str) -> list[bytes]:
-    candidates: list[bytes] = [source.encode("latin-1", errors="ignore")]
-    for decoder in (_decode_hex, _maybe_b64decode):
         try:
-            value = decoder(source)  # type: ignore[misc]
-            if value:
-                candidates.append(value)
-        except Exception:
-            pass
-    unique: list[bytes] = []
-    seen: set[bytes] = set()
-    for value in candidates:
-        if not value or value in seen:
+            data = undo(text)
+        except (ValueError, IndexError, OverflowError, UnicodeError, binascii.Error):
             continue
-        seen.add(value)
-        unique.append(value)
-    return unique
+        if isinstance(data, bytes):
+            data, packed = _unpacked(data)
+            name = f"{packed} in {name}" if packed else name
+            data = _text(data) or data
+        if data and data != text:
+            yield name, data
 
 
-def _score_bytes(data: bytes) -> float:
-    if not data:
-        return -1.0
-    text = _normalize_text(data)
-    printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
-    return printable / max(len(text), 1)
+def _in_words(text: str) -> Iterator[tuple[str, str]]:
+    """What single words of a text hold, such as the command behind "-enc"."""
+    for word in _LONG_WORD_RE.findall(text):
+        if word != text.strip() and not reads(word):
+            for name, result in _undone(word):
+                if name.endswith(("Base64", "hex")) and isinstance(result, str) and _tells(result):
+                    yield f"{name}, one word", result
 
 
-def _aes_decrypt_auto(source: str, key_text: str) -> bytes:
-    if Cipher is None or algorithms is None or modes is None:
-        raise RuntimeError("cryptography backend unavailable")
-    keys = _aes_key_candidates(key_text)
-    if not keys:
-        raise ValueError("unable to derive AES key bytes (need 16/24/32-byte key)")
-    ctexts = _ciphertext_candidates(source)
-    best: bytes | None = None
-    best_score = -1.0
-    for key in keys:
-        for ctext in ctexts:
-            if len(ctext) < 16 or len(ctext) % 16 != 0:
-                continue
-            mode_options = [("ECB", modes.ECB()), ("CBC-zero-iv", modes.CBC(b"\x00" * 16))]
-            for _mode_name, mode in mode_options:
-                try:
-                    cipher = Cipher(algorithms.AES(key), mode)
-                    decryptor = cipher.decryptor()
-                    plain = decryptor.update(ctext) + decryptor.finalize()
-                except Exception:
-                    continue
-                for candidate in (plain, _pkcs7_unpad(plain, block_bits=128)):
-                    score = _score_bytes(candidate)
-                    if score > best_score:
-                        best_score = score
-                        best = candidate
-    if best is None:
-        raise ValueError("no AES candidate produced output")
-    return best
+def _turned(text: str) -> Iterator[tuple[str, str]]:
+    """Ciphers that only move letters."""
+    if len(text.strip()) < 4:
+        return
+    if sum(char.isalpha() for char in text) >= 4:
+        yield "ROT13", _shifted(text, 13)
+        by, best = _caesar(text)
+        if by != 13:
+            yield f"Caesar, {plural(by, 'letter')} on", best
+        yield "Atbash", _atbash(text)
+    yield "ROT47", _rot47(text)
+    yield "backwards", text[::-1]
 
 
-def _pkcs7_unpad(data: bytes, block_bits: int) -> bytes:
-    if sym_padding is None:
-        return data
-    try:
-        unpadder = sym_padding.PKCS7(block_bits).unpadder()
-        return unpadder.update(data) + unpadder.finalize()
-    except Exception:
-        return data
+def _worth(byte: int) -> float:
+    """How much a byte speaks for a text in English."""
+    char = chr(byte)
+    if char == " ":
+        return 13.0
+    if char.lower() in _ENGLISH:
+        return _ENGLISH[char.lower()] / (1 if char in _ENGLISH else 2)
+    return 0.0 if char.isprintable() or char in "\r\n\t" else -20.0
 
 
-def _read_key_text(key_text: str) -> str:
-    token = str(key_text or "").strip()
-    if token.startswith("@"):
-        path = token[1:]
-        with open(path, "r", encoding="utf-8", errors="ignore") as handle:
-            return handle.read()
-    return token
-
-
-def _rsa_private_key_candidates(key_text: str) -> list[object]:
-    if load_pem_private_key is None or load_der_private_key is None:
-        raise RuntimeError("cryptography backend unavailable")
-    raw = _read_key_text(key_text)
-    out: list[object] = []
-    key_bytes_candidates: list[bytes] = [raw.encode("utf-8", errors="ignore")]
-    for fn in (_decode_hex, _maybe_b64decode):
+def _one_byte(text: str) -> Iterator[tuple[str, str]]:
+    """XOR with a single byte, found by trying each of them."""
+    for name, undo in (("hex", _hex), ("Base64", _base64)):
         try:
-            value = fn(raw)  # type: ignore[misc]
-            if value:
-                key_bytes_candidates.append(value)
-        except Exception:
-            pass
-    seen: set[bytes] = set()
-    for blob in key_bytes_candidates:
-        if not blob or blob in seen:
+            data = undo(text)
+        except (ValueError, binascii.Error):
             continue
-        seen.add(blob)
-        for loader in (load_pem_private_key, load_der_private_key):
-            try:
-                key_obj = loader(blob, password=None)  # type: ignore[misc]
-                out.append(key_obj)
-                break
-            except Exception:
-                continue
-    if not out:
-        raise ValueError("failed loading RSA private key")
+        if len(data) < 8:
+            continue
+        best = max(range(1, 256), key=lambda key: sum(_worth(byte ^ key) for byte in data))
+        found = _text(bytes(byte ^ best for byte in data))
+        if _speaks(found) and not _tells(_text(data)):
+            yield f"XOR with 0x{best:02x} in {name}", found
+
+
+# --- With a key -------------------------------------------------------------
+
+
+def _forms(text: str) -> dict[bytes, str]:
+    """The bytes that a text can stand for, and the encoding they were in."""
+    out = {text.encode("utf-8", "surrogateescape"): ""}
+    for name, undo in (("hex", _hex), ("Base64", _base64)):
+        try:
+            out.setdefault(undo(text), name)
+        except (ValueError, binascii.Error):
+            continue
     return out
 
 
-def _rsa_decrypt_auto(source: str, key_text: str) -> bytes:
-    if asym_padding is None or hashes is None:
-        raise RuntimeError("cryptography backend unavailable")
-    keys = _rsa_private_key_candidates(key_text)
-    ctexts = _ciphertext_candidates(source)
-    best: bytes | None = None
-    best_score = -1.0
-    for key in keys:
-        for ctext in ctexts:
-            padding_options = [
-                asym_padding.PKCS1v15(),
-                asym_padding.OAEP(
-                    mgf=asym_padding.MGF1(algorithm=hashes.SHA1()),
-                    algorithm=hashes.SHA1(),
-                    label=None,
-                ),
-                asym_padding.OAEP(
-                    mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None,
-                ),
-            ]
-            for pad in padding_options:
-                try:
-                    plain = key.decrypt(ctext, pad)
-                except Exception:
+def _with_xor(source: str, key: str) -> Iterator[tuple[str, str]]:
+    keys = [key.encode()] + ([_hex(key)] if key.lower().startswith("0x") else [])
+    for data, form in _forms(source).items():
+        for one in keys:
+            yield "XOR" + (f" in {form}" if form else ""), _as_text(bytes(byte ^ one[at % len(one)] for at, byte in enumerate(data)))
+
+
+def _with_aes(source: str, key: str) -> Iterator[tuple[str, str]]:
+    keys = [one for one in _forms(key) if len(one) in (16, 24, 32)]
+    if not keys:
+        raise ValueError("an AES key has 16, 24 or 32 bytes, as text, hex or Base64")
+    for data, form in _forms(source).items():
+        if len(data) < 16 or len(data) % 16:
+            continue
+        for one in keys:
+            for name, mode, body in (("ECB", modes.ECB(), data), ("CBC, no start value", modes.CBC(bytes(16)), data),
+                                     ("CBC, start value in front", modes.CBC(data[:16]), data[16:])):
+                if not body:
                     continue
-                score = _score_bytes(plain)
-                if score > best_score:
-                    best_score = score
-                    best = plain
-    if best is None:
-        raise ValueError("no RSA decrypt candidate succeeded")
-    return best
+                undo = Cipher(algorithms.AES(one), mode).decryptor()
+                plain = undo.update(body) + undo.finalize()
+                pad = plain[-1]
+                if 1 <= pad <= 16 and plain.endswith(bytes([pad]) * pad):
+                    plain = plain[:-pad]
+                yield f"AES ({name})" + (f" in {form}" if form else ""), _as_text(plain)
 
 
-def _xor_bytes(data: bytes, key: bytes) -> bytes:
-    if not key:
-        raise ValueError("empty xor key")
-    out = bytearray()
-    key_len = len(key)
-    for idx, value in enumerate(data):
-        out.append(value ^ key[idx % key_len])
-    return bytes(out)
+def _with_rsa(source: str, key: str) -> Iterator[tuple[str, str]]:
+    text = Path(key[1:]).expanduser().read_text(encoding="utf-8", errors="replace") if key.startswith("@") else key
+    private = None
+    for data in _forms(text.strip()):
+        for load in (load_pem_private_key, load_der_private_key):
+            try:
+                private = private or load(data, password=None)
+            except Exception:  # noqa: BLE001 -- not in this form
+                continue
+    if not isinstance(private, RSAPrivateKey):
+        raise ValueError("no RSA private key in PEM or DER, without a passphrase")
+    ways = [("PKCS #1", rsa_padding.PKCS1v15())] + [
+        (f"OAEP, {name}", rsa_padding.OAEP(mgf=rsa_padding.MGF1(algorithm=kind()), algorithm=kind(), label=None)) for name,
+        kind in (("SHA-1", hashes.SHA1), ("SHA-256", hashes.SHA256))]
+    for data, form in _forms(source).items():
+        if len(data) != private.key_size // 8:
+            continue
+        for name, way in ways:
+            try:
+                yield f"RSA ({name})" + (f" in {form}" if form else ""), _as_text(private.decrypt(data, way))
+            except ValueError:
+                continue
 
 
-def _xor_decode_text(source: str, key: str) -> bytes:
-    data = source.encode("latin-1", errors="ignore")
-    key_bytes = key.encode("latin-1", errors="ignore")
-    return _xor_bytes(data, key_bytes)
+# --- All together -----------------------------------------------------------
 
 
-def _xor_decode_hex(source: str, key: str) -> bytes:
-    data = _decode_hex(source)
-    key_bytes = key.encode("latin-1", errors="ignore")
-    return _xor_bytes(data, key_bytes)
+def _json_token(text: str) -> Iterator[tuple[str, str]]:
+    token = web_token(text.strip())
+    if token is not None and not token.encrypted:
+        head, claims = (_as_text(_base64(part)) for part in text.strip().split(".")[:2])
+        yield "JSON web token", f"{head} {claims}"
 
 
-def analyze_decode(
-    source: str,
-    xor_key: str | None = None,
-    aes_key: str | None = None,
-    rsa_key: str | None = None,
-) -> DecodeSummary:
-    text = _normalize_text(source)
-
-    formats: list[tuple[str, Callable[[str], bytes | str]]] = [
-        ("URL Percent Decode", lambda s: unquote(s)),
-        ("URL Percent Decode (+ as space)", lambda s: unquote_plus(s)),
-        ("URL Percent Decode (double pass)", lambda s: unquote(unquote(s))),
-        ("URL Percent Decode + (double pass)", lambda s: unquote_plus(unquote_plus(s))),
-        ("HTML Entity Decode", lambda s: html.unescape(s)),
-        ("Base64 Decode", lambda s: _maybe_b64decode(s)),
-        ("Base64 URL-safe Decode", lambda s: _maybe_b64decode(s, urlsafe=True)),
-        ("Base32 Decode", lambda s: base64.b32decode(s.strip().upper(), casefold=True)),
-        ("Base16 Decode", lambda s: base64.b16decode(s.strip().upper(), casefold=True)),
-        ("Base85 Decode", lambda s: base64.b85decode(s.strip().encode("ascii"))),
-        ("ASCII85 Decode", lambda s: base64.a85decode(s.strip().encode("ascii"))),
-        ("Base58 Decode", lambda s: _decode_base58(s)),
-        ("Hex Decode", lambda s: _decode_hex(s)),
-        ("Quoted-Printable Decode", lambda s: quopri.decodestring(s.encode("latin-1", errors="ignore"))),
-        ("Binary ASCII Decode", lambda s: _decode_binary(s)),
-        ("Decimal ASCII Decode", lambda s: _decode_ascii_numbers(s, base=10)),
-        ("Octal ASCII Decode", lambda s: _decode_ascii_numbers(s, base=8)),
-        ("UTF-8 Decode (hex input)", lambda s: _decode_hex_text(s, "utf-8")),
-        ("UTF-16LE Decode (hex input)", lambda s: _decode_hex_text(s, "utf-16-le")),
-        ("UTF-16BE Decode (hex input)", lambda s: _decode_hex_text(s, "utf-16-be")),
-        ("UTF-8 Decode (Base64 input)", lambda s: _decode_b64_text(s, "utf-8")),
-        ("ROT13 Decode", lambda s: _rot(s, 13)),
-        ("ROT47 Decode", lambda s: _rot47(s)),
-        ("Caesar -3 Decode", lambda s: _rot(s, -3)),
-        ("Caesar +3 Decode", lambda s: _rot(s, 3)),
-        ("Atbash Decode", lambda s: _atbash(s)),
-        ("Reverse String", lambda s: s[::-1]),
-        ("Punycode Decode", lambda s: _decode_punycode(s)),
-        ("Unicode Escape Decode", lambda s: s.encode("utf-8").decode("unicode_escape")),
-        ("JWT Payload Decode", lambda s: _decode_jwt_payload(s)),
-        ("GZIP Decompress (raw text bytes)", lambda s: _gzip_decompress_raw(s)),
-        ("ZLIB Decompress (raw text bytes)", lambda s: _zlib_decompress_raw(s)),
-        ("GZIP Decompress (Base64 input)", lambda s: _gzip_decompress_b64(s)),
-        ("ZLIB Decompress (Base64 input)", lambda s: _zlib_decompress_b64(s)),
-        ("GZIP Decompress (hex input)", lambda s: _gzip_decompress_hex(s)),
-        ("ZLIB Decompress (hex input)", lambda s: _zlib_decompress_hex(s)),
-        ("BZ2 Decompress (raw text bytes)", lambda s: _bz2_decompress_raw(s)),
-        ("BZ2 Decompress (Base64 input)", lambda s: _bz2_decompress_b64(s)),
-        ("BZ2 Decompress (hex input)", lambda s: _bz2_decompress_hex(s)),
-        ("LZMA Decompress (raw text bytes)", lambda s: _lzma_decompress_raw(s)),
-        ("LZMA Decompress (Base64 input)", lambda s: _lzma_decompress_b64(s)),
-        ("LZMA Decompress (hex input)", lambda s: _lzma_decompress_hex(s)),
-    ]
-    if xor_key is not None and str(xor_key):
-        key = str(xor_key)
-        formats.append(("XOR Decode (raw input, repeating key)", lambda s: _xor_decode_text(s, key)))
-        formats.append(("XOR Decode (hex input, repeating key)", lambda s: _xor_decode_hex(s, key)))
-    if aes_key is not None and str(aes_key):
-        key = str(aes_key)
-        formats.append(("AES Decrypt (auto mode/padding)", lambda s: _aes_decrypt_auto(s, key)))
-    if rsa_key is not None and str(rsa_key):
-        key = str(rsa_key)
-        formats.append(("RSA Decrypt (auto padding; private key)", lambda s: _rsa_decrypt_auto(s, key)))
-
-    results: list[DecodeResult] = []
-    for name, decoder in formats:
+def analyze_decode(source: str, xor_key: Optional[str] = None, aes_key: Optional[str] = None, rsa_key: Optional[str] = None) -> DecodeSummary:
+    text = str(source or "").replace("\r\n", "\n")
+    found: dict[str, tuple[str, int]] = {}  # text: (its encoding, how deep)
+    errors: list[str] = []
+    for key, way, name in ((xor_key, _with_xor, "XOR"), (aes_key, _with_aes, "AES"), (rsa_key, _with_rsa, "RSA")):
+        if not key:
+            continue
+        if Cipher is None and way is not _with_xor:
+            errors.append(f"{name} needs the package cryptography.")
+            continue
         try:
-            value = decoder(text)
-            rendered = _render_text(value)
-            if not rendered:
-                rendered = "<decoded empty output>"
-            results.append(DecodeResult(name, rendered, True))
-        except Exception:
-            results.append(DecodeResult(name, "-", False))
-    return DecodeSummary(source=text, results=results)
+            before = len(found)
+            for encoding, result in way(text, str(key)):
+                found.setdefault(result, (encoding, 1))
+            if len(found) == before:
+                errors.append(f"The input has no length that {name} makes.")
+        except Exception as exc:  # noqa: BLE001 -- said, and the rest goes on
+            errors.append(f"{name}: {exc or type(exc).__name__}.")
+    for encoding, result in (*_json_token(text), *_one_byte(text)):
+        found.setdefault(result, (encoding, 1))
+    queue = [(text, "", 0)]
+    turned: set[str] = set()
+    files: dict[str, tuple[str, int]] = {}
+    while queue and len(found) < 500:
+        value, way, depth = queue.pop(0)
+        for name, result in (*_undone(value), *_in_words(value)):
+            encoding = f"{name} in {way}" if way else name
+            if isinstance(result, bytes):
+                file_type = detect_file_type_bytes(result)
+                result, size = _as_text(result) if file_type in NO_SIGNATURE else result.hex(" "), len(result)
+                if file_type not in NO_SIGNATURE:
+                    files.setdefault(result, (file_type, size))
+            elif result not in found and result != text and depth + 1 < _DEEP and len(result) >= 4:
+                queue.append((result, encoding, depth + 1))
+            if result != text:
+                found.setdefault(result, (encoding, depth + 1))
+        if not _speaks(value):
+            for name, result in _turned(value):
+                if (_speaks(result) or not way) and result not in found and result != text:
+                    found[result] = (f"{name} in {way}" if way else name, depth + _DEEP)
+                    turned.add(result)
+    rows = [((not good, result not in files, depth), DecodeResult(encoding, result[:_SHOWN], good, *files.get(result, ("", 0))))
+            for result, (encoding, depth) in found.items() for good in (_speaks(result) if result in turned else _tells(result),)]
+    return DecodeSummary(source=text, reads=_speaks(text), results=[row for _order, row in sorted(rows, key=lambda row: row[0])], errors=errors)

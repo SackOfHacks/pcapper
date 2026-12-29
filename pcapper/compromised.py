@@ -1,388 +1,305 @@
+"""Which hosts look compromised: what the findings of all reports say about
+each of them, in order of time.
+
+* Only what somebody did counts: a finding with an ATT&CK technique, of MEDIUM
+  or worse. A password that others could read, or a device that the internet
+  can reach, is an opening; its own report tells of it.
+* Whom a finding accuses follows from the technique, and from who is outside
+  the network. A host that calls a server on a schedule is infected; one that
+  scans or guesses passwords attacks; one that a tool was copied to, or whose
+  logon was guessed, was attacked.
+* One finding of HIGH or worse names a host, or two different ones of MEDIUM.
+* What was done to controllers says nothing about the host that did it: that is
+  an engineer's work as well. It stands in the story of a host that other
+  findings name, and counts by itself only when it is CRITICAL or came from
+  outside the network.
+"""
+
 from __future__ import annotations
 
-from .utils import is_valid_ip as _valid_ip, fan_out
-from .utils import is_public_ip as _is_public_ip
-from .utils import is_private_ip as _is_private_ip
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
-from .beacon import analyze_beacons
-from .creds import analyze_creds
-from .exfil import analyze_exfil
-from .hosts import analyze_hosts
+from .attack import tactics, technique
+from .coloring import severity_rank
+from .creds import analyze_creds, logins_of
+from .findings import host_of
+from .ips import analyze_ips
+from .kerberos import analyze_kerberos
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
-from .secrets import analyze_secrets
-from .threats import OT_PORTS, analyze_threats
-from .utils import format_bytes_as_mb, memoize_analysis
+from .rollup import rollup_path
+from .threats import analyze_threats, sources
+from .utils import fan_out, is_outside, is_public_ip, is_unicast_host_ip, memoize_analysis, safe_float
+from .verdict_summary import OPENINGS
 
-# The last label must be alphabetic: a real TLD is letters. Without that, the
-# numbers in a detection's own prose ("score 0.98", "interval 90.00s",
-# "duration 58.50m") were captured as domain IOCs, listed under the host, and
-# — being identical for every host with a similar cadence — grouped unrelated
-# hosts into phantom campaigns.
-IOC_DOMAIN_RE = re.compile(
-    r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,})*\.[a-z]{2,63})\b",
-    re.IGNORECASE,
-)
-_HOSTNAME_BLACKLIST = {
-    "localdomain",
-    "localdomain.local",
-    "localhost",
-    "localhost.localdomain",
-    "local",
-    "workgroup",
-}
-IOC_URL_RE = re.compile(r"https?://[^\s)\]]+", re.IGNORECASE)
-IOC_MD5_RE = re.compile(r"\b[a-f0-9]{32}\b", re.IGNORECASE)
-IOC_SHA1_RE = re.compile(r"\b[a-f0-9]{40}\b", re.IGNORECASE)
-IOC_SHA256_RE = re.compile(r"\b[a-f0-9]{64}\b", re.IGNORECASE)
-# The name part must not contain spaces, otherwise the (greedy) match swallows
-# the preceding words of a free-text detail string (e.g. "beacon to 1.2.3.4
-# host evil.com file update.exe" was captured whole as one "filename").
-IOC_FILENAME_RE = re.compile(
-    r"\b[\w\-.()\[\]]{1,64}\.(?:exe|dll|sys|scr|cpl|ocx|bat|ps1|vbs|js|jar|zip|rar|7z|gz|iso|img|pdf|doc|docx|xls|xlsx|ppt|pptx)\b",
-    re.IGNORECASE,
-)
+INFECTED, ATTACKER, ATTACKED = "infected", "attacker", "attacked"
+_MEDIUM, _HIGH, _CRITICAL = 2, 3, 4
+_CALLS_OUT = frozenset({"TA0011", "TA0010"})  # command and control, exfiltration
+# The one who sends does something to the one who receives; with every other
+# technique the finding is about the sender alone.
+_DONE_TO = frozenset({"TA0001", "TA0002", "TA0003", "TA0004", "TA0005", "TA0008", "TA0112"})
+_BREAKS_IN = frozenset({"TA0001", "TA0004", "TA0008"})  # of these; the others bring something that runs there
+_ASKS_ITSELF = frozenset({"T1189", "T1016"})  # the victim calls the server: a drive-by, a program that asks for its own address
+_CREDENTIAL_ACCESS = "TA0006"
+_SHA256_RE = re.compile(r"^(?P<name>.+?): .*?\b(?P<decoded>decoded )?sha256 (?P<hash>[0-9a-f]{64})\b")
 
-_IPV4_TOKEN_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_IPV6_TOKEN_RE = re.compile(r"\b[0-9a-fA-F:]{3,}\b")
-_FLOW_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\s*->\s*(\d{1,3}(?:\.\d{1,3}){3})\b")
-_HASH_RE = re.compile(r"[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}")
 
-# Info-level evidence is context, not a compromise indicator, so it carries no
-# weight toward the listing threshold: with a weight of 1, an HMI polling five
-# PLCs (five info-level "periodic OT control-channel" entries) or a client
-# sending five API tokens crossed the score-5 threshold on info alone and was
-# printed under "Most Likely Compromised Hosts".
-SEVERITY_WEIGHT = {
-    "critical": 8,
-    "high": 5,
-    "warning": 3,
-    "info": 0,
-}
+@dataclass(frozen=True)
+class Sign:
+    """What one finding says about a host."""
+
+    ts: Optional[float]
+    severity: str
+    title: str
+    detail: str
+    role: str  # what it makes of the host; "" where it only adds to its story
+    tactic: str
+    attack: str
+    peers: tuple[str, ...]  # at the other end
+    source: str  # the report that tells of it
+    evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class CompromisedHost:
-    hostname: str
     ip: str
-    detection_time: Optional[float]
-    explanation: str
-    evidence: list[str]
-    iocs: list[str]
+    hostname: str
     severity: str
-    score: int
-    roles: list[str] = field(default_factory=list)
-    is_infra: bool = False
+    signs: tuple[Sign, ...]  # in order of time
+    is_domain_controller: bool = False
+
+    @property
+    def accusing(self) -> list[Sign]:
+        return [sign for sign in self.signs if sign.role]
+
+    @property
+    def is_convincing(self) -> bool:
+        """One finding of HIGH or worse, or two different ones of MEDIUM."""
+        return severity_rank(self.severity) >= _HIGH or len({sign.title for sign in self.accusing}) > 1
+
+    @property
+    def roles(self) -> list[str]:
+        found = {sign.role for sign in self.accusing}
+        return [role for role in (INFECTED, ATTACKED, ATTACKER) if role in found]
+
+    @property
+    def first_seen(self) -> Optional[float]:
+        return min((sign.ts for sign in self.accusing if sign.ts), default=None)
+
+    @property
+    def last_seen(self) -> Optional[float]:
+        return max((sign.ts for sign in self.accusing if sign.ts), default=None)
+
+
+# Somebody stood in between, under the address of a host that is innocent.
+_DOER_UNKNOWN = frozenset({"Forged segment in a connection", "Two different answers to one lookup", "SSH host key changed"})
+
+
+@dataclass(frozen=True)
+class OutsideHost:
+    """A public host at the other end of the signs."""
+
+    ip: str
+    hostname: str
+    tactics: tuple[str, ...]
+    hosts: tuple[str, ...]  # of the network, that had to do with it
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class SuspectFile:
+    name: str
+    sha256: str  # of the program itself where it came encoded
+    hosts: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class UsedAccount:
+    """An account that somebody logged on with from a host listed here."""
+
+    account: str
+    host: str
+    protocols: tuple[str, ...]
+    servers: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class CompromiseSummary:
     path: Path
-    total_hosts: int
+    host_count: int = 0  # of the network, that were looked at
     compromised_hosts: list[CompromisedHost] = field(default_factory=list)
-    detections: list[dict[str, object]] = field(default_factory=list)
-    incidents: list[dict[str, object]] = field(default_factory=list)
-    campaigns: list[dict[str, object]] = field(default_factory=list)
-    host_priority: list[dict[str, object]] = field(default_factory=list)
-    deterministic_checks: dict[str, list[str]] = field(default_factory=dict)
-    benign_context: list[str] = field(default_factory=list)
+    single_signs: list[CompromisedHost] = field(default_factory=list)  # hosts that a lone finding of MEDIUM accuses
+    outside_hosts: list[OutsideHost] = field(default_factory=list)
+    files: list[SuspectFile] = field(default_factory=list)
+    accounts: list[UsedAccount] = field(default_factory=list)
+    device_changers: dict[str, list[str]] = field(default_factory=dict)  # who changed which OT devices
     errors: list[str] = field(default_factory=list)
-    # The hosts assessed, so -summarize counts them once across captures
-    # (not exported).
-    assessed_hosts: frozenset = field(default_factory=frozenset, repr=False, compare=False,
-                                      metadata={"export": False})
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    # The addresses behind host_count and all names, for merging captures.
+    assessed_hosts: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False, metadata={"export": False})
+    names: dict[str, str] = field(default_factory=dict, repr=False, compare=False, metadata={"export": False})
 
 
-def _pick_hostname(ip_value: str, candidates: list[str]) -> str:
-    for name in candidates or []:
-        normalized = name.strip().strip(".").lower()
-        if not normalized or normalized in _HOSTNAME_BLACKLIST:
+@lru_cache(maxsize=1)
+def _ot_reports() -> frozenset[str]:
+    return frozenset({source.name for source in sources() if source.protocol} | {"Control loop"})
+
+
+def _ends(row: dict[str, object], one: str, many: str) -> list[str]:
+    hosts = [row.get(one), *(host for host, _count in row.get(many) or ())]  # type: ignore[attr-defined]
+    return [host for host in dict.fromkeys(host_of(str(host)) for host in hosts if host) if is_unicast_host_ip(host)]
+
+
+def _accused(tid: str, tactic: str, rank: int, in_plant: bool, senders: list[str], receivers: list[str], refused: bool = False) -> dict[str, str]:
+    """What a finding makes of the hosts that it names: {address: role}."""
+    asks_itself = tid.split(".")[0] in _ASKS_ITSELF
+    outside = {host for host in senders if (all(is_outside(host, other) for other in receivers) if receivers else is_public_ip(host))}
+    beyond = {host for host in receivers if (all(is_outside(host, other) for other in senders) if senders else is_public_ip(host))}
+    if in_plant and rank < _CRITICAL and not (outside and set(receivers) - beyond):
+        return {host: "" for host in senders if host not in outside}
+    done_to = in_plant or tid == "T1105" or tactic in _DONE_TO and not asks_itself
+    if outside and beyond:  # two networks in public numbers: the capture was taken at the one who is hit
+        (beyond if done_to else outside).clear()
+    calls_out = tactic in _CALLS_OUT or asks_itself
+    roles: dict[str, str] = {}
+    for host in receivers:
+        if host in beyond or refused:
             continue
-        if _is_public_ip(ip_value) and "." not in normalized:
+        if done_to:
+            roles[host] = ATTACKED if in_plant or tactic in _BREAKS_IN else INFECTED
+        elif calls_out:  # told by what came back; inside the network either end may be the one that obeys
+            roles[host] = INFECTED
+        elif tactic == _CREDENTIAL_ACCESS and rank >= _CRITICAL:  # a logon was accepted in the end
+            roles[host] = ATTACKED
+    for host in senders:
+        if host not in outside:
+            roles[host] = INFECTED if calls_out and not done_to else ATTACKER
+    return roles
+
+
+def _signs(rows: Iterable[dict[str, object]]) -> dict[str, list[Sign]]:
+    """The findings by the hosts that they say something about."""
+    names = {**tactics("ics"), **tactics("enterprise")}
+    found: dict[str, list[Sign]] = defaultdict(list)
+    for row in rows:
+        rank, tag = severity_rank(row.get("severity")), str(row.get("attack") or "")
+        known = technique(tag.split()[0].strip(";,")) if tag else None
+        if known is None or known.id in OPENINGS or rank < _MEDIUM or row["summary"] in _DOER_UNKNOWN:
             continue
-        return name
-    return "-"
+        senders, receivers = _ends(row, "src", "top_sources"), _ends(row, "dst", "top_destinations")
+        tactic, source = known.tactic_ids[0], str(row.get("source", ""))
+        in_plant = known.framework == "ics" or source in _ot_reports()
+        refused = str(row["summary"]).endswith("refused")
+        for host, role in _accused(known.id, tactic, rank, in_plant, senders, receivers, refused).items():
+            peers = [other for other in (receivers if host in senders else senders) if other != host]
+            found[host].append(Sign(
+                ts=safe_float(row.get("ts")) or None, severity=str(row["severity"]), title=str(row["summary"]), detail=str(row.get("details") or ""),
+                role=role, tactic=names.get(tactic, ""), attack=known.id, peers=tuple(peers), source=source,
+                evidence=tuple(map(str, row.get("evidence") or ()))))  # type: ignore[call-overload]
+    return found
 
 
-def _normalize_severity(value: object) -> str:
-    text = str(value or "info").lower().strip()
-    if text in {"critical", "crit"}:
-        return "critical"
-    if text in {"high", "severe"}:
-        return "high"
-    if text in {"warning", "warn", "medium"}:
-        return "warning"
-    return "info"
-
-
-def _extract_ips_from_text(text: str) -> set[str]:
-    if not text:
-        return set()
-    hits = set()
-    for token in _IPV4_TOKEN_RE.findall(text):
-        if _valid_ip(token):
-            hits.add(token)
-    for token in _IPV6_TOKEN_RE.findall(text):
-        if ":" in token and _valid_ip(token):
-            hits.add(token)
-    return hits
-
-
-def _extract_iocs(text: str) -> set[str]:
-    if not text:
-        return set()
-    iocs: set[str] = set()
-    for match in IOC_URL_RE.findall(text):
-        iocs.add(match.rstrip(".,;"))
-    for match in IOC_MD5_RE.findall(text):
-        iocs.add(match.lower())
-    for match in IOC_SHA1_RE.findall(text):
-        iocs.add(match.lower())
-    for match in IOC_SHA256_RE.findall(text):
-        iocs.add(match.lower())
-    for match in IOC_DOMAIN_RE.findall(text):
-        if _valid_ip(match):
+def _assess(signs: dict[str, list[Sign]], names: dict[str, str], controllers: Iterable[str]) -> tuple[list[CompromisedHost], list[CompromisedHost]]:
+    """The hosts that enough speaks against, the worst first, and those that a
+    lone sign does."""
+    important = set(controllers)
+    listed, single = [], []
+    for ip, found in signs.items():
+        accusing = [sign for sign in found if sign.role]
+        if not accusing:
             continue
-        iocs.add(match.lower().strip("."))
-    for match in IOC_FILENAME_RE.findall(text):
-        iocs.add(match)
-    return iocs
+        worst = max(accusing, key=lambda sign: severity_rank(sign.severity))
+        host = CompromisedHost(
+            ip, names.get(ip, ""), worst.severity, tuple(sorted(found, key=lambda sign: (sign.ts is None, sign.ts or 0.0, sign.title))), ip in important)
+        (listed if host.is_convincing else single).append(host)
+    for hosts in (listed, single):
+        hosts.sort(key=lambda host: (
+            is_public_ip(host.ip), -severity_rank(host.severity), not host.is_domain_controller, -len({sign.title for sign in host.accusing}),
+            host.first_seen or float("inf"), host.ip))
+    return listed, single
 
 
-def _extract_detection_time(entry: dict[str, object]) -> Optional[float]:
-    for key in ("ts", "timestamp", "time", "first_seen"):
-        value = entry.get(key)
-        if isinstance(value, (int, float)):
-            return float(value)
-    return None
+def judge(rows: Iterable[dict[str, object]], ip: str, name: str = "") -> Optional[CompromisedHost]:
+    """What the findings of --threats say about one host; None when none of
+    them accuses it."""
+    listed, single = _assess({ip: _signs(rows).get(ip, [])}, {ip: name}, [])
+    return next(iter(listed + single), None)
 
 
-def _extract_ips_from_detection(entry: dict[str, object]) -> set[str]:
-    ips: set[str] = set()
-    for key in ("src", "dst", "src_ip", "dst_ip", "client_ip", "server_ip", "ip"):
-        value = entry.get(key)
-        if value and _valid_ip(str(value)):
-            ips.add(str(value))
-    affected = entry.get("affected_asset")
-    if isinstance(affected, str) and ":" in affected:
-        candidate = affected.split(":", 1)[0]
-        if _valid_ip(candidate):
-            ips.add(candidate)
-    for key in ("top_sources", "top_destinations"):
-        items = entry.get(key)
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, (list, tuple)) and item:
-                    if _valid_ip(str(item[0])):
-                        ips.add(str(item[0]))
-    for blob_key in ("details", "summary"):
-        blob = entry.get(blob_key)
-        if isinstance(blob, str):
-            ips.update(_extract_ips_from_text(blob))
-    return ips
+def joined_judgement(hosts: Iterable[Optional[CompromisedHost]]) -> Optional[CompromisedHost]:
+    """One host as several captures show it."""
+    found = [host for host in hosts if host is not None]
+    if not found:
+        return None
+    signs = list(dict.fromkeys(sign for host in found for sign in host.signs))
+    listed, single = _assess({found[0].ip: signs}, {found[0].ip: next((host.hostname for host in found if host.hostname), "")}, [])
+    return next(iter(listed + single), None)
 
 
-def _extract_source_ips_from_detection(entry: dict[str, object]) -> set[str]:
-    ips: set[str] = set()
-    for key in ("src", "src_ip", "client_ip"):
-        value = entry.get(key)
-        if value and _valid_ip(str(value)):
-            ips.add(str(value))
-
-    top_sources = entry.get("top_sources")
-    if isinstance(top_sources, list):
-        for item in top_sources:
-            if isinstance(item, (list, tuple)) and item:
-                if _valid_ip(str(item[0])):
-                    ips.add(str(item[0]))
-
-    for blob_key in ("details", "summary"):
-        blob = entry.get(blob_key)
-        if not isinstance(blob, str):
-            continue
-        for src_value, _dst_value in _FLOW_RE.findall(blob):
-            if _valid_ip(src_value):
-                ips.add(src_value)
-
-    evidence = entry.get("evidence")
-    if isinstance(evidence, list):
-        for item in evidence:
-            if not isinstance(item, str):
-                continue
-            for src_value, _dst_value in _FLOW_RE.findall(item):
-                if _valid_ip(src_value):
-                    ips.add(src_value)
-
-    return ips
+def _outside_hosts(hosts: Iterable[CompromisedHost], names: dict[str, str]) -> list[OutsideHost]:
+    rows: dict[str, tuple[dict[str, None], dict[str, None], list[float]]] = {}
+    for host in hosts:
+        for sign in host.accusing:
+            for peer in sign.peers:
+                if is_outside(peer, host.ip):
+                    uses, users, times = rows.setdefault(peer, ({}, {}, []))
+                    uses[sign.tactic] = users[host.ip] = None
+                    times += [sign.ts] if sign.ts else []
+    found = [OutsideHost(ip, names.get(ip, ""), tuple(uses), tuple(users), min(times, default=None), max(times, default=None))
+             for ip, (uses, users, times) in rows.items()]
+    return sorted(found, key=lambda row: (-len(row.hosts), row.first_seen or float("inf"), row.ip))
 
 
-def _extract_primary_source_ip(entry: dict[str, object]) -> str | None:
-    for key in ("src", "src_ip", "client_ip"):
-        value = entry.get(key)
-        if value and _valid_ip(str(value)):
-            return str(value)
-    top_sources = entry.get("top_sources")
-    if isinstance(top_sources, list):
-        for item in top_sources:
-            if isinstance(item, (list, tuple)) and item:
-                candidate = str(item[0])
-                if _valid_ip(candidate):
-                    return candidate
-    return None
+def _files(hosts: Iterable[CompromisedHost]) -> list[SuspectFile]:
+    """What the findings on files name by a hash."""
+    rows: dict[str, tuple[dict[str, None], dict[str, None]]] = {}
+    for host in hosts:
+        for sign in host.accusing:
+            for text in sign.evidence:
+                plain = _SHA256_RE.match(text)
+                if plain is None:
+                    continue
+                decoded = re.search(r"\bdecoded sha256 ([0-9a-f]{64})\b", text)
+                names, users = rows.setdefault(decoded.group(1) if decoded else plain.group("hash"), ({}, {}))
+                names[plain.group("name")] = users[host.ip] = None
+    return [SuspectFile(next(iter(names)) + (f" +{len(names) - 1}" if len(names) > 1 else ""), digest, tuple(users))
+            for digest, (names, users) in rows.items()]
 
 
-def _ips_for_compromise_attribution(
-    entry: dict[str, object],
-    stage: str,
-    summary_text: str,
-) -> set[str]:
-    lower_summary = summary_text.lower()
-    primary_source_bias = (
-        stage in {"recon", "credential", "lateral", "c2", "exfil", "secrets"}
-        or "syn volume" in lower_summary
-        or "covert-channel" in lower_summary
-        or "exfiltration pattern" in lower_summary
-        or "scan" in lower_summary
-        or "sweep" in lower_summary
-        or "probe" in lower_summary
-        or "brute-force" in lower_summary
-        or "outbound" in lower_summary
-        or "transfer" in lower_summary
-    )
-    if primary_source_bias:
-        source_ips = _extract_source_ips_from_detection(entry)
-        if source_ips:
-            return source_ips
-        primary = _extract_primary_source_ip(entry)
-        if primary:
-            return {primary}
-    return _extract_ips_from_detection(entry)
+def _accounts(hits: Iterable[object], hosts: Iterable[CompromisedHost], tickets: Iterable[tuple] = ()) -> list[UsedAccount]:
+    """Who logged on from these hosts, with a password or with ``tickets`` of
+    Kerberos: a logon that was refused gives nothing away, and a guesser's are
+    mostly such."""
+    listed = {host.ip for host in hosts}
+    rows: dict[tuple[str, str], tuple[dict[str, None], dict[str, None]]] = {}
+    for login in logins_of(hits):  # type: ignore[arg-type]
+        if login.client in listed and login.account and login.account.lower() != "anonymous" and not login.refused:
+            protocols, servers = rows.setdefault((login.account, login.client), ({}, {}))
+            protocols[login.protocol] = servers[login.server] = None
+    for account, client, server, _ts in tickets:
+        if client in listed:
+            protocols, servers = rows.setdefault((account, client), ({}, {}))
+            protocols["Kerberos"] = servers[server] = None
+    return [UsedAccount(account, client, tuple(protocols), tuple(servers)) for (account, client), (protocols, servers) in sorted(rows.items())]
 
 
-def _host_priority_key(item: dict[str, object]) -> tuple[int, int, str]:
-    """Highest score first; the IP breaks the frequent ties so the order is total."""
-    return (
-        -int(item.get("score", 0) or 0),
-        -int(item.get("stage_count", 0) or 0),
-        str(item.get("ip", "")),
-    )
-
-
-def _incident_key(item: dict[str, object]) -> tuple[float, int, str]:
-    """Latest incident first; the IP breaks ties between simultaneous clusters."""
-    return (
-        -float(item.get("first_ts", 0.0) or 0.0),
-        -int(item.get("count", 0) or 0),
-        str(item.get("ip", "")),
-    )
-
-
-def _score_weight(severity: str) -> int:
-    return SEVERITY_WEIGHT.get(severity, 0)
-
-
-_STAGE_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("recon", ("scan", "recon", "sweep", "probe", "probing", "enumeration")),
-    (
-        "credential",
-        ("credential", "creds", "password", "kerberos", "ntlm", "authentication", "login", "logon", "brute"),
-    ),
-    ("c2", ("beacon", "c2", "command and control", "check-in", "reverse vnc", "backconnect")),
-    ("exfil", ("exfil", "tunnel", "http post", "file exfil", "outbound", "data transfer", "large outbound")),
-    ("lateral", ("smb", "rdp", "winrm", "ssh", "lateral")),
-    ("secrets", ("secret", "token", "api key")),
-)
-# Tokens match at a word start only: a bare substring test made "Unauthorized
-# command message" a credential-stage event (via "auth") and an "ec2-…
-# .amazonaws.com" peer a C2-stage one (via "c2"). Stages feed the multi-stage
-# bonus and the "multi-stage compromise sequencing" verdict reason, so a
-# mis-tokenised stage inflates the compromise verdict.
-# "recon" must not match "reconnect" (an auto-reconnecting VNC/VPN link is
-# not reconnaissance).
-_STAGE_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
-    (stage, re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in tokens) + ")(?!nect)"))
-    for stage, tokens in _STAGE_TOKENS
-)
-
-
-def _classify_stage(summary: str, details: str, source: str) -> str:
-    blob = f"{summary} {details} {source}".lower()
-    for stage, pattern in _STAGE_PATTERNS:
-        if pattern.search(blob):
-            return stage
-    return "other"
-
-
-def _criticality_boost(host_record: object) -> int:
-    ports = set()
-    for item in getattr(host_record, "open_ports", []) or []:
-        try:
-            ports.add(int(getattr(item, "port", 0) or 0))
-        except Exception:
-            continue
-    boost = 0
-    if ports & {88, 389, 445, 464, 636, 3268, 3269}:
-        boost += 3
-    if ports & {3389, 5985, 5986, 22}:
-        boost += 1
-    return boost
-
-
-def _add_host_evidence(
-    host_state: dict[str, dict[str, object]],
-    ip_value: str,
-    severity: str,
-    summary: str,
-    details: str,
-    ts: Optional[float],
-    evidence: list[str],
-    iocs: set[str],
-    source: str,
-) -> None:
-    if not _valid_ip(ip_value):
-        return
-    entry = host_state.setdefault(
-        ip_value,
-        {
-            "score": 0,
-            "severity_counts": Counter(),
-            "summaries": [],
-            "details": [],
-            "evidence": [],
-            "evidence_seen": set(),
-            "iocs": set(),
-            "sources": set(),
-            "first_ts": None,
-        },
-    )
-
-    entry["score"] = int(entry["score"]) + _score_weight(severity)
-    entry["severity_counts"][severity] += 1
-    if summary and summary not in entry["summaries"]:
-        entry["summaries"].append(summary)
-    if details and details not in entry["details"]:
-        entry["details"].append(details)
-
-    evidence_seen = entry["evidence_seen"]
-    for item in evidence:
-        text = str(item).strip()
-        if not text or text in evidence_seen:
-            continue
-        evidence_seen.add(text)
-        entry["evidence"].append(text)
-
-    entry["iocs"].update(iocs)
-    entry["sources"].add(source)
-
-    if ts is not None:
-        first_ts = entry["first_ts"]
-        if first_ts is None or ts < first_ts:
-            entry["first_ts"] = ts
+def _changers(rows: Iterable[dict[str, object]]) -> dict[str, list[str]]:
+    """Who changed which OT devices, as far as findings tell of it."""
+    found: dict[str, dict[str, None]] = {}
+    for row in rows:
+        known = technique(str(row.get("attack") or "").split(" ")[0])
+        if known is not None and known.framework == "ics" and known.id not in OPENINGS and known.tactic_ids[0] != "TA0102" \
+                and severity_rank(row.get("severity")) >= _MEDIUM:
+            for client in _ends(row, "src", "top_sources"):
+                found.setdefault(client, {}).update(dict.fromkeys(_ends(row, "dst", "top_destinations")))
+    return {client: list(devices) for client, devices in found.items() if devices}
 
 
 @fan_out
@@ -394,918 +311,72 @@ def analyze_compromised(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> CompromiseSummary:
-    errors: list[str] = []
-    view = {"packets": packets, "meta": meta}
-
-    hosts_summary = analyze_hosts(path, show_status=show_status, **view)
-
-    def _busy(desc: str, func, *args, **kwargs):
+    if show_status:
         return run_with_busy_status(
-            path, show_status, f"Compromised: {desc}", func, *args, **kwargs
-        )
+            path, True, "Compromise", analyze_compromised, path, show_status=False, vt_lookup=vt_lookup, packets=packets, meta=meta)
 
-    threat_summary = _busy(
-        "Threats",
-        analyze_threats,
-        path,
-        show_status=False,
-        vt_lookup=vt_lookup,
-        **view,
-    )
-    beacon_summary = _busy("Beacons", analyze_beacons, path, show_status=False, **view)
-    exfil_summary = _busy("Exfil", analyze_exfil, path, show_status=False, **view)
-    creds_summary = _busy("Creds", analyze_creds, path, show_status=False, **view)
-    secrets_summary = _busy("Secrets", analyze_secrets, path, show_status=False, **view)
+    threats = analyze_threats(path, show_status=False, vt_lookup=vt_lookup, packets=packets, meta=meta)
+    creds = analyze_creds(path, show_status=False, packets=packets, meta=meta)
+    hosts = analyze_ips(path, show_status=False, packets=packets, meta=meta)
+    kerberos = analyze_kerberos(path, show_status=False, packets=packets, meta=meta)
 
-    errors.extend(getattr(hosts_summary, "errors", []) or [])
-    errors.extend(getattr(threat_summary, "errors", []) or [])
-    errors.extend(getattr(beacon_summary, "errors", []) or [])
-    errors.extend(getattr(exfil_summary, "errors", []) or [])
-    errors.extend(getattr(creds_summary, "errors", []) or [])
-    errors.extend(getattr(secrets_summary, "errors", []) or [])
-
-    hostnames_by_ip = {host.ip: host.hostnames for host in hosts_summary.hosts}
-    host_first_seen = {host.ip: host.first_seen for host in hosts_summary.hosts}
-
-    host_state: dict[str, dict[str, object]] = {}
-    detections: list[dict[str, object]] = []
-    host_stages: dict[str, set[str]] = defaultdict(set)
-    lateral_edges: Counter[tuple[str, str]] = Counter()
-    deterministic_checks: dict[str, list[str]] = {
-        "credential_abuse": [],
-        "beacon_c2": [],
-        "exfiltration": [],
-        "lateral_movement": [],
-        "multi_stage_sequence": [],
-        "high_confidence_ioc": [],
-        "benign_automation_likely": [],
-    }
-    detection_by_host: dict[str, list[dict[str, object]]] = defaultdict(list)
-
-    # 1) Threat detections (cross-module)
-    for item in getattr(threat_summary, "detections", []) or []:
-        if not isinstance(item, dict):
-            continue
-        severity = _normalize_severity(item.get("severity"))
-        # The threat engine has already classified internal-only periodicity
-        # on OT ports / to broadcast as baseline (HMI polling, discovery
-        # chatter) and says so in the detail text. It is context here, not
-        # evidence that the poller is compromised.
-        if str(item.get("internal_periodicity", "") or "") in {"broadcast", "ot_baseline"}:
-            severity = "info"
-        summary = str(item.get("summary", "Threat detection"))
-        details = str(item.get("details", ""))
-        evidence = []
-        if isinstance(item.get("evidence"), list):
-            evidence = [str(ev) for ev in item.get("evidence") or []]
-        ts = _extract_detection_time(item)
-        iocs = set()
-        # A low or informational finding is context: its indicators (names
-        # decoded out of random bytes, a vendor's update host) would link
-        # hosts into "campaigns" that do not exist.
-        if severity != "info":
-            iocs.update(_extract_iocs(summary))
-            iocs.update(_extract_iocs(details))
-            for ev in evidence:
-                iocs.update(_extract_iocs(ev))
-        stage = _classify_stage(summary, details, str(item.get("source", "Threats")))
-        ips = _ips_for_compromise_attribution(item, stage, summary)
-        if not ips:
-            continue
-        for ip_value in ips:
-            host_stages[ip_value].add(stage)
-            _add_host_evidence(
-                host_state,
-                ip_value,
-                severity,
-                summary,
-                details,
-                ts,
-                evidence,
-                iocs,
-                str(item.get("source", "Threats")),
-            )
-            detections.append(
-                {
-                    "severity": severity,
-                    "summary": summary,
-                    "details": details,
-                    "source": str(item.get("source", "Threats")),
-                    "ip": ip_value,
-                    "timestamp": ts,
-                    "evidence": evidence,
-                    "iocs": sorted(iocs)[:10],
-                    # Preserve skeptical-filter + hypothesis-lens
-                    # annotations that threats.py attached upstream —
-                    # the compromise renderer + verdict-summary block
-                    # rely on these to classify the finding.
-                    "skeptical_downgraded": bool(
-                        item.get("skeptical_downgraded", False)
-                    ),
-                    "skeptical_rule": str(
-                        item.get("skeptical_rule", "") or ""
-                    ),
-                    "skeptical_reason": str(
-                        item.get("skeptical_reason", "") or ""
-                    ),
-                    "skeptical_original_severity": str(
-                        item.get("skeptical_original_severity", "") or ""
-                    ),
-                    "hypothesis_relevance": str(
-                        item.get("hypothesis_relevance", "") or ""
-                    ),
-                }
-            )
-            detection_by_host[ip_value].append(detections[-1])
-
-            if stage == "lateral" and len(ips) >= 2:
-                src_guess = str(item.get("src") or "")
-                dst_guess = str(item.get("dst") or "")
-                if _valid_ip(src_guess) and _valid_ip(dst_guess):
-                    lateral_edges[(src_guess, dst_guess)] += 1
-
-            if stage == "credential":
-                deterministic_checks["credential_abuse"].append(
-                    f"{ip_value} {summary} ({str(item.get('source', 'Threats'))})"
-                )
-            if stage == "c2":
-                deterministic_checks["beacon_c2"].append(f"{ip_value} {summary}")
-            if stage == "exfil":
-                deterministic_checks["exfiltration"].append(f"{ip_value} {summary}")
-            if stage == "lateral":
-                deterministic_checks["lateral_movement"].append(f"{ip_value} {summary}")
-            if len(iocs) >= 2:
-                deterministic_checks["high_confidence_ioc"].append(
-                    f"{ip_value} IOC cluster size={len(iocs)}"
-                )
-
-    # 2) Beaconing candidates
-    for candidate in getattr(beacon_summary, "candidates", []) or []:
-        score = float(getattr(candidate, "score", 0.0) or 0.0)
-        if score < 0.80:
-            continue
-        src_ip = str(getattr(candidate, "src_ip", "") or "")
-        dst_ip = str(getattr(candidate, "dst_ip", "") or "")
-        if not _valid_ip(src_ip):
-            continue
-        # Internal-only periodic flow on an OT service port is the OT baseline
-        # (HMI/PLC cyclic polling), not C2. Record it as benign-automation
-        # context at info severity so it does not push an OT host over the
-        # compromise threshold; genuine C2 (a private->public beacon) is
-        # unaffected.
-        # The beacon analyzer keys a TCP session on its service port and stores
-        # it in whichever of src_port/dst_port survived (dst_port is None for
-        # every TCP candidate), so the service port is "whichever is set" —
-        # reading dst_port alone saw 0, never matched an OT port, and rated an
-        # HMI's Modbus polls as HIGH-severity beaconing.
-        service_port = 0
-        for attr in ("src_port", "dst_port"):
-            try:
-                value = int(getattr(candidate, attr, 0) or 0)
-            except Exception:
-                value = 0
-            if value:
-                service_port = value
-                break
-        internal_ot_cyclic = (
-            _is_private_ip(src_ip)
-            and dst_ip
-            and _is_private_ip(dst_ip)
-            and service_port in OT_PORTS
-        )
-        if internal_ot_cyclic:
-            severity = "info"
-            summary = "Periodic OT control-channel (likely baseline polling)"
-            message = (
-                f"{src_ip}->{dst_ip} {getattr(candidate, 'proto', '-')}/{service_port} "
-                f"interval≈{getattr(candidate, 'median_interval', 0.0):.1f}s "
-                "(internal OT cyclic; verify against process baseline)"
-            )
-            deterministic_checks["benign_automation_likely"].append(message)
-        else:
-            severity = "high" if score >= 0.90 else "warning"
-            summary = "Beaconing behavior detected"
-        details = (
-            f"{src_ip} -> {dst_ip} {getattr(candidate, 'proto', '-')}/"
-            f"{service_port or '-'}"
-        )
-        evidence = [
-            f"count={int(getattr(candidate, 'count', 0) or 0)}",
-            f"interval={getattr(candidate, 'median_interval', 0.0):.2f}s",
-            f"jitter={getattr(candidate, 'jitter', 0.0):.2f}",
-            f"score={score:.2f}",
-        ]
-        ts = getattr(candidate, "first_seen", None)
-        iocs = set()
-        if dst_ip and _is_public_ip(dst_ip):
-            iocs.add(dst_ip)
-        _add_host_evidence(
-            host_state,
-            src_ip,
-            severity,
-            summary,
-            details,
-            ts,
-            evidence,
-            iocs,
-            "Beacon",
-        )
-        detections.append(
-            {
-                "severity": severity,
-                "summary": summary,
-                "details": details,
-                "source": "Beacon",
-                "ip": src_ip,
-                "timestamp": ts,
-                "evidence": evidence,
-                "iocs": sorted(iocs)[:10],
-            }
-        )
-        detection_by_host[src_ip].append(detections[-1])
-        if not internal_ot_cyclic:
-            host_stages[src_ip].add("c2")
-            deterministic_checks["beacon_c2"].append(
-                f"{src_ip} beacon score={score:.2f} to {dst_ip}"
-            )
-
-    # 3) Exfiltration suspects
-    exfil_first = getattr(exfil_summary, "first_seen", None)
-    for item in getattr(exfil_summary, "dns_tunnel_suspects", []) or []:
-        src_ip = str(item.get("src", "") or "")
-        if not _valid_ip(src_ip):
-            continue
-        summary = "Potential DNS tunneling"
-        details = f"{src_ip} queried {item.get('total', 0)} domains (entropy {item.get('avg_entropy', '-')})"
-        evidence = [
-            f"unique={item.get('unique', 0)}",
-            f"long={item.get('long', 0)}",
-            f"max_label={item.get('max_label', 0)}",
-        ]
-        _add_host_evidence(
-            host_state,
-            src_ip,
-            "high",
-            summary,
-            details,
-            exfil_first,
-            evidence,
-            set(),
-            "Exfil",
-        )
-        detections.append(
-            {
-                "severity": "high",
-                "summary": summary,
-                "details": details,
-                "source": "Exfil",
-                "ip": src_ip,
-                "timestamp": exfil_first,
-                "evidence": evidence,
-            }
-        )
-        detection_by_host[src_ip].append(detections[-1])
-        host_stages[src_ip].add("exfil")
-        deterministic_checks["exfiltration"].append(
-            f"{src_ip} DNS tunnel suspect unique={item.get('unique', 0)}"
-        )
-
-    for item in getattr(exfil_summary, "http_post_suspects", []) or []:
-        src_ip = str(item.get("src", "") or "")
-        if not _valid_ip(src_ip):
-            continue
-        dst_ip = str(item.get("dst", "") or "")
-        host = str(item.get("host", "") or "")
-        uri = str(item.get("uri", "") or "")
-        summary = "Suspicious HTTP POST volume"
-        details = f"{src_ip} -> {dst_ip} host={host} uri={uri}"
-        evidence = [
-            f"bytes={format_bytes_as_mb(int(item.get('bytes', 0) or 0))}",
-            f"requests={int(item.get('requests', 0) or 0)}",
-        ]
-        iocs = set()
-        if host:
-            iocs.add(host)
-        if dst_ip and _is_public_ip(dst_ip):
-            iocs.add(dst_ip)
-        _add_host_evidence(
-            host_state,
-            src_ip,
-            "warning",
-            summary,
-            details,
-            exfil_first,
-            evidence,
-            iocs,
-            "Exfil",
-        )
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": summary,
-                "details": details,
-                "source": "Exfil",
-                "ip": src_ip,
-                "timestamp": exfil_first,
-                "evidence": evidence,
-                "iocs": sorted(iocs)[:10],
-            }
-        )
-        detection_by_host[src_ip].append(detections[-1])
-        host_stages[src_ip].add("exfil")
-
-    for item in getattr(exfil_summary, "file_exfil_suspects", []) or []:
-        src_ip = str(item.get("src", "") or "")
-        if not _valid_ip(src_ip):
-            continue
-        dst_ip = str(item.get("dst", "") or "")
-        filename = str(item.get("filename", "") or "-")
-        summary = "Potential file exfiltration"
-        details = f"{src_ip} -> {dst_ip} {item.get('protocol', '-')} file={filename}"
-        evidence = [
-            f"size={format_bytes_as_mb(int(item.get('size', 0) or 0))}",
-            f"note={item.get('note', '-')}",
-        ]
-        iocs = set()
-        if filename and filename != "-":
-            iocs.add(filename)
-        if dst_ip and _is_public_ip(dst_ip):
-            iocs.add(dst_ip)
-        _add_host_evidence(
-            host_state,
-            src_ip,
-            "high",
-            summary,
-            details,
-            exfil_first,
-            evidence,
-            iocs,
-            "Exfil",
-        )
-        detections.append(
-            {
-                "severity": "high",
-                "summary": summary,
-                "details": details,
-                "source": "Exfil",
-                "ip": src_ip,
-                "timestamp": exfil_first,
-                "evidence": evidence,
-                "iocs": sorted(iocs)[:10],
-            }
-        )
-        detection_by_host[src_ip].append(detections[-1])
-        host_stages[src_ip].add("exfil")
-
-    # 4) Credential exposure
-    for hit in getattr(creds_summary, "hits", []) or []:
-        src_ip = str(getattr(hit, "src_ip", "") or "")
-        if not _valid_ip(src_ip):
-            continue
-        dst_ip = str(getattr(hit, "dst_ip", "") or "")
-        summary = "Credential exposure in cleartext"
-        details = f"{src_ip} -> {dst_ip} {getattr(hit, 'protocol', '-')}/{getattr(hit, 'dst_port', '-')}"
-        evidence = [
-            f"kind={getattr(hit, 'kind', '-')}",
-            f"user={getattr(hit, 'username', '-')}",
-        ]
-        iocs = set()
-        if dst_ip and _is_public_ip(dst_ip):
-            iocs.add(dst_ip)
-        _add_host_evidence(
-            host_state,
-            src_ip,
-            "warning",
-            summary,
-            details,
-            getattr(hit, "ts", None),
-            evidence,
-            iocs,
-            "Creds",
-        )
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": summary,
-                "details": details,
-                "source": "Creds",
-                "ip": src_ip,
-                "timestamp": getattr(hit, "ts", None),
-                "evidence": evidence,
-                "iocs": sorted(iocs)[:10],
-            }
-        )
-        detection_by_host[src_ip].append(detections[-1])
-        host_stages[src_ip].add("credential")
-        deterministic_checks["credential_abuse"].append(
-            f"{src_ip} cleartext credential exposure"
-        )
-
-    # 5) Secret exposure (tokens/keys)
-    for hit in getattr(secrets_summary, "hits", []) or []:
-        src_ip = str(getattr(hit, "src_ip", "") or "")
-        if not _valid_ip(src_ip):
-            continue
-        dst_ip = str(getattr(hit, "dst_ip", "") or "")
-        summary = "Sensitive token/secret in transit"
-        details = f"{src_ip} -> {dst_ip} {getattr(hit, 'protocol', '-')}/{getattr(hit, 'dst_port', '-')}"
-        evidence = [
-            f"kind={getattr(hit, 'kind', '-')}",
-            f"note={getattr(hit, 'note', '-')}",
-        ]
-        iocs = set()
-        if dst_ip and _is_public_ip(dst_ip):
-            iocs.add(dst_ip)
-        _add_host_evidence(
-            host_state,
-            src_ip,
-            "info",
-            summary,
-            details,
-            getattr(hit, "ts", None),
-            evidence,
-            iocs,
-            "Secrets",
-        )
-        detections.append(
-            {
-                "severity": "info",
-                "summary": summary,
-                "details": details,
-                "source": "Secrets",
-                "ip": src_ip,
-                "timestamp": getattr(hit, "ts", None),
-                "evidence": evidence,
-                "iocs": sorted(iocs)[:10],
-            }
-        )
-        detection_by_host[src_ip].append(detections[-1])
-        host_stages[src_ip].add("secrets")
-
-    compromised_hosts: list[CompromisedHost] = []
-    host_record_by_ip = {record.ip: record for record in hosts_summary.hosts}
-    # Browser (MS-BRWS) announced identity — a compromised Domain Controller /
-    # SQL / critical-infra host is a crown-jewel: annotate and elevate it.
-    try:
-        from .netbios import analyze_netbios, collect_netbios_host_intel
-
-        _nb_intel = collect_netbios_host_intel(analyze_netbios(path, show_status=False))
-    except Exception:
-        _nb_intel = {}
-    host_priority: list[dict[str, object]] = []
-    for ip_value, state in host_state.items():
-        score = int(state.get("score", 0) or 0)
-        severity_counts: Counter[str] = state.get("severity_counts", Counter())
-        stage_count = len(host_stages.get(ip_value, set()))
-        score += max(0, stage_count - 1)
-
-        host_record = host_record_by_ip.get(ip_value)
-        if host_record is not None:
-            score += _criticality_boost(host_record)
-
-        if (
-            score < 5
-            and severity_counts.get("high", 0) == 0
-            and severity_counts.get("critical", 0) == 0
-        ):
-            continue
-        hostname_list = hostnames_by_ip.get(ip_value, [])
-        hostname_display = _pick_hostname(ip_value, hostname_list)
-
-        # Browser-announced asset context (roles + crown-jewel elevation).
-        nb_facts = _nb_intel.get(ip_value, {})
-        nb_roles = [str(r) for r in nb_facts.get("roles", []) or []]
-        nb_is_infra = bool(
-            nb_facts.get("is_dc")
-            or any(
-                r in ("Master Browser", "SQL Server", "Domain Master Browser")
-                for r in nb_roles
-            )
-        )
-        asset_evidence: list[str] = []
-        if nb_facts:
-            if not hostname_display and nb_facts.get("hostname"):
-                hostname_display = str(nb_facts["hostname"])
-            if nb_is_infra:
-                infra_label = (
-                    "Domain Controller"
-                    if nb_facts.get("is_dc")
-                    else ", ".join(nb_roles[:3])
-                )
-                # Built as a plain string rather than a nested f-string: reusing
-                # the outer quote character inside an f-string expression is
-                # PEP 701, which is 3.12+, and this package supports 3.9.
-                nb_domain = nb_facts.get("domain")
-                domain_clause = f" in domain {nb_domain}" if nb_domain else ""
-                asset_evidence.append(
-                    f"ASSET CONTEXT: browser-announced {infra_label}"
-                    f"{domain_clause}"
-                    " — crown-jewel, prioritize"
-                )
-                score += 2
-
-        severity = "info"
-        if severity_counts.get("critical"):
-            severity = "critical"
-        elif severity_counts.get("high"):
-            severity = "high"
-        elif severity_counts.get("warning"):
-            severity = "warning"
-
-        summaries = state.get("summaries", [])
-        explanation = (
-            "; ".join(summaries[:2]) if summaries else "Evidence of compromise"
-        )
-        evidence = asset_evidence + state.get("details", []) + state.get("evidence", [])
-        evidence = [str(item) for item in evidence if str(item).strip()]
-        # The same line often comes from two sources; listed twice it also
-        # took two of the six places.
-        evidence = list(dict.fromkeys(evidence))[:6]
-
-        iocs = set(state.get("iocs", set()))
-        iocs = {ioc for ioc in iocs if not (ioc == ip_value)}
-        ioc_list = sorted(iocs)[:10]
-
-        detection_time = state.get("first_ts") or host_first_seen.get(ip_value)
-
-        compromised_hosts.append(
-            CompromisedHost(
-                hostname=hostname_display,
-                ip=ip_value,
-                detection_time=detection_time,
-                explanation=explanation,
-                evidence=evidence,
-                iocs=ioc_list,
-                severity=severity,
-                score=score,
-                roles=nb_roles,
-                is_infra=nb_is_infra,
-            )
-        )
-
-        host_priority.append(
-            {
-                "host": hostname_display,
-                "ip": ip_value,
-                "score": score,
-                "stages": sorted(host_stages.get(ip_value, set())),
-                "stage_count": stage_count,
-                "ioc_count": len(ioc_list),
-                "severity": severity,
-                "detection_time": detection_time,
-            }
-        )
-
-        if stage_count >= 3:
-            deterministic_checks["multi_stage_sequence"].append(
-                f"{ip_value} stages={','.join(sorted(host_stages.get(ip_value, set())))}"
-            )
-
-    # The IP is a tiebreaker, not decoration: severity and score alone are not a
-    # total order, and two hosts that tie on both — routine, since scores are
-    # small integers — then fell back to insertion order, which is not stable
-    # across runs. The same capture could produce two different victim orderings
-    # in two invocations, which is indefensible in a report that is used as
-    # evidence. Sorted with negated numerics rather than reverse=True so the
-    # tiebreaker still reads ascending.
-    compromised_hosts.sort(
-        key=lambda host: (
-            -SEVERITY_WEIGHT.get(host.severity, 0),
-            -host.score,
-            host.ip,
-        )
-    )
-
-    incidents: list[dict[str, object]] = []
-    incident_gap_seconds = 900.0
-    for ip_value, items in detection_by_host.items():
-        # Info-level entries are context (baseline polling, tokens in
-        # transit); a cluster made only of them is not an incident, and the
-        # verdict credits every incident cluster.
-        sortable = [
-            entry
-            for entry in items
-            if isinstance(entry.get("timestamp"), (int, float))
-            and str(entry.get("severity", "info")) != "info"
-        ]
-        sortable.sort(key=lambda item: float(item.get("timestamp", 0.0) or 0.0))
-        if not sortable:
-            continue
-        cluster: list[dict[str, object]] = [sortable[0]]
-        for item in sortable[1:]:
-            prev_ts = float(cluster[-1].get("timestamp", 0.0) or 0.0)
-            ts = float(item.get("timestamp", 0.0) or 0.0)
-            if ts - prev_ts <= incident_gap_seconds:
-                cluster.append(item)
-            else:
-                incidents.append(
-                    {
-                        "ip": ip_value,
-                        "first_ts": float(cluster[0].get("timestamp", 0.0) or 0.0),
-                        "last_ts": float(cluster[-1].get("timestamp", 0.0) or 0.0),
-                        "count": len(cluster),
-                        "stages": sorted(
-                            {
-                                _classify_stage(
-                                    str(v.get("summary", "")),
-                                    str(v.get("details", "")),
-                                    str(v.get("source", "")),
-                                )
-                                for v in cluster
-                            }
-                        ),
-                    }
-                )
-                cluster = [item]
-        if cluster:
-            incidents.append(
-                {
-                    "ip": ip_value,
-                    "first_ts": float(cluster[0].get("timestamp", 0.0) or 0.0),
-                    "last_ts": float(cluster[-1].get("timestamp", 0.0) or 0.0),
-                    "count": len(cluster),
-                    "stages": sorted(
-                        {
-                            _classify_stage(
-                                str(v.get("summary", "")),
-                                str(v.get("details", "")),
-                                str(v.get("source", "")),
-                            )
-                            for v in cluster
-                        }
-                    ),
-                }
-            )
-
-    def _is_strong_campaign_ioc(value: str) -> bool:
-        # Campaign correlation groups hosts by a shared indicator, so the
-        # indicator must be specific enough that sharing it is meaningful. URLs,
-        # file hashes, and public IPs qualify. Bare filenames (e.g. "update.exe")
-        # and bare internal/benign domains recur across unrelated hosts and
-        # would manufacture phantom campaigns, so they are excluded here while
-        # remaining visible in each host's IOC list.
-        text = str(value or "").strip().lower()
-        if not text:
-            return False
-        if text.startswith(("http://", "https://")):
-            return True
-        if _HASH_RE.fullmatch(text):
-            return True
-        if _valid_ip(text):
-            return _is_public_ip(text)
-        # A domain qualifies only if it is public-routable (has a real TLD and
-        # is not an internal/.local/.arpa name).
-        if "." in text and not text.endswith((".local", ".arpa", ".lan", ".internal")):
-            return bool(IOC_DOMAIN_RE.fullmatch(text))
-        return False
-
-    ioc_to_hosts: dict[str, set[str]] = defaultdict(set)
-    for host in compromised_hosts:
-        for ioc in host.iocs[:20]:
-            if ioc and _is_strong_campaign_ioc(str(ioc)):
-                ioc_to_hosts[str(ioc)].add(host.ip)
-
-    campaigns: list[dict[str, object]] = []
-    campaign_idx = 1
-    for ioc, hosts in sorted(
-        ioc_to_hosts.items(), key=lambda item: (-len(item[1]), item[0])
-    ):
-        if len(hosts) < 2:
-            continue
-        campaigns.append(
-            {
-                "campaign_id": f"CMP-{campaign_idx:03d}",
-                "ioc": ioc,
-                "hosts": sorted(hosts),
-                "host_count": len(hosts),
-            }
-        )
-        campaign_idx += 1
-        if campaign_idx > 25:
-            break
-
-    benign_context: list[str] = []
-    for ip_value in sorted(host_state.keys()):
-        stages = host_stages.get(ip_value, set())
-        if stages == {"c2"} and len(detection_by_host.get(ip_value, [])) <= 1:
-            message = (
-                f"{ip_value} only single C2-like signal without corroboration"
-            )
-            benign_context.append(message)
-            deterministic_checks["benign_automation_likely"].append(message)
-        record = host_record_by_ip.get(ip_value)
-        if record is not None:
-            ports = {
-                int(getattr(item, "port", 0) or 0)
-                for item in getattr(record, "open_ports", []) or []
-            }
-            if 123 in ports and stages <= {"c2", "other"}:
-                message = (
-                    f"{ip_value} periodic behavior may align with NTP/service checks"
-                )
-                benign_context.append(message)
-                deterministic_checks["benign_automation_likely"].append(message)
-
-    host_priority.sort(key=_host_priority_key)
-    incidents.sort(key=_incident_key)
-
-    normalized_checks: dict[str, list[str]] = {}
-    for key, values in deterministic_checks.items():
-        cleaned = [str(v).strip() for v in values if str(v).strip()]
-        normalized_checks[key] = sorted(set(cleaned))[:40]
-
+    there = [row.ip for row in hosts.endpoints if row.packets_sent and is_unicast_host_ip(row.ip)]
+    inside = frozenset(ip for ip in there if not is_public_ip(ip)) or frozenset(there)
+    names = {ip: found[0] for ip, found in hosts.ip_hostnames.items() if found}
+    names.update({ip: name for ip, name in threats.domain_controllers.items() if name and ip not in names})
+    listed, single = _assess(_signs(threats.detections), names, threats.domain_controllers)
     return CompromiseSummary(
         path=path,
-        total_hosts=len(hosts_summary.hosts),
-        assessed_hosts=frozenset(str(getattr(h, "ip", h)) for h in hosts_summary.hosts),
-        compromised_hosts=compromised_hosts,
-        detections=detections,
-        incidents=incidents,
-        campaigns=campaigns,
-        host_priority=host_priority,
-        deterministic_checks=normalized_checks,
-        benign_context=benign_context[:20],
-        errors=sorted({err for err in errors if err}),
+        host_count=len(inside),
+        compromised_hosts=listed,
+        single_signs=single,
+        outside_hosts=_outside_hosts(listed, names),
+        files=_files(listed),
+        accounts=_accounts(creds.hits, listed, kerberos.accounts()),
+        device_changers=_changers(threats.detections),
+        errors=list(dict.fromkeys(error for part in (threats, creds, hosts) for error in part.errors)),
+        first_seen=threats.first_seen,
+        last_seen=threats.last_seen,
+        assessed_hosts=inside,
+        names=names,
     )
 
 
-_PRIORITY_SEVERITY = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
-
-
-def _merge_host_priority(lists: list[list[dict[str, object]]]) -> list[dict[str, object]]:
-    """Priority rows of several captures, one per host: its highest score and
-    severity, earliest detection, and every stage and IOC count seen."""
-    merged: dict[str, dict[str, object]] = {}
-    for rows in lists:
-        for row in rows:
-            key = str(row.get("ip") or row.get("host") or "")
-            current = merged.get(key)
-            if current is None:
-                merged[key] = dict(row)
-                continue
-            if str(current.get("host") or "-") in ("", "-") and row.get("host"):
-                current["host"] = row["host"]
-            current["score"] = max(int(current.get("score", 0) or 0), int(row.get("score", 0) or 0))
-            if _PRIORITY_SEVERITY.get(str(row.get("severity", "")).lower(), -1) > _PRIORITY_SEVERITY.get(
-                str(current.get("severity", "")).lower(), -1
-            ):
-                current["severity"] = row.get("severity")
-            times = [t for t in (current.get("detection_time"), row.get("detection_time")) if t is not None]
-            current["detection_time"] = min(times) if times else None
-            stages = list(current.get("stages") or [])
-            stages += [s for s in (row.get("stages") or []) if s not in stages]
-            current["stages"] = stages
-            current["stage_count"] = len(stages)
-            current["ioc_count"] = max(int(current.get("ioc_count", 0) or 0), int(row.get("ioc_count", 0) or 0))
-    return list(merged.values())
-
-
-def _merge_campaigns(lists: list[list[dict[str, object]]]) -> list[dict[str, object]]:
-    """Campaigns of several captures, one per shared indicator (campaign ids
-    are numbered per capture): the hosts of every capture that shared it."""
-    merged: dict[str, dict[str, object]] = {}
-    for rows in lists:
-        for row in rows:
-            key = str(row.get("ioc") or row.get("campaign_id") or "")
-            current = merged.get(key)
-            if current is None:
-                merged[key] = dict(row, hosts=list(row.get("hosts") or []))
-                continue
-            hosts = list(current.get("hosts") or [])
-            hosts += [h for h in (row.get("hosts") or []) if h not in hosts]
-            current["hosts"] = hosts
-            current["host_count"] = len(hosts)
-    for index, row in enumerate(merged.values(), 1):
-        row["campaign_id"] = f"CMP-{index:03d}"
-    return list(merged.values())
-
-
-def merge_compromised_summaries(
-    summaries: Iterable[CompromiseSummary],
-) -> CompromiseSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return CompromiseSummary(path=Path("ALL_PCAPS_0"), total_hosts=0)
-
-    merged_hosts: dict[str, dict[str, object]] = {}
-    detections: list[dict[str, object]] = []
-    incidents: list[dict[str, object]] = []
-    campaigns: list[dict[str, object]] = []
-    host_priority: list[dict[str, object]] = []
-    deterministic_checks: dict[str, list[str]] = defaultdict(list)
-    benign_context: list[str] = []
-    errors: set[str] = set()
-    total_hosts = 0
-
-    for summary in summary_list:
-        total_hosts += int(getattr(summary, "total_hosts", 0) or 0)
-        errors.update(getattr(summary, "errors", []) or [])
-        for key, values in (getattr(summary, "deterministic_checks", {}) or {}).items():
-            for value in values or []:
-                deterministic_checks[str(key)].append(str(value))
-        for host in getattr(summary, "compromised_hosts", []) or []:
-            entry = merged_hosts.get(host.ip)
-            if entry is None:
-                entry = {
-                    "hostname": host.hostname,
-                    "ip": host.ip,
-                    "detection_time": host.detection_time,
-                    "explanation": [host.explanation],
-                    # Ordered: the analyzer lists the strongest evidence first.
-                    "evidence": list(dict.fromkeys(host.evidence)),
-                    "iocs": list(dict.fromkeys(host.iocs)),
-                    "severity": host.severity,
-                    "score": host.score,
-                    "roles": list(host.roles),
-                    "is_infra": bool(host.is_infra),
-                }
-                merged_hosts[host.ip] = entry
-                continue
-
-            if host.detection_time is not None:
-                current = entry.get("detection_time")
-                if current is None or host.detection_time < current:
-                    entry["detection_time"] = host.detection_time
-            entry["evidence"] = list(dict.fromkeys([*entry["evidence"], *host.evidence]))
-            entry["iocs"] = list(dict.fromkeys([*entry["iocs"], *host.iocs]))
-            if host.explanation not in entry["explanation"]:
-                entry["explanation"].append(host.explanation)
-            if SEVERITY_WEIGHT.get(host.severity, 0) > SEVERITY_WEIGHT.get(
-                entry.get("severity", "info"), 0
-            ):
-                entry["severity"] = host.severity
-            entry["score"] = max(int(entry.get("score", 0)), host.score)
-            for role in host.roles:
-                if role not in entry["roles"]:
-                    entry["roles"].append(role)
-            entry["is_infra"] = bool(entry.get("is_infra")) or bool(host.is_infra)
-
-    # A row several captures share is listed once, its counts added; a claim
-    # of absence stands only when every capture makes it.
-    from .rollup import merge_benign_claims, merge_records
-
-    detections = merge_records([list(getattr(s, "detections", []) or []) for s in summary_list])
-    incidents = merge_records([list(getattr(s, "incidents", []) or []) for s in summary_list])
-    campaigns = _merge_campaigns([list(getattr(s, "campaigns", []) or []) for s in summary_list])
-    host_priority = _merge_host_priority([list(getattr(s, "host_priority", []) or []) for s in summary_list])
-    benign_context = merge_benign_claims([list(getattr(s, "benign_context", []) or []) for s in summary_list])
-    # Hosts assessed: the captures' hosts between them (adding the counts
-    # counted a host once per capture); the sum when a summary has no list.
-    if all(getattr(s, "assessed_hosts", None) or not s.total_hosts for s in summary_list):
-        total_hosts = len(frozenset().union(*(getattr(s, "assessed_hosts", frozenset()) for s in summary_list)))
-
-    merged_list: list[CompromisedHost] = []
-    for ip_value, entry in merged_hosts.items():
-        merged_list.append(
-            CompromisedHost(
-                hostname=str(entry.get("hostname", "-")),
-                ip=ip_value,
-                detection_time=entry.get("detection_time"),
-                explanation="; ".join(entry.get("explanation", [])[:2])
-                or "Evidence of compromise",
-                evidence=list(entry.get("evidence", [])),
-                iocs=list(entry.get("iocs", [])),
-                severity=str(entry.get("severity", "info")),
-                score=int(entry.get("score", 0) or 0),
-                roles=list(entry.get("roles", []) or []),
-                is_infra=bool(entry.get("is_infra", False)),
-            )
-        )
-
-    # Same total order as the single-capture list (severity, score, then IP).
-    merged_list.sort(
-        key=lambda host: (
-            -SEVERITY_WEIGHT.get(host.severity, 0),
-            -host.score,
-            host.ip,
-        )
-    )
-
-    host_priority.sort(key=_host_priority_key)
-    incidents = sorted(incidents, key=_incident_key)
-    dedup_checks: dict[str, list[str]] = {}
-    for key, values in deterministic_checks.items():
-        seen: set[str] = set()
-        out: list[str] = []
-        for value in values:
-            if value in seen:
-                continue
-            seen.add(value)
-            out.append(value)
-            if len(out) >= 60:
-                break
-        dedup_checks[key] = out
-
+def merge_compromised_summaries(summaries: Iterable[CompromiseSummary]) -> CompromiseSummary:
+    """Several captures as one: signs of a host in different captures add up."""
+    items = list(summaries)
+    signs: dict[str, list[Sign]] = defaultdict(list)
+    names: dict[str, str] = {}
+    controllers: set[str] = set()
+    accounts: dict[tuple[str, str], tuple[dict[str, None], dict[str, None]]] = {}
+    changers: dict[str, dict[str, None]] = {}
+    for item in items:
+        for ip, name in item.names.items():
+            names.setdefault(ip, name)
+        for host in [*item.compromised_hosts, *item.single_signs]:
+            signs[host.ip] += [sign for sign in host.signs if sign not in signs[host.ip]]
+            names[host.ip] = names.get(host.ip) or host.hostname
+            controllers |= {host.ip} if host.is_domain_controller else set()
+        for row in item.accounts:
+            protocols, servers = accounts.setdefault((row.account, row.host), ({}, {}))
+            protocols.update(dict.fromkeys(row.protocols))
+            servers.update(dict.fromkeys(row.servers))
+        for client, devices in item.device_changers.items():
+            changers.setdefault(client, {}).update(dict.fromkeys(devices))
+    listed, single = _assess(signs, names, controllers)
+    assessed = frozenset().union(*(item.assessed_hosts for item in items))
     return CompromiseSummary(
-        path=Path(f"ALL_PCAPS_{len(summary_list)}"),
-        total_hosts=total_hosts,
-        assessed_hosts=frozenset().union(*(getattr(s, "assessed_hosts", frozenset()) for s in summary_list)),
-        compromised_hosts=merged_list,
-        detections=detections,
-        incidents=incidents,
-        campaigns=campaigns,
-        host_priority=host_priority[:200],
-        deterministic_checks=dedup_checks,
-        benign_context=sorted(set(benign_context))[:50],
-        errors=sorted(errors),
+        path=rollup_path(len(items)),
+        host_count=len(assessed) or max((item.host_count for item in items), default=0),
+        compromised_hosts=listed,
+        single_signs=single,
+        outside_hosts=_outside_hosts(listed, names),
+        files=_files(listed),
+        accounts=[UsedAccount(account, client, tuple(protocols), tuple(servers)) for (account, client), (protocols, servers) in sorted(accounts.items())],
+        device_changers={client: list(devices) for client, devices in changers.items()},
+        errors=list(dict.fromkeys(error for item in items for error in item.errors)),
+        first_seen=min((item.first_seen for item in items if item.first_seen is not None), default=None),
+        last_seen=max((item.last_seen for item in items if item.last_seen is not None), default=None),
+        assessed_hosts=assessed,
+        names=names,
     )

@@ -13,9 +13,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
-from .hostname import analyze_hostname
 from .pcap_cache import iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis
+from .utils import arp_ends, extract_packet_endpoints, memoize_analysis, plural
 
 try:
     from scapy.layers.l2 import ARP, Ether  # type: ignore
@@ -135,8 +134,9 @@ def _ip_mac_pass(
             getlayer = pkt.getlayer  # type: ignore[attr-defined]
             arp = getlayer(ARP) if ARP is not None else None
             if arp is not None:
-                add(getattr(arp, "psrc", ""), getattr(arp, "hwsrc", ""), "ARP sender")
-                add(getattr(arp, "pdst", ""), getattr(arp, "hwdst", ""), "ARP target")
+                sender_ip, sender_mac, target_ip, target_mac = arp_ends(arp)
+                add(sender_ip, sender_mac, "ARP sender")
+                add(target_ip, target_mac, "ARP target")
             eth = getlayer(Ether) if Ether is not None else None
             if eth is not None:
                 src_ip, dst_ip = extract_packet_endpoints(pkt, include_arp=False)
@@ -150,7 +150,7 @@ def _ip_mac_pass(
     errors: list[str] = []
     if skipped:
         errors.append(
-            f"{skipped} packet(s) skipped during IP/MAC association "
+            f"{plural(skipped, 'packet')} skipped during IP/MAC association "
             f"(first error: {first_error}); counts are lower bounds."
         )
     return total_packets, counts, errors
@@ -217,20 +217,10 @@ def analyze_ip_lookup(
 
     ip_hostnames: dict[str, list[str]] = {}
     try:
-        hostname_summary = analyze_hostname(path, target_ip=None, show_status=False)
-        hostname_counts: dict[str, dict[str, int]] = {}
-        for finding in list(getattr(hostname_summary, "findings", []) or []):
-            ip_value = str(getattr(finding, "mapped_ip", "") or "").strip()
-            host_value = str(getattr(finding, "hostname", "") or "").strip()
-            if not ip_value or not host_value:
-                continue
-            per_ip = hostname_counts.setdefault(ip_value, {})
-            per_ip[host_value] = per_ip.get(host_value, 0) + int(
-                getattr(finding, "count", 1) or 1
-            )
-        for ip_value, counters in hostname_counts.items():
-            ordered = sorted(counters.items(), key=lambda item: (-item[1], item[0]))
-            ip_hostnames[ip_value] = [name for name, _count in ordered[:3]]
+        from .hostname import analyze_hostname, names_by_address  # which reads DHCP, which names makers of cards
+
+        known = names_by_address(analyze_hostname(path, target_ip=None, show_status=False).findings)
+        ip_hostnames = {address: names[:3] for address, names in known.items()}
     except Exception as exc:  # noqa: BLE001
         errors = [*errors, f"hostname enrichment unavailable: {type(exc).__name__}: {exc}"]
     return IpLookupSummary(
@@ -333,7 +323,8 @@ def l2_inventory(associations: list[IpMacAssociation]) -> L2Inventory:
     conflicts = {ip: sorted(macs) for ip, macs in macs_of.items() if len(macs) > 1}
     claimed_by: dict[str, list[str]] = {}
     for ip, mac in claims:
-        if ":" not in ip:
+        # A host without a lease gives itself a 169.254 address: no claim to another's.
+        if ":" not in ip and not ip.startswith("169.254."):
             claimed_by.setdefault(mac, []).append(ip)
     multi = {mac: sorted(ips) for mac, ips in claimed_by.items() if len(ips) > 1}
     return L2Inventory(hosts, gateways, conflicts, multi)

@@ -21,38 +21,8 @@ from pcapper.smb import SmbClient, SmbSummary
 
 def _summary(clients: list[SmbClient]) -> SmbSummary:
     """A minimal SmbSummary carrying nothing but the client inventory."""
-    return SmbSummary(
-        path=Path("fixture.pcap"),
-        total_packets=10,
-        smb_packets=10,
-        smb_ports=Counter({445: 10}),
-        versions=Counter({"SMB2": 10}),
-        commands=Counter(),
-        requests=Counter(),
-        responses=Counter(),
-        error_codes=Counter(),
-        signed_packets=10,
-        unsigned_packets=0,
-        encrypted_packets=0,
-        sessions=[],
-        conversations=[],
-        servers=[],
-        clients=clients,
-        shares=[],
-        files=[],
-        artifacts=[],
-        observed_users=Counter(),
-        observed_domains=Counter(),
-        anomalies=[],
-        top_clients=Counter(),
-        top_servers=Counter(),
-        lateral_movement=[],
-        analysis_notes=[],
-        deterministic_checks={},
-        threat_hypotheses=[],
-        benign_context=[],
-        errors=[],
-    )
+    return SmbSummary(path=Path("fixture.pcap"), total_packets=10, smb_packets=10, smb_ports=Counter({445: 10}), versions=Counter({"SMB2/3": 10}),
+                      signed_packets=10, clients=clients)
 
 
 SPACED_ACCOUNTS = {"Domain Admins", "Backup Operators"}

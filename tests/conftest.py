@@ -19,6 +19,21 @@ DATA_DIR = Path(__file__).parent / "data"
 GOLDEN_DIR = DATA_DIR / "golden"
 
 
+def _stay_off_the_network() -> None:
+    """scapy asks the network, by ARP or neighbour discovery, for the MAC
+    address of a packet that is built without one. The tests build many such
+    packets and must send nothing, so each question is answered here."""
+    from scapy.layers import inet6, l2
+
+    answer = l2.Ether(src="02:00:00:00:00:01") / l2.ARP(hwsrc="02:00:00:00:00:01")
+    for module in (l2, inet6):
+        assert callable(module.srp1)
+        module.srp1 = lambda *_args, **_kwargs: answer
+
+
+_stay_off_the_network()
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--regenerate-golden",
@@ -44,11 +59,13 @@ def deterministic_output(monkeypatch: pytest.MonkeyPatch) -> None:
     # --quiet (passed by the in-process CLI runs) is module-level state too;
     # left on, it dropped the "-v adds" footer from later golden renders.
     reporting.set_quiet_mode(False)
+    reporting.set_report_limit("")
     progress.set_verbose_progress(False)
     yield
     coloring.set_color_override(None)
     reporting.set_verbose_output(False)
     reporting.set_quiet_mode(False)
+    reporting.set_report_limit("")
     progress.set_verbose_progress(False)
 
 

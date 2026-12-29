@@ -1,73 +1,85 @@
-"""Rendered output for --search: every packet whose payload matched, with
-the match highlighted in its context."""
+"""Rendered output for --search: every place where the text stands, with what
+stands around it, and between whom."""
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from typing import Iterable
 
-from ..search import SearchSummary
-from ..utils import display_safe
+from ..payloads import service_flow
+from ..search import SearchHit, SearchSummary
+from ..services import port_name
 from . import _style as st
 
-
-def _highlight_search_text(text: str, query: str) -> str:
-    if not text or not query:
-        return text
-    try:
-        pattern = re.compile(re.escape(query), re.IGNORECASE)
-    except re.error:
-        return text
-    return pattern.sub(lambda m: st.good(m.group(0)), text)
+_BEFORE, _AFTER = 24, 40  # characters shown around a match, but for -v
+_ROWS = 20
 
 
-def _hit_row(hit, query: str, capture: str = "") -> list:  # type: ignore[no-untyped-def]
-    context = st.cut(hit.context, 80)
-    return ([capture] if capture else []) + [
-        hit.packet_number, st.ts(hit.ts), st.flow(hit.src_ip, hit.dst_ip), hit.protocol,
-        f"{hit.src_port if hit.src_port is not None else '-'} -> {hit.dst_port if hit.dst_port is not None else '-'}",
-        hit.payload_len, _highlight_search_text(context, query) if context else "-",
-    ]
+def _context(hit: SearchHit) -> str:
+    before, after = (hit.before, hit.after) if st.verbose() else (hit.before[-_BEFORE:], hit.after[:_AFTER])
+    return ("…" if len(before) < len(hit.before) else "") + before + st.good(hit.text) + after + ("…" if len(after) < len(hit.after) else "")
 
 
-_COLUMNS = ["Pkt", "Time", "Flow", "Proto", "Ports", "Len", "Context"]
+def _spoken(hit: SearchHit) -> str:
+    port = hit.src_port if hit.from_server else hit.dst_port
+    return (port_name(port, hit.protocol == "TCP") if port else "") or hit.protocol
+
+
+def _matches(rows: list[tuple[str, SearchHit]], captures: bool) -> list[str]:
+    return st.table(
+        (["Capture"] if captures else []) + ["Packet", "Flow", "Protocol", "Match", "Time"],
+        [([name] if captures else []) + [st.count(hit.packet), service_flow((hit.src, hit.src_port, hit.dst, hit.dst_port, hit.protocol),
+                                                                            hit.from_server),
+                                         _spoken(hit), _context(hit), st.ts(hit.ts)] for name, hit in rows],
+        align=("l" if captures else "") + "rllll", max_rows=_ROWS, noun="match", keep=("Match",),
+    )
+
+
+def _between(flows: Counter[tuple[str, str, str]]) -> list[str]:
+    return st.table(["From", "To", "Protocol", "Matches"], [[src, dst, protocol, st.count(count)] for (src, dst, protocol),
+                                                            count in flows.most_common()],
+                    align="lllr", noun="flow") if len(flows) > 1 else []
+
+
+def _headline(rep: st.Report, summary: SearchSummary, matches: int, scope: list[str]) -> None:
+    text = f'{st.plural(matches, "match")} of "{summary.query}"' if matches else f'"{summary.query}" stands nowhere'
+    rep.headline(False, text, st.join([*scope, "case matters" if summary.case_sensitive else ""]))
 
 
 def render_search_summary(summary: SearchSummary) -> str:
     rep = st.Report("Search", summary.path)
-    query = display_safe(summary.query)
-    rep.headline(False, f"{st.plural(summary.matches, 'match', 'matches')} for {st.good(query)}",
-                 f"{st.count(summary.total_packets)} packets scanned")
-    if summary.truncated:
-        rep.note("CAPPED", f"showing the first {len(summary.hits)} matches")
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Matches", st.table(_COLUMNS, [_hit_row(h, query) for h in summary.hits], align="rllllrl", max_rows=None))
+    _headline(rep, summary, summary.match_count, [
+        f"in {st.plural(summary.packet_count, 'packet')} of {summary.total_packets:,}" if summary.match_count
+        else f"{st.plural(summary.total_packets, 'packet')} searched"])
+    rep.errors(summary.errors)
+    rep.section("Matches", _matches([("", hit) for hit in summary.hits], False))
+    rep.section("Between", _between(summary.flows))
+    first = next(iter(summary.hits), None)
+    rep.chain(
+        (f"--packet {first.packet}", "the first packet with it, whole") if first else None,
+        ("--streams -search TEXT", "the TCP streams that hold it") if any(hit.protocol == "TCP" for hit in summary.hits) else None,
+        ("--files", "the files, unpacked: a search doesn't see into compressed or encrypted data"),
+    )
     return rep.render()
 
 
-def render_search_rollup(summaries: Iterable[SearchSummary], limit: int = 20) -> str:
+def render_search_rollup(summaries: Iterable[SearchSummary]) -> str:
     items = list(summaries)
-    rep = st.Report("Search", f"ALL_PCAPS_{len(items)}")
+    rep = st.Report("Search", st.ROLLUP_NAME + f"_{len(items)}")
     if not items:
-        return rep.absent("search summaries to aggregate")
-    queries = Counter(s.query for s in items)
-    query = display_safe(queries.most_common(1)[0][0]) if queries else "-"
-    total_matches = sum(s.matches for s in items)
-    rep.headline(False, f"{st.plural(total_matches, 'match', 'matches')} for {st.good(query)}",
-                 st.join([f"{st.count(sum(s.total_packets for s in items))} packets scanned",
-                          st.plural(len(items), "capture"),
-                          f"{sum(1 for s in items if s.truncated)} capped" if any(s.truncated for s in items) else ""]))
-    errors = [f"{s.path.name}: {e}" for s in items for e in s.errors]
-    if errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in errors])
-    rep.section("Per capture", st.table(
-        ["Capture", "Matches", "Packets", "Shown", "Errors"],
-        [[s.path.name, st.count(s.matches), st.count(s.total_packets), st.count(len(s.hits)), len(s.errors)] for s in items],
-        align="lrrrr", max_rows=None,
+        return rep.absent("search")
+    found = [item for item in items if item.match_count]
+    _headline(rep, items[0], sum(item.match_count for item in items), [f"in {len(found):,} of {st.plural(len(items), 'capture')}",
+                                                                       f"{st.plural(sum(item.total_packets for item in items), 'packet')} searched"])
+    rep.errors([f"{item.path.name}: {error}" for item in items for error in item.errors])
+    rep.section("Captures", st.table(
+        ["Capture", "Matches", "With it", "Packets"],
+        [[item.path.name, st.count(item.match_count), st.count(item.packet_count), st.count(item.total_packets)]
+         for item in sorted(items, key=lambda item: -item.match_count)], align="lrrr", noun="capture",
     ))
-    rows = [_hit_row(h, query, s.path.name) for s in sorted(items, key=lambda x: x.matches, reverse=True) for h in s.hits]
-    rep.section("Matches", st.table(["Capture"] + _COLUMNS, rows, align="lrllllrl",
-                                    max_rows=None if st.verbose() else limit, noun="match"))
+    rep.section("Matches", _matches([(item.path.name, hit) for item in found for hit in item.hits], True))
+    flows: Counter[tuple[str, str, str]] = Counter()
+    for item in items:
+        flows.update(item.flows)
+    rep.section("Between", _between(flows))
     return rep.render()

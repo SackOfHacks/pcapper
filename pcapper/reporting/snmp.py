@@ -1,80 +1,95 @@
-"""Rendered output for SNMP: who manages which agents, with what access
-(versions, community strings, SNMPv3 users, writes), and the inventory the
-responses disclose (hostnames, addresses, services)."""
+"""Rendered output for SNMP: what was changed and given away, then the agents with
+what they say of themselves, who read what from them, and their traps."""
 
 from __future__ import annotations
 
-from ..snmp import SnmpSummary
-from ..snmp import snmp_oid_label
+from ..snmp import SnmpAgent, SnmpChange, SnmpSummary, SnmpTalk
 from . import _style as st
-from ._common import _meaningful_plaintext_items, _redact_secret
-from ._kv import counter_line, findings_for
-from ._remote import counts, session_table
-
-_WRITE_PDUS = ("set", "trap", "inform")
+from ._kv import findings_for
 
 
-def render_snmp_summary(summary: SnmpSummary, limit: int = 12, verbose: bool = False) -> str:
-    if not summary:
-        return ""
+def _refused(talk: SnmpTalk) -> str:
+    return f"{st.count(talk.refused_count)} ({st.several(talk.refusals)})" if talk.refused_count else "-"
+
+
+def _read(talk: SnmpTalk, most: int = 3) -> str:
+    sealed = f"{st.plural(talk.sealed_count, 'encrypted request')}" if talk.sealed_count else ""
+    return st.join([st.several(talk.read, most) if talk.read else "", sealed], sep=", ") or st.dim("nothing")
+
+
+def _outcome(change: SnmpChange) -> str:
+    return st.dim(change.outcome) if change.outcome.startswith("no answer") else change.outcome
+
+
+def _vendor(agent: SnmpAgent) -> str:
+    return st.join([agent.vendor, agent.identity], sep=", ") or "-"
+
+
+def render_snmp_summary(summary: SnmpSummary) -> str:
     rep = st.Report("SNMP", summary.path)
-    findings = findings_for(summary, ot=False)
-    if not summary.snmp_packets and not st.material(findings):
+    findings = findings_for(summary)
+    if not summary.message_count:
         return rep.absent("SNMP traffic", summary.errors)
-    severity, text = st.verdict(findings, high="high-severity SNMP activity (writes, exposure): investigate",
-                                medium="SNMP activity to review")
+    severity, text = st.verdict(findings, high="devices changed or given away over SNMP", medium="SNMP activity to review")
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.snmp_packets)} SNMP packets · {st.plural(summary.total_messages, 'message')}",
-        st.duration(summary.duration_seconds) if summary.duration_seconds else "",
+        st.plural(summary.message_count, "SNMP message"), st.duration(summary.duration_seconds) if summary.duration_seconds else "",
         st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    ports = ", ".join(str(p) for p, _ in summary.server_ports.most_common(4))
-    rep.scope(st.join([f"{st.plural(summary.unique_clients, 'manager')} -> {st.plural(summary.unique_servers, 'agent')}",
-                       f"port {ports}" if ports else ""]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    managers = {talk.manager for talk in summary.talks}
+    rep.scope(st.join([
+        f"{st.plural(len(managers), 'manager')} -> {st.plural(len({talk.agent for talk in summary.talks}), 'agent')}" if managers else "",
+        st.top(summary.versions, None),
+        st.plural(summary.trap_count, "trap") if summary.trap_count else "",
+        f"{st.plural(summary.unanswered_count, 'request')} without a captured answer" if summary.unanswered_count else "",
+    ]))
+    rep.errors(summary.errors)
     rep.findings(findings)
 
-    def _pdu(name: object, n: object) -> str:
-        label = f"{name} ({st.count(n)})"
-        return st.caution(label) if any(w in str(name).lower() for w in _WRITE_PDUS) else label
-
-    rep.section("Access", st.kv([
-        counter_line("Versions", summary.version_counts, 4),
-        ("Communities", st.top(summary.community_counts, 8, fmt=lambda k, v: f"{_redact_secret(k)} ({st.count(v)})")),
-        counter_line("SNMPv3 users", getattr(summary, "usm_users", None), 8),
-        ("PDU types", st.top(summary.pdu_counts, 8, fmt=_pdu)),
-    ]))
-    writes = list(getattr(summary, "set_records", None) or [])
-    rep.section("Writes", st.table(
-        ["Time", "Manager -> agent", "OID", "Value", "Result"],
-        [[st.ts(r.get("ts")), st.flow(r.get("manager"), r.get("agent")), snmp_oid_label(oid), value,
-          (st.bad(str(r.get("result"))) if r.get("result") == "noError" else str(r.get("result") or "no answer"))]
-         for r in writes for oid, value in (r.get("varbinds") or [("-", "-")])],
-        widths=(None, None, 36, 24), max_rows=12, noun="write",
+    agents = sorted(summary.agents.values(), key=lambda row: (not row.name and not row.descr, row.address))
+    rep.section("Agents", st.table(
+        ["Address", "Name", "Says it is", "Location", "Contact", "Vendor", "Up for", "Version"] + (["First", "Last"] if st.verbose() else []),
+        [[row.address, row.name or "-", row.descr or "-", row.location or "-", row.contact or "-", _vendor(row), row.uptime or "-",
+          st.several(row.versions, 3)] + ([st.ts(row.first_seen), st.ts(row.last_seen)] if st.verbose() else []) for row in agents],
+        noun="agent", spare=("Name", "Says it is", "Location", "Contact", "Vendor", "Up for"), keep=("Name",),
+        below={"Contact": (), "Says it is": [row.descr for row in agents]},
     ))
-    rep.section("OIDs", counts(summary.oid_counts, "OID", width=80, max_rows=10, noun="OID"))
-    rep.section("Inventory", st.kv([
-        counter_line("Hostnames", summary.hostnames, 8),
-        counter_line("IP addresses", summary.ip_addresses, 8),
-        counter_line("MAC addresses", summary.mac_addresses, 6),
-        counter_line("Services", summary.services, 6),
-    ]))
-    rep.section("Sessions", session_table(summary.conversations, [("Proto", lambda c: c.protocol)], max_rows=8))
+    rep.section("Settings written", st.table(
+        ["Time", "Packet", "Manager", "Agent", "Object", "Value", "Before", "Outcome"],
+        [[st.ts(row.ts), st.count(row.packet), row.manager, row.agent, row.name, row.value or "(empty)", row.before or "-", _outcome(row)]
+         for row in summary.changes],
+        align="lrllllll", noun="setting", spare=("Before",), keep=("Object", "Value"),
+    ))
+    rep.section("What was read", st.table(
+        ["Manager", "Agent", "Version", "Requests", "Answers", "Refused", "Read"] + (["First", "Last"] if st.verbose() else []),
+        [[row.manager, row.agent, st.several(row.versions, 2) or "-", st.count(row.request_count), st.count(row.answer_count), _refused(row),
+          _read(row)] + ([st.ts(row.first_seen), st.ts(row.last_seen)] if st.verbose() else []) for row in summary.talks],
+        align="lllrrlll", noun="row", spare=("Refused",), below={"Read": [_read(row, 6) for row in summary.talks]},
+    ))
+    rep.section("Traps", st.table(
+        ["Sender", "Receiver", "Trap", "Times", "About", "Says", "First"],
+        [[row.sender, row.receiver, row.name, st.count(row.trap_count), row.device or "-", row.says or "-", st.ts(row.first_seen)]
+         for row in summary.traps],
+        align="lllrlll", noun="trap", spare=("About", "Says"), keep=("Trap",), below={"Says": [row.says for row in summary.traps]},
+    ))
+    rep.section("Users of version 3", st.table(
+        ["User", "Protection", "Manager", "Agent", "Messages", "Refused", "First"],
+        [[row.name, row.level, row.manager, row.agent, st.count(row.message_count), st.top(row.refusals, None) or "-", st.ts(row.first_seen)]
+         for row in summary.users],
+        align="llllrll", noun="user", spare=("Refused",),
+    ))
+    rep.section("Objects read", st.table(
+        ["Object", "Part of", "Values", "Agents", "Example", "Number"],
+        [[row.name, row.area, st.count(row.value_count), st.listing(sorted(row.agents), 2), row.example or "-", row.oid]
+         for row in sorted(summary.objects.values(), key=lambda row: (-row.value_count, row.name))],
+        align="llrlll", noun="object",
+    ), detail=True)
 
-    rep.section("Endpoints", st.kv([counter_line("Managers", summary.client_counts, None),
-                                    counter_line("Agents", summary.server_counts, None),
-                                    counter_line("Ports", summary.server_ports, None),
-                                    counter_line("Transports", getattr(summary, "protocol_counts", None), None)]), detail=True)
-    rep.section("Plaintext", st.table(["String", "Count"], [[t, st.count(n)] for t, n in
-                                                          _meaningful_plaintext_items(summary.plaintext_strings, 10**9)],
-                                      align="lr", max_rows=None), detail=True)
-    rep.section("Artifacts", st.table(["Kind", "Detail", "Flow"],
-                                      [[a.kind, a.detail, st.flow(a.src, a.dst)] for a in summary.artifacts], max_rows=None),
-                detail=True)
-    rep.section("Traffic", st.kv([("Packets", f"{summary.total_packets} total · {summary.snmp_packets} SNMP"),
-                                  ("Bytes", st.size(summary.total_bytes))]), detail=True)
-    if getattr(summary, "usm_users", None):
-        rep.section("Notes", [st.dim("  SNMPv3 msgUserName is cleartext even in authPriv: the users above are the "
-                                     "device-management accounts")], detail=True)
+    host = st.focus_host(findings)
+    copied = any(finding.title.startswith("Configuration") for finding in findings)
+    rep.chain(
+        ("--creds", "the communities and users, and which of them were taken") if summary.talks else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host and st.material(findings) else None,
+        ("--scan", "whether the same host asked others in vain") if summary.unanswered_count else None,
+        ("--files", "the configuration on its way, by TFTP or FTP") if copied else None,
+    )
     return rep.render()

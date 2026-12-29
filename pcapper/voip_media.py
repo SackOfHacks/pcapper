@@ -1,29 +1,24 @@
-"""Media-plane decoding for VoIP: RTP, RTCP, SRTP, T.38 fax and STUN/TURN.
+"""What carries the sound of a call: RTP and RTCP; and STUN/TURN, by which a
+phone learns its public address.
 
-Split from :mod:`pcapper.voip` so the media parsing can be unit-tested against
-synthetic packets without a capture, and so the signalling module stays
-readable.
-
-The G.711 decoders here are hand-written on purpose: ``audioop`` carried them
-until it was removed from the standard library in Python 3.13, and this package
-supports 3.9 through 3.13. They are the only codecs pcapper turns back into
-audio — G.711 is a byte-per-sample table lookup, while G.729, G.722, iLBC and
-Opus need real codec implementations. Anything else is reported and left as
-raw payload.
-"""
+G.711 is the one codec that is turned back into sound, since it is a table
+lookup for each byte (``audioop``, which had it, left Python with 3.13);
+G.729, G.722, iLBC and Opus need a codec of their own and are only named."""
 
 from __future__ import annotations
 
 import struct
 import wave
+from collections import Counter
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Optional
 
 from .utils import open_private
 
 # RFC 3551 static payload types.
-RTP_STATIC_PAYLOAD_TYPES = {
+CODECS = {
     0: "PCMU/8000", 3: "GSM/8000", 4: "G723/8000", 5: "DVI4/8000",
     6: "DVI4/16000", 7: "LPC/8000", 8: "PCMA/8000", 9: "G722/8000",
     10: "L16/44100/2", 11: "L16/44100", 12: "QCELP/8000", 13: "CN/8000",
@@ -62,7 +57,6 @@ NON_RTP_UDP_PORTS = frozenset(
 )
 
 STUN_MAGIC_COOKIE = b"\x21\x12\xa4\x42"
-STUN_PORTS = frozenset({3478, 3479, 5349, 5350, 19302})
 STUN_METHODS = {
     0x0001: "Binding", 0x0003: "Allocate", 0x0004: "Refresh",
     0x0006: "Send", 0x0007: "Data", 0x0008: "CreatePermission",
@@ -76,9 +70,6 @@ STUN_ATTRS = {
     0x0016: "XOR-RELAYED-ADDRESS", 0x0019: "REQUESTED-TRANSPORT",
     0x8022: "SOFTWARE", 0x0024: "PRIORITY", 0x0025: "USE-CANDIDATE",
 }
-
-# T.38 fax relay rides UDPTL (usually) on a dynamically negotiated port.
-T38_INDICATORS = (b"\x00\x00", )
 
 
 # --- G.711 ------------------------------------------------------------------
@@ -116,7 +107,6 @@ ULAW_TABLE = _build_ulaw_table()
 ALAW_TABLE = _build_alaw_table()
 
 # Payload types this module can turn back into audio.
-DECODABLE_PAYLOAD_TYPES = {0: "PCMU", 8: "PCMA"}
 
 
 def decode_g711(payload: bytes, payload_type: int) -> bytes:
@@ -143,7 +133,7 @@ def write_wav(path: Path, pcm: bytes, sample_rate: int = 8000) -> None:
 # --- RTP --------------------------------------------------------------------
 @dataclass
 class RtpState:
-    """Accumulator for one (5-tuple, SSRC) media stream."""
+    """What is known of the sound that one port sends another under one SSRC."""
 
     src_ip: str
     src_port: int
@@ -151,25 +141,43 @@ class RtpState:
     dst_port: int
     ssrc: int
     payload_type: int
+    clock_rate: int = 8000
     packets: int = 0
-    bytes: int = 0
-    payload_bytes: int = 0
-    first_seq: Optional[int] = None
-    highest_seq: int = 0
-    cycles: int = 0
-    out_of_order: int = 0
     duplicates: int = 0
-    marker_count: int = 0
+    expected: int = 0  # by the numbers of the packets
+    restarts: int = 0
+    highest_seq: Optional[int] = None
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-    jitter: float = 0.0
-    _last_transit: Optional[float] = None
-    _last_rtp_ts: Optional[int] = None
-    seen_seqs: bytearray = field(default_factory=lambda: bytearray(8192))
-    dtmf: list = field(default_factory=list)
-    last_dtmf_event: Optional[int] = None
-    payload_types: set = field(default_factory=set)
+    jitter: float = 0.0  # in units of the clock
+    transit: Optional[float] = None
+    seen_seqs: bytearray = field(default_factory=lambda: bytearray(8192))  # one bit a number
+    dtmf: list[str] = field(default_factory=list)
+    last_dtmf_event: Optional[tuple] = None  # the key, and when it was pressed
+    payload_types: Counter[int] = field(default_factory=Counter)
     audio: bytearray = field(default_factory=bytearray)
+
+    @property
+    def lost(self) -> int:
+        return max(0, self.expected - (self.packets - self.duplicates))
+
+
+# A stream goes on when its number is less than so many ahead of the highest or
+# behind it; else it counts anew (RFC 3550 A.1 has 3,000 and 100).
+_AHEAD, _BEHIND = 3_000, 1_000
+
+
+def _forget(seen: bytearray, first: int, count: int) -> None:
+    """Clear the bits of ``count`` numbers from ``first`` on."""
+    while count:
+        at = (first & 0xFFFF) >> 3
+        if first & 7 or count < 8:
+            seen[at] &= ~(1 << (first & 7)) & 0xFF
+            first, count = first + 1, count - 1
+        else:
+            whole = min(count >> 3, 8192 - at)
+            seen[at : at + whole] = bytes(whole)
+            first, count = first + 8 * whole, count - 8 * whole
 
 
 def is_rtp_candidate(payload: bytes, sport: int, dport: int) -> bool:
@@ -232,65 +240,33 @@ def parse_rtp(payload: bytes) -> Optional[dict]:
     }
 
 
-def update_rtp_state(
-    state: RtpState,
-    parsed: dict,
-    ts: Optional[float],
-    frame_bytes: int,
-    clock_rate: int = 8000,
-    keep_audio: bool = False,
-    max_audio_bytes: int = 0,
-) -> None:
-    """Fold one packet into a stream accumulator."""
+def update_rtp_state(state: RtpState, parsed: dict, ts: Optional[float], keep_audio: bool = False, max_audio_bytes: int = 0) -> None:
+    """Count one packet of a stream."""
     seq = int(parsed["sequence"])
     state.packets += 1
-    state.bytes += frame_bytes
-    state.payload_bytes += len(parsed["payload"])
-    state.payload_types.add(int(parsed["payload_type"]))
-    if parsed["marker"]:
-        state.marker_count += 1
-
-    wrapped = False
-    if state.first_seq is None:
-        state.first_seq = seq
+    state.payload_types[int(parsed["payload_type"])] += 1
+    ahead = _AHEAD if state.highest_seq is None else (seq - state.highest_seq) & 0xFFFF
+    if _AHEAD <= ahead < 0x10000 - _BEHIND:
+        state.restarts += state.highest_seq is not None
+        state.expected += 1
+        state.seen_seqs[:] = bytes(8192)
         state.highest_seq = seq
-    elif seq < state.highest_seq and state.highest_seq - seq > 0x8000:
-        # The 16-bit sequence space wrapped. Counting the cycle keeps loss from
-        # being reported as a 65,000-packet gap once per stream.
-        state.cycles += 1
+    elif 0 < ahead < _AHEAD:
+        state.expected += ahead
+        _forget(state.seen_seqs, seq - ahead + 1 & 0xFFFF, ahead)
         state.highest_seq = seq
-        state.seen_seqs[:] = b"\x00" * len(state.seen_seqs)
-        wrapped = True
-    elif seq > state.highest_seq:
-        state.highest_seq = seq
-    sequence_byte = seq >> 3
-    sequence_mask = 1 << (seq & 7)
-    already_seen = not wrapped and bool(state.seen_seqs[sequence_byte] & sequence_mask)
-    if already_seen:
-        state.duplicates += 1
-    elif seq < state.highest_seq and not wrapped:
-        state.out_of_order += 1
-    state.seen_seqs[sequence_byte] |= sequence_mask
-
-    if state.first_seen is None:
-        state.first_seen = ts
-    state.last_seen = ts
-
-    # RFC 3550 appendix A.8 interarrival jitter, in RTP timestamp units.
-    rtp_ts = int(parsed["timestamp"])
+    repeated = bool(state.seen_seqs[seq >> 3] & 1 << (seq & 7))
+    state.duplicates += repeated
+    state.seen_seqs[seq >> 3] |= 1 << (seq & 7)
     if ts is not None:
-        arrival = ts * clock_rate
-        transit = arrival - rtp_ts
-        if state._last_transit is not None:
-            diff = abs(transit - state._last_transit)
-            state.jitter += (diff - state.jitter) / 16.0
-        state._last_transit = transit
-    state._last_rtp_ts = rtp_ts
-
-    if keep_audio and max_audio_bytes and len(state.audio) < max_audio_bytes:
-        pcm = decode_g711(parsed["payload"], int(parsed["payload_type"]))
-        if pcm:
-            state.audio.extend(pcm[: max_audio_bytes - len(state.audio)])
+        state.first_seen = ts if state.first_seen is None else min(state.first_seen, ts)
+        state.last_seen = ts if state.last_seen is None else max(state.last_seen, ts)
+        transit = ts * state.clock_rate - int(parsed["timestamp"])
+        if state.transit is not None:  # RFC 3550 A.8
+            state.jitter += (abs(transit - state.transit) - state.jitter) / 16.0
+        state.transit = transit
+    if keep_audio and not repeated and len(state.audio) < max_audio_bytes and (sound := decode_g711(parsed["payload"], int(parsed["payload_type"]))):
+        state.audio.extend(sound[: max_audio_bytes - len(state.audio)])
 
 
 def decode_dtmf_event(payload: bytes) -> Optional[tuple[str, int, bool]]:
@@ -310,9 +286,14 @@ def decode_dtmf_event(payload: bytes) -> Optional[tuple[str, int, bool]]:
 
 # --- RTCP -------------------------------------------------------------------
 def is_rtcp(payload: bytes) -> bool:
-    if len(payload) < 8 or payload[0] >> 6 != 2:
-        return False
-    return payload[1] in RTCP_PACKET_TYPES
+    """RTCP messages from end to end, by the length that each has; some
+    programs leave a byte or two behind the last."""
+    at = 0
+    while at + 4 <= len(payload):
+        if payload[at] >> 6 != 2 or payload[at + 1] not in RTCP_PACKET_TYPES:
+            break
+        at += 4 * (int.from_bytes(payload[at + 2 : at + 4], "big") + 1)
+    return at >= 8 and 0 <= len(payload) - at < 4
 
 
 def parse_rtcp(payload: bytes) -> dict:
@@ -443,7 +424,7 @@ def parse_stun(payload: bytes) -> dict:
         if name in ("USERNAME", "REALM", "NONCE", "SOFTWARE"):
             result["attributes"][name] = value.decode("utf-8", errors="replace")
         elif name in ("XOR-MAPPED-ADDRESS", "XOR-PEER-ADDRESS", "XOR-RELAYED-ADDRESS"):
-            decoded = _xor_address(value)
+            decoded = _xor_address(value, payload[8:20])
             if decoded:
                 result["attributes"][name] = decoded
         elif name == "MESSAGE-INTEGRITY":
@@ -452,51 +433,12 @@ def parse_stun(payload: bytes) -> dict:
     return result
 
 
-def _xor_address(value: bytes) -> str:
-    if len(value) < 8:
+def _xor_address(value: bytes, transaction: bytes) -> str:
+    """An address that is hidden from routers which would rewrite it: XORed
+    with the cookie and, if it is of IPv6, the number of the transaction."""
+    size = {1: 4, 2: 16}.get(value[1] if len(value) > 1 else 0, 0)
+    if not size or len(value) < 4 + size:
         return ""
-    family = value[1]
     port = int.from_bytes(value[2:4], "big") ^ 0x2112
-    if family == 0x01:
-        octets = bytes(b ^ c for b, c in zip(value[4:8], STUN_MAGIC_COOKIE))
-        return f"{'.'.join(str(o) for o in octets)}:{port}"
-    if family == 0x02 and len(value) >= 20:
-        # IPv6 is XORed with the cookie followed by the transaction id, which
-        # the caller does not pass in; report the port only rather than a wrong
-        # address.
-        return f"[ipv6]:{port}"
-    return ""
-
-
-# --- T.38 fax ---------------------------------------------------------------
-def is_udptl_t38(payload: bytes) -> bool:
-    """Heuristic for a T.38 fax packet carried over UDPTL.
-
-    UDPTL has no magic number: a sequence number then an IFP packet. The type
-    nibble of the primary IFP field is what distinguishes it, and the
-    combination is weak on its own — the caller should require the port to have
-    been negotiated as ``image/t38`` in SDP, or several packets to agree.
-    """
-    if len(payload) < 4:
-        return False
-    # Byte 2 high nibble is the IFP type-of-message: 0 = t30-indicator,
-    # 1 = data, 2 = t4-non-ecm-sig-end and so on. Values above 7 are undefined.
-    return (payload[2] >> 4) <= 7
-
-
-T38_TYPE_OF_MSG = {
-    0: "t30-indicator",
-    1: "data",
-    2: "t4-non-ecm-sig-end",
-    3: "data-end",
-}
-
-
-def parse_t38(payload: bytes) -> dict:
-    """Extract the little UDPTL carries in the clear: sequence and IFP type."""
-    if len(payload) < 4:
-        return {}
-    return {
-        "sequence": int.from_bytes(payload[0:2], "big"),
-        "type": T38_TYPE_OF_MSG.get(payload[2] >> 4, f"type{payload[2] >> 4}"),
-    }
+    address = ip_address(bytes(a ^ b for a, b in zip(value[4 : 4 + size], STUN_MAGIC_COOKIE + transaction)))
+    return f"{address}:{port}" if size == 4 else f"[{address}]:{port}"

@@ -1,690 +1,526 @@
+"""PROFINET: which controller runs which device, what was set at the devices
+and what they answered, their alarms, and what they say about themselves.
+
+A device is met under two addresses: by its MAC address in the frames on
+Ethernet (names, addresses, cyclic data, alarms) and by its IP address in the
+RPC calls that connect it, write its records and read its identification."""
+
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, Optional
 
-from .equipment import equipment_artifacts
+from . import profinet_wire as wire
 from .industrial_helpers import (
     IndustrialAnalysis,
-    IndustrialAnomaly,
+    absorb,
     analyze_protocols_together,
-    default_artifacts,
     ethertype_protocol_spec,
+    is_group_mac,
     port_protocol_spec,
 )
-from .utils import memoize_analysis
+from .ot_acts import Act, Exchanges, Identities, Talk, Tally
+from .utils import memoize_analysis, plural, some
 
-PROFINET_PORTS = {34962, 34963, 34964}
-PROFINET_ETHERTYPE = 0x8892
+PROFINET_PORTS = {34962, 34963, wire.RPC_PORT}
 
-DCP_SERVICE_IDS = {
-    0x03: "Get",
-    0x04: "Set",
-    0x05: "Identify",
-    0x06: "Hello",
-}
-
-DCP_OPTIONS = {
-    0x01: "IP",
-    0x02: "Device",
-    0x03: "DHCP",
-    0x05: "Control",
-    0x06: "DeviceInitiative",
-    0x07: "NME",
-}
-
-DCP_SUBOPTIONS = {
-    (0x01, 0x01): "MAC Address",
-    (0x01, 0x02): "IP Parameters",
-    (0x01, 0x03): "IP Suite",
-    (0x02, 0x01): "Device Vendor",
-    (0x02, 0x02): "Device Name",
-    (0x02, 0x03): "Device ID",
-    (0x02, 0x04): "Device Role",
-    (0x02, 0x05): "Device Options",
-    (0x02, 0x06): "Alias Name",
-    (0x03, 0x01): "DHCP",
-    (0x05, 0x01): "Start Transaction",
-    (0x05, 0x02): "End Transaction",
-    (0x05, 0x03): "Signal",
-    (0x05, 0x04): "Response",
-    (0x05, 0x05): "Reset Factory Settings",
-    (0x05, 0x06): "Reset to Factory",
-}
-
-PNIO_BLOCK_TYPES = {
-    0x0009: "IODReadReqHeader",
-    0x8009: "IODReadResHeader",
-    0x0100: "AR",
-    0x0101: "IOCR",
-    0x0102: "IOCR",
-    0x0104: "AlarmCR",
-    0x0105: "ExpectedSubmodule",
-    0x0106: "PrmServer",
-}
-
-PNIO_DEVICE_INTERFACE_UUID = bytes.fromhex(
-    "0100a0de976cd111827100a02442df7d"
-)
-
-AR_TYPE_NAMES = {
-    0x0001: "IO-Controller",
-    0x0002: "IO-Supervisor",
-    0x0003: "IO-Device",
-}
-
-IOCR_TYPE_NAMES = {
-    0x0001: "Input",
-    0x0002: "Output",
-    0x0003: "Multicast",
-}
-
-ALARM_TYPE_NAMES = {
-    0x0001: "Diagnosis",
-    0x0002: "Process",
-    0x0003: "Pull",
-    0x0004: "Plug",
-    0x0005: "Status",
-    0x0006: "Update",
-    0x0007: "Manufacturer",
+_NETWORK = Act("HIGH", "Network settings changed over PROFINET", "Network settings changed", "T0836")
+_ASSIGNED = Act("MEDIUM", "Network settings changed over PROFINET", "Address assigned", "T0836")
+_SETTINGS = Act("MEDIUM", "Settings written over PROFINET", "Settings written", "T0836")
+_RESET = Act("CRITICAL", "Device reset to factory settings", "Reset to factory settings", "T0816")
+_CLEARED = Act("HIGH", "Device settings reset over PROFINET", "Settings reset", "T0836")
+_SIGNAL = Act("", "", "LED flashed")
+_WRITTEN = Act("MEDIUM", "Records written over PROFINET", "Records written", "T0836")
+_FAULTS = frozenset({"Diagnosis", "Pull", "Pull module", "Plug wrong submodule", "Redundancy", "Network component problem", "Isochronous mode problem",
+                     "Dynamic Frame Packing problem", "Multicast communication mismatch"})
+_CONTROLS = {
+    0x0110: "End of parameters", 0x0111: "End of parameters (plugged)", 0x0112: "Application ready", 0x0113: "Application ready (plugged)",
+    0x0114: "Release", 0x0116: "Ready for companion", 0x0117: "Ready for isochronous data", 0x0118: "Begin of parameters",
 }
 
 
-def _decode_dcp_blocks(payload: bytes, offset: int) -> list[tuple[int, int, bytes]]:
-    blocks: list[tuple[int, int, bytes]] = []
-    ptr = offset
-    while ptr + 4 <= len(payload):
-        option = payload[ptr]
-        suboption = payload[ptr + 1]
-        block_len = int.from_bytes(payload[ptr + 2 : ptr + 4], "big")
-        ptr += 4
-        if ptr + block_len > len(payload):
-            break
-        block = payload[ptr : ptr + block_len]
-        ptr += block_len
-        blocks.append((option, suboption, block))
-    return blocks
+@dataclass
+class ProfinetConnection:
+    """What a controller or an engineering tool connected to a device."""
+
+    client: str
+    device: str
+    name: str  # that the client gives itself
+    role: str
+    attempt_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _format_mac(data: bytes) -> Optional[str]:
-    if len(data) < 6:
+@dataclass
+class ProfinetStream:
+    """Cyclic data from one end to the other."""
+
+    src: str
+    dst: str
+    frame_id: str
+    size: str
+    frames: int = 0
+    stop_count: int = 0  # changes from running to stopped
+    problem_count: int = 0  # frames that report a problem
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    state: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass
+class ProfinetAnalysis(IndustrialAnalysis):
+    connections: list[ProfinetConnection] = field(default_factory=list)
+    streams: list[ProfinetStream] = field(default_factory=list)
+
+
+class _Known(Identities):
+    """What both readers learn of the devices."""
+
+    order = ("name", "alias name", "type of station", "identification", "device role", "network", "device ID", "MAC")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.address: dict[str, str] = {}  # IP address of a MAC address
+        self.controllers: set[str] = set()  # MAC addresses that connected to a device
+
+    def join(self) -> None:
+        """One line for a device that was met under both of its addresses."""
+        for mac, address in self.address.items():
+            if address in self.facts:
+                under = self.facts.pop(mac, {})
+                for what in ("network", "MAC"):
+                    under.pop(what, None)
+                self.heard.pop(mac, None)
+                self.facts[address] = {**under, **{what: text for what, text in self.facts[address].items() if what != "MAC"}, "MAC": f"MAC {mac}"}
+
+
+class _Frames(Exchanges):
+    """The frames on Ethernet. Hosts are MAC addresses."""
+
+    protocol = "PROFINET"
+
+    def __init__(self, known: _Known) -> None:
+        super().__init__()
+        self.known = known
+        self.askers: set[str] = set()
+        self.streams: dict[tuple[str, str, int], ProfinetStream] = {}
+        self._running: dict[tuple[str, str, int], bool] = {}
+        self.stops: dict[tuple[str, str], Tally] = {}
+        self.missing: dict[str, dict[str, Tally]] = {}
+        self._searched: dict[tuple[str, bytes], str] = {}
+        self.listed: dict[str, tuple[Tally, set[str]]] = {}
+        self._lists: set[tuple[str, bytes]] = set()
+        self._sought: dict[tuple[str, bytes], Talk] = {}  # Identify requests go to a group address, the answers come from the devices
+        self.alarms: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}
+        self.ends: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}
+        self.conflicts: dict[str, tuple[Tally, str, str]] = {}
+
+    def size(self, data: bytes) -> int:
+        return len(data) if len(data) >= 2 else 0
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        kind = wire.frame_kind(int.from_bytes(payload[:2], "big"))
+        if kind == "DCP" and len(payload) > 3:
+            return not payload[3] & 1 and payload[2] != wire.HELLO
+        if kind == "Alarm" and len(payload) > 6:
+            return {1: False, 2: True, 3: True}.get(payload[6] & 0x0F)  # the notification comes from the device
         return None
-    return ":".join(f"{b:02x}" for b in data[:6])
 
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> list[str]:
+        number = int.from_bytes(raw[:2], "big")
+        kind = wire.frame_kind(number)
+        sender, receiver = talk.pair if asks else talk.pair[::-1]
+        if kind != "Clock":
+            self.askers.add(talk.client)
+        if kind == "DCP":
+            said = wire.read_dcp(raw)
+            if said is None or not said.whole:
+                return ["Damaged message"]
+            (self._dcp_answer if said.answer else self._dcp_request)(said, talk, origin)
+            return [said.name]
+        if kind == "Cyclic data":
+            self._cyclic(raw, number, sender, receiver, origin)
+        elif kind == "Alarm":
+            alarm = wire.read_alarm(raw)
+            if not alarm.kind:
+                return ["Alarm acknowledged"]
+            seen = self.alarms if alarm.kind == "alarm" else self.ends if not alarm.ordinary else None
+            text = f"{alarm.place}: {alarm.text}" if alarm.place else alarm.text
+            self.artifact("alarm" if alarm.kind == "alarm" else "end of a connection", text, sender, receiver, origin)
+            if seen is not None:
+                tally, texts = seen.setdefault((receiver, sender), (Tally(), Counter()))
+                tally.add(origin, "")
+                texts[text] += 1
+            return ["Alarm" if alarm.kind == "alarm" else "End of a connection"]
+        return [kind]
 
-def _parse_dcp_block(
-    option: int,
-    suboption: int,
-    service_name: str,
-    data: bytes,
-    block_info: Optional[int],
-    block_qualifier: Optional[int],
-    is_request: bool,
-) -> tuple[list[str], list[tuple[str, str]], list[IndustrialAnomaly]]:
-    commands: list[str] = []
-    artifacts: list[tuple[str, str]] = []
-    anomalies: list[IndustrialAnomaly] = []
+    # ---- names and addresses ----
 
-    option_name = DCP_OPTIONS.get(option, f"Option 0x{option:02x}")
-    sub_name = DCP_SUBOPTIONS.get((option, suboption), f"Sub 0x{suboption:02x}")
-    commands.append(f"DCP {option_name}/{sub_name}")
-
-    if (option, suboption) == (0x02, 0x02) and data:
-        name = data.decode("utf-8", errors="ignore").strip("\x00").strip()
-        if name:
-            artifacts.append(("dcp_device_name", name))
-            if service_name == "Set" and is_request:
-                anomalies.append(
-                    IndustrialAnomaly(
-                        severity="HIGH",
-                        title="PROFINET DCP Device Name Set",
-                        description=f"Device name set to {name}.",
-                        src="*",
-                        dst="*",
-                        ts=0.0,
-                    )
-                )
-
-    if (option, suboption) in {(0x01, 0x02), (0x01, 0x03)} and len(data) >= 12:
-        ip = ".".join(str(b) for b in data[0:4])
-        mask = ".".join(str(b) for b in data[4:8])
-        gw = ".".join(str(b) for b in data[8:12])
-        artifacts.append(("dcp_ip", f"{ip} mask {mask} gw {gw}"))
-        if service_name == "Set" and is_request:
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="PROFINET DCP IP Set",
-                    description=f"IP parameters set to {ip} / {mask} gw {gw}.",
-                    src="*",
-                    dst="*",
-                    ts=0.0,
-                )
-            )
-
-    if (option, suboption) == (0x01, 0x01):
-        mac = _format_mac(data)
-        if mac:
-            artifacts.append(("dcp_mac", mac))
-
-    if (option, suboption) == (0x02, 0x01) and data:
-        vendor = data.decode("utf-8", errors="ignore").strip("\x00").strip()
-        if vendor:
-            artifacts.append(("dcp_vendor", vendor))
-        elif len(data) >= 2:
-            vendor_id = int.from_bytes(data[:2], "big")
-            artifacts.append(("dcp_vendor_id", str(vendor_id)))
-
-    if (option, suboption) == (0x02, 0x03) and len(data) >= 4:
-        vendor_id = int.from_bytes(data[0:2], "big")
-        device_id = int.from_bytes(data[2:4], "big")
-        artifacts.append(("dcp_device_id", f"vendor={vendor_id} device={device_id}"))
-
-    if (option, suboption) == (0x02, 0x04) and len(data) >= 2:
-        role = int.from_bytes(data[0:2], "big")
-        artifacts.append(("dcp_device_role", f"0x{role:04x}"))
-
-    if (option, suboption) == (0x02, 0x05) and data:
-        opts = ",".join(f"0x{b:02x}" for b in data[:8])
-        artifacts.append(("dcp_device_options", opts))
-
-    if (option, suboption) == (0x02, 0x06) and data:
-        alias = data.decode("utf-8", errors="ignore").strip("\x00").strip()
-        if alias:
-            artifacts.append(("dcp_alias_name", alias))
-
-    if (option, suboption) == (0x03, 0x01) and len(data) >= 2:
-        dhcp = int.from_bytes(data[0:2], "big")
-        artifacts.append(("dcp_dhcp", f"0x{dhcp:04x}"))
-
-    if (option, suboption) in {(0x05, 0x05), (0x05, 0x06)} and is_request:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="PROFINET DCP Reset",
-                description=f"DCP {sub_name} operation observed.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
-        )
-
-    if block_info is not None:
-        artifacts.append(
-            ("dcp_block", f"{option_name}/{sub_name} info=0x{block_info:04x}")
-        )
-    if block_qualifier is not None:
-        artifacts.append(
-            (
-                "dcp_block",
-                f"{option_name}/{sub_name} qualifier=0x{block_qualifier:04x}",
-            )
-        )
-
-    return commands, artifacts, anomalies
-
-
-def _parse_dcp(
-    payload: bytes,
-) -> tuple[list[str], list[tuple[str, str]], list[IndustrialAnomaly]]:
-    commands: list[str] = []
-    artifacts: list[tuple[str, str]] = []
-    anomalies: list[IndustrialAnomaly] = []
-    if len(payload) < 12:
-        return commands, artifacts, anomalies
-
-    service_id = payload[2]
-    service_type = payload[3]
-    service_name = DCP_SERVICE_IDS.get(service_id, f"Service 0x{service_id:02x}")
-    is_request = not bool(service_type & 0x01)
-    service_type_name = "Request" if is_request else "Response"
-    if service_type & 0x04:
-        service_type_name += " Error"
-    commands.append(f"DCP {service_name} {service_type_name}")
-    if service_name in {"Identify", "Get"} and is_request:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="PROFINET DCP Enumeration",
-                description=f"DCP {service_name} {service_type_name} observed.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
-        )
-    if service_name == "Set" and is_request:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="PROFINET DCP Set/Reset",
-                description=f"DCP {service_name} {service_type_name} observed.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
-        )
-
-    data_len = int.from_bytes(payload[10:12], "big")
-    block_start = 12
-    if block_start + data_len > len(payload):
-        commands.append("DCP Truncated Data")
-        return commands, artifacts, anomalies
-    blocks = _decode_dcp_blocks(payload[block_start : block_start + data_len], 0)
-
-    for option, suboption, block in blocks:
-        block_info = None
-        block_qualifier = None
-        data = block
-        has_block_info = (
-            (service_id == 0x05 and not is_request)
-            or (service_id == 0x06 and is_request)
-            or (service_id == 0x03 and not is_request)
-        )
-        has_block_qualifier = service_id == 0x04 and is_request
-        if (has_block_info or has_block_qualifier) and len(block) >= 2:
-            prefix = int.from_bytes(block[0:2], "big")
-            if has_block_info:
-                block_info = prefix
-            else:
-                block_qualifier = prefix
-            data = block[2:]
-        block_cmds, block_artifacts, block_anoms = _parse_dcp_block(
-            option,
-            suboption,
-            service_name,
-            data,
-            block_info,
-            block_qualifier,
-            is_request,
-        )
-        commands.extend(block_cmds)
-        artifacts.extend(block_artifacts)
-        anomalies.extend(block_anoms)
-    return commands, artifacts, anomalies
-
-
-def _parse_pnio_blocks(payload: bytes) -> tuple[list[str], list[tuple[str, str]]]:
-    commands: list[str] = []
-    artifacts: list[tuple[str, str]] = []
-    if len(payload) < 6:
-        return commands, artifacts
-    ptr = 0
-    while ptr + 4 <= len(payload):
-        block_type = int.from_bytes(payload[ptr : ptr + 2], "big")
-        block_len = int.from_bytes(payload[ptr + 2 : ptr + 4], "big")
-        ptr += 4
-        if block_len <= 0 or ptr + block_len > len(payload):
-            break
-        block = payload[ptr : ptr + block_len]
-        ptr += block_len
-
-        name = PNIO_BLOCK_TYPES.get(block_type)
-        if name is None:
-            continue
-        commands.append(f"PNIO {name} Block")
-
-        version_hi = None
-        version_lo = None
-        block_payload = block
-        if len(block) >= 2:
-            version_hi = block[0]
-            version_lo = block[1]
-            block_payload = block[2:]
-            artifacts.append(
-                ("pnio_block", f"{name} v{version_hi}.{version_lo} len={block_len}")
-            )
+    def _dcp_request(self, said: wire.Dcp, talk: Talk, origin: Any) -> None:
+        service = wire.DCP_SERVICES.get(said.service)
+        if said.service == wire.HELLO:  # a device announces itself
+            self._learn(said, talk.server, talk.client, origin)
+            return
+        asked = {block.option: block for block in said.blocks}
+        everyone = Talk(talk.client, 0, talk.server, 0)
+        if said.service == wire.IDENTIFY:
+            wanted = asked.get(wire.NAME) or asked.get(wire.ALIAS)
+            if wire.EVERYTHING in asked:
+                self.listed.setdefault(talk.client, (Tally(), set()))[0].add(origin, "")
+                self._lists.add((talk.client, said.number))
+            elif wanted is not None:
+                name = wire.words(wanted.value)
+                self.missing.setdefault(talk.client, {}).setdefault(name, Tally()).add(origin, None)
+                self._searched[talk.client, said.number] = name
+            self._sought[talk.client, said.number] = everyone
+            self.asked(everyone, said.number, "Identify", "read", origin)
+        elif said.service != wire.SET:
+            self.asked(talk, said.number, service or said.name, "read" if service else "other", origin)
         else:
-            artifacts.append(("pnio_block", f"{name} len={block_len}"))
+            self._set(said, talk, origin)
 
-        if block_type in {0x0009, 0x8009} and len(block_payload) >= 34:
-            sequence = int.from_bytes(block_payload[0:2], "big")
-            api = int.from_bytes(block_payload[18:22], "big")
-            slot = int.from_bytes(block_payload[22:24], "big")
-            subslot = int.from_bytes(block_payload[24:26], "big")
-            index = int.from_bytes(block_payload[28:30], "big")
-            record_length = int.from_bytes(block_payload[30:34], "big")
-            artifacts.append(
-                (
-                    "pnio_read_record",
-                    f"seq={sequence} api=0x{api:x} slot={slot} "
-                    f"subslot={subslot} index=0x{index:04x} len={record_length}",
-                )
-            )
+    def _set(self, said: wire.Dcp, talk: Talk, origin: Any) -> None:
+        deeds = [self._setting(block) for block in said.blocks if block.option not in (wire.START, wire.END)]
+        name, kind = "Set", "write"
+        if deeds and all(act is _ASSIGNED for act, _detail in deeds):
+            name = "Assign address"
+        elif any(act in (_RESET, _CLEARED) for act, _detail in deeds):
+            name, kind = "Reset", "control"
+        elif deeds and all(act is _SIGNAL for act, _detail in deeds):
+            name, kind = "Flash LED", "control"
+        self.asked(talk, said.number, name, kind, origin)
+        for block, (act, detail) in zip([block for block in said.blocks if block.option not in (wire.START, wire.END)], deeds):
+            self.asked(talk, (said.number, block.option), "", kind, origin, act, detail, block)
 
-        if block_type == 0x0100 and len(block_payload) >= 2:
-            ar_type = int.from_bytes(block_payload[0:2], "big")
-            ar_name = AR_TYPE_NAMES.get(ar_type)
-            if len(block_payload) >= 18:
-                ar_uuid = block_payload[2:18].hex()
-                detail = f"type=0x{ar_type:04x}"
-                if ar_name:
-                    detail = f"{detail}({ar_name})"
-                detail = f"{detail} uuid={ar_uuid}"
-                artifacts.append(("pnio_ar", detail))
-            else:
-                detail = f"type=0x{ar_type:04x}"
-                if ar_name:
-                    detail = f"{detail}({ar_name})"
-                artifacts.append(("pnio_ar", detail))
+    @staticmethod
+    def _setting(block: wire.Block) -> tuple[Act, str]:
+        """What a part of a Set request does, and to what."""
+        what, kept = wire.DCP_OPTIONS.get(block.option, f"option {block.option[0]}/{block.option[1]}"), bool(block.info and block.info & 1)
+        if block.option == wire.NAME:
+            return _NETWORK, f'name: "{wire.words(block.value)}"'
+        if block.option in (wire.IP, wire.IP_SUITE):
+            return _NETWORK if kept else _ASSIGNED, f"IP address: {wire.address_text(block.value)}" + ("" if kept else " (until it is switched off)")
+        if block.option == wire.SIGNAL:
+            return _SIGNAL, ""
+        if block.option in (wire.FACTORY, wire.RESET):
+            mode = (block.info or 0) >> 1 if block.option == wire.RESET else 8
+            return _RESET if mode in (2, 4, 8) else _CLEARED, wire.RESETS.get(mode, f"mode {mode}")
+        return _SETTINGS, f"{what}: 0x{block.value[:16].hex().upper()}" if block.value else what
 
-        if block_type in {0x0101, 0x0102} and len(block_payload) >= 8:
-            iocr_type = int.from_bytes(block_payload[0:2], "big")
-            iocr_name = IOCR_TYPE_NAMES.get(iocr_type)
-            iocr_ref = int.from_bytes(block_payload[2:4], "big")
-            frame_id = int.from_bytes(block_payload[6:8], "big")
-            detail = f"type=0x{iocr_type:04x}"
-            if iocr_name:
-                detail = f"{detail}({iocr_name})"
-            detail = f"{detail} ref={iocr_ref} frame_id=0x{frame_id:04x}"
-            if len(block_payload) >= 12:
-                send_clock = int.from_bytes(block_payload[8:10], "big")
-                reduction = int.from_bytes(block_payload[10:12], "big")
-                detail = f"{detail} clock={send_clock} reduction={reduction}"
-            artifacts.append(("pnio_iocr", detail))
-
-        if block_type == 0x0104 and len(block_payload) >= 2:
-            alarm_cr_type = int.from_bytes(block_payload[0:2], "big")
-            artifacts.append(("pnio_alarmcr", f"type=0x{alarm_cr_type:04x}"))
-
-        if block_type == 0x0105 and len(block_payload) >= 4:
-            slot = int.from_bytes(block_payload[0:2], "big")
-            subslot = int.from_bytes(block_payload[2:4], "big")
-            artifacts.append(("pnio_submodule", f"slot={slot} subslot={subslot}"))
-
-    return commands, artifacts
-
-
-def _parse_alarm(payload: bytes) -> tuple[list[str], list[tuple[str, str]]]:
-    commands: list[str] = []
-    artifacts: list[tuple[str, str]] = []
-    if len(payload) < 4:
-        return commands, artifacts
-    alarm_type = int.from_bytes(payload[2:4], "big")
-    alarm_name = ALARM_TYPE_NAMES.get(alarm_type)
-    if alarm_name:
-        commands.append(f"Alarm {alarm_name}")
-    else:
-        commands.append(f"Alarm 0x{alarm_type:04x}")
-    artifacts.append(("alarm_type", f"0x{alarm_type:04x}"))
-
-    if len(payload) >= 6:
-        alarm_spec = int.from_bytes(payload[4:6], "big")
-        artifacts.append(("alarm_specifier", f"0x{alarm_spec:04x}"))
-    if len(payload) >= 10:
-        api = int.from_bytes(payload[6:10], "big")
-        artifacts.append(("alarm_api", f"0x{api:08x}"))
-    if len(payload) >= 12:
-        slot = int.from_bytes(payload[10:12], "big")
-        artifacts.append(("alarm_slot", str(slot)))
-    if len(payload) >= 14:
-        subslot = int.from_bytes(payload[12:14], "big")
-        artifacts.append(("alarm_subslot", str(subslot)))
-    return commands, artifacts
-
-
-def _is_pnio_rpc(payload: bytes) -> bool:
-    if (
-        len(payload) < 100
-        or payload[0] != 4
-        or payload[1] not in {0, 2}
-        or payload[4] != 0x10
-        or payload[24:40] != PNIO_DEVICE_INTERFACE_UUID
-    ):
-        return False
-    fragment_len = int.from_bytes(payload[74:76], "little")
-    return fragment_len >= 20 and 80 + fragment_len <= len(payload)
-
-
-def _parse_pnio_rpc(
-    payload: bytes,
-) -> tuple[list[str], list[tuple[str, str]]]:
-    if not _is_pnio_rpc(payload):
-        return [], []
-    operation = int.from_bytes(payload[68:70], "little")
-    operation_name = {5: "Read Implicit"}.get(operation)
-    if operation_name is None:
-        return [], []
-
-    fragment_len = int.from_bytes(payload[74:76], "little")
-    stub = payload[80 : 80 + fragment_len]
-    if len(stub) < 20:
-        return [], []
-    array_max = int.from_bytes(stub[8:12], "little")
-    array_offset = int.from_bytes(stub[12:16], "little")
-    array_length = int.from_bytes(stub[16:20], "little")
-    if (
-        array_offset > array_max
-        or array_length > array_max - array_offset
-        or array_length > len(stub) - 20
-    ):
-        return [], []
-
-    request = payload[1] == 0
-    operation_label = f"PNIO Device {operation_name} {'Request' if request else 'Response'}"
-    block_commands, block_artifacts = _parse_pnio_blocks(
-        stub[20 : 20 + array_length]
-    )
-    commands = [operation_label, *block_commands]
-    return commands, block_artifacts
-
-
-def _parse_port_commands(payload: bytes) -> list[str]:
-    commands, _ = _parse_pnio_rpc(payload)
-    return commands
-
-
-def _parse_port_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    artifacts = default_artifacts(payload)
-    artifacts.extend(equipment_artifacts(payload))
-    _, rpc_artifacts = _parse_pnio_rpc(payload)
-    artifacts.extend(rpc_artifacts)
-    return artifacts
-
-
-def _parse_commands(payload: bytes) -> list[str]:
-    if len(payload) < 2:
-        return []
-    commands: list[str] = []
-    frame_id = int.from_bytes(payload[:2], "big")
-    commands.append(f"FrameID 0x{frame_id:04x}")
-
-    if 0xFEFD <= frame_id <= 0xFEFF:
-        dcp_commands, _artifacts, _anoms = _parse_dcp(payload)
-        commands.extend(dcp_commands)
-    elif 0xFC00 <= frame_id <= 0xFDFF:
-        commands.append("Alarm Frame")
-        alarm_cmds, _ = _parse_alarm(payload)
-        commands.extend(alarm_cmds)
-
-    pnio_cmds, _ = _parse_pnio_blocks(payload)
-    commands.extend(pnio_cmds)
-    return commands
-
-
-def _parse_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    artifacts = default_artifacts(payload)
-    artifacts.extend(equipment_artifacts(payload))
-    if len(payload) >= 2:
-        frame_id = int.from_bytes(payload[:2], "big")
-        artifacts.append(("frame_id", f"0x{frame_id:04x}"))
-        if 0xFEFD <= frame_id <= 0xFEFF:
-            _, dcp_artifacts, _ = _parse_dcp(payload)
-            artifacts.extend(dcp_artifacts)
-        elif 0xFC00 <= frame_id <= 0xFDFF:
-            _, alarm_artifacts = _parse_alarm(payload)
-            artifacts.extend(alarm_artifacts)
-        pnio_cmds, pnio_artifacts = _parse_pnio_blocks(payload)
-        if pnio_cmds:
-            artifacts.extend(pnio_artifacts)
-    return artifacts
-
-
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    if len(payload) >= 2:
-        frame_id = int.from_bytes(payload[:2], "big")
-        if 0xFC00 <= frame_id <= 0xFDFF:
-            alarm_cmds, _ = _parse_alarm(payload)
-            alarm_detail = (
-                alarm_cmds[0]
-                if alarm_cmds
-                else f"Alarm frame (FrameID 0x{frame_id:04x})"
-            )
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="MEDIUM",
-                    title="PROFINET Alarm",
-                    description=f"{alarm_detail} observed (FrameID 0x{frame_id:04x}).",
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                )
-            )
-        if 0xFEFD <= frame_id <= 0xFEFF:
-            dcp_cmds, _artifacts, dcp_anoms = _parse_dcp(payload)
-            for anom in dcp_anoms:
-                anomalies.append(
-                    IndustrialAnomaly(
-                        severity=anom.severity,
-                        title=anom.title,
-                        description=anom.description,
-                        src=src_ip,
-                        dst=dst_ip,
-                        ts=ts,
-                    )
-                )
-    if len(payload) >= 3 and payload[0] == 0x16 and payload[1] == 0x03:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="Possible PROFINET Security (TLS)",
-                description="TLS-style handshake bytes observed on PROFINET traffic.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    return anomalies
-
-
-def _merge(left: IndustrialAnalysis, right: IndustrialAnalysis) -> IndustrialAnalysis:
-    left.total_packets += right.total_packets
-    left.protocol_packets += right.protocol_packets
-    left.total_bytes += right.total_bytes
-    left.protocol_bytes += right.protocol_bytes
-    left.requests += right.requests
-    left.responses += right.responses
-    left.src_ips.update(right.src_ips)
-    left.dst_ips.update(right.dst_ips)
-    left.client_ips.update(right.client_ips)
-    left.server_ips.update(right.server_ips)
-    left.sessions.update(right.sessions)
-    left.ports.update(right.ports)
-    left.commands.update(right.commands)
-    for service, endpoints in right.service_endpoints.items():
-        left.service_endpoints.setdefault(service, Counter()).update(endpoints)
-    left.artifacts.extend(right.artifacts)
-    left.anomalies.extend(right.anomalies)
-    left.errors.extend(right.errors)
-    left.duration = max(left.duration, right.duration)
-    left.packet_size_buckets = _merge_size_buckets(
-        left.packet_size_buckets, right.packet_size_buckets
-    )
-    left.payload_size_buckets = _merge_size_buckets(
-        left.payload_size_buckets, right.payload_size_buckets
-    )
-    return left
-
-
-def _merge_size_buckets(left: list, right: list) -> list:
-    if not left:
-        return list(right)
-    if not right:
-        return list(left)
-    merged = []
-    for l_bucket, r_bucket in zip(left, right):
-        count = l_bucket.count + r_bucket.count
-        if count:
-            avg = (
-                (l_bucket.avg * l_bucket.count) + (r_bucket.avg * r_bucket.count)
-            ) / count
-            min_val = min(
-                val for val in (l_bucket.min, r_bucket.min) if val is not None
-            )
-            max_val = max(
-                val for val in (l_bucket.max, r_bucket.max) if val is not None
-            )
+    def _dcp_answer(self, said: wire.Dcp, talk: Talk, origin: Any) -> None:
+        if said.service == wire.SET:
+            refusal = "service not supported" if said.refused else ""
+            why = {(block.value[0], block.value[1]): block.value[2] for block in said.blocks if block.option == wire.RESPONSE and len(block.value) > 2}
+            errors = {option: wire.DCP_ERRORS[code] if code < len(wire.DCP_ERRORS) else f"error {code}" for option, code in why.items()}
+            for number in [one for one in self.open_numbers(talk) if isinstance(one, tuple) and one[0] == said.number]:
+                self.answered(talk, number, refusal or errors.get(number[1], ""))
+            self.answered(talk, said.number, refusal or next(filter(None, errors.values()), ""))
+            return
+        if said.service == wire.IDENTIFY:
+            name = self._searched.get((talk.client, said.number))
+            if name is not None and name in self.missing.get(talk.client, ()):
+                del self.missing[talk.client][name]
+            if (talk.client, said.number) in self._lists:
+                self.listed[talk.client][1].add(talk.server)
+            sought = self._sought.pop((talk.client, said.number), None)
+            if sought is not None:
+                self.answered(sought, said.number)
         else:
-            avg = 0.0
-            min_val = 0
-            max_val = 0
-        merged.append(
-            l_bucket.__class__(
-                label=l_bucket.label,
-                count=count,
-                avg=avg,
-                min=min_val,
-                max=max_val,
-                pct=0.0,
-            )
-        )
-    total = sum(bucket.count for bucket in merged)
-    if not total:
-        return merged
-    updated = []
-    for bucket in merged:
-        updated.append(
-            bucket.__class__(
-                label=bucket.label,
-                count=bucket.count,
-                avg=bucket.avg,
-                min=bucket.min,
-                max=bucket.max,
-                pct=(bucket.count / total) * 100,
-            )
-        )
-    return updated
+            self.answered(talk, said.number, "service not supported" if said.refused else "")
+        self._learn(said, talk.server, talk.client, origin)
+
+    def _learn(self, said: wire.Dcp, device: str, to: str, origin: Any) -> None:
+        """What a device says about itself."""
+        for block in said.blocks:
+            value, text = block.value, ""
+            if block.option in (wire.NAME, wire.ALIAS):
+                text = wire.words(value)
+                text = f'"{text}"' if text else ""
+            elif block.option == wire.TYPE:
+                text = wire.words(value)
+            elif block.option == wire.ROLE and value:
+                text = " and ".join(name for bit, name in enumerate(wire.ROLES) if value[0] >> bit & 1)
+            elif block.option == wire.DEVICE_ID and len(value) >= 4:
+                text = f"vendor 0x{value[:2].hex().upper()}, device 0x{value[2:4].hex().upper()}"
+            elif block.option in (wire.IP, wire.IP_SUITE) and len(value) >= 12:
+                address = ".".join(str(byte) for byte in value[:4])
+                if address != "0.0.0.0":
+                    self.known.address[device] = address
+                    text = f"IP {wire.address_text(value)}"
+                    if (block.info or 0) & 0x80:
+                        tally, _text, _to = self.conflicts.setdefault(device, (Tally(), address, to))
+                        tally.add(origin, "")
+            else:
+                continue
+            what = "network" if block.option in (wire.IP, wire.IP_SUITE) else wire.DCP_OPTIONS[block.option]
+            self.known.learn(device, what, text, to, origin)
+
+    # ---- cyclic data ----
+
+    def _cyclic(self, raw: bytes, number: int, sender: str, receiver: str, origin: Any) -> None:
+        key = (sender, receiver, number)
+        row = self.streams.get(key)
+        if row is None:
+            if len(self.streams) >= 5_000:
+                return
+            row = self.streams[key] = ProfinetStream(sender, receiver, f"0x{number:04X}", plural(len(raw) - 6, "byte"), first_seen=origin[1])
+        row.frames += 1
+        row.last_seen = origin[1]
+        state = wire.read_cyclic(raw)
+        if state is None:
+            return
+        row.state["running" if state.running else "stopped"] += 1
+        row.problem_count += not state.healthy
+        if self._running.get(key) and not state.running:
+            row.stop_count += 1
+            self.stops.setdefault((receiver, sender), Tally()).add(origin, "")
+        self._running[key] = state.running
+
+    # ---- the end ----
+
+    def disown(self, analysis: IndustrialAnalysis) -> None:
+        """A group address is no host, and a port that measures its cable is
+        no client."""
+        super().disown(analysis)
+        analysis.flows = [flow for flow in analysis.flows if not is_group_mac(flow.client) and not is_group_mac(flow.server)]
+        for hosts in (analysis.client_ips, analysis.server_ips):
+            for host in [host for host in hosts if is_group_mac(host)]:
+                del hosts[host]
+        for host in [host for host in analysis.client_ips if host not in self.askers]:
+            del analysis.client_ips[host]
+
+    def tell(self) -> None:
+        cyclic = {frozenset((row.src, row.dst)) for row in self.streams.values()}
+        self._give_up()
+        for client, device, act in [key for key in self._told if key[2] is _ASSIGNED]:
+            if client in self.known.controllers or frozenset((client, device)) in cyclic:  # so a controller begins with each of its devices
+                del self._told[client, device, act]
+                if "Assign address" in self.operations:
+                    self.operations["Assign address"].kind = "setup"
+        super().tell()
+        note = self.acts.note
+        for (to, device), tally in self.stops.items():
+            note(to, device, tally, "MEDIUM", "Controller went to STOP" if device in self.known.controllers else "Sender of cyclic data went to STOP",
+                 "its cyclic data says so")
+        for (to, device), (tally, texts) in self.ends.items():
+            note(to, device, tally, "MEDIUM", "PROFINET connection broke off", some(texts))
+        for (to, device), (tally, texts) in self.alarms.items():
+            faults = [text for text in texts if text.rpartition(": ")[2] in _FAULTS]
+            if faults:
+                note(to, device, tally, "LOW", "Device reports a fault over PROFINET", some(faults))
+        for device, (tally, address, to) in self.conflicts.items():
+            note(to, device, tally, "MEDIUM", "Device reports an address conflict", f"its IP address {address} is in use elsewhere")
+        for client, (tally, devices) in self.listed.items():
+            note(client, "", tally, "LOW", "PROFINET devices listed",
+                 f"asked all to identify themselves; {plural(len(devices), 'answer')} captured")
+        for client, names in self.missing.items():
+            if names:
+                tally = Tally()
+                for one in names.values():
+                    tally.join(one)
+                note(client, "", tally, "LOW", "PROFINET devices do not answer", f"looked for by name: {some(names, 6)}; no answer captured")
+        self.known.join()
+        self.known.tell(self)
+
+
+class _Calls(Exchanges):
+    """The RPC calls of the connection management."""
+
+    protocol = "PROFINET"
+    home = frozenset({wire.RPC_PORT})
+    one_port = wire.RPC_PORT
+    absent = frozenset({wire.NO_INDEX, wire.NO_SLOT})
+    size = staticmethod(wire.call_size)
+
+    def __init__(self, known: _Known) -> None:
+        super().__init__()
+        self.known = known
+        self.connections: dict[tuple[str, str, str, str], ProfinetConnection] = {}
+        self._parts: dict[tuple[Talk, bool, Any], tuple[int, bytearray]] = {}
+        self.writes: list[tuple[Talk, Any, Any, Optional[str]]] = []
+        self._opened: dict[bytes, bool] = {}  # a connection that begins with its parameters
+        self._ready: dict[bytes, list[int]] = {}  # the packets that end them
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        call = wire.read_call(payload)
+        return None if call is None else (call.kind in (wire.REQUEST, 1, 7, 8)) == call.to_device
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> list[str]:
+        call = wire.read_call(raw)
+        if call is None:
+            return ["Other RPC message"]
+        if not call.to_device:  # the device is the one who asks
+            if any(call.target):
+                self.known.learn(talk.client, "device ID", "vendor 0x{:04X}, device 0x{:04X}".format(*call.target), talk.server, origin)
+            talk = Talk(talk.server, 0, talk.client, talk.port)
+        body: Optional[bytes] = call.body
+        if call.part is not None:
+            body = self._whole(call, talk, asks)
+        if body is None:
+            return ["Fragment"]
+        refusal, data = wire.arguments(call, body)
+        if call.kind == wire.REQUEST:
+            self._request(call, data, talk, origin)
+        elif call.kind in (wire.ANSWER, wire.FAULT, wire.REJECT):
+            self._answer(call, data, refusal if call.kind == wire.ANSWER else "RPC fault" if call.kind == wire.FAULT else "RPC call rejected", talk, origin)
+        return [call.name]
+
+    def _whole(self, call: wire.Call, talk: Talk, asks: bool) -> Optional[bytes]:
+        """The parts of a message in fragments, once the last has come."""
+        key = (talk, asks, call.number)
+        if call.part == 0:
+            if len(self._parts) >= 1_000:
+                del self._parts[next(iter(self._parts))]
+            self._parts[key] = 0, bytearray()
+        due, held = self._parts.get(key, (-1, bytearray()))
+        if due != call.part or len(held) > 1 << 20:
+            return None
+        held += call.body
+        self._parts[key] = due + 1, held
+        return bytes(self._parts.pop(key)[1]) if call.last else None
+
+    def _request(self, call: wire.Call, data: bytes, talk: Talk, origin: Any) -> None:
+        number, first = call.number, next(wire.blocks(data), (0, b""))
+        if self.waits(talk, number) is not None:
+            return  # sent again, since no answer had come
+        name, kind, about, detail = call.name, "setup", None, ""
+        if call.operation == wire.CONNECT:
+            about = self._connect(call, first, talk, origin)
+        elif call.operation == wire.CONTROL:
+            name = _CONTROLS.get(first[0], name)
+            if first[0] == wire.PRM_END and len(first[1]) >= 18:
+                self._ready.setdefault(first[1][2:18], []).append(origin[0])
+        elif call.operation in (wire.READ, wire.READ_IMPLICIT):
+            name, kind, about = "Read", "read", wire.records(data)
+            detail = ", ".join(f"{one.place} {wire.index_text(one.index)}" for one in about[:1])
+        elif call.operation == wire.WRITE:
+            self.asked(talk, number, "", "", origin, about=wire.records(data))
+            return
+        elif call.operation != wire.RELEASE:
+            kind = "other"
+        self.asked(talk, number, name, kind, origin, detail=detail, about=about)
+
+    def _connect(self, call: wire.Call, first: tuple[int, bytes], talk: Talk, origin: Any) -> Optional[wire.Relation]:
+        said = wire.relation(first[1]) if first[0] == 0x0101 else None
+        if said is None:
+            return None
+        self._opened[said.connection] = said.kind != "supervisor"
+        self.known.controllers.add(said.mac)
+        self.known.address[said.mac] = talk.client
+        if said.name:
+            self.known.learn(talk.client, "name", f'"{said.name}"', talk.server, origin)
+        self.known.learn(talk.client, "device role", said.kind.partition(" (")[0], talk.server, origin)
+        self.known.learn(talk.client, "MAC", f"MAC {said.mac}", talk.server, origin)
+        if any(call.target):
+            self.known.learn(talk.server, "device ID", "vendor 0x{:04X}, device 0x{:04X}".format(*call.target), talk.client, origin)
+        return said
+
+    def _answer(self, call: wire.Call, data: bytes, refusal: str, talk: Talk, origin: Any) -> None:
+        request = self.waits(talk, call.number)
+        if request is not None and call.operation == wire.WRITE and not refusal:
+            refusals = [one.refusal for one in wire.records(data) if one.index != wire.MULTIPLE]
+            wanted = [one for one in request.about or () if one.index != wire.MULTIPLE]
+            if any(refusals) and len(refusals) == len(wanted):
+                self._taken(talk, call.number)
+                for one, no in zip(wanted, refusals):
+                    self._settle(talk, request._replace(about=[one]), no)
+                return
+            refusal = next(filter(None, refusals), "")
+        self.answered(talk, call.number, refusal)
+        if refusal:
+            return
+        if call.operation == wire.CONNECT:
+            for kind, body in wire.blocks(data):
+                if kind == 0x8101 and len(body) >= 26:
+                    address = wire.mac(body[20:26])
+                    self.known.address[address] = talk.server
+                    self.known.learn(talk.server, "MAC", f"MAC {address}", talk.client, origin)
+                elif kind == 0x8104:
+                    self.artifact("modules", "differ from what the controller expects", *talk.pair[::-1], origin)
+        elif call.operation in (wire.READ, wire.READ_IMPLICIT):
+            for one in wire.records(data):
+                if one.index == 0xAFF0:
+                    self.known.learn(talk.server, "identification", wire.identification(one.data), talk.client, origin)
+                elif one.index in (0xF841, 0x8080):
+                    name, address = wire.interface_facts(one.data)
+                    self.known.learn(talk.server, "name", f'"{name}"' if name else "", talk.client, origin)
+                    if address:
+                        self.known.address[address] = talk.server
+                        self.known.learn(talk.server, "MAC", f"MAC {address}", talk.client, origin)
+
+    def _settle(self, talk: Talk, request: Any, refusal: Optional[str]) -> None:
+        if not request.name:
+            self.writes.append((talk, request.about, request.origin, refusal))
+            return
+        super()._settle(talk, request, refusal)
+        if isinstance(request.about, wire.Relation):
+            said, now = request.about, request.origin[1]
+            row = self.connections.setdefault((*talk.pair, said.name, said.kind), ProfinetConnection(*talk.pair, said.name, said.kind))
+            row.attempt_count += 1
+            row.refused_count += bool(refusal)
+            row.unanswered_count += refusal is None
+            row.first_seen = now if row.first_seen is None or now is None else min(row.first_seen, now)
+            row.last_seen = now if row.last_seen is None or now is None else max(row.last_seen, now)
+
+    def tell(self) -> None:
+        self._give_up()
+        for talk, written, origin, refusal in self.writes:
+            real = [one for one in written if one.index != wire.MULTIPLE] or written
+            number = real[0].connection if real else b""
+            ends = self._ready.get(number, [])
+            if any(end > origin[0] for end in ends) or not ends and self._opened.get(number):
+                self.operation("Start-up parameters", "setup", talk, refusal, origin)
+                continue
+            self.operation("Write", "write", talk, refusal, origin)
+            tally, details = self._told.setdefault((*talk.pair, _WRITTEN), (Tally(), Counter()))
+            tally.add(origin, refusal)
+            for one in real:
+                details[_written(one)] += 1
+                self.targets[f"{talk.server} {one.place}"] += 1
+        super().tell()
+
+
+def _written(one: wire.Record) -> str:
+    """"slot 1/1 index 0x01F4: 0x0103"."""
+    return f"{one.place} {wire.index_text(one.index)}: " + (
+        f"0x{one.data.hex().upper()}" if 0 < one.length == len(one.data) <= 8 else plural(one.length, "byte"))
+
+
+def _datagram(payload: bytes) -> Iterable[str]:
+    """Cyclic data over UDP: the frame without its Ethernet header."""
+    return [wire.frame_kind(int.from_bytes(payload[:2], "big"))] if len(payload) >= 2 else []
 
 
 @memoize_analysis
-def analyze_profinet(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    # PNIO-CM on its ports and PROFINET RT on its EtherType, in one read.
-    port_analysis, eth_analysis = analyze_protocols_together(
+def analyze_profinet(path: Path, show_status: bool = True) -> ProfinetAnalysis:
+    known = _Known()
+    calls, frames = _Calls(known), _Frames(known)
+    analysis, datagrams, ethernet = analyze_protocols_together(
         path,
         [
-            port_protocol_spec(
-                path,
-                "Profinet",
-                port_key="profinet",
-                tcp_ports=PROFINET_PORTS,
-                udp_ports=PROFINET_PORTS,
-                signature_matcher=_is_pnio_rpc,
-                command_parser=_parse_port_commands,
-                artifact_parser=_parse_port_artifacts,
-                anomaly_detector=_detect_anomalies,
-                enable_enrichment=True,
-            ),
-            ethertype_protocol_spec(
-                path,
-                "Profinet RT",
-                PROFINET_ETHERTYPE,
-                command_parser=_parse_commands,
-                artifact_parser=_parse_artifacts,
-                anomaly_detector=_detect_anomalies,
-                enable_enrichment=True,
-            ),
+            port_protocol_spec(path, "PROFINET", port_key="profinet", udp_ports={wire.RPC_PORT}, signature_matcher=wire.is_call, reader=calls),
+            port_protocol_spec(path, "PROFINET", udp_ports=PROFINET_PORTS - {wire.RPC_PORT}, command_parser=_datagram),
+            ethertype_protocol_spec(path, "PROFINET", wire.ETHERTYPE, reader=frames),  # tells of the devices: the last
         ],
         show_status=show_status,
     )
-    merged = _merge(port_analysis, eth_analysis)
-    from .industrial_helpers import public_exposure
-
-    exposure = public_exposure("Profinet", set(merged.src_ips) | set(merged.dst_ips))
-    if exposure is not None and len(merged.anomalies) < 200:
-        merged.anomalies.append(
-            IndustrialAnomaly(severity=exposure[0], title=exposure[1], description=exposure[2], src="*", dst="*", ts=0.0)
-        )
-    return merged
+    for other in (datagrams, ethernet):
+        absorb(analysis, other)
+    # The same device under its MAC and its IP address is one.
+    for name in ("client_ips", "server_ips"):
+        hosts: Counter[str] = Counter()
+        for host, count in getattr(analysis, name).items():
+            hosts[known.address.get(host, host) if known.address.get(host) in known.facts else host] += count
+        setattr(analysis, name, hosts)
+    analysis.operations.sort(key=lambda row: (-row.request_count, row.name))
+    analysis.actions.sort(key=lambda act: (act.ts is None, act.ts or 0.0, act.packet))
+    analysis.flows.sort(key=lambda row: (-row.packets, row.client, row.server, row.port))
+    return ProfinetAnalysis(
+        **{part.name: getattr(analysis, part.name) for part in fields(IndustrialAnalysis)},
+        connections=sorted(calls.connections.values(), key=lambda row: (row.client, row.device, row.first_seen or 0.0, row.name)),
+        streams=sorted(frames.streams.values(), key=lambda row: (-row.frames, row.src, row.dst, row.frame_id)))

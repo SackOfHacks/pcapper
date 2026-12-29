@@ -34,7 +34,7 @@ from scapy.layers.l2 import CookedLinux, CookedLinuxV2, Dot1AD, Loopback, Loopba
 from scapy.packet import Padding  # noqa: E402
 
 from pcapper import analyzer, pcap_cache, protocols, utils  # noqa: E402
-from pcapper.analyzer import analyze_pcap  # noqa: E402
+from pcapper.analyzer import analyze_pcap, merge_pcap_summaries  # noqa: E402
 from pcapper.lite import UNSUPPORTED, LitePacket  # noqa: E402
 from pcapper.protocols import analyze_protocols  # noqa: E402
 
@@ -157,9 +157,9 @@ def _v6_family(cls) -> int:  # type: ignore[no-untyped-def]
 
 
 def _other_family(cls) -> int:  # type: ignore[no-untyped-def]
-    """A BSD IPv6 family value scapy does not bind here (dissected as Raw)."""
+    """An address family nothing is bound to (dissected as Raw)."""
     bound = {int(fields["type"]) for fields, _ in cls.payload_guess if "type" in fields}
-    return next(v for v in (28, 30, 24) if v not in bound)
+    return next(v for v in (99, 98, 97) if v not in bound)
 
 
 def _write_captures(tmp_path: Path) -> list[Path]:
@@ -270,7 +270,7 @@ def test_the_edge_captures_reach_every_path(captures: list[Path]) -> None:
     kinds = set()
     for path in captures:
         for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-            chain = analyzer._lite_layer_chain(record)
+            chain = protocols._lite_layer_chain(record)
             if chain is None:
                 l4 = record.lite_l4()
                 kinds.add("scapy:" + ("unsupported" if l4 is UNSUPPORTED else "no-l4" if l4 is None else "other"))
@@ -311,7 +311,7 @@ def check_record(record: LitePacket) -> list[str]:
     names of those that differ (empty when all agree)."""
     pkt = record.materialize()
     bad = []
-    chain = analyzer._lite_layer_chain(record)
+    chain = protocols._lite_layer_chain(record)
     if chain is None:
         return bad
     classes, l4, l3 = chain
@@ -327,19 +327,12 @@ def check_record(record: LitePacket) -> list[str]:
         bad.append("tail")
     if [cls.__name__ for cls in pkt.layers()] != [cls.__name__ for cls in classes] + [cls.__name__ for cls in tail]:
         bad.append("layers()")
-    if [protocols._layer_name(cls) for cls in classes] != [layer.name for layer in layers[: len(classes)]]:
-        bad.append("names")
     # analyze_pcap's answers.
-    iface_key = analyzer._get_iface_key(pkt)
-    if analyzer._lite_iface_key(record, classes) != ("unknown" if iface_key is None else iface_key):
-        bad.append("iface")
     vlan = int(getattr(pkt[Dot1Q], "vlan", 0) or 0) if pkt.haslayer(Dot1Q) else 0
-    if analyzer._lite_first_vlan(data, classes) != vlan:
+    if record.linktype == 1 and analyzer._vlan_of(data) != vlan:
         bad.append("vlan")
-    if analyzer._lite_port_protocol_name(data, l4) != analyzer._port_protocol_name(pkt):
-        bad.append("port name")
-    if analyzer.ETHERTYPE_PROTOCOLS.get((data[12] << 8) | data[13]) != analyzer._ethertype_protocol_name(pkt):
-        bad.append("ethertype name")
+    if analyzer._interface_of(record, data, record.linktype) != analyzer._interface_of(pkt, bytes(pkt.original), record.linktype):
+        bad.append("interface")
     if utils.extract_packet_endpoints(record) != utils.extract_packet_endpoints(pkt):
         bad.append("endpoints")
     transport = pkt.getlayer(TCP) or pkt.getlayer(UDP)
@@ -368,8 +361,6 @@ def check_record(record: LitePacket) -> list[str]:
         flags_frag = (data[l3 + 6] << 8) | data[l3 + 7]
         if (int(ip.proto), int(ip.flags), int(ip.frag)) != (data[l3 + 9], flags_frag >> 13, flags_frag & 0x1FFF):
             bad.append("ip proto/flags/frag")
-        if protocols._ip_flag_answers()[flags_frag >> 13] != (bool(ip.flags), str(ip.flags).lower().find("mf") >= 0):
-            bad.append("ip flag answers")
     ether = pkt.getlayer(Ether)
     if (ether is not None) != (classes[0] is Ether):
         bad.append("ether layer")
@@ -391,7 +382,7 @@ def test_lite_answers_match_scapy_record_for_record(captures: list[Path]) -> Non
         for index, record in enumerate(pcap_cache.iter_packets(path, show_status=False, lite=True), start=1):
             bad = check_record(record)
             assert not bad, (path.name, index, bad)
-            claimed += analyzer._lite_layer_chain(record) is not None
+            claimed += protocols._lite_layer_chain(record) is not None
     assert claimed > 50
 
 
@@ -413,7 +404,7 @@ def test_tcp_ao_options_are_left_to_scapy() -> None:
         frame = _with_tcp_options(options)
         pkt = Ether(frame)
         record = LitePacket(frame, 1, ("us", 0, 0), len(frame))
-        chain = analyzer._lite_layer_chain(record)
+        chain = protocols._lite_layer_chain(record)
         tcp = pkt.getlayer(TCP)
         if tcp is None:
             seen_failure += 1
@@ -434,10 +425,33 @@ def test_tcp_flags_are_scapys_for_all_512_values(tmp_path: Path) -> None:
         assert record.lite_l4()[4] == int(record.materialize()[TCP].flags) == value
 
 
-def test_ip_flag_answers_are_scapys(tmp_path: Path) -> None:
-    path = tmp_path / "ipflags.pcap"
-    wrpcap(str(path), [Ether(src=MAC_A, dst=MAC_B) / IP(src=A, dst=B, flags=value) / TCP() for value in range(8)])
-    for value, record in enumerate(pcap_cache.iter_packets(path, show_status=False, lite=True)):
-        ip = record.materialize()[IP]
-        assert protocols._ip_flag_answers()[value] == (bool(ip.flags), str(ip.flags).lower().find("mf") >= 0)
-        assert check_record(record) == []
+def test_the_summary_says_what_the_reports_it_points_to_say(tmp_path: Path) -> None:
+    """Its protocols and bytes are those of --protocols and --overview: it had
+    counts of its own, with scapy's class names among them, and gave the size
+    of the file where others give that of the traffic."""
+    from pcapper.reporting import render_summary
+
+    path = tmp_path / "web.pcap"
+    ends = {"src": "02:00:00:00:00:01", "dst": "02:00:00:00:00:02"}
+    data = Ether(**ends) / Dot1Q(vlan=7) / IP(src="10.0.0.5", dst="10.0.0.9") / TCP(sport=40000, dport=80, flags="PA", seq=5) / Raw(b"GET / HTTP/1.1\r\n\r\n")
+    asks = Ether(**ends) / IP(src="10.0.0.5", dst="10.0.0.1") / UDP(sport=40001, dport=53) / Raw(b"\0\1\1\0\0\1\0\0\0\0\0\0\1a\0\0\1\0\1")
+    wrpcap(str(path), [data, data, asks])
+    summary = analyze_pcap(path, show_status=False)
+    assert dict(summary.protocol_counts) == dict(protocols.analyze_protocols(path, show_status=False).port_protocols) == {"HTTP": 2, "DNS": 1}
+    assert summary.total_bytes == 2 * len(data) + len(asks) and summary.size_bytes == path.stat().st_size
+    assert summary.interface_stats[0].vlan_ids == [7]
+    text = render_summary(summary)
+    assert f"3 packets · {summary.total_bytes} B" in text and f"pcap of {summary.size_bytes} B · Ethernet" in text and "· VLAN 7" in text
+    assert "HTTP" in text and "--http" in text and "Ether" not in text.split("Protocols", 1)[1]
+
+
+def test_several_captures_each_with_its_hash() -> None:
+    """The hashes of two files were one word: "multiple"."""
+    from pcapper.reporting import render_summary
+
+    data = Path(__file__).parent / "data"
+    one, two = (analyze_pcap(data / name, show_status=False) for name in ("mixed.pcap", "modbus.pcap"))
+    merged = merge_pcap_summaries([one, two])
+    text = render_summary(merged)
+    assert "multiple" not in text and f"sha256 {one.hash_sha256}" in text and f"sha256 {two.hash_sha256}" in text
+    assert merged.total_bytes == one.total_bytes + two.total_bytes and merged.hash_sha256 is None

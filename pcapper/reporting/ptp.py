@@ -1,11 +1,19 @@
-"""Rendered output for PTP (IEEE 1588 precision time) analysis. Message
-types are PTP's commands; a Management SET changes clock state."""
+"""The report of PTP: findings, the grandmasters and how far their time is
+off, settings that were changed, and the clocks that take part."""
 
 from __future__ import annotations
 
 from ..ptp import PtpSummary
+from ..utils import is_valid_ip
 from . import _style as st
-from ._kv import counter_line, findings_for, window
+from ._kv import findings_for
+from ._ot import changes_section
+
+
+def _off(seconds: float) -> str:
+    if abs(seconds) < 0.0005:
+        return "-"
+    return f"{st.duration(abs(seconds))} {'ahead' if seconds > 0 else 'behind'}"
 
 
 def render_ptp_summary(summary: PtpSummary, verbose: bool = False) -> str:
@@ -13,35 +21,34 @@ def render_ptp_summary(summary: PtpSummary, verbose: bool = False) -> str:
     findings = findings_for(summary)
     if not summary.ptp_packets and not st.material(findings):
         return rep.absent("PTP traffic", summary.errors)
-    severity, text = st.verdict(
-        findings,
-        high="high-severity time-sync activity: a rogue or manipulated clock can desynchronise the process",
-        medium="time-sync anomalies to review",
-    )
-    sources = summary.src_macs or summary.src_ips
-    dests = getattr(summary, "dst_macs", None) or getattr(summary, "dst_ips", None) or {}
+    severity, text = st.verdict(findings, high="the time of a domain was changed", medium="PTP clocks to review")
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.ptp_packets)} PTP packets",
-        st.duration(summary.duration_seconds) if summary.duration_seconds else "",
-        window(summary),
+        st.plural(summary.ptp_packets, "PTP message"), st.duration(summary.duration_seconds) if summary.duration_seconds else "",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
     rep.scope(st.join([
-        f"{st.plural(len(sources), 'clock source')} -> {st.plural(len(dests), 'destination')}",
-        st.plural(len(summary.domain_numbers or {}), "domain") if summary.domain_numbers else "",
+        st.plural(len({row.identity.partition("-")[0] for row in summary.clocks}), "clock"), st.plural(len({row.domain for row in summary.clocks}), "domain"),
+        st.plural(len({row.identity for row in summary.grandmasters}), "grandmaster"),
     ]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.errors(summary.errors)
     rep.findings(findings)
-    rep.section("Clocks", st.kv([
-        counter_line("Message types", summary.msg_types, 6),
-        counter_line("Domains", summary.domain_numbers, 6),
-        counter_line("Sources (masters/clocks)", sources),
-        counter_line("Destinations", dests),
-    ]))
-    seq = [v for v in (summary.sequence_ids or []) if isinstance(v, int)]
-    rep.section("Capture", st.kv([
-        ("Sequence IDs", f"{len(seq)} distinct, {min(seq)}..{max(seq)}" if seq else ""),
-        counter_line("Source IPs", summary.src_ips) if summary.src_macs and summary.src_ips else ("", ""),
-        ("Total packets", st.count(summary.total_packets)),
-    ]), detail=True)
+    changes_section(rep, summary.actions)
+    rep.section("Grandmasters", st.table(
+        ["Domain", "Grandmaster", "Announced by", "Rank", "Time from", "Time to the capture", "Announced", "First", "Last"],
+        [[row.domain, row.identity, st.several(row.announcers), row.rank, row.time_source, _off(row.apart[0]) if row.apart else "-",
+          st.count(row.announce_count), st.ts(row.first_seen), st.ts(row.last_seen)] for row in summary.grandmasters],
+        align="llllllrll", noun="grandmaster", spare=("Time to the capture",), below={"First": (), "Last": ()},
+    ))
+    rep.section("Clocks", st.table(
+        ["Address", "Clock", "Domain", "Role", "Sent", "First", "Last"],
+        [[row.address, row.identity, row.domain, row.role, ", ".join(f"{name} {st.count(count)}" for name, count in row.messages.most_common()),
+          st.ts(row.first_seen), st.ts(row.last_seen)] for row in summary.clocks],
+        align="lllllll", noun="clock", below={"First": (), "Last": ()},
+    ))
+    host = st.focus_host(findings) or next((row.address for row in summary.clocks if is_valid_ip(row.address)), "")
+    rep.chain(
+        (f"--hostdetails -ip {host}", "what else that clock did") if host and st.material(findings) else None,
+        ("--ntp", "the other clocks of the network"),
+        ("--sv", "the samples that these clocks time"),
+    )
     return rep.render()

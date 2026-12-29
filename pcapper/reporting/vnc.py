@@ -1,92 +1,90 @@
-"""Rendered output for VNC (RFB): sessions -- with reverse connections (the
-desktop dialling a listening viewer, as backconnect malware does), the
-UltraVNC repeater ID and how far each handshake got -- protocol versions and
-the security types offered (None = no password). Client = viewer, server =
-the desktop being controlled."""
+"""Rendered output for VNC: findings, who looked at which desktop and how the
+logon went, desktops that called out (reverse connections, UltraVNC repeaters),
+what was typed, pasted or moved, and the desktops with their name and size."""
 
 from __future__ import annotations
 
-from ..vnc import VncSummary
+from typing import Dict, List
+
+from ..vnc import VncConversation, VncSummary, link_facts
 from . import _style as st
-from ._remote import remote_report
+from ._kv import findings_for
 
 
-def render_vnc_summary(summary: VncSummary, limit: int = 12, verbose: bool = False) -> str:
-    if not summary:
-        return ""
-    return remote_report(
-        "VNC", summary,
-        packets=summary.vnc_packets,
-        high="high-severity VNC activity: investigate",
-        medium="VNC activity to review",
-        ports=[("tcp", summary.server_ports)],
-        sections=[
-            ("Protocol", st.kv([
-                ("Client RFB", st.top(summary.client_banners, 6)),
-                ("Server RFB", st.top(summary.server_banners, 6)),
-                ("Auth types", st.top(summary.auth_types, 6)),
-                ("Duplicates", _duplicates(summary)),
-            ]), False),
-            ("Reverse links", _reverse_links(summary), False),
-        ],
-        files_default=False,  # names carved from encrypted payload are mostly noise
-        session_cols=[
-            ("Direction", lambda c: st.bad("reverse") if getattr(c, "reverse", False) else "-"),
-            ("Handshake", lambda c: getattr(c, "handshake", "") or "-"),
-            ("Repeater ID", lambda c: getattr(c, "repeater_id", "") or "-"),
-            ("Keepalives", lambda c: _keepalive_cell(c)),
-            ("Closed by", lambda c: getattr(c, "closed_by", "") or "-"),
-            ("Client RFB", lambda c: c.client_banner or "-"),
-            ("Server RFB", lambda c: c.server_banner or "-"),
-        ],
-    )
+def _place(address: str, port: int) -> str:
+    return address if port in (0, 5900) else f"{address}:{port}"
 
 
-def _keepalive_cell(conv: object) -> str:
-    probes = int(getattr(conv, "keepalives", 0) or 0)
-    if not probes:
-        return "-"
-    interval = getattr(conv, "keepalive_interval", None)
-    return f"{st.count(probes)}" + (f" /{interval:.0f}s" if interval else "")
-
-
-def _reverse_links(summary: VncSummary) -> list[str]:
-    """Each desktop -> listening viewer / repeater link: what it is, whether
-    a viewer ever attached, and how it was kept alive and re-established."""
-    links: dict[tuple[str, str, int], list] = {}
-    for conv in summary.conversations:
-        if getattr(conv, "reverse", False):
-            links.setdefault((conv.server_ip, conv.client_ip, conv.client_port), []).append(conv)
-    lines: list[str] = []
-    for (desktop, peer, port), convs in sorted(links.items()):
-        repeater_id = next((c.repeater_id for c in convs if c.repeater_id), "")
-        strength = next((c.id_strength for c in convs if c.id_strength), "")
-        role = next((c.peer_role for c in convs if c.peer_role), "listening viewer")
-        standby = all(c.standby for c in convs)
-        leak = max((c.hello_leak_bytes for c in convs), default=0)
-        strings = sorted({item for c in convs for item in c.hello_strings})
-        probes = sum(c.keepalives for c in convs)
-        senders = sorted({c.keepalive_sender for c in convs if c.keepalive_sender})
-        intervals = sorted(c.keepalive_interval for c in convs if c.keepalive_interval)
-        closers = sorted({c.closed_by for c in convs if c.closed_by})
-        if lines:
-            lines.append("")
-        lines.extend(st.kv([
-            ("Link", f"{desktop} (desktop) -> {peer}:{port} ({role})"),
-            ("Repeater ID", (repeater_id + (f"  {st.bad('guessable: ' + strength)}" if strength else "")) if repeater_id else ""),
-            ("Viewer", st.good("never attached: standby, no remote control in this window") if standby
-             else st.bad("attached")),
-            ("Registrations", f"{len(convs)}" + ("  (first already open at capture start)"
-                                                  if any(c.mid_stream for c in convs) else "")),
-            ("Keepalives", (f"{st.count(probes)} from {', '.join(senders)}"
-                            + (f" every ~{intervals[len(intervals) // 2]:.0f}s" if intervals else "")) if probes else ""),
-            ("Closed by", ", ".join(closers)),
-            ("Hello leak", (f"{leak} non-NUL padding bytes (uninitialised memory: Windows UltraVNC)"
-                            + (f": {', '.join(strings[:4])}" if strings else "")) if leak else ""),
-        ]))
+def _links(summary: VncSummary) -> List[str]:
+    """Each desktop that called a viewer or a repeater, with what it did there."""
+    links: Dict[tuple, List[VncConversation]] = {}
+    for row in summary.conversations:
+        if row.reverse:
+            links.setdefault((row.server_ip, row.client_ip, row.client_port), []).append(row)
+    lines: List[str] = []
+    for (desktop, peer, port), rows in links.items():
+        role = next((row.peer_role for row in rows if row.repeater_id), rows[0].peer_role)
+        lines += ([""] if lines else []) + [f"  {st.strong(f'{desktop} -> {peer}:{port}')}  {st.dim(role)}"] + st.kv(link_facts(rows), indent=4)
     return lines
 
 
-def _duplicates(summary: VncSummary) -> str:
-    dup = int(getattr(summary, "duplicate_frames", 0) or 0)
-    return f"{st.count(dup)} copied frames (same segment from more than one tap) counted once" if dup else ""
+def render_vnc_summary(summary: VncSummary) -> str:
+    rep = st.Report("VNC", summary.path)
+    if not summary.conversations and not summary.others:
+        return rep.absent("VNC traffic", summary.errors)
+    findings = findings_for(summary)
+    severity, text = st.verdict(findings, high="desktops open to others", medium="VNC activity to review", low="desktops shown without encryption")
+    rep.headline(severity, text, st.join([
+        st.plural(len(summary.conversations), "connection") if summary.conversations else "no connection of its own",
+        f"{st.plural(len(summary.client_counts), 'viewer')} -> {st.plural(len(summary.server_counts), 'desktop')}" if summary.conversations else "",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
+    ]))
+    rep.scope(st.join([
+        st.plural(summary.vnc_packets, "packet"),
+        f"{st.plural(summary.keepalives, 'TCP keep-alive')} among them" if summary.keepalives else "",
+        f"{st.plural(summary.duplicate_frames, 'frame')} captured twice, counted once" if summary.duplicate_frames else "",
+    ]) if summary.conversations else "")
+    rep.errors(summary.errors)
+    rep.findings(findings)
+    rep.section("Logons", st.table(
+        ["First", "Viewer", "Desktop", "Way", "Logon", "Account", "Connections", "Keys typed", "Sent", "Received"] + (["Last"] if st.verbose() else []),
+        [[st.ts(row.first_seen), row.client, _place(row.server, row.server_port), row.security or "-",
+          st.caution(row.logon) if row.logon == "refused" else row.logon, st.several(row.accounts), st.count(row.session_count),
+          st.count(row.keys_count) if row.keys_count else "-", st.size(row.client_bytes), st.size(row.server_bytes)]
+         + ([st.ts(row.last_seen)] if st.verbose() else []) for row in summary.logons],
+        align="llllllrrrrl", noun="logon", spare=("Way", "Account", "Keys typed"), keep=("Logon",),
+    ))
+    rep.section("Desktops that called out", _links(summary))
+    rep.section("Desktops", st.table(
+        ["Desktop", "Name", "Screen", "Version", "Offers", "Connections"],
+        [[_place(row.address, row.port), st.several(row.names), st.several(row.screens), st.several(row.versions), ", ".join(row.offers) or "-",
+          st.count(row.session_count)] for row in summary.desktops],
+        align="lllllr", noun="desktop", spare=("Name", "Screen", "Offers"), keep=("Name",),
+    ))
+    several = len({(row.client, row.server) for row in summary.inputs}) > 1  # else the logons name them
+    rep.section("Typed, pasted, moved", st.table(
+        ["Time", "Packet", "Viewer", "Desktop", "What", "Text"],
+        [[st.ts(row.ts), st.count(row.packet), row.client if several else "-", row.server if several else "-", row.kind, " ".join(row.text.split())]
+         for row in summary.inputs],
+        align="lrllll", widths=(None, None, None, None, None, 70), noun="line", spare=("Viewer", "Desktop"),
+    ))
+    rep.section("Something else on VNC's port", st.table(
+        ["Client", "Server", "Spoke", "Connections", "Sent", "Received", "First"],
+        [[row.client, f"{row.server}:{row.server_port}", row.spoken, st.count(row.connection_count), st.size(row.client_bytes), st.size(row.server_bytes),
+          st.ts(row.first_seen)] for row in summary.others],
+        align="lllrrrl", noun="row",
+    ))
+    rep.section("Connections", st.table(
+        ["Start", "Viewer", "Desktop", "How far", "Packets", "Sent", "Received", "Lasted", "Closed by", "Packet"],
+        [[st.ts(row.first_seen), f"{row.client_ip}:{row.client_port}", f"{row.server_ip}:{row.server_port}",
+          row.handshake + (", the desktop called" if row.reverse else ""), st.count(row.packets), st.size(row.client_bytes), st.size(row.server_bytes),
+          st.duration((row.last_seen or 0.0) - (row.first_seen or 0.0)), row.closed_by or "-", st.count(row.packet)] for row in summary.conversations],
+        align="llllrrrllr", noun="connection",
+    ), detail=True)
+    host = st.focus_host(findings) or next((row.client for row in summary.logons), "")
+    rep.chain(
+        ("--creds", "the logons that can be guessed offline") if summary.logins else None,
+        (f"--hostdetails -ip {host}", "the host behind it") if host else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host else None,
+    )
+    return rep.render()

@@ -1,14 +1,7 @@
-"""Rendered output for --hostdetails (-ip TARGET): everything about one
-host. The default view is its identity (names, MACs and vendor, OS, browser
-roles, accounts), its network (gateway, DNS resolvers, DHCP lease), the
-detections it is part of (as actor or target) and what a scan by it found,
-the services it hosts, the remote access into it and the services it reached
-(TCP and UDP, with the names the capture gives each peer), its
-authentication and SMB share access, an activity digest, the files it sent
-out and CTF flags in its traffic (DNS lookups are summarised, flagged names
-inline; --dnsqueries -ip lists them; its chronology is --timeline -ip). Full web/download/TLS
-(JA3/JA4)/e-mail/peer-intel tables, an indicator block for SIEM/EDR
-searches, the scored assessment and the traffic counters are -v detail."""
+"""--hostdetails: everything about one host. What the findings make of it, who
+it is (names, MACs, system, accounts), its network, what it found by scanning,
+the services it offers and reached, who came in, and what it did. The -v view
+adds the tables behind that and a block of indicators to search for."""
 
 from __future__ import annotations
 
@@ -16,6 +9,7 @@ import re
 from collections import Counter
 from typing import Optional
 
+from ..compromised import ATTACKER
 from ..host_context import ARP_SWEEP_MIN
 from ..hostdetails import HostDetailsSummary
 from ..ipmac import mac_manufacturer
@@ -24,6 +18,7 @@ from ..utils import format_duration, format_ts
 from ..utils import is_public_ip as _is_public_ip
 from . import _style as st
 from ._common import _redact_in_text
+from .threats import told_by
 
 
 def _packet_number_hint(record: object) -> str:
@@ -127,22 +122,11 @@ def _hd_service_name(port: object, names: Optional[dict] = None) -> str:
     return _HD_REMOTE_ACCESS_PORTS.get(p) or COMMON_PORTS.get(p) or "-"
 
 
-def _hd_remote_access_flag(port: object, byte_count: int, peer_external: bool, service: str = ""):
-    """Classify an outbound service the host reached: interactive/admin remote
-    access (RDP/SSH/VNC/...), or a suspected C2/reverse-shell (a sustained
-    session to a non-standard high port). Returns (flag_text, paint_fn)."""
-    try:
-        p = int(port)
-    except Exception:
-        return "-", (lambda t: t)
+def _access_of(port: str, service: str) -> str:
+    """The remote access that a service gives, "" for others."""
     if service in _HD_REMOTE_ACCESS_NAMES:
-        return f"REMOTE-ACCESS ({service})", st.caution
-    if p in _HD_REMOTE_ACCESS_PORTS:
-        return f"REMOTE-ACCESS ({_HD_REMOTE_ACCESS_PORTS[p]})", st.caution
-    # Non-standard high port with sustained traffic = suspected C2 / reverse shell.
-    if p >= 1024 and p not in COMMON_PORTS and byte_count >= 50_000:
-        return ("SUSP-C2" if peer_external else "SUSP-SHELL"), st.bad
-    return "-", (lambda t: t)
+        return service
+    return _HD_REMOTE_ACCESS_PORTS.get(int(port), "") if port.isdigit() else ""
 
 
 def _grouped(items: list[dict], key, *, first: str = "ts", last: str = "ts", size: str = "") -> list[tuple[tuple, dict]]:
@@ -166,30 +150,22 @@ def _grouped(items: list[dict], key, *, first: str = "ts", last: str = "ts", siz
 def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, verbose: bool = False) -> str:
     target = str(summary.target_ip)
     rep = st.Report(f"Host {target}", summary.path)
-    detections = list(summary.detections or [])
-    actor = [d for d in detections if str(d.get("host_role", "")) == "actor"]
-    victim = [d for d in detections if str(d.get("host_role", "")) == "target"]
-    verdict = str(getattr(summary, "host_verdict", "") or "")
-    # The badge rates what the verdict and the role line count: detections in
-    # which this host is the actor or the target. One that only mentions it
-    # (an ARP storm naming every requester) put HIGH over "low signal".
-    rated = (actor + victim) or detections
-    worst = max((d.get("severity", "info") for d in rated), key=st.sev_rank, default=None)
-    if verdict.startswith(("LIKELY COMPROMISED", "HIGH RISK")):
-        severity = "high" if st.sev_rank(worst) <= st.sev_rank("high") else worst
-    elif verdict.startswith("SUSPICIOUS"):
-        severity = worst if st.sev_rank(worst) >= st.sev_rank("medium") else "medium"
-    else:
-        severity = worst if st.sev_rank(worst) >= st.sev_rank("low") else None
-    role = (f"actor in {len(actor)} and target in {len(victim)} detections" if actor and victim else
-            f"source of {st.plural(len(actor), 'detection')}" if actor else f"target of {st.plural(len(victim), 'detection')}" if victim else "")
+    rows = summary.detections
+    findings = [told_by(row) for row in rows]
+    judged = summary.judgement
     # One entry per name: NBNS/Browser report DESKTOP-X, DHCP/mDNS desktop-x.
     names: list[str] = []
     for h in summary.hostnames or []:
         if (h := str(h).strip()) and h.lower() not in {n.lower() for n in names}:
             names.append(h)
-    rep.headline(severity if detections or verdict else False,
-                 st.join([verdict.split(" - ")[0].lower() if verdict else "", role]) or "host profile",
+    named = f"named in {st.plural(st.finding_count(findings), 'finding')}" if findings else ""
+    if judged is not None and judged.is_convincing:
+        severity, text = judged.severity, f"looks compromised: {', '.join(judged.roles)}"
+    elif judged is not None:
+        severity, text = judged.severity, "a single sign of a compromise"
+    else:
+        severity, text = findings[0].severity if findings else None, "no sign of a compromise"
+    rep.headline(severity, st.join([text, named]),
                  st.join([", ".join(names[:2]), summary.operating_system if summary.operating_system not in ("", "-", "Unknown") else "",
                           f"{st.size(summary.bytes_sent)} out / {st.size(summary.bytes_recv)} in",
                           st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else ""]))
@@ -198,8 +174,7 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
                        f"search {summary.search_query!r}" if str(summary.search_query or "").strip() else ""])
     if filters:
         rep.scope(f"filtered by {filters}")
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.errors(summary.errors)
 
     roles = list(getattr(summary, "netbios_roles", None) or [])
     role_text = ", ".join(roles)
@@ -229,26 +204,14 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
             for ip, n in (net.get("resolvers") or []))),
         ("DHCP lease", st.join([
             f"from {net.get('dhcp_server')}" if net.get("dhcp_server") not in (None, "", "-") else "",
-            f"for {format_duration(float(lease_seconds))}" if isinstance(lease_seconds, (int, float)) else "",
+            f"for {st.duration(lease_seconds)}" if isinstance(lease_seconds, (int, float)) else "",
             f"granted {st.ts(net.get('lease_start'))}" if net.get("lease_start") else "",
         ], " ") if any(k in net for k in ("dhcp_server", "lease_seconds")) else ""),
         ("DHCP vendor class", ", ".join(str(v) for v in net.get("vendor_class") or [])),
     ]) + ([st.dim("  a public resolver bypasses internal DNS logging: check for DoH/tunnelling, "
                   "a hard-coded resolver (malware) or an unmanaged host")] if public_resolvers else []))
 
-    merged: dict[tuple[int, str, str], dict] = {}
-    for d in detections:  # the same detection from two analyzers is one row
-        row = merged.setdefault((st.sev_rank(d.get("severity")), str(d.get("host_role", "-")), str(d.get("summary", "-")).lower()),
-                                {"det": d, "sources": []})
-        if str(d.get("source", "-")) not in row["sources"]:
-            row["sources"].append(str(d.get("source", "-")))
-    rep.section("Detections", st.table(
-        ["Severity", "Role", "Detection", "Source", "Detail"],
-        [[st.badge(r["det"].get("severity", "info")), r["det"].get("host_role", "-"), _redact_in_text(str(r["det"].get("summary", "-"))),
-          ", ".join(r["sources"]), _redact_in_text(str(r["det"].get("details", "-")))]
-         for _k, r in sorted(merged.items(), key=lambda kv: -kv[0][0])],
-        widths=(None, None, 38, 12, 44), max_rows=10, noun="detection",
-    ))
+    rep.findings(findings)
 
     # What a scan by this host found: the hosts that answered it are the
     # attacker's target list (and the next hosts to check for follow-on access).
@@ -256,7 +219,7 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
     disc = dict(getattr(summary, "discovery", None) or {})
     found = list(disc.get("hosts") or [])
     asked = int(disc.get("asked", 0) or 0)
-    scan_actor = any(re.search(r"scan|sweep|probe|enumerat|recon", str(d.get("summary", "")), re.I) for d in actor)
+    scan_actor = any(sign.attack.startswith(("T1046", "T1018", "T1595")) and sign.role == ATTACKER for sign in (judged.accusing if judged else ()))
     if not scan_actor:
         # Without a scan detection, only an ARP sweep makes this a scan result:
         # a browsing host "found" every web server it connected to.
@@ -379,11 +342,16 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
         reached.setdefault(peer_text, set()).add(port_text)
     dcs = {peer_text for peer_text, ports in reached.items() if {"88", "389"} <= ports}
 
-    def _access(peer: str, port: str, nbytes: int, service: str) -> str:
+    behind = {peer: sign.tactic for sign in (judged.accusing if judged else ()) for peer in sign.peers
+              if sign.tactic in ("Command and Control", "Exfiltration") and sign.role != ATTACKER}
+
+    def _access(peer: str, port: str, service: str) -> str:
         if peer in dcs and port in ("88", "135", "139", "389", "445", "464", "593", "636", "3268", "3269"):
             return st.dim("domain controller")
-        flag, paint = _hd_remote_access_flag(port, nbytes, _is_public_ip(peer), service)
-        return paint(flag) if flag != "-" else "-"
+        if peer in behind:
+            return st.bad(behind[peer].lower())
+        remote = _access_of(port, service)
+        return st.caution(f"remote access ({remote})") if remote else "-"
 
     def _service(port: str, d: dict) -> str:
         return _hd_service_name(port, {port: d.get("service", "")}) if port.isdigit() else "-"
@@ -392,7 +360,7 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
     rep.section("Services reached", st.table(
         ["Remote host", "Name", "Port", "Service", "Access", "Bytes", "First"] + (["Proto", "Packets", "Last"] if wide else []),
         [[peer, ", ".join(peer_names.get(peer, [])[:2]) or "-", port if proto in ("TCP", "-") else f"{port}/{proto.lower()}",
-          _service(port, d), _access(peer, port, d["bytes"], _service(port, d)), st.size(d["bytes"]),
+          _service(port, d), _access(peer, port, _service(port, d)), st.size(d["bytes"]),
           st.ts(d["first"])] + ([proto, st.count(d["packets"]), st.ts(d["last"])] if wide else [])
          for (peer, port, proto), d in sorted(outbound.items(), key=lambda kv: -kv[1]["bytes"])],
         align="llrllrl" + ("lrl" if wide else ""), widths=(None, 30, None, None, 19), max_rows=st.TOP_ROWS, tail=st.TOP_ROWS,
@@ -427,54 +395,56 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
 
     web = [i for i in (summary.web_requests or []) if str(i.get("src_ip", "")) == target]
     dns = [i for i in (summary.dns_queries or []) if str(i.get("src_ip", "")) == target]
-    downloads = [i for i in (summary.file_transfers or []) if str(i.get("direction", "")).lower() == "download"
-                 and str(i.get("dst_ip", "")) == target]
-    # Files the host SENT: the exfiltration / staging / lateral-tool-transfer case.
-    uploads = [i for i in (summary.file_transfers or []) if str(i.get("direction", "")).lower() == "upload"
-               and str(i.get("src_ip", "")) == target]
-    lookups = list(getattr(summary, "dns_lookups", None) or [])
-    flagged_dns = [r for r in lookups if r.get("flags")]
-    risky = sorted(web, key=lambda i: int(i.get("risk_score", 0) or 0), reverse=True)
+    # By what the host did with them; what it handed over as a client is the
+    # exfiltration, staging and tool-transfer case.
+    moved: dict[str, list[dict]] = {"download": [], "upload": [], "received": [], "served": []}
+    for i in summary.file_transfers or []:
+        if target in (str(i.get("src_ip", "")), str(i.get("dst_ip", ""))) and str(i.get("direction")) in moved:
+            moved[str(i.get("direction"))].append(i)
+    lookups = Counter(str(i.get("name") or "").strip(".").lower() for i in dns if i.get("name"))
+    missing = Counter(str(i.get("name") or "").strip(".").lower() for i in dns if str(i.get("rcode") or "").upper() == "NXDOMAIN")
 
     def _files_line(items: list[dict]) -> str:
         return (f"{st.plural(len(items), 'file')} ({st.size(sum(int(i.get('size_bytes') or i.get('bytes') or 0) for i in items))}): "
                 + st.top(Counter(str(i.get("filename", "-")) for i in items), 4))
 
     rep.section("Activity", st.kv([
-        ("Web", f"{st.plural(len(web), 'request')} to {st.plural(len({i.get('dst_ip') for i in web}), 'server')}"
-         + (f" · riskiest: {i0.get('method', '-')} {st.cut(str(i0.get('host', '-')) + str(i0.get('uri', '')), 60)} "
-            f"({i0.get('risk_level', '-')} {i0.get('risk_score', 0)})" if (i0 := (risky[0] if risky else None)) else "") if web else ""),
-        # Flagged names inline; the full list stays --dnsqueries' job.
+        ("Web", (f"{st.plural(len(web), 'request')} to {st.plural(len({i.get('dst_ip') for i in web}), 'server')}"
+         + f": {st.top(Counter(str(i.get('host') or i.get('dst_ip') or '-') for i in web), 4)}") if web else ""),
         ("DNS", (f"{st.plural(len(dns), 'lookup')} of {st.plural(len(lookups), 'name')}"
                  + st.dim(f" · --dnsqueries -ip {target} lists them")) if dns else ""),
-        ("Flagged names", st.caution(f"{len(flagged_dns)}: ") + st.listing(
-            [f"{st.cut(str(r.get('name')), 32)} ({', '.join(r.get('flags') or [])})" for r in flagged_dns], 2)
-         if dns and flagged_dns else ""),
-        ("Downloads", _files_line(downloads) if downloads else ""),
-        ("Uploads", st.caution(_files_line(uploads)) if uploads else ""),
+        ("Names not found", f"{len(missing)}: {st.top(missing, 3)}" if missing else ""),
+        ("Downloads", _files_line(moved["download"]) if moved["download"] else ""),
+        ("Uploads", st.caution(_files_line(moved["upload"])) if moved["upload"] else ""),
+        ("Files received", _files_line(moved["received"]) if moved["received"] else ""),
+        ("Files served", _files_line(moved["served"]) if moved["served"] else ""),
         ("TLS (as client)", st.top(Counter({str(f.get("sni", "-")): int(f.get("count", 0) or 0) for f in (summary.tls_fingerprints or [])}), 4)),
     ]))
 
-    def _hashes(i: dict) -> str:
-        return st.join([f"sha256={i.get('sha256')}" if i.get("sha256") else "", f"md5={i.get('md5')}" if i.get("md5") else ""], " ") or "-"
+    def _file_table(items: list[dict], peer: str, max_rows: int | None = 8) -> list[str]:
+        """Equal files once, the largest first, each with its hash beneath."""
+        rows: dict[tuple, dict[str, object]] = {}
+        for i in items:
+            key = (str(i.get("filename") or "-"), f"{i.get(peer + '_ip') or '-'}:{i.get(peer + '_port') or '-'}",
+                   str(i.get("protocol") or "-"), str(i.get("file_type") or "-"), str(i.get("sha256") or ""))
+            row = rows.setdefault(key, {"times": 0, "size": i.get("size_bytes") or i.get("bytes"), "packet": i.get("packet_index")})
+            row["times"] = int(row["times"]) + 1  # type: ignore[call-overload]
+        ranked = sorted(rows.items(), key=lambda kv: -int(kv[1]["size"] or 0))  # type: ignore[call-overload]
+        return st.table(
+            ["File", "To" if peer == "dst" else "From", "Proto", "Type", "Size", "Times", "Packet"],
+            [[*key[:4], st.size(row["size"]) if row["size"] else "-", row["times"], row["packet"] or "-"] for key, row in ranked],
+            align="llllrrr", max_rows=max_rows, noun="file", beneath=[f"sha256 {key[4]}" if key[4] else "" for key, _row in ranked],
+        )
 
-    rep.section("Uploads", st.table(
-        ["File", "Destination", "Proto", "Type", "Hashes", "Events", "Size", "First", "Packet"],
-        [[k[0], k[1], k[2], k[3], k[4], b["count"], st.size(b["bytes"]) if b["bytes"] else "-", format_ts(b["first"]), b["packet"]]
-         for k, b in sorted(_grouped(uploads, lambda i: (str(i.get("filename", "-") or "-"),
-                                                         f"{i.get('dst_ip', '-')}:{i.get('dst_port') if i.get('dst_port') is not None else '-'}",
-                                                         str(i.get("protocol", "-")), str(i.get("file_type", "-") or "-"), _hashes(i)),
-                                   first="first_seen", last="last_seen", size="size_bytes"), key=lambda kv: -kv[1]["bytes"])],
-        max_rows=8, noun="upload",
-    ) + ([st.dim("  files leaving this host: confirm the destination is sanctioned (exfiltration, staging or tool transfer)")] if uploads else []))
+    rep.section("Uploads", _file_table(moved["upload"], "dst") + (
+        [st.dim("  files leaving this host: confirm the destination is sanctioned (exfiltration, staging or tool transfer)")]
+        if moved["upload"] else []))
 
     ctf = list(getattr(summary, "ctf_findings", None) or [])
     rep.section("CTF flags", st.table(
-        ["Candidate", "Confidence", "Decoded via", "Proto", "Flow", "Packet"],
-        [[st.bad(str(f.get("candidate", "-"))) if str(f.get("confidence", "")).lower() == "high" else str(f.get("candidate", "-")),
-          f.get("confidence", "-"), f.get("decode_chain", "-"), f.get("protocol", "-"),
-          st.flow(f.get("src"), f.get("dst")), f.get("packet") or "-"] for f in ctf],
-        widths=(60,), max_rows=8, noun="candidate",
+        ["Flag", "Encoded as", "Where", "Flow", "Packet"],
+        [[str(f.get("flag", "-")), f.get("how", "-"), f.get("where", "-"), st.flow(f.get("src"), f.get("dst")), f.get("packet") or "-"] for f in ctf],
+        align="llllr", max_rows=8, noun="flag", keep=("Flag",),
     ))
 
     flagged_peers = [p for p in (getattr(summary, "peer_intel", None) or []) if str(p.get("intel", "-")) not in ("-", "")]
@@ -484,40 +454,28 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
           p.get("packets", "-")] for p in flagged_peers], max_rows=8, noun="peer",
     ))
 
-    rep.section("Assessment", st.kv([
-        ("Verdict", verdict), ("Confidence", f"{getattr(summary, 'host_confidence', 'low')} (score {int(getattr(summary, 'host_verdict_score', 0) or 0)})"),
-        ("Role in detections", role),
-    ]) + st.bullets([_redact_in_text(str(r)) for r in (getattr(summary, "host_verdict_reasons", None) or [])], max_items=None), detail=True)
-    peer_risk = getattr(summary, "peer_risk", None) or Counter()
+    public = Counter({peer: count for peer, count in summary.peer_counts.items() if _is_public_ip(peer)})
     rep.section("Traffic", st.kv([
         ("Packets", f"{summary.relevant_packets} relevant of {summary.total_packets} · {summary.packets_sent} sent / {summary.packets_recv} received"),
         ("Bytes", f"{summary.bytes_sent} sent / {summary.bytes_recv} received"),
         ("Window", f"{format_ts(summary.first_seen)} / {format_ts(summary.last_seen)}"),
         ("Duration", format_duration(summary.duration_seconds)),
-        ("Peers", f"{len(peer_risk)} public of {len(summary.peer_counts or {})}" + (f" · top public: {st.top(peer_risk, None)}" if peer_risk else "")),
+        ("Peers", f"{len(public)} public of {len(summary.peer_counts)}" + (f" · top public: {st.top(public, None)}" if public else "")),
         ("All peers", st.top(Counter(summary.peer_counts or {}), None)),
         ("Protocols", st.top(Counter(summary.protocol_counts or {}), None)),
         ("Ports", st.top(Counter({str(k): v for k, v in (summary.port_counts or {}).items()}), None)),
-        ("Attack categories", st.top(Counter(summary.attack_categories or {}), None)),
     ]), detail=True)
     rep.section("Web requests", st.table(
-        ["Method", "Request", "Remote", "Status", "Risk", "Hits", "First", "Last", "Packet"],
-        [[k[0], k[1], f"{k[2]}:{k[3]}", k[4], f"{k[5]} ({k[6]})", b["count"], format_ts(b["first"]), format_ts(b["last"]), b["packet"]]
+        ["Method", "Request", "Remote", "Status", "Hits", "First", "Last", "Packet"],
+        [[k[0], k[1], f"{k[2]}:{k[3]}", k[4], b["count"], format_ts(b["first"]), format_ts(b["last"]), b["packet"]]
          for k, b in sorted(_grouped(web, lambda i: (str(i.get("method", "-")), f"{i.get('host', '-')}{i.get('uri', '')}", str(i.get("dst_ip", "-")),
                                                      str(i.get("dst_port", "-")),
-                                                     st.join([i.get("response_code"), i.get("response_name") if i.get("response_name") != "-" else ""], " ") or "-",
-                                                     str(i.get("risk_level", "-")), str(i.get("risk_score", "-")))),
+                                                     st.join([i.get("response_code"), i.get("response_name") if i.get("response_name") != "-" else ""], " ") or "-")),
                             key=lambda kv: -kv[1]["count"])], max_rows=None,
     ), detail=True)
 
-    rep.section("Downloads", st.table(
-        ["File", "Source", "Proto", "Type", "Hashes", "Events", "Size", "First", "Last", "Packet"],
-        [[k[0], k[1], k[2], k[3], k[4], b["count"], st.size(b["bytes"]) if b["bytes"] else "-", format_ts(b["first"]), format_ts(b["last"]), b["packet"]]
-         for k, b in sorted(_grouped(downloads, lambda i: (str(i.get("filename", "-") or "-"),
-                                                           f"{i.get('src_ip', '-')}:{i.get('src_port') if i.get('src_port') is not None else '-'}",
-                                                           str(i.get("protocol", "-")), str(i.get("file_type", "-") or "-"), _hashes(i)),
-                                     first="first_seen", last="last_seen", size="size_bytes"), key=lambda kv: -kv[1]["bytes"])], max_rows=None,
-    ), detail=True)
+    for title, way, peer in (("Downloads", "download", "src"), ("Files received", "received", "src"), ("Files served", "served", "dst")):
+        rep.section(title, _file_table(moved[way], peer, None), detail=True)
     rep.section("TLS fingerprints", st.table(
         ["SNI", "Sessions", "Server", "JA3", "JA4"],
         [[f.get("sni", "-"), f.get("count", "-"), f.get("servers", "-"), f.get("ja3", "-"), f.get("ja4", "-")]
@@ -543,12 +501,11 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
 
     for peer, pkts in Counter(summary.peer_counts or {}).most_common():
         if _is_public_ip(str(peer)):
-            _ioc("ip", peer, st.join([", ".join(peer_names.get(str(peer), [])[:2]), f"{pkts} packets"]))
+            _ioc("ip", peer, st.join([", ".join(peer_names.get(str(peer), [])[:2]), f"{st.plural(pkts, 'packet')}"]))
     internal_suffixes = (".local", ".arpa", ".localdomain", ".lan", ".home", ".internal", ".intranet", ".corp", ".localhost", ".home.arpa")
-    for r in lookups:
-        name = str(r.get("name", ""))
+    for name, asked in lookups.most_common():
         if not name.endswith(internal_suffixes) and "." in name:
-            _ioc("domain", name, st.join([f"{r.get('count')} lookups", ", ".join(r.get("flags") or [])]))
+            _ioc("domain", name, st.plural(asked, "lookup"))
     for f in summary.tls_fingerprints or []:
         _ioc("domain", f.get("sni") if str(f.get("sni", "")).count(".") else "", "TLS SNI")
         for kind in ("ja3", "ja4"):
@@ -557,7 +514,7 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
     for i in web:
         if _is_public_ip(str(i.get("dst_ip", ""))):
             _ioc("url", f"{i.get('host', '')}{i.get('uri', '')}", f"{i.get('method', '-')} {i.get('response_code') or ''}".strip())
-    for i in downloads + uploads:
+    for i in (i for items in moved.values() for i in items):
         for kind in ("sha256", "md5"):
             _ioc(kind, i.get(kind), f"{i.get('direction', '-')} {i.get('filename', '-')}")
     for ua in uas:
@@ -575,14 +532,13 @@ def render_hostdetails_summary(summary: HostDetailsSummary, limit: int = 20, ver
     def _records(items: object) -> list[str]:
         return [_redact_in_text("  ".join(f"{k}={v}" for k, v in i.items()) if isinstance(i, dict) else str(i)) for i in (items or [])]
 
-    for title, field_name in (("Attack path", "attack_path_steps"), ("Sequence violations", "sequence_violations"),
-                              ("Evidence anchors", "evidence_anchors"), ("Artifacts", "artifacts")):
-        rep.section(title, st.bullets(_records(getattr(summary, field_name, None)), max_items=None), detail=True)
+    rep.section("Artifacts", st.bullets(_records(summary.artifacts), max_items=None), detail=True)
     # The host's traffic, files and lookups in their own reports.
     rep.chain(
         (f"--timeline -ip {target}", "what it did, in order") if target else None,
-        (f"--streams -ip {target}", "its sessions' content") if detections else None,
-        (f"--files -ip {target}", "the files it fetched or sent, hashed") if downloads or uploads else None,
+        (f"--streams -ip {target}", "its sessions' content") if findings else None,
+        ("--compromised", "what happened to it in order, and the servers behind it") if judged else None,
+        (f"--files -ip {target}", "the files it fetched or sent, hashed") if any(moved.values()) else None,
         (f"--dnsqueries -ip {target}", "every name it looked up") if dns else None,
     )
     return rep.render()

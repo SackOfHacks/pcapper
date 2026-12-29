@@ -39,4 +39,4 @@ def test_smb_pending_io_tracking_is_bounded_and_reported(
 
     assert summary.smb_packets == 2
     assert len(summary.files) == 2
-    assert any("pending io capped at 1" in error.lower() for error in summary.errors)
+    assert any("More than 1 SMB requests that wait" in error and "PCAPPER_MAX_SMB_PENDING" in error for error in summary.errors)

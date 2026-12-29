@@ -1,1436 +1,582 @@
+"""How well the network carries a capture's traffic (``--health``): segments
+lost on the way and on which side of the capture point, receivers and servers
+that can't keep up, requests that stay without an answer, control traffic that
+misses its cycle, packets that go in circles or are in the capture twice -- and
+segments that somebody slipped into another's connection."""
+
 from __future__ import annotations
 
-import ipaddress
-import math
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+import struct
+from collections import Counter, OrderedDict
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
 from .certificates import analyze_certificates
-from .pcap_cache import PcapMeta, iter_packets
-from .progress import run_with_busy_status
+from .cycles import REAL_TIME, Cycle, CycleReader, datagram_beat, frame_beat, segment_beat
+from .frame_heads import carried, head_of, ip_ends
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .rollup import rollup_path
+from .services import port_name
+from .tcp_quality import ServiceTimes, Slipped, TcpReader, TcpWay, micros, spans
+from .transport import sender_serves, size_stats
 from .utils import (
-    extract_packet_endpoints,
+    env_int,
+    format_bytes_as_mb,
+    format_duration,
+    is_unicast_host_ip,
     memoize_analysis,
-    packet_length,
-    read_ber_length as _read_ber_length,
+    packet_wirelen,
+    plural,
     safe_float,
-    tcp_flags_int,
-    tcp_segment_length,
+    tcp_ack_of,
+    transport_of,
 )
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Ether = None  # type: ignore
-    Raw = None  # type: ignore
+_CONTROL_FRAMES = frozenset({0x8892, 0x88A4, 0x88AB, 0x88BA})
+_TUNNELS = frozenset({4, 41, 47})  # IP protocols that carry another packet
+_UDP_TUNNELS = frozenset({4789, 6081, 8472})  # VXLAN, Geneve
+# UDP services that answer every request.
+_ASKED = frozenset({53, 88, 111, 123, 161, 389, 464, 623, 1434, 1645, 1646, 1812, 1813, 2049, 3478, 5094, 9600, 34964})
+_RADIUS, _RADIUS_REQUESTS = frozenset({1645, 1646, 1812, 1813}), frozenset({1, 4, 12})
+_PATIENCE = 2.0  # seconds at the end of a capture in which an answer may still come
+_MOST_ASKED = 50_000
+
+_COPY_AFTER = 0.1  # seconds: later than this the same IP packet doesn't come by a second time
+_AT_ONCE = 0.001  # ... where the packets have no numbers
+_SIGHTINGS = 60_000
+_MOST_COPIES = 4  # more often the sender itself sent it again
+_SLICES = 48
+
+# When losses are a problem, as a share of the segments sent.
+_LOSSY, _VERY_LOSSY, _FEWEST_LOST = 0.01, 0.05, 5
+_DESERTED = 3  # connections
+_STALLED = 1.0  # seconds that a full buffer stopped a transfer
+_SILENT_SHARE, _FEWEST_SILENT = 0.5, 10
+_CUT = 5
+_HOLES, _FEWEST_HOLES = 0.01, 10
+_COPIED, _FEWEST_COPIES = 0.01, 10
+_MISSED_CYCLES = 3  # in a row: a PROFINET device then takes its controller for lost (its watchdog's usual setting)
 
 
-@dataclass(frozen=True)
+@dataclass
+class TimeSlice:
+    start: float
+    seconds: float
+    packets: int = 0
+    bytes: int = 0
+    again_count: int = 0
+    reset_count: int = 0
+    full_count: int = 0
+
+
+@dataclass
+class Circle:
+    """A packet that came by again and again with a falling TTL."""
+
+    source: str
+    destination: str
+    packets: int
+    packet: int  # one of them, by its first sighting
+    first_ttl: int
+    last_ttl: int
+    first_seen: Optional[float] = None
+
+
+@dataclass
 class HealthSummary:
     path: Path
-    total_packets: int
-    total_bytes: int
-    tcp_packets: int
-    udp_packets: int
-    retransmissions: int
-    retransmission_rate: float
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    endpoint_packets: Counter[str]
-    endpoint_bytes: Counter[str]
-    flow_duration_buckets: dict[str, Counter[str]]
-    tcp_syn: int
-    tcp_syn_ack: int
-    tcp_rst: int
-    tcp_zero_window: int
-    tcp_small_window: int
-    tcp_syn_sources: Counter[str]
-    tcp_rst_sources: Counter[str]
-    tcp_zero_window_sources: Counter[str]
-    udp_amp_candidates: list[str]
-    ot_timing: dict[str, list[dict[str, object]]]
-    ttl_expired: int
-    ttl_low: int
-    dscp_counts: Counter[int]
-    ecn_counts: Counter[int]
-    snmp_packets: int
-    snmp_versions: Counter[str]
-    snmp_communities: Counter[str]
-    expired_certs: int
-    self_signed_certs: int
-    findings: list[dict[str, object]]
-    analyst_verdict: str
-    analyst_confidence: str
-    analyst_reasons: list[str]
-    deterministic_checks: dict[str, list[str]]
-    sequence_findings: list[dict[str, object]]
-    host_risk_profiles: list[dict[str, object]]
-    outlier_windows: list[dict[str, object]]
-    snmp_risks: list[dict[str, object]]
-    ot_risk_profiles: list[dict[str, object]]
-    zone_anomalies: list[str]
-    evidence_anchors: list[dict[str, object]]
-    benign_context: list[str]
-    errors: list[str]
-
-
-
-def _link_scoped(ip_text: object) -> bool:
-    """Multicast or broadcast (IPv4 or IPv6): sent with TTL 1 on purpose."""
-    text = str(ip_text or "")
-    if not text:
-        return False
-    if ":" in text:
-        return text.lower().startswith("ff")
-    first = text.split(".", 1)[0]
-    return text.endswith(".255") or (first.isdigit() and 224 <= int(first) <= 239)
-
-def health_assessment(
-    deterministic_checks: dict[str, list[str]],
-) -> tuple[str, str, list[str], list[str]]:
-    """(verdict, confidence, reasons, benign context) from the deterministic
-    checks: the one assessment a capture and a -summarize merge both use."""
-
-    def hit(name: str) -> bool:
-        return bool(deterministic_checks.get(name))
-
-    verdict_score = 0
-    verdict_score += 2 if hit("udp_reflection_amplification") else 0
-    verdict_score += 2 if hit("snmp_exposure_risk") else 0
-    verdict_score += 2 if hit("ot_cycle_instability") else 0
-    verdict_score += 1 if hit("syn_scan_or_exhaustion") else 0
-    verdict_score += 1 if hit("tcp_reset_storm") else 0
-    verdict_score += 1 if hit("persistent_zero_window") else 0
-    verdict_score += 1 if hit("certificate_hygiene_risk") else 0
-    verdict_score += 1 if hit("zone_policy_drift") else 0
-
-    analyst_reasons: list[str] = []
-    if hit("udp_reflection_amplification"):
-        analyst_reasons.append("UDP reflection/amplification profile detected")
-    if hit("snmp_exposure_risk"):
-        analyst_reasons.append(
-            "SNMP exposure risks detected (version/community/write behavior)"
-        )
-    if hit("ot_cycle_instability"):
-        analyst_reasons.append("OT cycle-time jitter instability detected")
-    if hit("syn_scan_or_exhaustion"):
-        analyst_reasons.append("SYN scan/exhaustion behavior detected")
-    if hit("tcp_reset_storm"):
-        analyst_reasons.append("TCP RST storm behavior detected")
-    if hit("sequence_degradation_chain"):
-        analyst_reasons.append("Sequence-based degradation chain observed")
-    if hit("zone_policy_drift"):
-        analyst_reasons.append("Cross-zone management/OT service flows observed")
-
-    if verdict_score >= 8:
-        analyst_verdict = (
-            "YES - HIGH-CONFIDENCE NETWORK HEALTH SECURITY RISK PATTERN DETECTED"
-        )
-        analyst_confidence = "high"
-    elif verdict_score >= 5:
-        analyst_verdict = (
-            "LIKELY - MULTIPLE CORROBORATING NETWORK HEALTH RISK INDICATORS"
-        )
-        analyst_confidence = "medium"
-    elif verdict_score >= 3:
-        analyst_verdict = "POSSIBLE - SUSPICIOUS HEALTH INDICATORS REQUIRE VALIDATION"
-        analyst_confidence = "medium"
-    else:
-        analyst_verdict = (
-            "NO STRONG SIGNAL - NO CONVINCING HIGH-CONFIDENCE HEALTH RISK PATTERN"
-        )
-        analyst_confidence = "low"
-
-    benign_context: list[str] = []
-    if not hit("syn_scan_or_exhaustion"):
-        benign_context.append(
-            "No sustained SYN fan-out behavior exceeded scan/exhaustion thresholds"
-        )
-    if not hit("udp_reflection_amplification"):
-        benign_context.append("No strong UDP reflection/amplification profile detected")
-    if not hit("ot_cycle_instability"):
-        benign_context.append(
-            "OT timing jitter remained within expected variability thresholds"
-        )
-    if not hit("zone_policy_drift"):
-        benign_context.append(
-            "No cross-zone management/OT service placement drift detected"
-        )
-    return analyst_verdict, analyst_confidence, analyst_reasons, benign_context
-
-
-def merge_health_summaries(
-    summaries: list[HealthSummary] | tuple[HealthSummary, ...] | set[HealthSummary],
-) -> HealthSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return HealthSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            total_bytes=0,
-            tcp_packets=0,
-            udp_packets=0,
-            retransmissions=0,
-            retransmission_rate=0.0,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-            endpoint_packets=Counter(),
-            endpoint_bytes=Counter(),
-            flow_duration_buckets={
-                "all": Counter(),
-                "tcp": Counter(),
-                "udp": Counter(),
-            },
-            tcp_syn=0,
-            tcp_syn_ack=0,
-            tcp_rst=0,
-            tcp_zero_window=0,
-            tcp_small_window=0,
-            tcp_syn_sources=Counter(),
-            tcp_rst_sources=Counter(),
-            tcp_zero_window_sources=Counter(),
-            udp_amp_candidates=[],
-            ot_timing={"profinet_rt": [], "enip_io": [], "s7_rosctr": []},
-            ttl_expired=0,
-            ttl_low=0,
-            dscp_counts=Counter(),
-            ecn_counts=Counter(),
-            snmp_packets=0,
-            snmp_versions=Counter(),
-            snmp_communities=Counter(),
-            expired_certs=0,
-            self_signed_certs=0,
-            findings=[],
-            analyst_verdict="",
-            analyst_confidence="low",
-            analyst_reasons=[],
-            deterministic_checks={},
-            sequence_findings=[],
-            host_risk_profiles=[],
-            outlier_windows=[],
-            snmp_risks=[],
-            ot_risk_profiles=[],
-            zone_anomalies=[],
-            evidence_anchors=[],
-            benign_context=[],
-            errors=[],
-        )
-
-    total_packets = 0
-    total_bytes = 0
-    tcp_packets = 0
-    udp_packets = 0
-    retransmissions = 0
-    tcp_syn = 0
-    tcp_syn_ack = 0
-    tcp_rst = 0
-    tcp_zero_window = 0
-    tcp_small_window = 0
-    ttl_expired = 0
-    ttl_low = 0
-    snmp_packets = 0
-    expired_certs = 0
-    self_signed_certs = 0
-
+    total_packets: int = 0
+    total_bytes: int = 0
+    ip_packets: int = 0
+    tcp_packets: int = 0
+    connections: int = 0  # of TCP
+    outcomes: Counter[str] = field(default_factory=Counter)  # of the connections, as --tcp names them
+    opened_again_count: int = 0  # SYNs sent again
+    closed_again_count: int = 0  # FINs
+    reset_count: int = 0
+    zero_window_count: int = 0
+    made_up_count: int = 0  # connections whose sequence numbers don't count bytes
+    ways: list[TcpWay] = field(default_factory=list)
+    services: list[ServiceTimes] = field(default_factory=list)
+    cycles: list[Cycle] = field(default_factory=list)
+    forged: list[Slipped] = field(default_factory=list)
+    circles: list[Circle] = field(default_factory=list)
+    twice_count: int = 0  # packets that are in the capture a second time
+    routed_count: int = 0  # ... those seen before and behind a router
+    copied_pairs: Counter[str] = field(default_factory=Counter)
+    slices: list[TimeSlice] = field(default_factory=list)  # of one capture
+    expired_certificates: int = 0
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-
-    endpoint_packets: Counter[str] = Counter()
-    endpoint_bytes: Counter[str] = Counter()
-    flow_duration_buckets: dict[str, Counter[str]] = {
-        "all": Counter(),
-        "tcp": Counter(),
-        "udp": Counter(),
-    }
-    tcp_syn_sources: Counter[str] = Counter()
-    tcp_rst_sources: Counter[str] = Counter()
-    tcp_zero_window_sources: Counter[str] = Counter()
-    dscp_counts: Counter[int] = Counter()
-    ecn_counts: Counter[int] = Counter()
-    snmp_versions: Counter[str] = Counter()
-    snmp_communities: Counter[str] = Counter()
-
-    udp_amp_candidates: list[str] = []
-    ot_timing: dict[str, list[dict[str, object]]] = {
-        "profinet_rt": [],
-        "enip_io": [],
-        "s7_rosctr": [],
-    }
-    errors: list[str] = []
-    deterministic_checks: dict[str, list[str]] = {}
-    sequence_findings: list[dict[str, object]] = []
-    host_risk_profiles: list[dict[str, object]] = []
-    outlier_windows: list[dict[str, object]] = []
-    snmp_risks: list[dict[str, object]] = []
-    ot_risk_profiles: list[dict[str, object]] = []
-    zone_anomalies: list[str] = []
-    evidence_anchors: list[dict[str, object]] = []
-
-    for summary in summary_list:
-        total_packets += summary.total_packets
-        total_bytes += summary.total_bytes
-        tcp_packets += summary.tcp_packets
-        udp_packets += summary.udp_packets
-        retransmissions += summary.retransmissions
-        tcp_syn += summary.tcp_syn
-        tcp_syn_ack += summary.tcp_syn_ack
-        tcp_rst += summary.tcp_rst
-        tcp_zero_window += summary.tcp_zero_window
-        tcp_small_window += summary.tcp_small_window
-        ttl_expired += summary.ttl_expired
-        ttl_low += summary.ttl_low
-        snmp_packets += summary.snmp_packets
-        expired_certs += summary.expired_certs
-        self_signed_certs += summary.self_signed_certs
-
-        if summary.first_seen is not None:
-            first_seen = (
-                summary.first_seen
-                if first_seen is None
-                else min(first_seen, summary.first_seen)
-            )
-        if summary.last_seen is not None:
-            last_seen = (
-                summary.last_seen
-                if last_seen is None
-                else max(last_seen, summary.last_seen)
-            )
-
-        endpoint_packets.update(summary.endpoint_packets)
-        endpoint_bytes.update(summary.endpoint_bytes)
-
-        for key in ("all", "tcp", "udp"):
-            flow_duration_buckets.setdefault(key, Counter()).update(
-                summary.flow_duration_buckets.get(key, Counter())
-            )
-
-        tcp_syn_sources.update(summary.tcp_syn_sources)
-        tcp_rst_sources.update(summary.tcp_rst_sources)
-        tcp_zero_window_sources.update(summary.tcp_zero_window_sources)
-        dscp_counts.update(summary.dscp_counts)
-        ecn_counts.update(summary.ecn_counts)
-        snmp_versions.update(summary.snmp_versions)
-        snmp_communities.update(summary.snmp_communities)
-        for key, values in summary.deterministic_checks.items():
-            bucket = deterministic_checks.setdefault(key, [])
-            for value in values:
-                if value not in bucket:
-                    bucket.append(value)
-        for item in summary.sequence_findings:
-            if item not in sequence_findings:
-                sequence_findings.append(item)
-        for item in summary.host_risk_profiles:
-            if item not in host_risk_profiles:
-                host_risk_profiles.append(item)
-        for item in summary.outlier_windows:
-            if item not in outlier_windows:
-                outlier_windows.append(item)
-        for item in summary.snmp_risks:
-            if item not in snmp_risks:
-                snmp_risks.append(item)
-        for item in summary.ot_risk_profiles:
-            if item not in ot_risk_profiles:
-                ot_risk_profiles.append(item)
-        for item in summary.zone_anomalies:
-            if item not in zone_anomalies:
-                zone_anomalies.append(item)
-        for item in summary.evidence_anchors:
-            if item not in evidence_anchors:
-                evidence_anchors.append(item)
-
-        errors.extend(summary.errors)
-
-    # A row several captures share is listed once, its counts added; a claim
-    # of absence stands only when every capture makes it.
-    from .rollup import merge_records
-
-    udp_amp_candidates = merge_records([list(summary.udp_amp_candidates or []) for summary in summary_list])
-    for key in ("profinet_rt", "enip_io", "s7_rosctr"):
-        ot_timing[key] = merge_records([list(summary.ot_timing.get(key, []) or []) for summary in summary_list])
-
-    if udp_amp_candidates:
-        seen_amp: set[str] = set()
-        unique_amp: list[str] = []
-        for item in udp_amp_candidates:
-            if item in seen_amp:
-                continue
-            seen_amp.add(item)
-            unique_amp.append(item)
-        udp_amp_candidates = unique_amp
-
-    retransmission_rate = (retransmissions / tcp_packets) if tcp_packets else 0.0
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    findings: list[dict[str, object]] = []
-    if retransmissions > 50 and retransmission_rate > 0.01:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Elevated TCP retransmissions",
-                "details": f"{retransmissions} retransmissions ({retransmission_rate:.2%} of TCP packets).",
-            }
-        )
-    if tcp_syn:
-        syn_only = tcp_syn - tcp_syn_ack
-        if syn_only > 50:
-            findings.append(
-                {
-                    "severity": "warning",
-                    "summary": "High SYN without SYN-ACK",
-                    "details": f"SYN-only count: {syn_only}.",
-                }
-            )
-        rst_ratio = tcp_rst / max(tcp_syn, 1)
-        if tcp_rst > 50 and rst_ratio >= 0.2:
-            findings.append(
-                {
-                    "severity": "warning",
-                    "summary": "High TCP RST/SYN ratio",
-                    "details": f"RST {tcp_rst} vs SYN {tcp_syn} ({rst_ratio:.2%}).",
-                }
-            )
-    if tcp_zero_window > 20:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "TCP zero-window events",
-                "details": f"{tcp_zero_window} packets with zero window observed.",
-            }
-        )
-    if udp_amp_candidates:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Potential UDP amplification patterns",
-                "details": ", ".join(udp_amp_candidates[:3]),
-            }
-        )
-    if ttl_expired:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Expired TTL/Hop Limit observed",
-                "details": f"{ttl_expired} packets with TTL/Hop Limit <= 1.",
-            }
-        )
-    if ttl_low and ttl_low > ttl_expired:
-        findings.append(
-            {
-                "severity": "info",
-                "summary": "Low TTL/Hop Limit values",
-                "details": f"{ttl_low} packets with TTL/Hop Limit <= 5.",
-            }
-        )
-    if expired_certs:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Expired certificates detected",
-                "details": f"{expired_certs} expired or invalid certificate(s).",
-            }
-        )
-    if snmp_packets:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "SNMP traffic observed",
-                "details": f"{snmp_packets} SNMP packets detected; review community strings and access controls.",
-            }
-        )
-        if any(comm.lower() in {"public", "private"} for comm in snmp_communities):
-            findings.append(
-                {
-                    "severity": "critical",
-                    "summary": "Default SNMP community strings detected",
-                    "details": "SNMP community strings include 'public' or 'private'.",
-                }
-            )
-
-    # The merged checks assessed exactly as one capture's are; reasons and
-    # benign context follow from them, so a quiet capture's "no SYN scan"
-    # cannot stand beside another capture's SYN scan.
-    merged_verdict, merged_conf, analyst_reasons, benign_context = health_assessment(deterministic_checks)
-
-    return HealthSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        total_bytes=total_bytes,
-        tcp_packets=tcp_packets,
-        udp_packets=udp_packets,
-        retransmissions=retransmissions,
-        retransmission_rate=retransmission_rate,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        endpoint_packets=endpoint_packets,
-        endpoint_bytes=endpoint_bytes,
-        flow_duration_buckets=flow_duration_buckets,
-        tcp_syn=tcp_syn,
-        tcp_syn_ack=tcp_syn_ack,
-        tcp_rst=tcp_rst,
-        tcp_zero_window=tcp_zero_window,
-        tcp_small_window=tcp_small_window,
-        tcp_syn_sources=tcp_syn_sources,
-        tcp_rst_sources=tcp_rst_sources,
-        tcp_zero_window_sources=tcp_zero_window_sources,
-        udp_amp_candidates=udp_amp_candidates,
-        ot_timing=ot_timing,
-        ttl_expired=ttl_expired,
-        ttl_low=ttl_low,
-        dscp_counts=dscp_counts,
-        ecn_counts=ecn_counts,
-        snmp_packets=snmp_packets,
-        snmp_versions=snmp_versions,
-        snmp_communities=snmp_communities,
-        expired_certs=expired_certs,
-        self_signed_certs=self_signed_certs,
-        findings=findings,
-        analyst_verdict=merged_verdict,
-        analyst_confidence=merged_conf,
-        analyst_reasons=analyst_reasons,
-        deterministic_checks=deterministic_checks,
-        sequence_findings=sequence_findings,
-        host_risk_profiles=host_risk_profiles,
-        outlier_windows=outlier_windows,
-        snmp_risks=snmp_risks,
-        ot_risk_profiles=ot_risk_profiles,
-        zone_anomalies=zone_anomalies,
-        evidence_anchors=evidence_anchors,
-        benign_context=benign_context,
-        errors=errors,
-    )
+    duration_seconds: Optional[float] = None
 
 
-AMPLIFICATION_PORTS = {19, 53, 123, 161, 389, 1900, 5353, 11211}
-FLOW_BUCKETS = [
-    (0.0, 1.0, "<=1s"),
-    (1.0, 10.0, "1-10s"),
-    (10.0, 60.0, "10-60s"),
-    (60.0, 300.0, "1-5m"),
-    (300.0, 1800.0, "5-30m"),
-    (1800.0, float("inf"), ">30m"),
-]
+class _Slices:
+    """Counts over time. The slices double their length when there are too many."""
+
+    def __init__(self) -> None:
+        self.length = 1.0
+        self.rows: dict[int, list[int]] = {}
+
+    def add(self, ts: float, what: int, count: int = 1) -> None:
+        number = int(ts // self.length)
+        row = self.rows.get(number)
+        if row is None:
+            if len(self.rows) >= 20_000:
+                self.length *= 2
+                old, self.rows = self.rows, {}
+                for place, counts in old.items():
+                    into = self.rows.setdefault(place // 2, [0] * 5)
+                    for i, value in enumerate(counts):
+                        into[i] += value
+                number = int(ts // self.length)
+            row = self.rows.setdefault(number, [0] * 5)
+        row[what] += count
+
+    def told(self) -> list[TimeSlice]:
+        """At most ``_SLICES`` of equal length, empty ones among them."""
+        if not self.rows:
+            return []
+        first, last = min(self.rows), max(self.rows)
+        step = -(-(last - first + 1) // _SLICES)
+        out = [TimeSlice((first + n * step) * self.length, step * self.length) for n in range((last - first) // step + 1)]
+        for number, counts in self.rows.items():
+            row = out[(number - first) // step]
+            row.packets += counts[0]
+            row.bytes += counts[1]
+            row.again_count += counts[2]
+            row.reset_count += counts[3]
+            row.full_count += counts[4]
+        return out
 
 
-def _bucketize_duration(duration: float) -> str:
-    for low, high, label in FLOW_BUCKETS:
-        if low <= duration <= high:
-            return label
-    return ">30m"
+_KINDS = {"again": 2, "reset": 3, "full": 4}
 
 
-def _extract_s7_rosctr(payload: bytes) -> Optional[str]:
-    if not payload:
-        return None
-    try:
-        idx = payload.index(0x32)
-    except ValueError:
-        return None
-    if idx + 1 >= len(payload):
-        return None
-    rosctr = payload[idx + 1]
-    rosctr_map = {1: "Job", 2: "Ack", 3: "AckData", 7: "UserData"}
-    return rosctr_map.get(rosctr, f"ROSCTR {rosctr}")
+class _Sightings:
+    """Packets that come by more than once: a mirror port copies them on their
+    way in and out, a capture on two sides of a router holds both, and in a
+    routing loop they return until their TTL is used up."""
+
+    def __init__(self) -> None:
+        self.seen: OrderedDict[tuple, list] = OrderedDict()
+        self.numbers: dict[bytes, list] = {}  # sender -> [last identification, other packets in a row with the same, the last one]
+        self.careless: set[bytes] = set()  # senders that use a number for several packets
+        self.twice = self.routed = 0
+        self.pairs: Counter[tuple[str, str]] = Counter()
+        self.circles: dict[tuple[str, str], Circle] = {}
+
+    def again(self, data: bytes, version: int, at: int, end: int, ends: tuple[str, str], empty: bool, ts: float, number: int) -> bool:
+        """Whether this packet was here before. ``empty`` is a TCP segment without data."""
+        ttl = data[at + (8 if version == 4 else 7)]
+        if version == 4:
+            head, body = data[at + 2:at + 8] + data[at + 9:at + 10] + data[at + 12:at + 20], at + 20
+        else:
+            head, body = data[at + 4:at + 7] + data[at + 8:at + 40], at + 40
+        key = (head, hash(data[body:end]))
+        patience = _COPY_AFTER if version == 4 and self._numbered(data[at + 12:at + 16], data[at + 4:at + 6], key) else _AT_ONCE
+        if empty and patience == _AT_ONCE:
+            return False
+        old = self.seen.get(key)
+        if old is not None and version == 4 and ts - old[0] > _COPY_AFTER:
+            self.careless.add(data[at + 12:at + 16])  # the same packet again, long after: it was sent again
+        if old is None or not 0 <= ts - old[0] <= patience or (ttl == old[1] and old[4] >= _MOST_COPIES):
+            self.seen[key] = [ts, ttl, number, 1, 1]
+            self.seen.move_to_end(key)
+            while len(self.seen) > _SIGHTINGS:
+                self.seen.popitem(last=False)
+            return False
+        self.twice += 1
+        self.pairs[ends] += 1
+        if ttl != old[1]:
+            self.routed += 1
+        else:
+            old[4] += 1
+        if ttl < old[1]:
+            old[3] += 1
+            if old[3] >= 4:  # a packet passes a mirror port at most on each side of two routers
+                circle = self.circles.get(ends)
+                if circle is None:
+                    circle = self.circles[ends] = Circle(*ends, 0, old[2], ttl + old[3] - 1, ttl, ts)
+                circle.packets += old[3] == 4
+                circle.last_ttl = min(circle.last_ttl, ttl)
+            old[0], old[1] = ts, ttl
+        return True
+
+    def _numbered(self, sender: bytes, name: bytes, key: tuple) -> bool:
+        """Whether a sender gives its packets numbers (the identification in
+        the IP header) that tell them apart. Tools use the same for all."""
+        last = self.numbers.get(sender)
+        if last is None or last[0] != name:
+            if last is None and len(self.numbers) > _SIGHTINGS:
+                self.numbers.clear()
+            self.numbers[sender] = [name, 0, key]
+        elif last[2] != key:
+            last[1], last[2] = last[1] + 1, key
+        return name != b"\0\0" and self.numbers[sender][1] < 3 and sender not in self.careless
 
 
-def _timing_stats(
-    intervals: dict[str, list[float]], limit: int = 5
-) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    for key, samples in intervals.items():
-        if len(samples) < 6:
+class _Questions:
+    """Requests to UDP services and their answers."""
+
+    def __init__(self) -> None:
+        self.waiting: OrderedDict[tuple, float] = OrderedDict()
+        self.rows: dict[tuple[str, int], ServiceTimes] = {}
+        self.heard: set[str] = set()  # who gets packets in this capture
+
+    def datagram(self, src: str, dst: str, sport: int, dport: int, body: bytes, ts: float) -> None:
+        port = dport if dport in _ASKED else sport
+        number: object = None
+        if port == 53:  # a number, and whether it is an answer
+            if len(body) < 4:
+                return
+            number, answers = body[:2], bool(body[2] & 0x80)
+        elif port == 123:
+            mode = body[0] & 7 if body else 0
+            if mode not in (3, 4):
+                return
+            answers = mode == 4
+        elif port in _RADIUS:
+            if len(body) < 2:
+                return
+            number, answers = body[1], body[0] not in _RADIUS_REQUESTS
+        else:
+            serves = sender_serves(sport, dport)
+            if serves is None:
+                return
+            answers = serves
+        if answers and sport in _ASKED:
+            asked = self.waiting.pop((dst, dport, src, sport, number), None)
+            if asked is not None and ts >= asked:
+                row = self._row(src, sport)
+                row.replies[micros(ts - asked)] += 1
+                spans(row, ts)
+        elif not answers and dport in _ASKED and is_unicast_host_ip(dst):
+            row, question = self._row(dst, dport), (src, sport, dst, dport, number)
+            row.clients.add(src)
+            spans(row, ts)
+            if question in self.waiting:
+                return  # asked again
+            row.requests += 1
+            self.waiting[question] = ts
+            if len(self.waiting) > _MOST_ASKED:
+                self.waiting.popitem(last=False)
+
+    def _row(self, server: str, port: int) -> ServiceTimes:
+        row = self.rows.get((server, port))
+        if row is None:
+            row = self.rows[(server, port)] = ServiceTimes(server, port, "UDP", port_name(port, False) or "")
+        return row
+
+    def finish(self, last: Optional[float]) -> list[ServiceTimes]:
+        for (_client, _port, server, port, _number), asked in self.waiting.items():
+            if last is not None and last - asked < _PATIENCE:
+                self.rows[(server, port)].requests -= 1
+        # A scan asks thousands of hosts that aren't there: it has a report of its own.
+        return [row for row in self.rows.values() if row.replies or (row.requests >= _FEWEST_SILENT and row.clients & self.heard)]
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.slices = _Slices()
+        self.tcp = TcpReader(lambda kind, ts: self.slices.add(ts, _KINDS[kind]))
+        self.sightings = _Sightings()
+        self.questions = _Questions()
+        self.cycles = CycleReader(env_int("PCAPPER_MAX_OT_CYCLES", 20_000, minimum=100))
+        self.ip_packets = self.tcp_packets = 0
+
+    def packet(self, pkt: object, number: int, ts: float) -> None:
+        data, head = head_of(pkt)
+        if not head.version:
+            if head.ethertype in _CONTROL_FRAMES:
+                beat = frame_beat(head.ethertype, data)
+                if beat is not None:
+                    self.cycles.beat(beat, ts)
+            return
+        self.ip_packets += 1
+        at, version = head.at, head.version
+        proto, start = carried(data, head)
+        if start < 0:
+            return
+        ends = ip_ends(data, head)
+        total = (data[at + 2] << 8 | data[at + 3]) if version == 4 else (data[at + 4] << 8 | data[at + 5]) + 40
+        # A network card that sends large segments leaves the length at 0.
+        end = at + total if total > (0 if version == 4 else 40) else packet_wirelen(pkt)
+        if proto == 6 and start + 20 <= len(data):
+            sport, dport, seq, ack, offset, flags, window = struct.unpack_from(">HHIIBBH", data, start)
+            body = start + (offset >> 4) * 4
+            size = max(0, end - body)
+            if self.sightings.again(data, version, at, end, ends, not size, ts, number):
+                return
+            self.tcp_packets += 1
+            self.questions.heard.add(ends[1])
+            self.tcp.segment(number, ts, *ends, sport, dport, seq, ack, flags, window, size, data, body, data[at + (8 if version == 4 else 7)],
+                             data[head.sender:head.sender + 6] if head.sender >= 0 else b"")
+            if size:
+                self._beat(segment_beat(*ends, sport, dport, data[body:end]), ts)
+            return
+        if self.sightings.again(data, version, at, end, ends, False, ts, number):
+            return
+        self.questions.heard.add(ends[1])
+        if proto == 17 and start + 8 <= len(data):
+            sport, dport = struct.unpack_from(">HH", data, start)
+            if dport in _UDP_TUNNELS:
+                self._inside(pkt, number, ts, data[at + (8 if version == 4 else 7)])
+                return
+            body = data[start + 8:end]
+            if sport in _ASKED or dport in _ASKED:
+                self.questions.datagram(*ends, sport, dport, body, ts)
+            self._beat(datagram_beat(*ends, sport, dport, body), ts)
+        elif proto in _TUNNELS:
+            self._inside(pkt, number, ts, data[at + (8 if version == 4 else 7)])
+
+    def _beat(self, beat: object, ts: float) -> None:
+        if beat is not None:
+            self.cycles.beat(beat, ts)  # type: ignore[arg-type]
+
+    def _inside(self, pkt: object, number: int, ts: float, ttl: int) -> None:
+        """A TCP segment in a tunnel. Its window isn't read."""
+        found = transport_of(pkt)
+        if found is None or not found[0]:
+            return
+        _tcp, src, dst, sport, dport, seq, flags, payload, lost = found
+        self.tcp_packets += 1
+        self.tcp.segment(number, ts, src, dst, sport, dport, seq, tcp_ack_of(pkt) or 0, flags, -1, len(payload) + lost, payload, 0, ttl, b"")
+
+
+def _portion(part: float, whole: float) -> str:
+    return f"{100 * part / whole:.1f}%" if part >= whole / 1000 else "less than 0.1%"
+
+
+def _service(port: int, name: str) -> str:
+    return f"port {port}" + (f" ({name})" if name else "")
+
+
+def _loss_findings(ways: Iterable[TcpWay]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for way in ways:
+        share = way.again_count / way.segments if way.segments else 0.0
+        if way.again_count >= _FEWEST_LOST and share >= _LOSSY:
+            before, needless = way.unseen_count, way.needless_count
+            behind = way.again_count - before - needless
+            where = [text for count, text in (
+                (before, f"{before:,} lost before they got to the capture point"), (behind, f"{behind:,} behind it, or their confirmation was"),
+                (needless, f"{needless:,} had arrived already")) if count]
+            out.append({
+                "severity": "warning" if share >= _VERY_LOSSY and way.again_count >= 2 * _FEWEST_LOST else "low",
+                "summary": "Segments lost on the way", "src": way.sender, "dst": way.receiver,
+                "ts": way.first_seen,
+                "details": f"{_portion(way.again_count, way.segments)} of {plural(way.segments, 'segment')} sent again ({way.again_count:,}), "
+                           f"{_service(way.port, way.service)}: {', '.join(where)}",
+            })
+        if way.deserted_count >= _DESERTED:
+            out.append({
+                "severity": "low", "summary": "Host falls silent in open connections", "src": way.receiver, "dst": way.sender, "ts": way.first_seen,
+                "details": f"{plural(way.deserted_count, 'connection')} on {_service(way.port, way.service)} ended with data sent again and again, "
+                           "and nothing came back",
+            })
+        if way.stalled >= _STALLED and way.full_count >= 2:
+            lasted = (way.last_seen or 0.0) - (way.first_seen or 0.0)
+            out.append({
+                "severity": "warning" if way.stalled >= max(10.0, lasted / 10) else "low", "summary": "Receiver can't keep up", "src": way.receiver,
+                "dst": way.sender, "ts": way.first_seen,
+                "details": f"its buffer was full {way.full_count:,} times and stopped the transfer for {format_duration(way.stalled)} of "
+                           f"{format_duration(max(lasted, way.stalled))}, {_service(way.port, way.service)}",
+            })
+    return out
+
+
+def _service_findings(services: Iterable[ServiceTimes]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for row in services:
+        answered = sum(row.replies.values())
+        client = next(iter(row.clients)) if len(row.clients) == 1 else ""
+        where = {"src": row.server, "dst": client, "ts": row.first_seen}
+        if row.transport == "UDP":
+            silent = row.requests - answered
+            if silent >= _FEWEST_SILENT and silent >= _SILENT_SHARE * row.requests:
+                out.append({
+                    "severity": "warning" if not answered else "low", "summary": "Service leaves requests unanswered", **where,
+                    "details": f"{silent:,} of {plural(row.requests, 'request')} from {plural(len(row.clients), 'host')} to "
+                               f"{row.service or 'UDP'} on port {row.port} got no answer",
+                })
+        elif row.cut_count >= _CUT and row.cut_count >= row.connections / 10:
+            out.append({
+                "severity": "warning", "summary": "Connections cut instead of an answer", **where,
+                "details": f"{row.cut_count:,} of {plural(row.connections, 'connection')} to {_service(row.port, row.service)} got a reset for "
+                           "their first request: the service fails or refuses it, or something in between cuts it off",
+            })
+    return out
+
+
+def _cycle_findings(cycles: Iterable[Cycle]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for row in cycles:
+        breaks = [one for one in row.longest if one[0] > (_MISSED_CYCLES + 1) * row.every]
+        if row.kind != REAL_TIME or not breaks:
             continue
-        avg = sum(samples) / len(samples)
-        if avg <= 0:
-            continue
-        variance = sum((val - avg) ** 2 for val in samples) / len(samples)
-        std_dev = math.sqrt(variance)
-        rows.append(
-            {
-                "session": key,
-                "count": len(samples),
-                "avg": avg,
-                "min": min(samples),
-                "max": max(samples),
-                "std": std_dev,
-                "cv": (std_dev / avg) if avg > 0 else 0.0,
-            }
-        )
-    rows.sort(key=lambda item: (item["cv"], item["avg"]))
-    return rows[:limit]
+        count, (longest, since) = row.later_than(_MISSED_CYCLES + 1), breaks[0]
+        out.append({
+            "severity": "warning", "summary": "Cyclic data interrupted", "src": row.sender, "dst": row.receiver, "ts": since,
+            "details": f"{row.protocol} {row.what} comes every {format_duration(row.every)}, but stayed away "
+                       f"{plural(max(count, len(breaks)), 'time')}, for up to {format_duration(longest)} ({longest / row.every:,.0f} cycles)",
+        })
+    return out
 
 
-def _parse_snmp(payload: bytes) -> tuple[Optional[str], Optional[str]]:
-    if not payload or payload[0] != 0x30:
-        return None, None
-    length, idx = _read_ber_length(payload, 1)
-    if length is None or idx >= len(payload):
-        return None, None
-    if idx >= len(payload) or payload[idx] != 0x02:
-        return None, None
-    ver_len, idx = _read_ber_length(payload, idx + 1)
-    if ver_len is None or idx + ver_len > len(payload):
-        return None, None
-    version_val = int.from_bytes(payload[idx : idx + ver_len], "big")
-    idx += ver_len
-    if idx >= len(payload) or payload[idx] != 0x04:
-        return None, None
-    comm_len, idx = _read_ber_length(payload, idx + 1)
-    if comm_len is None or idx + comm_len > len(payload):
-        return None, None
-    community = payload[idx : idx + comm_len].decode("latin-1", errors="ignore")
-
-    version_map = {0: "v1", 1: "v2c", 3: "v3"}
-    return version_map.get(version_val, f"v{version_val}"), community
-
-
-def _parse_snmp_pdu(payload: bytes) -> Optional[str]:
-    if not payload or payload[0] != 0x30:
-        return None
-    length, idx = _read_ber_length(payload, 1)
-    if length is None or idx >= len(payload):
-        return None
-    if idx >= len(payload) or payload[idx] != 0x02:
-        return None
-    ver_len, idx = _read_ber_length(payload, idx + 1)
-    if ver_len is None or idx + ver_len > len(payload):
-        return None
-    idx += ver_len
-    if idx >= len(payload) or payload[idx] != 0x04:
-        return None
-    comm_len, idx = _read_ber_length(payload, idx + 1)
-    if comm_len is None or idx + comm_len > len(payload):
-        return None
-    idx += comm_len
-    if idx >= len(payload):
-        return None
-    pdu = payload[idx]
-    return {
-        0xA0: "GetRequest",
-        0xA1: "GetNextRequest",
-        0xA2: "GetResponse",
-        0xA3: "SetRequest",
-        0xA4: "Trap",
-        0xA5: "GetBulkRequest",
-        0xA6: "InformRequest",
-        0xA7: "SNMPv2-Trap",
-        0xA8: "Report",
-    }.get(pdu)
+def _findings(summary: HealthSummary) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for one in summary.forged:
+        out.append({
+            "severity": "high", "summary": "Forged segment in a connection", "src": one.sender, "dst": one.receiver, "ts": one.ts, "attack": "T1557",
+            "packet": one.packet,
+            "details": f"{one.why}: packet {one.packet:,}, in the name of port {one.port}",
+            "evidence": [f"packet {one.packet:,} says: {' | '.join(one.text.splitlines()[:3])[:160]}"] if one.text[:8].isprintable() else [],
+        })
+    for circle in summary.circles:
+        out.append({
+            "severity": "warning", "summary": "Packets go in circles", "src": circle.source, "dst": circle.destination, "ts": circle.first_seen,
+            "packet": circle.packet,
+            "details": f"{plural(circle.packets, 'packet')} came by again and again while the TTL fell from {circle.first_ttl} to {circle.last_ttl}: "
+                       "two routers send them to each other",
+        })
+    out += _loss_findings(summary.ways) + _service_findings(summary.services) + _cycle_findings(summary.cycles)
+    segments, holes = sum(way.segments for way in summary.ways), sum(way.missing_count for way in summary.ways)
+    if holes >= _FEWEST_HOLES and holes >= _HOLES * segments:
+        size = format_bytes_as_mb(sum(way.missing_bytes for way in summary.ways))
+        out.append({
+            "severity": "low", "summary": "Segments missing from the capture", "ts": summary.first_seen,
+            "details": f"{plural(holes, 'gap')} ({size}) among {plural(segments, 'segment')} "
+                       "that the receivers confirmed: the capture lost them, so its files and counts have holes",
+        })
+    if summary.twice_count >= _FEWEST_COPIES and summary.twice_count >= _COPIED * summary.total_packets:
+        how = "before and behind a router" if summary.routed_count >= summary.twice_count / 2 else "as a mirror port copies them"
+        out.append({
+            "severity": "low", "summary": "Packets captured twice", "ts": summary.first_seen,
+            "details": f"{_portion(summary.twice_count, summary.total_packets)} of the packets ({summary.twice_count:,}) are in the capture "
+                       f"a second time, {how}: every other report counts them twice",
+        })
+    return out
 
 
 @memoize_analysis
-def analyze_health(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> HealthSummary:
-    errors: list[str] = []
-
-    total_packets = 0
-    total_bytes = 0
-    tcp_packets = 0
-    udp_packets = 0
-    retransmissions = 0
-    first_seen = None
-    last_seen = None
-    endpoint_packets: Counter[str] = Counter()
-    endpoint_bytes: Counter[str] = Counter()
-    tcp_syn = 0
-    tcp_syn_ack = 0
-    tcp_rst = 0
-    tcp_zero_window = 0
-    tcp_small_window = 0
-    tcp_syn_sources: Counter[str] = Counter()
-    tcp_rst_sources: Counter[str] = Counter()
-    tcp_zero_window_sources: Counter[str] = Counter()
-    ttl_expired = 0
-    ttl_low = 0
-    dscp_counts: Counter[int] = Counter()
-    ecn_counts: Counter[int] = Counter()
-    snmp_packets = 0
-    snmp_versions: Counter[str] = Counter()
-    snmp_communities: Counter[str] = Counter()
-    snmp_sources: Counter[str] = Counter()
-    snmp_set_sources: Counter[str] = Counter()
-
-    tcp_flows: dict[tuple[str, str, int, int], dict[str, Optional[float]]] = (
-        defaultdict(lambda: {"first": None, "last": None})
-    )
-    udp_flows: dict[tuple[str, str, int, int], dict[str, Optional[float]]] = (
-        defaultdict(lambda: {"first": None, "last": None})
-    )
-    amp_flows: dict[tuple[str, str, int], dict[str, int]] = defaultdict(
-        lambda: {"client": 0, "server": 0}
-    )
-    profinet_last_ts: dict[str, float] = {}
-    profinet_intervals: dict[str, list[float]] = defaultdict(list)
-    enip_io_last_ts: dict[str, float] = {}
-    enip_io_intervals: dict[str, list[float]] = defaultdict(list)
-    s7_last_ts: dict[str, float] = {}
-    s7_intervals: dict[str, list[float]] = defaultdict(list)
-    seen_seq: dict[tuple[str, str, int, int], set[tuple[int, int]]] = defaultdict(set)
-
-    packet_index = 0
-    event_anchors: list[dict[str, object]] = []
-    zone_anomalies: list[str] = []
-    mgmt_zone_events: set[str] = set()
-    host_syn_targets: dict[str, set[str]] = defaultdict(set)
-    host_mgmt_targets: dict[str, set[str]] = defaultdict(set)
-    host_snmp_default: Counter[str] = Counter()
-    host_scores: Counter[str] = Counter()
-    host_reasons: dict[str, list[str]] = defaultdict(list)
-    minute_metrics: dict[int, Counter[str]] = defaultdict(Counter)
-    minute_samples: dict[int, list[str]] = defaultdict(list)
-
-    management_ports = {
-        22,
-        23,
-        53,
-        102,
-        135,
-        139,
-        161,
-        162,
-        389,
-        445,
-        502,
-        636,
-        3389,
-        5985,
-        5986,
-        20000,
-        3268,
-        3269,
-    }
-
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
-        packet_index += 1
-        total_packets += 1
-        pkt_len = packet_length(pkt)
-        total_bytes += pkt_len
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-        ip_layer = None
-        if IP is not None and pkt.haslayer(IP):  # type: ignore[truthy-bool]
-            ip_layer = pkt[IP]  # type: ignore[index]
-            ttl_val = int(getattr(ip_layer, "ttl", 0) or 0)
-            # Multicast and broadcast leave with TTL 1 (mDNS, LLMNR, SSDP,
-            # IGMP) by design; a unicast packet arriving with TTL 1 is not.
-            if not _link_scoped(dst_ip):
-                if ttl_val <= 1:
-                    ttl_expired += 1
-                if ttl_val and ttl_val <= 5:
-                    ttl_low += 1
-            tos = int(getattr(ip_layer, "tos", 0) or 0)
-            dscp_counts[(tos >> 2) & 0x3F] += 1
-            ecn_counts[tos & 0x03] += 1
-        elif IPv6 is not None and pkt.haslayer(IPv6):  # type: ignore[truthy-bool]
-            ip_layer = pkt[IPv6]  # type: ignore[index]
-            hlim = int(getattr(ip_layer, "hlim", 0) or 0)
-            if not _link_scoped(dst_ip):
-                if hlim <= 1:
-                    ttl_expired += 1
-                if hlim and hlim <= 5:
-                    ttl_low += 1
-            tc = int(getattr(ip_layer, "tc", 0) or 0)
-            dscp_counts[(tc >> 2) & 0x3F] += 1
-            ecn_counts[tc & 0x03] += 1
-
-        if src_ip:
-            endpoint_packets[src_ip] += 1
-            endpoint_bytes[src_ip] += pkt_len
-        if dst_ip:
-            endpoint_packets[dst_ip] += 1
-            endpoint_bytes[dst_ip] += pkt_len
-
-        if Ether is not None and pkt.haslayer(Ether):  # type: ignore[truthy-bool]
-            try:
-                eth_layer = pkt[Ether]  # type: ignore[index]
-                etype = int(getattr(eth_layer, "type", 0) or 0)
-                if etype == 0x8892:
-                    src_mac = str(getattr(eth_layer, "src", "?"))
-                    dst_mac = str(getattr(eth_layer, "dst", "?"))
-                    pn_key = f"{src_mac} -> {dst_mac}"
-                    if ts is not None:
-                        last_ts_val = profinet_last_ts.get(pn_key)
-                        if last_ts_val is not None:
-                            interval = ts - last_ts_val
-                            if interval >= 0:
-                                profinet_intervals[pn_key].append(interval)
-                        profinet_last_ts[pn_key] = ts
-            except Exception:
-                pass
-
-        if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-            tcp_packets += 1
-            tcp_layer = pkt[TCP]  # type: ignore[index]
-            if src_ip and dst_ip:
-                try:
-                    seq = int(getattr(tcp_layer, "seq", 0) or 0)
-                    sport = int(getattr(tcp_layer, "sport", 0) or 0)
-                    dport = int(getattr(tcp_layer, "dport", 0) or 0)
-                    flags = tcp_flags_int(getattr(tcp_layer, "flags", 0))
-                    window = int(getattr(tcp_layer, "window", 0) or 0)
-                    # Segment length from the IP total length, not from
-                    # bytes(tcp.payload): a 60-byte minimum Ethernet frame
-                    # carries pad bytes that scapy hangs under TCP, so every
-                    # padded pure ACK looked like a 6-byte data segment and a
-                    # run of them on one flow was counted as retransmissions.
-                    payload_len = tcp_segment_length(tcp_layer, ip_layer)
-                    if payload_len is None:
-                        try:
-                            payload_len = len(bytes(tcp_layer.payload))
-                        except Exception:
-                            payload_len = 0
-
-                    key = (src_ip, dst_ip, sport, dport)
-                    # Only data-bearing segments can be retransmissions. A
-                    # repeated (seq, 0) is a normal cumulative/duplicate ACK
-                    # or window update -- counting those inflated the
-                    # retransmission rate on chatty-but-healthy flows.
-                    if payload_len > 0:
-                        sig = (seq, payload_len)
-                        if sig in seen_seq[key]:
-                            retransmissions += 1
-                            if ts is not None:
-                                minute_metrics[int(ts // 60)]["retrans"] += 1
-                                minute_samples[int(ts // 60)].append(
-                                    f"Retrans {src_ip}->{dst_ip}:{dport}"
-                                )
-                        else:
-                            seen_seq[key].add(sig)
-                    if len(seen_seq[key]) > 20000:
-                        seen_seq[key].clear()
-
-                    flow = tcp_flows[key]
-                    if ts is not None:
-                        if flow["first"] is None or ts < float(flow["first"] or ts):
-                            flow["first"] = ts
-                        if flow["last"] is None or ts > float(flow["last"] or ts):
-                            flow["last"] = ts
-
-                    if flags & 0x02:
-                        tcp_syn += 1
-                        tcp_syn_sources[src_ip] += 1
-                        host_syn_targets[src_ip].add(dst_ip)
-                        if ts is not None:
-                            minute_metrics[int(ts // 60)]["syn"] += 1
-                            minute_samples[int(ts // 60)].append(
-                                f"SYN {src_ip}->{dst_ip}:{dport}"
-                            )
-                    if flags & 0x12 == 0x12:
-                        tcp_syn_ack += 1
-                    if flags & 0x04:
-                        tcp_rst += 1
-                        tcp_rst_sources[src_ip] += 1
-                        if ts is not None:
-                            minute_metrics[int(ts // 60)]["rst"] += 1
-                            minute_samples[int(ts // 60)].append(
-                                f"RST {src_ip}->{dst_ip}:{dport}"
-                            )
-                    if window == 0:
-                        tcp_zero_window += 1
-                        tcp_zero_window_sources[src_ip] += 1
-                        if ts is not None:
-                            minute_metrics[int(ts // 60)]["zero_window"] += 1
-                            minute_samples[int(ts // 60)].append(
-                                f"ZeroWindow {src_ip}->{dst_ip}:{dport}"
-                            )
-                    elif window < 1024:
-                        tcp_small_window += 1
-
-                    if dport in management_ports:
-                        host_mgmt_targets[src_ip].add(dst_ip)
-                        try:
-                            src_is_private = ipaddress.ip_address(src_ip).is_private
-                            dst_is_private = ipaddress.ip_address(dst_ip).is_private
-                        except Exception:
-                            src_is_private = True
-                            dst_is_private = True
-                        if src_is_private != dst_is_private:
-                            drift = f"Mgmt/OT service cross-zone flow: {src_ip}->{dst_ip}:{dport}"
-                            if drift not in mgmt_zone_events:
-                                mgmt_zone_events.add(drift)
-                                zone_anomalies.append(drift)
-                                event_anchors.append(
-                                    {
-                                        "packet": packet_index,
-                                        "signal": "zone_policy_drift",
-                                        "details": drift,
-                                    }
-                                )
-
-                    if sport == 102 or dport == 102:
-                        s7_payload = b""
-                        if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-                            s7_payload = bytes(pkt[Raw])  # type: ignore[index]
-                        else:
-                            try:
-                                s7_payload = bytes(tcp_layer.payload)
-                            except Exception:
-                                s7_payload = b""
-                        rosctr = _extract_s7_rosctr(s7_payload) or "ROSCTR ?"
-                        s7_key = f"{src_ip}:{sport} -> {dst_ip}:{dport} ({rosctr})"
-                        if ts is not None:
-                            last_s7 = s7_last_ts.get(s7_key)
-                            if last_s7 is not None:
-                                interval = ts - last_s7
-                                if interval >= 0:
-                                    s7_intervals[s7_key].append(interval)
-                            s7_last_ts[s7_key] = ts
-                except Exception:
-                    pass
-
-        if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-            udp_packets += 1
-            udp_layer = pkt[UDP]  # type: ignore[index]
-            sport = int(getattr(udp_layer, "sport", 0) or 0)
-            dport = int(getattr(udp_layer, "dport", 0) or 0)
-            if src_ip and dst_ip:
-                flow = udp_flows[(src_ip, dst_ip, sport, dport)]
-                if ts is not None:
-                    if flow["first"] is None or ts < float(flow["first"] or ts):
-                        flow["first"] = ts
-                    if flow["last"] is None or ts > float(flow["last"] or ts):
-                        flow["last"] = ts
-
-            if dport in AMPLIFICATION_PORTS or sport in AMPLIFICATION_PORTS:
-                payload_len = 0
-                if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-                    payload_len = len(bytes(pkt[Raw]))  # type: ignore[index]
-                else:
-                    try:
-                        payload_len = len(bytes(udp_layer.payload))
-                    except Exception:
-                        payload_len = 0
-                if dport in AMPLIFICATION_PORTS:
-                    client = src_ip or "-"
-                    server = dst_ip or "-"
-                    amp_flows[(client, server, dport)]["client"] += payload_len
-                else:
-                    client = dst_ip or "-"
-                    server = src_ip or "-"
-                    amp_flows[(client, server, sport)]["server"] += payload_len
-
-            if (sport == 2222 or dport == 2222) and src_ip and dst_ip:
-                enip_key = f"{src_ip}:{sport} -> {dst_ip}:{dport}"
-                if ts is not None:
-                    last_enip = enip_io_last_ts.get(enip_key)
-                    if last_enip is not None:
-                        interval = ts - last_enip
-                        if interval >= 0:
-                            enip_io_intervals[enip_key].append(interval)
-                    enip_io_last_ts[enip_key] = ts
-
-            if sport in (161, 162) or dport in (161, 162):
-                snmp_packets += 1
-                if src_ip:
-                    snmp_sources[src_ip] += 1
-                if ts is not None:
-                    minute_metrics[int(ts // 60)]["snmp"] += 1
-
-                payload = None
-                if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-                    payload = bytes(pkt[Raw])  # type: ignore[index]
-                else:
-                    try:
-                        payload = bytes(udp_layer.payload)
-                    except Exception:
-                        payload = None
-                if payload:
-                    version, community = _parse_snmp(payload)
-                    pdu = _parse_snmp_pdu(payload)
-                    if version:
-                        snmp_versions[version] += 1
-                    if community:
-                        snmp_communities[community] += 1
-                        if community.lower() in {"public", "private"} and src_ip:
-                            host_snmp_default[src_ip] += 1
-                            event_anchors.append(
-                                {
-                                    "packet": packet_index,
-                                    "signal": "snmp_exposure_risk",
-                                    "details": f"Default SNMP community '{community}' from {src_ip}",
-                                }
-                            )
-                    if pdu == "SetRequest" and src_ip:
-                        snmp_set_sources[src_ip] += 1
-                        event_anchors.append(
-                            {
-                                "packet": packet_index,
-                                "signal": "snmp_set_request",
-                                "details": f"SNMP SetRequest from {src_ip} to {dst_ip or '-'}",
-                            }
-                        )
-    retransmission_rate = (retransmissions / tcp_packets) if tcp_packets else 0.0
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    flow_duration_buckets: dict[str, Counter[str]] = {
-        "all": Counter(),
-        "tcp": Counter(),
-        "udp": Counter(),
-    }
-    for flow_map, label_name in ((tcp_flows, "tcp"), (udp_flows, "udp")):
-        for info in flow_map.values():
-            start = info.get("first")
-            end = info.get("last")
-            if start is None or end is None:
-                continue
-            bucket = _bucketize_duration(max(0.0, float(end) - float(start)))
-            flow_duration_buckets[label_name][bucket] += 1
-            flow_duration_buckets["all"][bucket] += 1
-
-    udp_amp_candidates: list[str] = []
-    for (client, server, port), volumes in amp_flows.items():
-        client_bytes = volumes.get("client", 0)
-        server_bytes = volumes.get("server", 0)
-        if server_bytes >= 10000 and (
-            client_bytes == 0 or server_bytes / max(client_bytes, 1) >= 5
-        ):
-            text = f"{client} -> {server}:{port} ({server_bytes}/{client_bytes} bytes)"
-            udp_amp_candidates.append(text)
-            event_anchors.append(
-                {
-                    "packet": None,
-                    "signal": "udp_reflection_amplification",
-                    "details": f"{client}->{server}:{port} server_bytes={server_bytes} client_bytes={client_bytes}",
-                }
-            )
-
-    ot_timing = {
-        "profinet_rt": _timing_stats(profinet_intervals),
-        "enip_io": _timing_stats(enip_io_intervals),
-        "s7_rosctr": _timing_stats(s7_intervals),
-    }
-
-    expired_certs = 0
-    self_signed_certs = 0
+def analyze_health(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> HealthSummary:
+    summary = HealthSummary(path=path)
+    read = _Reader()
+    skipped = 0
     try:
-        cert_summary = run_with_busy_status(
-            path,
-            show_status,
-            "Health: Certificates",
-            analyze_certificates,
-            path,
-            show_status=False,
-        )
-        expired_certs = len(cert_summary.expired)
-        self_signed_certs = len(cert_summary.self_signed)
-        errors.extend(cert_summary.errors)
-    except Exception as exc:
-        errors.append(str(exc))
-
-    findings: list[dict[str, object]] = []
-    if retransmissions > 50 and retransmission_rate > 0.01:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Elevated TCP retransmissions",
-                "details": f"{retransmissions} retransmissions ({retransmission_rate:.2%} of TCP packets).",
-            }
-        )
-    if tcp_syn:
-        syn_only = tcp_syn - tcp_syn_ack
-        if syn_only > 50:
-            findings.append(
-                {
-                    "severity": "warning",
-                    "summary": "High SYN without SYN-ACK",
-                    "details": f"SYN-only count: {syn_only}.",
-                }
-            )
-        rst_ratio = tcp_rst / max(tcp_syn, 1)
-        if tcp_rst > 50 and rst_ratio >= 0.2:
-            findings.append(
-                {
-                    "severity": "warning",
-                    "summary": "High TCP RST/SYN ratio",
-                    "details": f"RST {tcp_rst} vs SYN {tcp_syn} ({rst_ratio:.2%}).",
-                }
-            )
-    if tcp_zero_window > 20:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "TCP zero-window events",
-                "details": f"{tcp_zero_window} packets with zero window observed.",
-            }
-        )
-    if udp_amp_candidates:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Potential UDP amplification patterns",
-                "details": ", ".join(udp_amp_candidates[:3]),
-            }
-        )
-    if ttl_expired:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Expired TTL/Hop Limit observed",
-                "details": f"{ttl_expired} packets with TTL/Hop Limit <= 1.",
-            }
-        )
-    if ttl_low and ttl_low > ttl_expired:
-        findings.append(
-            {
-                "severity": "info",
-                "summary": "Low TTL/Hop Limit values",
-                "details": f"{ttl_low} packets with TTL/Hop Limit <= 5.",
-            }
-        )
-    if expired_certs:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "Expired certificates detected",
-                "details": f"{expired_certs} expired or invalid certificate(s).",
-            }
-        )
-    if snmp_packets:
-        findings.append(
-            {
-                "severity": "warning",
-                "summary": "SNMP traffic observed",
-                "details": f"{snmp_packets} SNMP packets detected; review community strings and access controls.",
-            }
-        )
-        if any(comm.lower() in {"public", "private"} for comm in snmp_communities):
-            findings.append(
-                {
-                    "severity": "critical",
-                    "summary": "Default SNMP community strings detected",
-                    "details": "SNMP community strings include 'public' or 'private'.",
-                }
-            )
-
-    deterministic_checks: dict[str, list[str]] = {
-        "syn_scan_or_exhaustion": [],
-        "tcp_reset_storm": [],
-        "persistent_zero_window": [],
-        "udp_reflection_amplification": [],
-        "qos_marking_anomaly": [],
-        "snmp_exposure_risk": [],
-        "ot_cycle_instability": [],
-        "certificate_hygiene_risk": [],
-        "sequence_degradation_chain": [],
-        "zone_policy_drift": [],
-        "evidence_provenance": [],
-    }
-
-    for src, count in tcp_syn_sources.most_common(8):
-        target_count = len(host_syn_targets.get(src, set()))
-        if count >= 120 or (count >= 60 and target_count >= 10):
-            deterministic_checks["syn_scan_or_exhaustion"].append(
-                f"{src} generated {count} SYN packets across {target_count} targets"
-            )
-            host_scores[src] += 2
-            host_reasons[src].append("many connection attempts (unanswered SYNs: dead services, a scan, or exhaustion)")
-
-    for src, count in tcp_rst_sources.most_common(8):
-        syn_count = tcp_syn_sources.get(src, 0)
-        rst_ratio = count / max(syn_count, 1)
-        if count >= 60 and rst_ratio >= 0.25:
-            deterministic_checks["tcp_reset_storm"].append(
-                f"{src} generated {count} RST packets with RST/SYN ratio {rst_ratio:.2f}"
-            )
-            host_scores[src] += 2
-            host_reasons[src].append("TCP reset storm behavior")
-
-    for src, count in tcp_zero_window_sources.most_common(8):
-        if count >= 20:
-            deterministic_checks["persistent_zero_window"].append(
-                f"{src} observed with {count} zero-window packets"
-            )
-            host_scores[src] += 1
-            host_reasons[src].append("Persistent zero-window collapse")
-
-    deterministic_checks["udp_reflection_amplification"].extend(udp_amp_candidates[:8])
-
-    suspicious_dscp = [
-        (dscp, count)
-        for dscp, count in dscp_counts.items()
-        if dscp >= 40 and count >= 20
-    ]
-    for dscp, count in sorted(suspicious_dscp, key=lambda v: -v[1])[:6]:
-        deterministic_checks["qos_marking_anomaly"].append(
-            f"DSCP {dscp} appears {count} times"
-        )
-
-    for src, count in host_snmp_default.most_common(8):
-        deterministic_checks["snmp_exposure_risk"].append(
-            f"{src} used default SNMP communities {count} times"
-        )
-        host_scores[src] += 2
-        host_reasons[src].append("SNMP default community usage")
-    if snmp_versions.get("v1", 0) > 0:
-        deterministic_checks["snmp_exposure_risk"].append(
-            f"SNMP v1 traffic observed ({snmp_versions.get('v1', 0)})"
-        )
-    if sum(snmp_set_sources.values()) > 0:
-        deterministic_checks["snmp_exposure_risk"].append(
-            f"SNMP SetRequest activity observed from {len(snmp_set_sources)} source(s)"
-        )
-
-    ot_risk_profiles: list[dict[str, object]] = []
-    for family, label_name in (
-        ("profinet_rt", "Profinet RT"),
-        ("enip_io", "ENIP IO"),
-        ("s7_rosctr", "S7 ROSCTR"),
-    ):
-        for item in ot_timing.get(family, [])[:10]:
-            cv = float(item.get("cv", 0.0) or 0.0)
-            if cv >= 0.35:
-                deterministic_checks["ot_cycle_instability"].append(
-                    f"{label_name} {item.get('session')} cv={cv:.2f} avg={float(item.get('avg', 0.0)):.3f}s"
-                )
-                ot_risk_profiles.append(
-                    {
-                        "family": label_name,
-                        "session": str(item.get("session", "-")),
-                        "avg": float(item.get("avg", 0.0) or 0.0),
-                        "std": float(item.get("std", 0.0) or 0.0),
-                        "cv": cv,
-                        "count": int(item.get("count", 0) or 0),
-                        "severity": "high" if cv >= 0.5 else "medium",
-                    }
-                )
-
-    if expired_certs or self_signed_certs:
-        deterministic_checks["certificate_hygiene_risk"].append(
-            f"expired={expired_certs} self_signed={self_signed_certs}"
-        )
-
-    deterministic_checks["zone_policy_drift"].extend(zone_anomalies[:8])
-
-    sequence_findings: list[dict[str, object]] = []
-    if (
-        deterministic_checks["syn_scan_or_exhaustion"]
-        and deterministic_checks["tcp_reset_storm"]
-    ):
-        sequence_findings.append(
-            {
-                "sequence": "recon_to_rst_disruption",
-                # Connections that fail and the resets refusing them go
-                # together: a client retrying a dead service is both.
-                "confidence": "low",
-                "details": "many SYNs and many resets: refused or dead services retried, or a scan",
-            }
-        )
-        deterministic_checks["sequence_degradation_chain"].append(
-            "SYN fan-out followed by RST storm behavior"
-        )
-    if retransmission_rate >= 0.01 and tcp_zero_window >= 20:
-        sequence_findings.append(
-            {
-                "sequence": "load_retrans_zero_window",
-                "confidence": "medium",
-                "details": "Elevated retransmission rate with persistent zero-window events",
-            }
-        )
-        deterministic_checks["sequence_degradation_chain"].append(
-            "Retransmission pressure followed by zero-window collapse"
-        )
-    if deterministic_checks["ot_cycle_instability"] and (
-        deterministic_checks["tcp_reset_storm"]
-        or deterministic_checks["persistent_zero_window"]
-    ):
-        sequence_findings.append(
-            {
-                "sequence": "ot_jitter_transport_instability",
-                "confidence": "medium",
-                "details": "OT timing instability coincides with transport degradation signals",
-            }
-        )
-        deterministic_checks["sequence_degradation_chain"].append(
-            "OT timing instability overlaps with transport instability"
-        )
-
-    outlier_windows: list[dict[str, object]] = []
-    for metric in ["syn", "rst", "zero_window", "snmp", "retrans"]:
-        values = [int(bucket.get(metric, 0)) for bucket in minute_metrics.values()]
-        if not values:
-            continue
-        mean = sum(values) / len(values)
-        variance = sum((val - mean) ** 2 for val in values) / len(values)
-        std = math.sqrt(variance)
-        threshold = max(5.0, mean + 2.0 * std)
-        for minute, bucket in minute_metrics.items():
-            value = int(bucket.get(metric, 0))
-            if value < threshold:
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            summary.total_packets += 1
+            size = packet_wirelen(pkt)
+            summary.total_bytes += size
+            ts = safe_float(getattr(pkt, "time", None))
+            if ts is None:
                 continue
-            outlier_windows.append(
-                {
-                    "metric": metric,
-                    "window_start": float(minute * 60),
-                    "window_end": float(minute * 60 + 59),
-                    "value": value,
-                    "baseline": round(mean, 2),
-                    "threshold": round(threshold, 2),
-                    "sample": "; ".join(minute_samples.get(minute, [])[:3]),
-                }
-            )
-    outlier_windows.sort(
-        key=lambda item: (
-            -(float(item.get("value", 0.0) or 0.0)),
-            str(item.get("metric", "")),
-        )
-    )
-    outlier_windows = outlier_windows[:12]
+            spans(summary, ts)
+            read.slices.add(ts, 0)
+            read.slices.add(ts, 1, size)
+            try:
+                read.packet(pkt, frame_number(pkt, summary.total_packets), ts)
+            except (IndexError, ValueError, struct.error):  # cut short, or damaged
+                skipped += 1
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        summary.errors.append(f"{type(exc).__name__}: {exc}")
+    if skipped:
+        summary.errors.append(f"{plural(skipped, 'damaged packet')} left out.")
+    if read.cycles.full:
+        summary.errors.append(f"More than {read.cycles.most:,} repeated control requests: only the first are followed (PCAPPER_MAX_OT_CYCLES).")
+    tcp, sightings = read.tcp, read.sightings
+    tcp.finish()
+    if summary.first_seen is not None and summary.last_seen is not None:
+        summary.duration_seconds = summary.last_seen - summary.first_seen
+    summary.ip_packets, summary.tcp_packets, summary.connections, summary.outcomes = read.ip_packets, read.tcp_packets, tcp.connections, tcp.outcomes
+    summary.opened_again_count, summary.closed_again_count = tcp.opened_again, tcp.closed_again
+    summary.reset_count, summary.zero_window_count = tcp.resets, tcp.zero_windows
+    summary.made_up_count = tcp.made_up
+    summary.ways, summary.forged, summary.circles = list(tcp.ways.values()), tcp.slipped, list(sightings.circles.values())
+    summary.services = list(tcp.services.values()) + read.questions.finish(summary.last_seen)
+    summary.cycles = read.cycles.cycles()
+    summary.twice_count, summary.routed_count = sightings.twice, sightings.routed
+    summary.copied_pairs = Counter({f"{src} -> {dst}": count for (src, dst), count in sightings.pairs.most_common(50)})
+    summary.slices = read.slices.told()
+    summary.expired_certificates = len(analyze_certificates(path, show_status=False, packets=packets, meta=meta).flagged("expired"))
+    _order(summary)
+    summary.detections = _findings(summary)
+    return summary
 
-    snmp_risks: list[dict[str, object]] = []
-    if snmp_packets:
-        snmp_risks.append(
-            {
-                "risk": "snmp_versions",
-                "details": ", ".join(
-                    f"{ver}({count})" for ver, count in snmp_versions.most_common(4)
-                ),
-            }
-        )
-    if host_snmp_default:
-        snmp_risks.append(
-            {
-                "risk": "default_communities",
-                "details": ", ".join(
-                    f"{src}({count})" for src, count in host_snmp_default.most_common(6)
-                ),
-            }
-        )
-    if snmp_set_sources:
-        snmp_risks.append(
-            {
-                "risk": "set_requests",
-                "details": ", ".join(
-                    f"{src}({count})" for src, count in snmp_set_sources.most_common(6)
-                ),
-            }
-        )
 
-    for item in zone_anomalies:
-        flow = item.split(":", 1)[-1].strip()
-        if "->" in flow:
-            src = flow.split("->", 1)[0].strip()
-            host_scores[src] += 1
-            host_reasons[src].append("Cross-zone management/OT service flow")
-    for src, targets in host_mgmt_targets.items():
-        if len(targets) >= 4:
-            host_scores[src] += 1
-            host_reasons[src].append("Broad management service fan-out")
+def _spent(row: ServiceTimes) -> float:
+    """Microseconds that the clients waited for a service in all, less the way
+    there and back."""
+    way = size_stats(row.handshakes)["p50"]
+    return sum(max(0.0, waited - way) * times for waited, times in row.replies.items())
 
-    host_risk_profiles: list[dict[str, object]] = []
-    for host, score in host_scores.most_common(20):
-        reasons: list[str] = []
-        for reason in host_reasons.get(host, []):
-            if reason not in reasons:
-                reasons.append(reason)
-        if not reasons:
+
+def _order(summary: HealthSummary) -> None:
+    summary.ways.sort(key=lambda way: (-way.again_count - way.missing_count - way.full_count, -way.segments, way.sender, way.receiver, way.port))
+    summary.services.sort(key=lambda row: (-_spent(row), -sum(row.replies.values()), row.server, row.port))
+    summary.cycles.sort(key=lambda row: (-(row.longest[0][0] / row.every if row.longest else 0.0), row.protocol, row.sender, row.receiver, row.what))
+
+
+def _joined(rows: Iterable[object], names: tuple[str, ...], add: dict[str, object]) -> list:
+    """Rows of several captures that ``names`` tell to be of one thing, as one:
+    counts and sets are added up, times span both."""
+    out: dict[tuple, object] = {}
+    for row in rows:
+        key = tuple(getattr(row, name) for name in names)
+        have = out.get(key)
+        if have is None:
+            own = {name: getattr(row, name) for name in add}  # sets and counters are copied: they grow
+            own = {name: type(value)(value) for name, value in own.items() if not isinstance(value, (int, float))}
+            out[key] = replace(row, **own)  # type: ignore[type-var]
             continue
-        if score >= 5:
-            severity = "high"
-            confidence = "high"
-        elif score >= 3:
-            severity = "medium"
-            confidence = "medium"
-        else:
-            severity = "low"
-            confidence = "low"
-        host_risk_profiles.append(
-            {
-                "host": host,
-                "score": int(score),
-                "severity": severity,
-                "confidence": confidence,
-                "syn": int(tcp_syn_sources.get(host, 0)),
-                "rst": int(tcp_rst_sources.get(host, 0)),
-                "zero_window": int(tcp_zero_window_sources.get(host, 0)),
-                "snmp_default": int(host_snmp_default.get(host, 0)),
-                "targets": len(
-                    host_syn_targets.get(host, set())
-                    | host_mgmt_targets.get(host, set())
-                ),
-                "reasons": reasons[:4],
-            }
-        )
+        for name in add:
+            old, new = getattr(have, name), getattr(row, name)
+            setattr(have, name, old | new if isinstance(old, set) else old + new)
+        for ts in (row.first_seen, row.last_seen):  # type: ignore[attr-defined]
+            if ts is not None:
+                spans(have, ts)
+    return list(out.values())
 
-    deterministic_checks["evidence_provenance"].append(
-        f"{len(event_anchors)} anchor event(s) captured with packet provenance"
-    )
 
-    analyst_verdict, analyst_confidence, analyst_reasons, benign_context = health_assessment(
-        deterministic_checks
-    )
-
-    return HealthSummary(
-        path=path,
-        total_packets=total_packets,
-        total_bytes=total_bytes,
-        tcp_packets=tcp_packets,
-        udp_packets=udp_packets,
-        retransmissions=retransmissions,
-        retransmission_rate=retransmission_rate,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        endpoint_packets=endpoint_packets,
-        endpoint_bytes=endpoint_bytes,
-        flow_duration_buckets=flow_duration_buckets,
-        tcp_syn=tcp_syn,
-        tcp_syn_ack=tcp_syn_ack,
-        tcp_rst=tcp_rst,
-        tcp_zero_window=tcp_zero_window,
-        tcp_small_window=tcp_small_window,
-        tcp_syn_sources=tcp_syn_sources,
-        tcp_rst_sources=tcp_rst_sources,
-        tcp_zero_window_sources=tcp_zero_window_sources,
-        udp_amp_candidates=udp_amp_candidates,
-        ot_timing=ot_timing,
-        ttl_expired=ttl_expired,
-        ttl_low=ttl_low,
-        dscp_counts=dscp_counts,
-        ecn_counts=ecn_counts,
-        snmp_packets=snmp_packets,
-        snmp_versions=snmp_versions,
-        snmp_communities=snmp_communities,
-        expired_certs=expired_certs,
-        self_signed_certs=self_signed_certs,
-        findings=findings,
-        analyst_verdict=analyst_verdict,
-        analyst_confidence=analyst_confidence,
-        analyst_reasons=analyst_reasons
-        if analyst_reasons
-        else ["No high-confidence health risk checks crossed threshold"],
-        deterministic_checks=deterministic_checks,
-        sequence_findings=sequence_findings,
-        host_risk_profiles=host_risk_profiles,
-        outlier_windows=outlier_windows,
-        snmp_risks=snmp_risks,
-        ot_risk_profiles=ot_risk_profiles,
-        zone_anomalies=zone_anomalies,
-        evidence_anchors=event_anchors[:30],
-        benign_context=benign_context,
-        errors=errors,
-    )
+def merge_health_summaries(summaries: Iterable[HealthSummary]) -> HealthSummary:
+    """Several captures as one, judged over all of them. A course over time is
+    each capture's own."""
+    items = list(summaries)
+    merged = HealthSummary(path=rollup_path(len(items)))
+    for name in ("total_packets", "total_bytes", "ip_packets", "tcp_packets", "connections", "opened_again_count", "closed_again_count",
+                 "reset_count",
+                 "zero_window_count", "made_up_count", "twice_count", "routed_count", "expired_certificates"):
+        setattr(merged, name, sum(getattr(item, name) for item in items))
+    way_counts = ("segments", "bytes", "again_count", "needless_count", "unseen_count", "reordered_count", "missing_count", "missing_bytes",
+                  "deserted_count",
+                  "full_count", "stalled", "distances")
+    merged.ways = _joined((way for item in items for way in item.ways), ("sender", "receiver", "port", "by_server"), dict.fromkeys(way_counts))
+    merged.services = _joined(
+        (row for item in items for row in item.services), ("server", "port", "transport"),
+        dict.fromkeys(("clients", "connections", "refused_count", "silent_count", "cut_count", "requests", "replies", "handshakes")))
+    merged.cycles = _joined((row for item in items for row in item.cycles), ("protocol", "kind", "sender", "receiver", "what"),
+                            dict.fromkeys(("frames", "intervals", "longest")))
+    for row in merged.cycles:
+        row.longest = sorted(row.longest, key=lambda one: -one[0])[:3]
+    merged.forged = [one for item in items for one in item.forged]
+    merged.circles = [one for item in items for one in item.circles]
+    for item in items:
+        merged.copied_pairs.update(item.copied_pairs)
+        merged.outcomes.update(item.outcomes)
+        for ts in (item.first_seen, item.last_seen):
+            if ts is not None:
+                spans(merged, ts)
+    if merged.first_seen is not None and merged.last_seen is not None:
+        merged.duration_seconds = merged.last_seen - merged.first_seen
+    filled = [item for item in items if item.total_packets]
+    if len(filled) == 1:
+        merged.slices = filled[0].slices
+    merged.errors = list(dict.fromkeys(error for item in items for error in item.errors))
+    _order(merged)
+    merged.detections = _findings(merged)
+    return merged

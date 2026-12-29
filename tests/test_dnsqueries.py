@@ -69,10 +69,10 @@ def test_lookups_pair_with_their_responses(tmp_path: Path) -> None:
 
 
 def test_llmnr_reaches_the_dns_analyzer(tmp_path: Path) -> None:
-    """scapy decodes UDP 5355 as LLMNRQuery / LLMNRResponse, not DNS: the
-    DNS report's LLMNR counters and finding never saw it."""
+    """scapy decodes UDP 5355 as LLMNRQuery / LLMNRResponse, not DNS."""
     summary = analyze_dns(_capture(tmp_path), show_status=False)
-    assert summary.llmnr_packets == 2 and summary.llmnr_client_counts.get(CLIENT)
+    assert summary.protocol_counts["LLMNR"] == 2
+    assert [(row.name, row.protocol, CLIENT in row.clients) for row in summary.local_names if row.protocol == "LLMNR"] == [("filesrv", "LLMNR", True)]
 
 
 def _run(*args: str) -> str:
@@ -85,15 +85,16 @@ def _run(*args: str) -> str:
 def test_cli_lists_lookups_once_by_default_and_every_query_with_v(tmp_path: Path) -> None:
     path = str(_capture(tmp_path))
     text = _run(path, "--dnsqueries")
-    assert "DNS QUERIES · lookups.pcap" in text and "7 queries for 6 names · 1 NXDOMAIN · 2 unanswered" in text
+    assert "DNS QUERIES · lookups.pcap" in text and "6 queries for 6 names · 2 unanswered · 1 NXDOMAIN · 1 response without its query" in text
     assert "DNS 5 · LLMNR 1 · mDNS 1" in text
     row = next(line for line in text.splitlines() if "www.example.com" in line)
-    assert re.search(r"\b2\s+CNAME edge\.example\.net, 93\.184\.216\.34", row)  # ×2
-    assert "no response" in text and "(query not captured)" in text and "LLMNR" in text
+    assert re.search(r"\b2\s+93\.184\.216\.34", row)  # ×2; the alias on the way is for -v
+    assert "no response" in text and "198.51.100.7 (no query)" in text and "LLMNR" in text
     assert "-v adds" in text and "every query" in text
     verbose = _run(path, "--dnsqueries", "-v")
     assert sum("www.example.com" in line for line in verbose.splitlines()) == 2
-    assert "0x0001" in verbose and "40.0" in verbose
+    assert "0x0001" in verbose and "40.0" in verbose and "CNAME edge.example.net, 93.184.216.34" in verbose
+    assert "198.51.100.7 (query not captured)" in verbose
 
 
 def test_cli_scopes_to_one_host_and_merges_captures(tmp_path: Path) -> None:

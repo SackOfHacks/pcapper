@@ -1,1110 +1,908 @@
+"""LDAP: who logged on to which directory, what was asked and how much came
+back, what was changed, and what of it proves an attack.
+
+The messages are read in the order they were sent, also those that Windows
+signs; what is sealed or inside TLS is counted only. Who logged on with NTLM
+or Kerberos stands in their tokens (:mod:`.logon_tokens`, :mod:`.kerberos`)."""
+
 from __future__ import annotations
 
-from .utils import is_public_ip as _is_public_ip, extract_ascii_strings as _extract_ascii_strings
-from .utils import extract_utf16le_strings
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-from .dns import analyze_dns
-from .ldap_ber import iter_ldap_messages
-from .ntlm import NTLM_SIG, ntlm_authenticate_identity
-from .files import analyze_files
+from .kerberos import analyze_kerberos
+from .ldap_ber import Edit, LdapMessage, bind_refusal, message_size, read_message, result_name, unwrapped
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .progress import run_with_busy_status
-from .utils import counter_inc, decode_payload, extract_packet_endpoints, memoize_analysis, safe_float, set_add_cap, transport_payload
+from .logon_tokens import analyze_logon_tokens
+from .logon_tries import Try, guessing_findings
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .tcp_order import Directions, Messages, Piece
+from .utils import env_int, format_duration, is_outside, is_public_ip, memoize_analysis, plural, safe_float, some, text_of, transport_of
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Raw = None  # type: ignore
+PORTS, TLS_PORTS = frozenset({389, 3268}), frozenset({636, 3269})
+MAX_ROWS = env_int("PCAPPER_MAX_LDAP_ROWS", 20_000, minimum=100)
+_NAMES = 5000  # of each kind that are kept of what a directory returned
 
-
-LDAP_PORTS = {389, 636, 3268, 3269}
-LDAP_CLEAR_PORTS = {389, 3268}
-# A source port equal to an LDAP port identifies the directory server only
-# when the other end is an ephemeral port; otherwise a flow whose ephemeral
-# source happens to be 389 is reported as a directory server.
-_EPHEMERAL_MIN = 1024
+CLEAR, SIGNED, SEALED, TLS = "in clear text", "signed", "sealed", "in TLS"
+CLEAR_TEXT = "clear text"  # how a password was shown
+_LOWER = {"critical": "high", "high": "warning", "warning": "low", "low": "low"}
+_WITHOUT_LAYER = frozenset({CLEAR_TEXT, "anonymous", "no password", "PLAIN", "EXTERNAL", "NTLM", "before the capture"})
 
 
-def _ldap_roles(
-    src_ip: str, dst_ip: str, sport: int, dport: int
-) -> tuple[str, str, int] | None:
-    """(client_ip, server_ip, server_port), or None when not LDAP.
-
-    Roles come from the LDAP port, not from packet direction: the server's
-    reply is still the server's traffic. Counting ``dst_ip`` as the server on
-    every packet made each directory server also its own busiest "client".
-    """
-    if dport in LDAP_PORTS:
-        return src_ip, dst_ip, dport
-    if sport in LDAP_PORTS and dport >= _EPHEMERAL_MIN:
-        return dst_ip, src_ip, sport
-    return None
-
-
-# A TCP payload opening like one of these is read as an HTTP request, on any port.
-_HTTP_REQUEST_STARTS = (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ")
+@dataclass
+class LdapLogon:
+    account: str  # "" for an anonymous one
+    client: str
+    server: str
+    port: int
+    how: str  # CLEAR_TEXT, "NTLM", "Kerberos", "SCRAM-SHA-512" ... of the mechanism
+    accepted_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _lite_not_ldap(record: LitePacket, src_ip: str, dst_ip: str) -> bool:
-    """True when the packet loop certainly does nothing with the record, read
-    from its bytes: no TCP/UDP layer, or one off the LDAP ports -- UDP, or
-    TCP whose payload (``bytes(tcp.payload)``: from the start of the payload
-    scapy leaves as Raw on into any Ethernet padding) does not open an HTTP
-    request. Anything else is decided by the scapy path."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True
-    if l4 is UNSUPPORTED or _ldap_roles(src_ip, dst_ip, l4[1], l4[2]) is not None:
-        return False
-    if not l4[0]:
-        return True
-    if l4[5] < 0:
-        return False  # scapy dissects the payload further: let it decide
-    return not record.original.startswith(_HTTP_REQUEST_STARTS, l4[7])
+@dataclass
+class LdapSearch:
+    client: str
+    server: str
+    account: str
+    base: str
+    scope: str
+    filter: str
+    attributes: str
+    asked_count: int = 0
+    entry_count: int = 0  # that came back
+    failed_count: int = 0
+    unanswered_count: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-LDAP_DNS_HINTS = ("_ldap._tcp", "_gc._tcp", "_msdcs")
-
-LDAP_RESULT_CODES = {
-    0: "success",
-    1: "operationsError",
-    2: "protocolError",
-    3: "timeLimitExceeded",
-    4: "sizeLimitExceeded",
-    5: "compareFalse",
-    6: "compareTrue",
-    7: "authMethodNotSupported",
-    8: "strongerAuthRequired",
-    10: "referral",
-    11: "adminLimitExceeded",
-    12: "unavailableCriticalExtension",
-    13: "confidentialityRequired",
-    14: "saslBindInProgress",
-    16: "noSuchAttribute",
-    17: "undefinedAttributeType",
-    18: "inappropriateMatching",
-    19: "constraintViolation",
-    20: "attributeOrValueExists",
-    21: "invalidAttributeSyntax",
-    32: "noSuchObject",
-    34: "invalidDN",
-    49: "invalidCredentials",
-    50: "insufficientAccessRights",
-    53: "unwillingToPerform",
-    54: "loopDetect",
-    64: "namingViolation",
-    65: "objectClassViolation",
-    66: "notAllowedOnNonLeaf",
-    67: "notAllowedOnRDN",
-    68: "entryAlreadyExists",
-    69: "objectClassModsProhibited",
-    71: "affectsMultipleDSAs",
-    80: "other",
-}
-
-LDAP_RESULT_NAMES = {name.lower(): name for name in LDAP_RESULT_CODES.values()}
-
-# LDAP result codes live in the BER bytes as an ENUMERATED integer, not as the
-# ASCII text "invalidCredentials"/"resultCode" — so the string heuristics never
-# match real binary LDAP and bind-failure/brute-force detection was dead. Each
-# response protocolOp (bindResponse [APPLICATION 1]=0x61, searchResultDone=0x65,
-# modifyResponse=0x67, addResponse=0x69, delResponse=0x6b, modDNResponse=0x6d,
-# compareResponse=0x6f, extendedResponse=0x78) begins with resultCode as the
-# first ENUMERATED field (0x0a 0x01 <code>).
-_LDAP_RESP_RE = re.compile(
-    rb"[\x61\x65\x67\x69\x6b\x6d\x6f\x78](?:[\x00-\x7f]|\x81.|\x82..)\x0a\x01(.)",
-    re.DOTALL,
-)
-
-
-def _ldap_result_codes_from_payload(payload: bytes) -> list[int]:
-    """Decode LDAP response result codes from raw BER bytes."""
-    return [m.group(1)[0] for m in _LDAP_RESP_RE.finditer(payload)]
-
-
-SECRET_PATTERNS = [
-    re.compile(
-        r"(?i)\b(password|passwd|pwd|unicodepwd|userpassword)\b\s*[:=]\s*([^\s'\";]{4,})"
-    ),
-    re.compile(r"(?i)\b(token|api[_-]?key|secret)\b\s*[:=]\s*([^\s'\";]{6,})"),
-]
-
-
-# Decoded request operations, under the names the checks below count.
-REQUEST_KEYS = {
-    "BindRequest": "Bind", "SearchRequest": "Search", "ModifyRequest": "Modify", "AddRequest": "Add",
-    "DelRequest": "Delete", "CompareRequest": "Compare", "ExtendedRequest": "Extended",
-    "UnbindRequest": "Unbind", "ModifyDNRequest": "ModifyDN", "AbandonRequest": "Abandon",
-}
-# Attributes whose request (or use in a filter) is credential access or the
-# recon that precedes it.
-SENSITIVE_ATTRS = {
-    "unicodepwd": "unicodePwd", "userpassword": "userPassword", "ms-mcs-admpwd": "ms-Mcs-AdmPwd",
-    "mslaps-password": "msLAPS-Password", "mslaps-encryptedpassword": "msLAPS-EncryptedPassword",
-    "msds-managedpassword": "msDS-ManagedPassword", "supplementalcredentials": "supplementalCredentials",
-    "msds-keycredentiallink": "msDS-KeyCredentialLink", "serviceprincipalname": "servicePrincipalName",
-    "msds-allowedtodelegateto": "msDS-AllowedToDelegateTo",
-    "msds-allowedtoactonbehalfofotheridentity": "msDS-AllowedToActOnBehalfOfOtherIdentity",
-    "sidhistory": "sIDHistory",
-}
-PASSWORD_ATTRS = {"unicodePwd", "userPassword", "ms-Mcs-AdmPwd", "msLAPS-Password", "msLAPS-EncryptedPassword",
-                  "msDS-ManagedPassword", "supplementalCredentials"}
-MAX_LDAP_RECORDS = 1000  # search requests / writes kept for the report
-
-@dataclass(frozen=True)
-class LdapConversation:
-    src_ip: str
-    dst_ip: str
-    dst_port: int
-    proto: str
-    packets: int
+@dataclass
+class LdapChange:
+    ts: Optional[float]
+    packet: int
+    client: str
+    server: str
+    account: str
+    what: str  # "Attribute written", "Entry added" ...
+    target: str
+    detail: str
+    outcome: str = ""
+    accepted: Optional[bool] = None
 
 
 @dataclass(frozen=True)
+class LdapSecret:
+    """A password that crossed the wire in the clear."""
+
+    kind: str  # "bind", "PLAIN bind", "returned", "written"
+    account: str
+    attribute: str
+    secret: str
+    client: str
+    server: str
+    port: int
+    packet: int
+    ts: Optional[float]
+    accepted: Optional[bool]
+
+
+@dataclass
 class LdapAnalysis:
     path: Path
-    duration: float
-    total_packets: int
-    ldap_domains: Counter[str]
-    servers: Counter[str]
-    clients: Counter[str]
-    service_counts: Counter[str]
-    response_codes: Counter[str]
-    ldap_error_codes: Counter[str]
-    request_counts: Counter[str]
-    http_methods: Counter[str]
-    http_clients: Counter[str]
-    urls: Counter[str]
-    user_agents: Counter[str]
-    ldap_queries: Counter[str]
-    ldap_filter_types: Counter[str]
-    ldap_users: Counter[str]
-    ldap_systems: Counter[str]
-    ldap_binds: Counter[str]
-    suspicious_attributes: Counter[str]
-    secrets: Counter[str]
-    files: List[str]
-    conversations: List[LdapConversation]
-    session_stats: Dict[str, int]
-    cleartext_packets: int
-    ldaps_packets: int
-    public_endpoints: Counter[str]
-    bind_bursts: Counter[str]
-    bind_identities: List[Dict[str, object]]
-    user_evidence: List[Dict[str, object]]
-    artifacts: List[str]
-    anomalies: List[str]
-    detections: List[Dict[str, object]]
-    errors: List[str]
-    deterministic_checks: Dict[str, List[str]]
-    threat_hypotheses: List[Dict[str, object]]
-    benign_context: List[str]
-    # Decoded from the BER messages (cleartext LDAP only).
-    operations: Counter[str] = field(default_factory=Counter)
-    search_requests: List[Dict[str, object]] = field(default_factory=list)
-    writes: List[Dict[str, object]] = field(default_factory=list)
-    entries_returned: int = 0
-    spns: Counter[str] = field(default_factory=Counter)
-    diagnostics: Counter[str] = field(default_factory=Counter)
-    # Password-bearing values in the clear: {"op", "dn", "attr", "value",
-    # "src", "dst", "port", "ts"}: simple/SASL PLAIN binds, password
-    # attributes written (Modify/Add) and returned (search results: LAPS,
-    # unicodePwd, ...). --creds reads these.
-    secret_records: List[Dict[str, object]] = field(default_factory=list)
+    total_packets: int = 0
+    message_counts: Counter[str] = field(default_factory=Counter)
+    connections: Counter[str] = field(default_factory=Counter)  # by how they are protected
+    clients: Counter[str] = field(default_factory=Counter)  # messages of each
+    servers: Counter[str] = field(default_factory=Counter)
+    logons: List[LdapLogon] = field(default_factory=list)
+    searches: List[LdapSearch] = field(default_factory=list)
+    changes: List[LdapChange] = field(default_factory=list)
+    entries: Dict[str, Counter[str]] = field(default_factory=dict)  # what came back: users, computers, groups, service names
+    ping_count: int = 0  # searches over UDP, by which clients find their domain controller
+    malformed_count: int = 0
+    secrets: List[LdapSecret] = field(default_factory=list)
+    detections: List[Dict[str, object]] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _parse_http_request(
-    payload: bytes,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    try:
-        header, _ = payload.split(b"\r\n\r\n", 1)
-    except Exception:
-        return None, None, None
-    try:
-        lines = header.split(b"\r\n")
-        if not lines:
-            return None, None, None
-        req_line = decode_payload(lines[0], encoding="latin-1")
-        parts = req_line.split(" ")
-        if len(parts) < 2:
-            return None, None, None
-        method = parts[0]
-        path = parts[1]
-        host = None
-        ua = None
-        for line in lines[1:]:
-            if line.lower().startswith(b"host:"):
-                host = decode_payload(
-                    line.split(b":", 1)[1].strip(), encoding="latin-1"
-                )
-            if line.lower().startswith(b"user-agent:"):
-                ua = decode_payload(line.split(b":", 1)[1].strip(), encoding="latin-1")
-        if host:
-            url = f"{host}{path}"
-        else:
-            url = path
-        return url, ua, method
-    except Exception:
-        return None, None, None
+class _Origin(NamedTuple):
+    packet: int
+    ts: Optional[float]
 
 
-def _extract_utf16le_strings(
-    data: bytes, min_len: int = 4, max_len: int = 200
-) -> List[str]:
-    return extract_utf16le_strings(data, min_len, max_len)
+@dataclass
+class _Session:
+    """What a client did from one logon to the next."""
+
+    link: "_Link"
+    origin: _Origin
+    account: str = ""
+    how: str = ""
+    accepted: Optional[bool] = None
+    code: Optional[int] = None  # of the answer
+    reason: str = ""
+    answered: int = 0  # packet
+    secret: str = ""  # shown in the clear
+    goes_on: bool = False  # this step's success is not yet that of the logon
 
 
-# The Kerberos mechanism OIDs a SPNEGO token names (RFC 4121, and Microsoft's).
-_KRB5_MECH_OIDS = (b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02", b"\x2a\x86\x48\x82\xf7\x12\x01\x02\x02")
+class _Asked(NamedTuple):
+    message: LdapMessage
+    session: _Session
+    origin: _Origin
+    rows: tuple = ()  # that the answer completes
 
-# The "data <code>" an Active Directory bind failure carries in its
-# diagnostic message (AcceptSecurityContext error, data 52e, v4563).
-_AD_BIND_DATA = {
-    "525": "no such user", "52e": "bad password", "530": "outside logon hours",
-    "531": "workstation not allowed", "532": "password expired", "533": "account disabled",
-    "534": "logon type not granted", "568": "too many SIDs", "701": "account expired",
-    "773": "must change password", "775": "account locked out",
+
+class _Link:
+    """One connection."""
+
+    def __init__(self, ends: Tuple[str, int, str, int], origin: _Origin) -> None:
+        self.client, self.client_port, self.server, self.port = self.ends = ends
+        self.session = _Session(self, origin)
+        self.pending: Dict[int, _Asked] = {}
+        self.binding: Optional[_Session] = None  # a logon of several steps
+        self.protection = TLS if self.port in TLS_PORTS else CLEAR
+        self.from_start = self.used = False
+
+
+def _span(row: object, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen  # type: ignore[attr-defined]
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)  # type: ignore[attr-defined]
+
+
+# --- names and values ------------------------------------------------------------------
+# What holds a password, or a key to one, and how it is called.
+_SECRET_ATTRIBUTES = {
+    "ms-mcs-admpwd": "LAPS password", "mslaps-password": "LAPS password", "mslaps-encryptedpassword": "sealed LAPS password",
+    "mslaps-encryptedpasswordhistory": "sealed LAPS password", "mslaps-encrypteddsrmpassword": "sealed LAPS password",
+    "msds-managedpassword": "password of a managed service account", "msfve-recoverypassword": "BitLocker recovery password",
+    "userpassword": "password", "unicodepwd": "password", "unixuserpassword": "password", "sambantpassword": "password hash",
+    "sambalmpassword": "password hash", "krbprincipalkey": "Kerberos keys", "supplementalcredentials": "password hashes",
 }
-_AD_DATA_RE = re.compile(r"(?i)\bdata ([0-9a-f]{3,4})\b")
+_ONLY_FOR_ADMINS = frozenset({"ms-mcs-admpwd", "mslaps-password", "mslaps-encryptedpassword", "mslaps-encryptedpasswordhistory",
+                              "mslaps-encrypteddsrmpassword", "msds-managedpassword", "msfve-recoverypassword"})
+_READABLE = frozenset({"ms-mcs-admpwd", "mslaps-password", "userpassword", "unicodepwd", "unixuserpassword", "sambantpassword", "sambalmpassword",
+                       "msfve-recoverypassword"})
+_FLAGS = {  # userAccountControl, MS-ADTS 2.2.16
+    0x2: "disabled", 0x20: "needs no password", 0x1000: "computer", 0x2000: "domain controller", 0x10000: "password never expires",
+    0x80000: "may act for anybody", 0x400000: "needs no pre-authentication", 0x1000000: "may act for others",
+}
+_TELLING = frozenset({"samaccountname", "uid", "dnshostname", "serviceprincipalname"})  # of a new entry
+_ROLE_OF_CONTROLLERS = "e3514235-4b06-11d1-ab04-00c04fc2dcd2/"  # the service name by which domain controllers replicate (MS-DRSR 2.2.3.2)
 
 
-def _plural(n: int, noun: str) -> str:
-    return f"{n} {noun}" + ("" if n == 1 else "s")
+def leaf(dn: str) -> str:
+    """The name of an entry: "bob" of "CN=bob,OU=Sales,DC=corp"."""
+    first = re.split(r"(?<!\\),", dn, maxsplit=1)[0]
+    return first.partition("=")[2] or first
 
 
-def _bind_failure(code: int, diagnostic: str) -> str:
-    """Why a bind failed: AD's sub-code when the diagnostic carries one."""
-    name = LDAP_RESULT_CODES.get(code, str(code))
-    found = _AD_DATA_RE.search(diagnostic or "")
-    if found:
-        data = found.group(1).lower()
-        return f"{_AD_BIND_DATA.get(data, name)} ({data})"
-    return name
+def domain_of(dn: str) -> str:
+    """"corp.example" of "DC=corp,DC=example"; "" for an entry below it."""
+    parts = [part.partition("=") for part in re.split(r"(?<!\\),", dn)] if dn else []
+    return ".".join(value for _key, _eq, value in parts) if parts and all(key.strip().lower() == "dc" for key, _eq, _value in parts) else ""
 
 
-def _sasl_identity(payload: bytes) -> str:
-    """The account a SASL bind's token carries, as far as the wire shows it."""
-    identity = ntlm_authenticate_identity(payload)
-    if identity:
-        return f"{identity} (NTLM)"
-    if NTLM_SIG in payload:
-        return ""  # NTLM NEGOTIATE: the account comes in the bind after it
-    if any(oid in payload for oid in _KRB5_MECH_OIDS):
-        return "(Kerberos ticket)"
-    return "(in SASL token)"
+def _printable(value: bytes) -> str:
+    text = text_of(value)
+    return text if text.isprintable() and text else f"{len(value):,} bytes"
 
 
-def _ldap_filter_type(query: str) -> Optional[str]:
-    q = query.lower()
-    if "(objectclass=" in q:
-        return "objectClass"
-    if "(objectcategory=" in q:
-        return "objectCategory"
-    if "(samaccountname=" in q or "samaccountname=" in q:
-        return "sAMAccountName"
-    if "(userprincipalname=" in q or "userprincipalname=" in q:
-        return "userPrincipalName"
-    if "(member=" in q or "member=" in q:
-        return "member"
-    if "(memberof=" in q or "memberof=" in q:
-        return "memberOf"
-    if "mail=" in q:
-        return "mail"
-    if "dnshostname=" in q:
-        return "dNSHostName"
-    if "serviceprincipalname=" in q:
-        return "servicePrincipalName"
-    if "(cn=" in q or "cn=" in q:
-        return "cn"
-    if "(uid=" in q or "uid=" in q:
-        return "uid"
+def _shown(edit: Edit) -> str:
+    """The new value of an attribute, a password by its name only."""
+    name = edit.attribute.partition(";")[0].lower()
+    if name in _SECRET_ATTRIBUTES:
+        return f"{edit.attribute}: (a password)" if edit.values else edit.attribute
+    if name == "useraccountcontrol" and len(edit.values) == 1 and edit.values[0].isdigit():
+        number = int(edit.values[0])
+        return f"{edit.attribute}: {number}" + (f" ({', '.join(told)})" if (told := [text for flag, text in _FLAGS.items() if number & flag]) else "")
+    values = [_printable(value)[:120] for value in edit.values]
+    return f"{edit.attribute}: {some(values, 3)}" if values else edit.attribute
+
+
+def _itself(account: str, dn: str) -> bool:
+    """Whether an account writes to its own entry."""
+    name = leaf(account) if "=" in account else account.rpartition("\\")[2].partition("@")[0]
+    return bool(name) and name.rstrip("$").lower() == leaf(dn).lower()
+
+
+# --- what a change means ----------------------------------------------------------------
+class _Act(NamedTuple):
+    title: str
+    severity: str
+    attack: str
+
+
+_KEY_ADDED = _Act("Shadow credentials added", "high", "T1098")
+_ACTS_FOR_OTHERS = _Act("Account allowed to act for others", "high", "T1098")
+_POLICY = _Act("Group policy changed over LDAP", "warning", "T1484.001")
+_ROGUE = _Act("Rogue domain controller added", "high", "T1207")
+_PASSWORD_SET = _Act("Password set over LDAP", "high", "T1098")
+_TEMPLATE = _Act("Certificate template changed", "high", "T1649")
+_IMPORTANT = re.compile(
+    r"(?i)^(?:(?:domain|enterprise|schema|dns|group policy creator|enterprise key|key|hyper-v)? ?admin|administrators$|account operators|"
+    r"backup operators|server operators|print operators|group policy creator owners|dnsadmins|remote desktop users|domain controllers|"
+    r"cert publishers|exchange windows permissions|organization management)")
+_ADMIN_GROUPS = frozenset({b"512", b"516", b"518", b"519", b"521"})  # primary groups: Domain Admins, Controllers, Schema and Enterprise Admins
+
+
+def _judged(edit: Edit, dn: str, account: str) -> Optional[_Act]:
+    """What an edit does to the security of the domain; None for the
+    ordinary, and for what an account changes of itself."""
+    name = edit.attribute.partition(";")[0].lower()
+    values = [value.lower() for value in edit.values]
+    if edit.how == "delete" or not values:
+        return None
+    if name == "serviceprincipalname":
+        if any(value.startswith((_ROLE_OF_CONTROLLERS.encode(), b"gc/")) for value in values):
+            return _ROGUE
+        return None if _itself(account, dn) else _Act("Service name added to an account", "warning", "T1098")
+    if name == "msds-keycredentiallink":
+        return None if _itself(account, dn) else _KEY_ADDED
+    if name in ("msds-allowedtoactonbehalfofotheridentity", "msds-allowedtodelegateto"):
+        return _ACTS_FOR_OTHERS
+    if name in ("member", "uniquemember", "memberuid"):
+        return _Act("Member added to a group over LDAP", "high" if _IMPORTANT.match(leaf(dn)) else "warning", "T1098.007")
+    if name in ("userpassword", "unicodepwd", "unixuserpassword", "sambantpassword"):
+        return None if _itself(account, dn) else _PASSWORD_SET
+    if name == "useraccountcontrol" and values[0].isdigit():
+        flags = int(values[0])
+        if flags & 0x400000:
+            return _Act("Pre-authentication switched off", "high", "T1098")
+        if flags & 0x2000:
+            return _ROGUE
+        return _ACTS_FOR_OTHERS if flags & (0x80000 | 0x1000000) else None
+    if name == "primarygroupid" and values[0] in _ADMIN_GROUPS:
+        return _Act("Member added to a group over LDAP", "high", "T1098.007")
+    if name in ("scriptpath", "mstsinitialprogram"):
+        return _Act("Logon script set for an account", "high", "T1037.003")
+    if name == "sidhistory":
+        return _Act("SID history written", "high", "T1134.005")
+    if name == "altsecurityidentities":
+        return _Act("Certificate tied to an account", "high", "T1098")
+    if name == "ntsecuritydescriptor":
+        return _Act("Permissions of an entry changed", "high" if leaf(dn).lower() == "adminsdholder" else "warning", "T1098")
+    if name in ("gplink", "gpcfilesyspath", "gpcmachineextensionnames", "gpcuserextensionnames"):
+        return _POLICY
+    if name == "versionnumber" and ",cn=policies," in dn.lower():
+        return _POLICY
+    if ",cn=certificate templates," in dn.lower() and name.startswith(("mspki-", "pki")):
+        return _TEMPLATE
     return None
+
+
+def _judged_entry(message: LdapMessage) -> Tuple[str, Optional[_Act]]:
+    """(what kind of entry is added, what that means)"""
+    listed = [value for edit in message.edits if edit.attribute.lower() == "objectclass" for value in edit.values]
+    classes, dn = {value.lower() for value in listed}, message.dn.lower()
+    if b"server" in classes and ",cn=sites,cn=configuration," in dn or b"ntdsdsa" in classes:
+        return "server of a site", _ROGUE
+    if b"computer" in classes:
+        return "computer", _Act("Computer added to the domain", "low", "")
+    if classes & {b"user", b"inetorgperson", b"posixaccount", b"msds-managedserviceaccount", b"msds-groupmanagedserviceaccount"}:
+        return "user", _Act("Account created over LDAP", "high", "T1136.002")
+    if b"dnsnode" in classes:
+        return "DNS record", _Act("DNS record added to the directory", "warning", "T1557")
+    if b"grouppolicycontainer" in classes:
+        return "group policy", _POLICY
+    return listed[-1].decode("latin-1") if listed else "entry", None  # the last one is the most precise
+
+
+# --- reading ------------------------------------------------------------------------------
+_CLEAR_PORTS = PORTS
+_LDAP_PORTS = PORTS | TLS_PORTS
+
+
+@dataclass
+class _Edited:
+    """A change with what is needed to judge it, once it is known who made it."""
+
+    change: LdapChange
+    session: _Session
+    edit: Optional[Edit] = None
+    act: Optional[_Act] = None
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.streams = Directions(lambda: Messages(message_size))
+        self.links: Dict[Tuple[str, int, str, int], _Link] = {}
+        self.found_ports: set[Tuple[str, int]] = set()  # servers on ports of their own
+        self.sessions: List[_Session] = []
+        self.searches: Dict[tuple, Tuple[LdapSearch, _Session, _Origin]] = {}
+        self.changes: List[_Edited] = []
+        self.secrets: List[Tuple[str, str, str, str, _Session, _Origin, bool]] = []
+        self.counts: Counter[str] = Counter()
+        self.clients: Counter[str] = Counter()
+        self.servers: Counter[str] = Counter()
+        self.connections: Counter[str] = Counter()
+        self.entries: Dict[str, Counter[str]] = {name: Counter() for name in ("Users", "Computers", "Groups", "Service names")}
+        self.read_secrets: Dict[Tuple[int, str], Tuple[_Session, _Origin, List[str]]] = {}  # by session and attribute: of which entries
+        self.java: Dict[Tuple[str, str], List] = {}
+        self.malformed: Dict[Tuple[str, str], List] = {}
+        self.outside: Dict[Tuple[str, str], List] = {}
+        self.open_to_all: Dict[Tuple[str, str], List] = {}
+        self.pings = self.dropped = 0
+        self.first_seen: Optional[float] = None
+        self.last_seen: Optional[float] = None
+
+    def wants(self, sport: int, dport: int) -> bool:
+        return not _LDAP_PORTS.isdisjoint((sport, dport)) or any(port in (sport, dport) for _server, port in self.found_ports)
+
+    def feed(self, segment: tuple, origin: _Origin) -> None:
+        is_tcp, src, dst, sport, dport, seq, flags, data, lost = segment
+        if is_tcp and _LDAP_PORTS.isdisjoint((sport, dport)) and (src, sport) not in self.found_ports and (dst, dport) not in self.found_ports:
+            if not _opens(data):
+                return
+            self.found_ports.add((dst, dport))
+        asks = (dst, dport) in self.found_ports or dport in _LDAP_PORTS and (src, sport) not in self.found_ports
+        ends = (src, sport, dst, dport) if asks else (dst, dport, src, sport)
+        if ends[1] < 1024 and ends not in self.links and data[:1] != b"\x30":
+            return  # another service, and a client of it that happens to use the port
+        if not is_tcp:
+            if data and not _CLEAR_PORTS.isdisjoint((sport, dport)):
+                self._datagram(ends, asks, data, origin)
+            return
+        key = (ends, asks)
+        if flags & 0x02:
+            if self.streams.opens(key, seq):
+                self._read(self.streams.restart(key))
+                if asks:
+                    self._close(ends)
+                    self.links[ends] = _Link(ends, origin)
+                    self.links[ends].from_start = True
+            return
+        if not data:
+            return
+        link = self.links.get(ends)
+        if link is None:
+            link = self.links[ends] = _Link(ends, origin)
+        link.used = True
+        if link.protection == TLS or data[:2] == b"\x16\x03" and not self.streams.begun(key):
+            link.protection = TLS
+            _span(self, origin.ts)
+            return
+        self._read(self.streams.feed(key, seq, data, lost, origin))
+
+    def _read(self, pieces: Iterable[Piece]) -> None:
+        for data, whole, key, origin in pieces:
+            if not data:
+                continue
+            ends, asks = key
+            link = self.links.get(ends)
+            if link is None:
+                link = self.links[ends] = _Link(ends, origin)
+            if not whole:
+                if link.session.accepted and ":" not in link.session.how and link.session.how not in _WITHOUT_LAYER:
+                    link.protection = SEALED  # by a mechanism that is not known here
+                    self.counts["(sealed)"] += 1
+                elif data[:1] == b"\x30" and asks:
+                    self._malformed(link, data, origin)
+                continue
+            if data[:1] != b"\x30":
+                data, link.protection = unwrapped(data[4:])
+                if not data:
+                    self.counts["(sealed)"] += 1
+                    self._seen(link, origin)
+                    continue
+            at = 0
+            while at < len(data):
+                message, following = read_message(data, at)
+                if message is None:
+                    if asks:
+                        self._malformed(link, data[at:], origin)
+                else:
+                    self._message(link, message, asks, origin)
+                at = following
+
+    def _seen(self, link: _Link, origin: _Origin) -> None:
+        _span(self, origin.ts)
+        self.clients[link.client] += 1
+        self.servers[link.server] += 1
+
+    def _malformed(self, link: _Link, data: bytes, origin: _Origin) -> None:
+        self._seen(link, origin)
+        self.counts["(malformed)"] += 1
+        self.malformed.setdefault((link.client, link.server), [0, origin, link.port])[0] += 1
+
+    def _datagram(self, ends: tuple, asks: bool, data: bytes, origin: _Origin) -> None:
+        """LDAP over UDP: how clients find a domain controller (MS-ADTS 6.3)."""
+        message = read_message(data)[0]
+        if message is None:
+            return
+        _span(self, origin.ts)
+        self.counts[message.op] += 1
+        if asks:
+            self.pings += message.op == "SearchRequest"
+        elif is_outside(ends[0], ends[2]):
+            self.outside.setdefault((ends[0], ends[2]), [0, origin, "UDP"])[0] += 1
+
+    def _close(self, ends: tuple) -> None:
+        link = self.links.pop(ends, None)
+        if link is not None:
+            self._end(link)
+
+    def _end(self, link: _Link) -> None:
+        if link.used:
+            self.connections[link.protection] += 1
+        for asked in link.pending.values():
+            for row in asked.rows:
+                if isinstance(row, LdapSearch):
+                    row.unanswered_count += 1
+                else:
+                    row.outcome = "no answer captured"
+        if link.binding is not None:
+            self.sessions.append(link.binding)
+
+    # --- one message ----------------------------------------------------------------------
+    def _message(self, link: _Link, message: LdapMessage, asks: bool, origin: _Origin) -> None:
+        self._seen(link, origin)
+        self.counts[message.op] += 1
+        op = message.op
+        if asks != (op.endswith("Request")):
+            return  # a request from a server is none
+        if op == "BindRequest":
+            self._bind(link, message, origin)
+        elif op == "SearchRequest":
+            self._search(link, message, origin)
+        elif op in ("ModifyRequest", "AddRequest", "DelRequest", "ModifyDNRequest"):
+            self._change(link, message, origin)
+        elif op == "ExtendedRequest":
+            link.pending[message.message_id] = _Asked(message, link.session, origin)
+            if message.name == "PasswordModify" and message.password:
+                self.secrets.append(("written", message.dn or "its own", "userPassword", message.password, link.session, origin, False))
+        elif op == "SearchResultEntry":
+            asked = link.pending.get(message.message_id)
+            self._entry(link, message, asked, origin)
+        elif message.result_code is not None:
+            self._result(link, message, origin)
+
+    def _bind(self, link: _Link, message: LdapMessage, origin: _Origin) -> None:
+        if link.binding is None:
+            link.binding = _Session(link, origin)
+        session = link.binding
+        kind, _colon, mechanism = message.auth.partition(":")
+        if kind == "simple":
+            session.how = CLEAR_TEXT if message.password else "no password" if message.dn else "anonymous"
+            session.account = message.dn if message.password else ""
+            if message.password:
+                self.secrets.append(("bind", message.dn, "", message.password, session, origin, True))
+        else:
+            session.how = mechanism or message.auth
+            session.account = message.sasl_user or session.account
+            if message.password:
+                self.secrets.append(("PLAIN bind", message.sasl_user, "", message.password, session, origin, True))
+        session.secret, session.goes_on = message.password, message.auth in ("sicily:discovery", "sicily:negotiation")
+
+    def _result(self, link: _Link, message: LdapMessage, origin: _Origin) -> None:
+        code = message.result_code or 0
+        if message.op == "BindResponse":
+            session = link.binding
+            if session is None:  # the capture begins in the middle of a logon
+                link.session.how = link.session.how or "before the capture"
+                return
+            if code == 14 or not code and session.goes_on:
+                return
+            session.accepted, session.code, session.reason, session.answered = code == 0, code, bind_refusal(code, message.diagnostic), origin.packet
+            self.sessions.append(session)
+            link.binding = None
+            if session.accepted:
+                link.session = session
+            return
+        asked = link.pending.pop(message.message_id, None)
+        if asked is None:
+            return
+        fine = code in (0, 5, 6)
+        for row in asked.rows:
+            if isinstance(row, LdapChange):
+                row.accepted, row.outcome = fine, "accepted" if fine else f"refused ({result_name(code)})"
+            elif not fine:
+                row.failed_count += 1
+                row.reasons[result_name(code)] += 1
+        if message.op == "ExtendedResponse" and asked.message.name == "StartTLS" and fine:
+            link.protection = TLS
+
+    def _search(self, link: _Link, message: LdapMessage, origin: _Origin) -> None:
+        attributes = ", ".join(message.attributes)
+        key = (id(link.session), message.dn, message.scope, message.filter, attributes)
+        known = self.searches.get(key)
+        if known is None:
+            if len(self.searches) >= MAX_ROWS:
+                self.dropped += 1
+                link.pending[message.message_id] = _Asked(message, link.session, origin)
+                return
+            row = LdapSearch(link.client, link.server, "", message.dn, message.scope, message.filter, attributes)
+            known = self.searches[key] = (row, link.session, origin)
+        known[0].asked_count += not message.goes_on
+        _span(known[0], origin.ts)
+        link.pending[message.message_id] = _Asked(message, link.session, origin, (known[0],))
+
+    def _change(self, link: _Link, message: LdapMessage, origin: _Origin) -> None:
+        found: List[_Edited] = []
+
+        def tell(what: str, detail: str, edit: Optional[Edit] = None, act: Optional[_Act] = None) -> None:
+            change = LdapChange(origin.ts, origin.packet, link.client, link.server, "", what, message.dn, detail)
+            found.append(_Edited(change, link.session, edit, act))
+
+        if message.op == "AddRequest":
+            kind, act = _judged_entry(message)
+            told = [_shown(edit) for edit in message.edits if edit.attribute.lower() in _TELLING]
+            tell("Entry added", ", ".join([kind, *told]), act=act)
+        elif message.op == "ModifyRequest":
+            for edit in message.edits:
+                tell("Attribute deleted" if edit.how == "delete" else "Attribute written", _shown(edit), edit)
+        elif message.op == "DelRequest":
+            tell("Entry deleted", "")
+        else:
+            tell("Entry renamed", " under ".join(message.attributes))
+        for edit in message.edits:
+            if edit.attribute.partition(";")[0].lower() in _READABLE and edit.how != "delete":
+                self._passwords("written", message.dn, edit.attribute, edit.values, link.session, origin)
+        kept = found[: max(0, MAX_ROWS - len(self.changes))]
+        self.dropped += len(found) - len(kept)
+        self.changes += kept
+        link.pending[message.message_id] = _Asked(message, link.session, origin, tuple(item.change for item in kept))
+
+    def _entry(self, link: _Link, message: LdapMessage, asked: Optional[_Asked], origin: _Origin) -> None:
+        for row in asked.rows if asked is not None else ():
+            row.entry_count += 1
+        lowered = {name.partition(";")[0].lower(): values for name, values in message.values.items()}
+        classes = {value.lower() for value in lowered.get("objectclass", [])}
+        for value in lowered.get("samaccountname", [])[:1] or lowered.get("uid", [])[:1]:
+            name = text_of(value)
+            kind = "Computers" if b"computer" in classes or name.endswith("$") else "Groups" if b"group" in classes else "Users"
+            self._name(kind, name)
+        for value in lowered.get("serviceprincipalname", []):
+            self._name("Service names", text_of(value))
+        session = asked.session if asked is not None else link.session
+        for attribute in lowered.keys() & _SECRET_ATTRIBUTES.keys():
+            values = [value for value in lowered[attribute] if value]
+            if values:
+                self.read_secrets.setdefault((id(session), attribute), (session, origin, []))[2].append(message.dn)
+                if attribute in _READABLE:
+                    self._passwords("returned", message.dn, attribute, values, session, origin)
+        if {"javaclassname", "javacodebase", "javafactory", "javaserializeddata"} & lowered.keys():
+            told = self.java.setdefault((link.client, link.server), [0, origin, link.port, lowered])
+            told[0] += 1
+        if message.dn:
+            nobody = not session.how and link.from_start and link.protection == CLEAR or session.how in ("anonymous", "no password")
+            if nobody and asked is not None and asked.message.dn:
+                self.open_to_all.setdefault((link.client, link.server), [0, origin])[0] += 1
+            if is_outside(link.client, link.server):
+                self.outside.setdefault((link.client, link.server), [0, origin, "TCP"])[0] += 1
+
+    def _passwords(self, kind: str, dn: str, attribute: str, values: Iterable[bytes], session: _Session, origin: _Origin) -> None:
+        self.secrets += [(kind, dn, attribute, _password_text(attribute, value), session, origin, False) for value in values]
+
+    def _name(self, kind: str, name: str) -> None:
+        names = self.entries[kind]
+        if name in names or len(names) < _NAMES:
+            names[name] += 1
+
+    def finish(self) -> None:
+        self._read(self.streams.finish())
+        for ends in list(self.links):
+            self._close(ends)
+
+
+def _password_text(attribute: str, value: bytes) -> str:
+    if attribute.lower() == "unicodepwd":  # UTF-16 between quotation marks (MS-ADTS 3.1.1.3.1.5.1)
+        return value.decode("utf-16le", "replace").strip('"')
+    return text_of(value)
+
+
+def _opens(data: bytes) -> bool:
+    """Whether a client begins to speak LDAP: a logon, or a search."""
+    if data[:1] != b"\x30" or len(data) < 12:
+        return False
+    message = read_message(data)[0]
+    if message is None or message.truncated:
+        return False
+    return message.op == "SearchRequest" or message.op == "BindRequest" and message.auth != "" and b"\x02\x01\x03" in data[:24]  # version 3
+
+
+# --- findings --------------------------------------------------------------------------------
+_NOT_THE_LOGON = frozenset({1, 2, 7, 8, 13, 51, 52, 80})  # results that say nothing about account or password
+_NAME_ASKED = re.compile(r"\((samaccountname|cn|name|uid|mail|displayname|userprincipalname|dnshostname|anr)=([^()]*)\)", re.I)
+_LISTED, _SOON, _FUZZED = 5, 60.0, 10  # names that make a list; seconds; malformed requests
+_TILLS = frozenset({"pos", "reg", "cash", "lane", "store", "retail", "boh", "aloha", "micros", "term", "till", "checkout"})
+_ADMINISTRATORS = frozenset({
+    "administrator", "administrateur", "administrador", "amministratore", "administratör", "administrátor", "adminisztrátor", "administratorius",
+    "järjestelmänvalvoja", "администратор", "адміністратор", "správca", "yönetici", "管理员", "管理員", "stjórnandi", "riarthóir",
+    "hallintomies",
+})
+_UAC = r"useraccountcontrol:1\.2\.840\.113556\.1\.4\.803:="
+_WEAK_SPOTS = (  # in a filter, in small letters: what is looked for
+    (re.compile(r"\(serviceprincipalname=\*\)"), "accounts with a service name (for Kerberoasting)"),
+    (re.compile(_UAC + r"4194304\)"), "accounts without pre-authentication (for AS-REP roasting)"),
+    (re.compile(_UAC + r"(?:524288|16777216)\)|\(msds-allowedto(?:delegateto|actonbehalfofotheridentity)=\*\)"), "accounts that may act for others"),
+    (re.compile(_UAC + r"32\)"), "accounts that need no password"),
+    (re.compile(r"\(admincount=1\)"), "administrators"),
+    (re.compile(r"\((?:ms-mcs-admpwd|mslaps-(?:encrypted)?password)=\*\)"), "computers with a LAPS password"),
+    (re.compile(r"\((?:description|info|comment)=\*(?:pass|pwd)[^()]*\)"), "passwords in descriptions"),
+)
+_EVERYBODY = re.compile(
+    r"\((?:objectcategory=(?:cn=)?(?:person|user)\b[^()]*|objectclass=(?:user|person|inetorgperson|posixaccount)|samaccounttype=805306368|"
+    r"samaccountname=\*)\)")
+_JAVA = {
+    "javaserializeddata": "a serialized object", "javacodebase": "a class to load from elsewhere", "javafactory": "a factory class",
+    "javaclassname": "a class",
+}
+
+
+def _finding(
+    severity: str, title: str, src: str, dst: str, origin: _Origin, details: str, attack: str = "", evidence: Iterable[str] = ()
+) -> Dict[str, object]:
+    item: Dict[str, object] = {
+        "severity": severity, "summary": title, "details": details, "src": src, "dst": dst, "ts": origin.ts, "packet": origin.packet,
+    }
+    for key, value in (("attack", attack), ("evidence", list(evidence))):
+        if value:
+            item[key] = value
+    return item
+
+
+def _short(account: str) -> str:
+    return leaf(account) if "=" in account else account
+
+
+def _by(account: str) -> str:
+    return f" as {_short(account)}" if account else ""
+
+
+def _entries(count: int) -> str:
+    return plural(count, "entry", "entries")
+
+
+def _tried(read: _Reader) -> Iterable[Dict[str, object]]:
+    tries, failed = [], defaultdict(list)
+    written: Dict[str, str] = {}  # account in small letters -> as it was written first
+    for session in read.sessions:
+        if session.account and session.accepted is not None and (session.accepted or session.code not in _NOT_THE_LOGON):
+            account = written.setdefault(session.account.lower(), session.account)
+            tries.append(Try(session.link.client, session.link.server, session.accepted, account, session.secret or None, *session.origin))
+            if not session.accepted:
+                failed[session.link.client].append(session)
+    guessers = set()
+    for item in guessing_findings("LDAP", tries):
+        guessers.add(item["src"])
+        text, found, won = str(item["details"]).partition("; let in as ")  # what was found out comes first
+        yield {**item, "details": f"let in as {won}; {text}" if found else text}
+    for client, sessions in failed.items():
+        if client not in guessers:
+            reasons: Counter[Tuple[str, str]] = Counter((session.account, session.reason) for session in sessions)
+            told = [f"{_short(account)}: {why}{f' ({count:,})' if count > 1 else ''}" for (account, why), count in reasons.items()]
+            yield _finding("low", "LDAP logon refused", client, sessions[0].link.server, sessions[0].origin, some(told, 4), evidence=told[4:16])
+
+
+def _secrets_read(read: _Reader) -> Iterable[Dict[str, object]]:
+    """Passwords that the directory keeps, handed to whoever asked."""
+    got: Dict[Tuple[str, str], List] = defaultdict(list)
+    for (_session, attribute), (session, origin, entries) in read.read_secrets.items():
+        got[(session.link.client, session.link.server)].append((attribute, session, origin, entries))
+    for (client, server), rows in got.items():
+        entries = list(dict.fromkeys(name for _attribute, _session, _origin, names in rows for name in names))
+        kinds = list(dict.fromkeys(_SECRET_ATTRIBUTES[attribute] for attribute, *_rest in rows))
+        yield _finding("high" if len(entries) > 2 else "warning", "Passwords read from the directory", client, server, rows[0][2],
+                       f"{some(kinds, 2)} of {_entries(len(entries))} ({some(map(leaf, entries), 3)}){_by(rows[0][1].account)}", "T1555",
+                       [f"{attribute} of {some(names, 6)}, first in packet {origin.packet:,}" for attribute, _session, origin, names in rows])
+    asked: Dict[Tuple[str, str], List] = defaultdict(list)
+    for row, _session, origin in read.searches.values():
+        wanted = {name.strip().lower() for name in row.attributes.split(",")} & _ONLY_FOR_ADMINS
+        if wanted and (row.client, row.server) not in got:
+            asked[(row.client, row.server)].append((wanted, row, origin))
+    for (client, server), rows in asked.items():
+        names = sorted({_SECRET_ATTRIBUTES[name] for wanted, _row, _origin in rows for name in wanted})
+        yield _finding("low", "Passwords asked for in the directory", client, server, rows[0][2],
+                       f"{some(names, 3)}{_by(rows[0][1].account)}: none came back",
+                       evidence=[f"{row.filter}, packet {origin.packet:,}" for _wanted, row, origin in rows[:8]])
+
+
+def _changed(read: _Reader) -> Iterable[Dict[str, object]]:
+    groups: Dict[Tuple[str, str, _Act], List[_Edited]] = defaultdict(list)
+    for item in read.changes:
+        act = item.act or (_judged(item.edit, item.change.target, item.session.account) if item.edit is not None else None)
+        if act is not None:
+            groups[(item.change.client, item.change.server, act)].append(item)
+    for (client, server, act), items in groups.items():
+        changes = [item.change for item in items]
+        refused = all(change.accepted is False for change in changes)
+        first = changes[0]
+        text = f"{leaf(first.target)}: {first.detail}{_by(first.account)}, {first.outcome}"
+        text += (f"; {len(changes) - 1:,} more" if len(changes) > 1 else "") + (", as DCShadow does" if act is _ROGUE else "")
+        title, severity, attack = (f"{act.title}, refused", _LOWER[act.severity], "") if refused else act
+        yield _finding(severity, title, client, server, _Origin(first.packet, first.ts), text, attack,
+                       [f"{change.target}: {change.detail}, {change.outcome}, packet {change.packet:,}" for change in changes[:12]])
+
+
+def _searched(read: _Reader) -> Iterable[Dict[str, object]]:
+    """Who looks for what attackers need: weak spots, all accounts, names from a list."""
+    spots: Dict[Tuple[str, str], Dict[str, List]] = defaultdict(dict)
+    everybody: Dict[Tuple[str, str], List] = defaultdict(list)
+    lists: Dict[Tuple[str, str], Dict[str, List]] = defaultdict(dict)  # name asked for -> [searches, entries, first, last]
+    for row, session, origin in read.searches.values():
+        ends, text = (row.client, row.server), row.filter.lower()
+        if row.scope == "base":
+            continue
+        looked = [what for pattern, what in _WEAK_SPOTS if pattern.search(text)]
+        for what in looked:
+            spots[ends].setdefault(what, []).append((row, session, origin))
+        if "ntsecuritydescriptor" in row.attributes.lower() and not looked and _EVERYBODY.search(text):
+            spots[ends].setdefault("the permissions of all accounts (as BloodHound does)", []).append((row, session, origin))
+        names = [found[2] for found in _NAME_ASKED.finditer(text) if found[2] != "*"]
+        if len(names) == 1:
+            known = lists[ends].setdefault(names[0], [0, 0, origin, origin, session])
+            known[0], known[1] = known[0] + row.asked_count, known[1] + row.entry_count
+            known[2], known[3] = min(known[2], origin), max(known[3], origin)
+        elif not names and not looked and _EVERYBODY.search(text):
+            everybody[ends].append((row, session, origin))
+    for (client, server), found in spots.items():
+        rows = [entry for listed in found.values() for entry in listed]
+        row, session, origin = min(rows, key=lambda entry: entry[2])
+        yield _finding("warning", "Weak spots searched for in the directory", client, server, origin,
+                       f"{some(found, 2)}{_by(session.account)}; {_entries(sum(entry[0].entry_count for entry in rows))} came back", "T1087.002",
+                       [f"{entry[0].filter}, packet {entry[2].packet:,}" for entry in rows[:8]])
+    for (client, server), rows in everybody.items():
+        row, session, origin = min(rows, key=lambda entry: entry[2])
+        entries = sum(entry[0].entry_count for entry in rows)
+        severity, title, attack = ("warning", "Accounts listed over LDAP", "T1087.002") if entries else ("low", "Accounts asked for over LDAP", "")
+        yield _finding(severity, title, client, server, origin,
+                       f"{_entries(entries) if entries else 'nothing came back'} for {row.filter[:90]}{_by(session.account)}", attack,
+                       [f"{entry[0].filter}, packet {entry[2].packet:,}" for entry in rows[:8]])
+    for (client, server), names in lists.items():
+        if read.malformed.get((client, server), [0])[0] >= _FUZZED:
+            continue  # a fuzzer fills in anything
+        patterns = [name for name in names if "*" in name]
+        vain = [name for name, known in names.items() if not known[1]]
+        times = [known[at].ts for known in names.values() for at in (2, 3) if known[at].ts is not None]
+        quick = bool(times) and max(times) - min(times) <= _SOON
+        if len(patterns) < _LISTED and not (len(names) >= _LISTED and quick and len(vain) * 5 >= len(names) * 4):
+            continue
+        listed = patterns if len(patterns) >= _LISTED else list(names)
+        plain = {name.strip("*") for name in listed}
+        tills, admins = len(plain & _TILLS) >= 4, len(plain & _ADMINISTRATORS) >= 4
+        about = ": what systems at a point of sale are called, as TrickBot asks" if tills else ""
+        about = ": the administrator in several languages, as TrickBot asks" if admins else about
+        within = f" within {format_duration(max(times) - min(times))}" if quick and len(times) > 1 else ""
+        first = min(names.values(), key=lambda known: known[2])
+        yield _finding("high" if tills or admins else "warning", "Names tried in the directory", client, server, first[2],
+                       f"{plural(len(listed), 'name')}{within}: {some(listed, 4)}{about}{_by(first[4].account)}; "
+                       f"{_entries(sum(known[1] for known in names.values()))} came back", "T1087.002",
+                       [f"{name}: {_entries(known[1])}, packet {known[2].packet:,}" for name, known in list(names.items())[:24]])
+
+
+def _odd(read: _Reader) -> Iterable[Dict[str, object]]:
+    for (client, server), (count, origin, port) in read.malformed.items():
+        if count >= _FUZZED:
+            yield _finding("high", "Malformed LDAP requests", client, server, origin,
+                           f"{plural(count, 'request')} to port {port} that are no valid LDAP: as from a fuzzer, or an attack on the parser", "T1210")
+    for (client, server), (count, origin, port, values) in read.java.items():
+        kinds = [text for name, text in _JAVA.items() if name in values]
+        away = is_public_ip(server) or port not in PORTS
+        code = next((text_of(values[name][0]) for name in ("javacodebase", "javafactory", "javaclassname") if values.get(name)), "")
+        what = kinds[0] + (f" ({code[:70]})" if code else "")
+        yield _finding("high" if away else "warning", "Java object handed out by an LDAP server", server, client, origin,
+                       f"port {port}: {what}; {plural(count, 'answer')}, as an attack through JNDI (Log4Shell) needs it", "T1203")
+    for (client, server), (count, origin, carrier) in read.outside.items():
+        text = f"{plural(count, 'answer')} over {carrier} to a public address"
+        yield _finding("warning", "Directory answers the internet", client, server, origin,
+                       text + (": small requests with a forged sender flood others" if carrier == "UDP" else ""))
+    for (client, server), (count, origin) in read.open_to_all.items():
+        if (client, server) not in read.outside and (client, server) not in read.java and not is_public_ip(server):
+            yield _finding("low", "Directory open without a logon", client, server, origin,
+                           f"{_entries(count)} returned to a client that had not logged on")
+
+
+def _given_away(secrets: List[LdapSecret]) -> List[Dict[str, object]]:
+    """What ``--creds`` makes of the passwords, told here under its name."""
+    from .cred_sources import ldap_hit
+    from .creds import judged_elsewhere
+
+    return judged_elsewhere(map(ldap_hit, secrets))
+
+
+# --- the analysis ------------------------------------------------------------------------------
+def _name_accounts(read: _Reader, path: Path, packets: Optional[List[object]], meta: Optional[PcapMeta]) -> List[str]:
+    """Who logged on with a token of NTLM or Kerberos."""
+    tokens = analyze_logon_tokens(path, show_status=False, packets=packets, meta=meta)
+    holders = analyze_kerberos(path, show_status=False, packets=packets, meta=meta).holders
+    by_ends: Dict[tuple, List[Tuple[int, str, str]]] = defaultdict(list)
+    for logon in tokens.logons:
+        if logon.ticket is not None:
+            shown = logon.ticket.ticket
+            by_ends[logon.ends].append((logon.packet, holders.get(shown.mark.hex(), "") if shown else "", "Kerberos"))
+        elif logon.proof is not None:
+            by_ends[logon.ends].append((logon.packet, logon.proof.account, "NTLM"))
+    for session in read.sessions:
+        if session.how in ("NTLM", "GSSAPI", "GSS-SPNEGO", "GSS-SPNEGO "):
+            last = session.answered or float("inf")
+            own = [token for token in by_ends.get(session.link.ends, ()) if session.origin.packet <= token[0] <= last]
+            if own:
+                _packet, session.account, session.how = own[-1]
+    return tokens.errors
 
 
 @memoize_analysis
 def analyze_ldap(
     path: Path,
     show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
+    packets: Optional[List[object]] = None,
+    meta: Optional[PcapMeta] = None,
 ) -> LdapAnalysis:
-    errors: List[str] = []
-    detections: List[Dict[str, object]] = []
-    anomalies: List[str] = []
-
-    def _busy(desc: str, func, *args, **kwargs):
-        return run_with_busy_status(
-            path, show_status, f"LDAP: {desc}", func, *args, **kwargs
-        )
-
-
-
-    total_packets = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    servers = Counter()
-    clients = Counter()
-    service_counts = Counter()
-    response_codes = Counter()
-    ldap_error_codes = Counter()
-    request_counts = Counter()
-    http_methods = Counter()
-    http_clients = Counter()
-    urls = Counter()
-    user_agents = Counter()
-    ldap_queries = Counter()
-    ldap_filter_types = Counter()
-    ldap_users = Counter()
-    ldap_systems = Counter()
-    secrets = Counter()
-    secret_records: List[Dict[str, object]] = []
-    ldap_binds = Counter()
-    suspicious_attributes = Counter()
-    public_endpoints = Counter()
-    bind_buckets: dict[tuple[str, int], int] = defaultdict(int)
-    bind_identities: list[dict[str, object]] = []
-    bind_index: dict[tuple[str, str, int, str, str], int] = {}  # bind key -> bind_identities row
-    pending_binds: dict[tuple[str, int, str, int, int], int] = {}  # (flow, messageID) -> row
-    user_evidence: list[dict[str, object]] = []
-    user_evidence_seen: set[tuple[str, str, int, str, str, str]] = set()
-    cleartext_packets = 0
-    ldaps_packets = 0
-    operations: Counter[str] = Counter()
-    search_requests: List[Dict[str, object]] = []
-    writes: List[Dict[str, object]] = []
-    entries_returned = 0
-    spns: Counter[str] = Counter()
-    diagnostics: Counter[str] = Counter()
-    convos: Dict[Tuple[str, str, int, str], int] = defaultdict(int)
-    artifacts: set[str] = set()
-    udp_ldap_seen = False
-    early_context: List[str] = []  # benign context noted before the list exists
-
-    def _mark_window(ts: Optional[float]) -> None:
-        # The report window spans LDAP traffic, not every packet in scope.
-        nonlocal first_seen, last_seen
-        if ts is None:
-            return
-        if first_seen is None or ts < first_seen:
-            first_seen = ts
-        if last_seen is None or ts > last_seen:
-            last_seen = ts
-
+    read = _Reader()
+    total = skipped = 0
+    first_error = ""
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        total_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-
-        if not src_ip or not dst_ip:
-            continue
-
+        total += 1
         if type(pkt) is LitePacket:
-            if _lite_not_ldap(pkt, src_ip, dst_ip):
+            ports = pkt.lite_ports()
+            if ports is None:
                 continue
-            pkt = pkt.materialize()
+            if ports is not UNSUPPORTED and not read.wants(ports[1], ports[2]):
+                if not ports[0] or pkt.original[ports[7] : ports[7] + 1] != b"\x30":
+                    continue
+        segment = transport_of(pkt)
+        if segment is None or not (read.wants(segment[3], segment[4]) or segment[0] and segment[7][:1] == b"\x30"):
+            continue
+        try:
+            read.feed(segment, _Origin(frame_number(pkt, total), safe_float(getattr(pkt, "time", None))))
+        except Exception as exc:  # noqa: BLE001 -- one malformed packet must not end the pass
+            skipped += 1
+            first_error = first_error or f"{type(exc).__name__}: {exc}"
+    read.finish()
+    errors = [f"{plural(skipped, 'packet')} skipped after a parse error (first: {first_error}); counts are lower bounds."] if skipped else []
+    errors += _name_accounts(read, path, packets, meta)
+    if read.dropped:
+        dropped = plural(read.dropped, "search or change", "searches and changes")
+        errors.append(f"{dropped} not listed: more than {MAX_ROWS:,} different ones (PCAPPER_MAX_LDAP_ROWS).")
 
-        if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-            tcp_layer = pkt[TCP]  # type: ignore[index]
-            sport = int(getattr(tcp_layer, "sport", 0) or 0)
-            dport = int(getattr(tcp_layer, "dport", 0) or 0)
-            ldap_roles = _ldap_roles(src_ip, dst_ip, sport, dport)
-            if ldap_roles is not None:
-                client_ip, server_ip, server_port = ldap_roles
-                client_port = sport if src_ip == client_ip else dport
-                _mark_window(ts)
-                counter_inc(servers, server_ip)
-                counter_inc(clients, client_ip)
-                counter_inc(request_counts, "LDAP Traffic")
-                counter_inc(service_counts, f"TCP/{server_port}")
-                counter_inc(convos, (client_ip, server_ip, server_port, "TCP"))
-                if server_port in LDAP_CLEAR_PORTS:
-                    cleartext_packets += 1
-                if server_port in {636, 3269}:
-                    ldaps_packets += 1
-                if _is_public_ip(src_ip):
-                    counter_inc(public_endpoints, src_ip)
-                if _is_public_ip(dst_ip):
-                    counter_inc(public_endpoints, dst_ip)
-
-            payload = transport_payload(tcp_layer)
-            if payload and payload.startswith(_HTTP_REQUEST_STARTS):
-                url, ua, method = _parse_http_request(payload)
-                if url:
-                    counter_inc(urls, url)
-                if ua:
-                    counter_inc(user_agents, ua)
-                if method:
-                    counter_inc(http_methods, method)
-                counter_inc(http_clients, src_ip)
-
-            if payload and ldap_roles is not None:
-                decoded = False
-                for msg in iter_ldap_messages(payload):
-                    decoded = True
-                    counter_inc(operations, f"{msg.op} ({msg.name})" if msg.name else msg.op)
-                    key = REQUEST_KEYS.get(msg.op)
-                    if key:
-                        counter_inc(request_counts, key)
-                    where = {"ts": ts, "client": client_ip, "server": server_ip, "port": server_port}
-                    if msg.op == "BindRequest":
-                        # An empty name is anonymous only for a simple bind; a SASL
-                        # bind (GSS-SPNEGO, Windows' default) carries the account
-                        # inside its token, not in the bind name.
-                        identity = msg.dn or ("(anonymous)" if msg.auth == "simple" else _sasl_identity(payload))
-                        if identity:
-                            counter_inc(ldap_binds, f"{identity} [{msg.auth}]" if msg.auth else identity)
-                            bind_key = (client_ip, server_ip, server_port, identity, msg.auth)
-                            row = bind_index.get(bind_key)
-                            if row is None and len(bind_identities) < MAX_LDAP_RECORDS:
-                                row = bind_index[bind_key] = len(bind_identities)
-                                bind_identities.append({
-                                    "src_ip": client_ip, "dst_ip": server_ip, "dst_port": server_port,
-                                    "protocol": "TCP", "identity": identity, "auth": msg.auth, "ts": ts,
-                                    "binds": 0, "ok": 0, "failed": 0, "reasons": {},
-                                })
-                            if row is not None:
-                                bind_identities[row]["binds"] = int(bind_identities[row].get("binds", 0)) + 1
-                                pending_binds[(client_ip, client_port, server_ip, server_port, msg.message_id)] = row
-                        if msg.password:
-                            bind_kind = "SASL PLAIN bind" if msg.sasl_user else "simple bind"
-                            bind_user = msg.sasl_user or identity
-                            counter_inc(secrets, f"{bind_kind} {bind_user}: {msg.password}")
-                            if len(secret_records) < MAX_LDAP_RECORDS:
-                                secret_records.append({
-                                    "op": bind_kind, "dn": bind_user, "attr": "", "value": msg.password,
-                                    "src": client_ip, "dst": server_ip, "port": server_port, "ts": ts,
-                                })
-                        if ts is not None:
-                            counter_inc(bind_buckets, (client_ip, int(ts // 60)))
-                    elif msg.op == "SearchRequest":
-                        query = msg.filter or "(objectClass=*)"
-                        counter_inc(ldap_queries, query)
-                        filter_type = _ldap_filter_type(query)
-                        if filter_type:
-                            counter_inc(ldap_filter_types, filter_type)
-                        if len(search_requests) < MAX_LDAP_RECORDS:
-                            search_requests.append({**where, "base": msg.dn, "scope": msg.scope,
-                                                    "filter": query, "attributes": list(msg.attributes)})
-                        named = {a.lower() for a in msg.attributes} | {
-                            a for a in SENSITIVE_ATTRS if a in query.lower()}
-                        for attr in sorted(named):
-                            if attr in SENSITIVE_ATTRS:
-                                counter_inc(suspicious_attributes, SENSITIVE_ATTRS[attr])
-                    elif msg.op in ("ModifyRequest", "AddRequest", "DelRequest", "ModifyDNRequest"):
-                        if len(writes) < MAX_LDAP_RECORDS:
-                            writes.append({**where, "op": msg.op, "dn": msg.dn,
-                                           "changes": list(msg.changes or msg.attributes)})
-                        for attr, values in msg.values.items():
-                            if SENSITIVE_ATTRS.get(attr.lower()) in PASSWORD_ATTRS:
-                                for value in values:
-                                    counter_inc(secrets, f"{msg.op} {msg.dn} {attr}: {value}")
-                                    if len(secret_records) < MAX_LDAP_RECORDS:
-                                        secret_records.append({
-                                            "op": msg.op, "dn": msg.dn, "attr": attr, "value": value,
-                                            "src": client_ip, "dst": server_ip, "port": server_port, "ts": ts,
-                                        })
-                    elif msg.op == "SearchResultEntry":
-                        entries_returned += 1
-                        lowered = {k.lower(): v for k, v in msg.values.items()}
-                        for attr, values in msg.values.items():
-                            if SENSITIVE_ATTRS.get(attr.lower()) in PASSWORD_ATTRS:
-                                for value in values:
-                                    counter_inc(secrets, f"{msg.op} {msg.dn} {attr}: {value}")
-                                    if len(secret_records) < MAX_LDAP_RECORDS:
-                                        secret_records.append({
-                                            "op": msg.op, "dn": msg.dn, "attr": attr, "value": value,
-                                            "src": server_ip, "dst": client_ip, "port": server_port, "ts": ts,
-                                        })
-                        classes = {c.lower() for c in lowered.get("objectclass", [])}
-                        for value in lowered.get("samaccountname", []):
-                            if "computer" in classes or value.endswith("$"):
-                                counter_inc(ldap_systems, value)
-                            elif "group" not in classes:  # groups carry a sAMAccountName too
-                                counter_inc(ldap_users, value)
-                        for value in lowered.get("dnshostname", []):
-                            counter_inc(ldap_systems, value)
-                        for value in lowered.get("serviceprincipalname", []):
-                            counter_inc(spns, value)
-                        for attr in ("samaccountname", "userprincipalname", "mail"):
-                            for value in lowered.get(attr, []):
-                                ev_key = (client_ip, server_ip, server_port, "TCP", attr, value)
-                                if ev_key not in user_evidence_seen and len(user_evidence) < MAX_LDAP_RECORDS:
-                                    user_evidence_seen.add(ev_key)
-                                    user_evidence.append({"src_ip": server_ip, "dst_ip": client_ip,
-                                                          "dst_port": server_port, "protocol": "TCP",
-                                                          "attr": attr, "value": value})
-                        if msg.dn:
-                            set_add_cap(artifacts, msg.dn)
-                    if msg.op == "BindResponse" and msg.result_code is not None and msg.result_code != 14:
-                        # 14 is saslBindInProgress: the next leg decides.
-                        row = pending_binds.pop(
-                            (client_ip, client_port, server_ip, server_port, msg.message_id), None)
-                        if row is not None:
-                            record = bind_identities[row]
-                            if msg.result_code == 0:
-                                record["ok"] = int(record.get("ok", 0)) + 1
-                            else:
-                                record["failed"] = int(record.get("failed", 0)) + 1
-                                reason = _bind_failure(msg.result_code, msg.diagnostic)
-                                record["reasons"][reason] = int(record["reasons"].get(reason, 0)) + 1
-                    if msg.result_code is not None:
-                        name = LDAP_RESULT_CODES.get(msg.result_code, str(msg.result_code))
-                        counter_inc(response_codes, f"{msg.result_code} ({name})")
-                        # 0=success, 5/6=compareFalse/True, 14=saslBindInProgress
-                        # are normal results, not errors.
-                        if msg.result_code not in (0, 5, 6, 14):
-                            counter_inc(ldap_error_codes, f"{msg.result_code} ({name})")
-                            if msg.diagnostic:
-                                counter_inc(diagnostics, msg.diagnostic.strip("\x00 ")[:200])
-
-                if not decoded:
-                    # SASL-sealed or mid-message segments: only the result-code
-                    # byte scan and the string scans below apply.
-                    for code in _ldap_result_codes_from_payload(payload):
-                        name = LDAP_RESULT_CODES.get(code, str(code))
-                        counter_inc(response_codes, f"{code} ({name})")
-                        if code not in (0, 5, 6, 14):
-                            counter_inc(ldap_error_codes, f"{code} ({name})")
-
-                for value in _extract_ascii_strings(
-                    payload
-                ) + _extract_utf16le_strings(payload):
-                    if not value:
-                        continue
-                    lower = value.lower()
-                    if not decoded:
-                        for attr, label_name in SENSITIVE_ATTRS.items():
-                            if attr in lower and label_name in PASSWORD_ATTRS:
-                                counter_inc(suspicious_attributes, label_name)
-                    for pattern in SECRET_PATTERNS:
-                        match = pattern.search(value)
-                        if match:
-                            counter_inc(secrets, match.group(0))
-                            set_add_cap(artifacts, match.group(0))
-
-                    if (
-                        "resultcode" in lower
-                        or "invalidcredentials" in lower
-                        or "insufficientaccessrights" in lower
-                    ):
-                        for name_lower, name in LDAP_RESULT_NAMES.items():
-                            if name_lower in lower:
-                                counter_inc(response_codes, name)
-                                if name_lower in {
-                                    "invalidcredentials",
-                                    "insufficientaccessrights",
-                                }:
-                                    counter_inc(ldap_error_codes, name)
-                        numeric_match = re.search(
-                            r"resultcode\s*[:=]\s*(\d+)", lower
-                        )
-                        if numeric_match:
-                            code = int(numeric_match.group(1))
-                            name = LDAP_RESULT_CODES.get(code, str(code))
-                            counter_inc(response_codes, f"{code} ({name})")
-                            if code != 0:
-                                counter_inc(ldap_error_codes, f"{code} ({name})")
-
-        if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-            udp_layer = pkt[UDP]  # type: ignore[index]
-            sport = int(getattr(udp_layer, "sport", 0) or 0)
-            dport = int(getattr(udp_layer, "dport", 0) or 0)
-            ldap_roles = _ldap_roles(src_ip, dst_ip, sport, dport)
-            if ldap_roles is not None:
-                client_ip, server_ip, server_port = ldap_roles
-                _mark_window(ts)
-                counter_inc(servers, server_ip)
-                counter_inc(clients, client_ip)
-                counter_inc(request_counts, "LDAP Traffic")
-                counter_inc(service_counts, f"UDP/{server_port}")
-                counter_inc(convos, (client_ip, server_ip, server_port, "UDP"))
-                udp_ldap_seen = True
-                cleartext_packets += 1
-                if _is_public_ip(src_ip):
-                    counter_inc(public_endpoints, src_ip)
-                if _is_public_ip(dst_ip):
-                    counter_inc(public_endpoints, dst_ip)
-
-    # DNS and file results are only read after the packet loop: computing
-    # them first made LDAP wait for both before it could read the capture
-    # (one more full read in a shared --threats pass).
-    dns_summary = _busy(
-        "DNS", analyze_dns, path, show_status=False, packets=packets, meta=meta
-    )
-    files_summary = _busy(
-        "Files", analyze_files, path, show_status=False, packets=packets, meta=meta
-    )
-    errors.extend(getattr(dns_summary, "errors", []) or [])
-    errors.extend(getattr(files_summary, "errors", []) or [])
-
-    ldap_domains = Counter()
-    for qname, count in dns_summary.qname_counts.items():
-        qname_lower = qname.lower()
-        if any(token in qname_lower for token in LDAP_DNS_HINTS):
-            ldap_domains[qname_lower] += count
-
-    files = [art.filename for art in files_summary.artifacts]
-
-    duration = 0.0
-    if first_seen is not None and last_seen is not None:
-        duration = max(0.0, last_seen - first_seen)
-
-    conversations = [
-        LdapConversation(src, dst, port, proto, count)
-        for (src, dst, port, proto), count in convos.items()
-    ]
-    conversations.sort(key=lambda c: (-c.packets, c.src_ip, c.dst_ip, c.dst_port, c.proto))
-
-    session_stats = {
-        "total_sessions": len(conversations),
-        "unique_clients": len(clients),
-        "unique_servers": len(servers),
-        "tcp_sessions": sum(1 for convo in conversations if convo.proto == "TCP"),
-        "udp_sessions": sum(1 for convo in conversations if convo.proto == "UDP"),
-    }
-
-    # LDAP on 389 is Windows' default (a SASL bind, signed), and CLDAP on
-    # UDP/389 is the DC locator's ping: context, not anomalies. A password in
-    # the clear is the simple-bind finding below.
-    if udp_ldap_seen:
-        early_context.append("CLDAP (UDP/389): the DC locator's LDAP pings")
-
-    public_servers = [ip for ip in servers.keys() if _is_public_ip(ip)]
-    if public_servers:
-        anomalies.append("LDAP traffic to public IPs detected.")
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "LDAP traffic to public IPs",
-                "details": ", ".join(public_servers[:10]),
-                "source": "LDAP",
-            }
-        )
-
-    if ldap_users:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "LDAP users observed",
-                "details": ", ".join([u for u, _ in ldap_users.most_common(10)]),
-                "source": "LDAP",
-            }
-        )
-
-    cleartext_binds = [k for k in secrets if k.startswith("simple bind ")]
-    if cleartext_binds:
-        identities = sorted({k[len("simple bind "):].rsplit(": ", 1)[0] for k in cleartext_binds})
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "Cleartext LDAP simple-bind credentials",
-                "mitre": "T1040",
-                "details": (
-                    f"{len(identities)} account(s) bound with a password in the clear: {', '.join(identities[:10])} "
-                    "(ATT&CK T1040 Network Sniffing)."
-                ),
-                "source": "LDAP",
-            }
-        )
-    other_secrets = [k for k in secrets if not k.startswith(("simple bind ", "SASL PLAIN bind "))]
-    if other_secrets:
-        # What was found, not its value: --creds is where secrets are shown.
-        named = [k.rsplit(": ", 1)[0] if ": " in k else "a password-shaped string" for k in other_secrets]
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Password material in LDAP traffic",
-                "details": f"{len(other_secrets)} value(s): " + ", ".join(sorted(set(named))[:5])
-                + " (--creds shows them).",
-                "source": "LDAP",
-            }
-        )
-
-    failed_rows = [b for b in bind_identities if int(b.get("failed", 0) or 0)]
-    if failed_rows:
-        reasons: Counter[str] = Counter()
-        failures_by_client: Counter[str] = Counter()
-        for row in failed_rows:
-            reasons.update(row.get("reasons") or {})
-            failures_by_client[str(row.get("src_ip"))] += int(row.get("failed", 0) or 0)
-        top_client, _n = failures_by_client.most_common(1)[0]
-        accounts = sorted({str(b.get("identity")) for b in failed_rows})
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "LDAP binds failed",
-                "details": (
-                    f"{sum(failures_by_client.values())} failed bind(s), "
-                    + ", ".join(f"{r} x{n}" for r, n in reasons.most_common(3))
-                    + f"; {_plural(len(accounts), 'account')}: {', '.join(accounts[:4])}"
-                    + ("" if len(accounts) <= 4 else " ...")
-                ),
-                "source": "LDAP",
-                "src": top_client,
-                "top_sources": failures_by_client.most_common(5),
-            }
-        )
-    elif any("invalidCredentials" in code for code in response_codes.keys()):
-        # Report only the failure codes, not every result code — listing benign
-        # results (0 success, 14 saslBindInProgress) made it look as if those
-        # were credential failures.
-        failure_detail = ", ".join(
-            c for c, _ in ldap_error_codes.most_common(5)
-        ) or ", ".join(
-            c for c in response_codes if "invalidCredentials" in c
-        )
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "LDAP invalid credentials observed",
-                "details": failure_detail,
-                "source": "LDAP",
-            }
-        )
-
-    password_attrs = sorted(a for a in suspicious_attributes if a in PASSWORD_ATTRS)
-    if password_attrs:
-        detections.append(
-            {
-                "severity": "critical",
-                "summary": "LDAP queries for password attributes",
-                "details": f"Requested or filtered: {', '.join(password_attrs)} (LAPS / gMSA / password material).",
-                "source": "LDAP",
-            }
-        )
-    writes_by_attr = Counter(
-        change.split(":", 1)[-1] for item in writes for change in item.get("changes", []) or []
-    )
-    risky_writes = sorted(a for a in writes_by_attr if a.lower() in {
-        "msds-allowedtoactonbehalfofotheridentity", "msds-keycredentiallink", "serviceprincipalname",
-        "member", "useraccountcontrol", "scriptpath", "msds-allowedtodelegateto", "ntsecuritydescriptor",
-        "gpcfilesyspath", "sidhistory", "unicodepwd", "userpassword"})
-    if risky_writes:
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "LDAP writes to security-sensitive attributes",
-                "details": (
-                    f"Modified: {', '.join(risky_writes)} (RBCD, shadow credentials, targeted kerberoast, "
-                    "group membership or logon-script abuse)."
-                ),
-                "source": "LDAP",
-            }
-        )
-
-    # A query that filters on servicePrincipalName is how attackers enumerate
-    # kerberoastable accounts (PowerView Get-NetUser -SPN, BloodHound, Rubeus
-    # /stats) before requesting the crackable TGS tickets — the recon step that
-    # precedes Kerberos kerberoasting. Correlate with --kerberos etype downgrade.
-    spn_queries = int(ldap_filter_types.get("servicePrincipalName", 0))
-    if spn_queries:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "LDAP servicePrincipalName enumeration (kerberoast recon)",
-                "details": (
-                    f"{spn_queries} query(ies) filtered on servicePrincipalName — "
-                    "enumeration of kerberoastable service accounts. Correlate with "
-                    "--kerberos for TGS harvesting / RC4 downgrade."
-                ),
-                "source": "LDAP",
-            }
-        )
-
-    if ldap_binds:
-        anonymous_binds = [
-            name
-            for name in ldap_binds.keys()
-            if "anonymous" in name.lower() or "guest" in name.lower()
-        ]
-        if anonymous_binds:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "Anonymous/guest LDAP binds observed",
-                    "details": ", ".join(anonymous_binds[:10]),
-                    "source": "LDAP",
-                }
-            )
-
-    search_count = request_counts.get("Search", 0)
-    if search_count >= 50 or len(ldap_queries) >= 50 or entries_returned >= 200:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "LDAP enumeration indicators",
-                "details": (
-                    f"Search requests: {search_count}, distinct filters: {len(ldap_queries)}, "
-                    f"entries returned: {entries_returned}."
-                ),
-                "source": "LDAP",
-            }
-        )
-
-    # Spraying is one client failing as many accounts; brute force, many
-    # failures as one. (Distinct bind names alone counted any directory
-    # application that authenticates its users by binding.)
-    failed_accounts: Dict[str, set] = defaultdict(set)
-    failures_per_account: Counter[Tuple[str, str]] = Counter()
-    for row in bind_identities:
-        if int(row.get("failed", 0) or 0):
-            failed_accounts[str(row.get("src_ip"))].add(str(row.get("identity")))
-            failures_per_account[(str(row.get("src_ip")), str(row.get("identity")))] += int(row.get("failed", 0))
-    for client_ip, accounts in sorted(failed_accounts.items(), key=lambda kv: -len(kv[1])):
-        if len(accounts) >= 5:
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "LDAP password spraying",
-                    "details": f"{client_ip} failed binds as {len(accounts)} accounts: {', '.join(sorted(accounts)[:5])} ...",
-                    "source": "LDAP",
-                    "src": client_ip,
-                    "mitre": "T1110.003",
-                }
-            )
-            break
-    for (client_ip, account), failures in failures_per_account.most_common(1):
-        if failures >= 10:
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "LDAP password guessing",
-                    "details": f"{client_ip} failed {failures} binds as {account}",
-                    "source": "LDAP",
-                    "src": client_ip,
-                    "mitre": "T1110.001",
-                }
-            )
-
-    bind_bursts = Counter()
-    for (client_ip, _minute), count in bind_buckets.items():
-        if count > bind_bursts.get(client_ip, 0):
-            bind_bursts[client_ip] = count
-    if bind_bursts:
-        top_client, top_burst = bind_bursts.most_common(1)[0]
-        if top_burst >= 20 and not failed_accounts:
-            # Without failures a high bind rate is a busy application.
-            early_context.append(f"{top_client} bound {top_burst} times in a minute, none failing")
-
-    deterministic_checks: Dict[str, List[str]] = {
-        "cleartext_ldap_exposure": [],
-        "public_ldap_endpoint_exposure": [],
-        "bind_auth_risk": [],
-        "anonymous_or_guest_bind_activity": [],
-        "enumeration_burst_activity": [],
-        "credential_error_burst": [],
-        "sensitive_attribute_access": [],
-        "directory_write_activity": [],
-        "secret_material_exposure": [],
-    }
-    threat_hypotheses: List[Dict[str, object]] = []
-    benign_context: List[str] = list(early_context)
-
-    total_ldap_packets = max(1, int(cleartext_packets + ldaps_packets))
-    clear_pct = (float(cleartext_packets) / float(total_ldap_packets)) * 100.0
-    if cleartext_packets > 0:
-        deterministic_checks["cleartext_ldap_exposure"].append(
-            f"Cleartext LDAP packets={cleartext_packets}/{total_ldap_packets} ({clear_pct:.1f}%) on TCP/389, TCP/3268, or UDP/389"
-        )
-    for ip, count in public_endpoints.most_common(10):
-        deterministic_checks["public_ldap_endpoint_exposure"].append(
-            f"Public LDAP endpoint {_is_public_ip(ip) and ip or ip} observed count={int(count)}"
-        )
-
-    invalid_creds_total = sum(
-        int(count)
-        for name, count in ldap_error_codes.items()
-        if "invalidcredentials" in str(name).lower()
-        or str(name).strip().startswith("49 ")
-    )
-    insufficient_access_total = sum(
-        int(count)
-        for name, count in ldap_error_codes.items()
-        if "insufficientaccessrights" in str(name).lower()
-        or str(name).strip().startswith("50 ")
-    )
-    if invalid_creds_total > 0:
-        deterministic_checks["credential_error_burst"].append(
-            f"LDAP invalidCredentials responses observed count={invalid_creds_total}"
-        )
-    if insufficient_access_total > 0:
-        deterministic_checks["credential_error_burst"].append(
-            f"LDAP insufficientAccessRights responses observed count={insufficient_access_total}"
-        )
-
-    simple_bind_total = int(request_counts.get("Bind", 0))
-    top_bind_rate = max(bind_bursts.values()) if bind_bursts else 0
-    anonymous_bind_identities = [
-        name
-        for name in ldap_binds.keys()
-        if "anonymous" in name.lower() or "guest" in name.lower()
-    ]
-    if simple_bind_total > 0:
-        deterministic_checks["bind_auth_risk"].append(
-            f"Bind operations observed count={simple_bind_total}; peak binds/min={top_bind_rate}"
-        )
-    if top_bind_rate >= 20:
-        deterministic_checks["bind_auth_risk"].append(
-            f"High bind rate suggests brute force/spray behavior peak_binds_per_min={top_bind_rate}"
-        )
-    if anonymous_bind_identities:
-        deterministic_checks["anonymous_or_guest_bind_activity"].append(
-            f"Anonymous/guest LDAP bind identities observed count={len(anonymous_bind_identities)}"
-        )
-
-    search_count = int(request_counts.get("Search", 0))
-    unique_queries = len(ldap_queries)
-    if search_count >= 50 or unique_queries >= 50 or entries_returned >= 200:
-        deterministic_checks["enumeration_burst_activity"].append(
-            f"LDAP search burst search_ops={search_count} unique_queries={unique_queries} entries={entries_returned}"
-        )
-    for attr, count in suspicious_attributes.most_common(8):
-        deterministic_checks["sensitive_attribute_access"].append(
-            f"Sensitive attribute queried attr={attr} count={int(count)}"
-        )
-
-    write_ops = (
-        int(request_counts.get("Modify", 0))
-        + int(request_counts.get("Add", 0))
-        + int(request_counts.get("Delete", 0))
-    )
-    if write_ops > 0:
-        deterministic_checks["directory_write_activity"].append(
-            f"Directory write-like operations observed modify/add/delete={write_ops}"
-        )
-    if int(request_counts.get("Extended", 0)) > 0:
-        deterministic_checks["directory_write_activity"].append(
-            f"Extended LDAP operations observed count={int(request_counts.get('Extended', 0))}"
-        )
-
-    for value, count in secrets.most_common(8):
-        deterministic_checks["secret_material_exposure"].append(
-            f"Potential secret/token material observed count={int(count)} sample={value[:80]}"
-        )
-
-    if (
-        deterministic_checks["enumeration_burst_activity"]
-        and deterministic_checks["credential_error_burst"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "LDAP password spraying or auth brute-force with directory enumeration",
-                "confidence": "high",
-                "evidence": len(deterministic_checks["enumeration_burst_activity"])
-                + len(deterministic_checks["credential_error_burst"]),
-            }
-        )
-    if (
-        deterministic_checks["sensitive_attribute_access"]
-        and deterministic_checks["directory_write_activity"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Privileged directory discovery followed by potential LDAP object modification",
-                "confidence": "high",
-                "evidence": len(deterministic_checks["sensitive_attribute_access"])
-                + len(deterministic_checks["directory_write_activity"]),
-            }
-        )
-    if (
-        deterministic_checks["public_ldap_endpoint_exposure"]
-        and deterministic_checks["cleartext_ldap_exposure"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Potential credential interception or exposed identity perimeter due to public cleartext LDAP",
-                "confidence": "medium",
-                "evidence": len(deterministic_checks["public_ldap_endpoint_exposure"])
-                + len(deterministic_checks["cleartext_ldap_exposure"]),
-            }
-        )
-    if (
-        deterministic_checks["anonymous_or_guest_bind_activity"]
-        and deterministic_checks["sensitive_attribute_access"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Anonymous/guest LDAP bind activity with sensitive attribute discovery",
-                "confidence": "high",
-                "evidence": len(
-                    deterministic_checks["anonymous_or_guest_bind_activity"]
-                )
-                + len(deterministic_checks["sensitive_attribute_access"]),
-            }
-        )
-    if deterministic_checks["secret_material_exposure"]:
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Credential/secret material potentially exposed in LDAP payload telemetry",
-                "confidence": "medium",
-                "evidence": len(deterministic_checks["secret_material_exposure"]),
-            }
-        )
-
-    if not deterministic_checks["credential_error_burst"]:
-        benign_context.append("No strong LDAP credential-error burst pattern observed")
-    if not deterministic_checks["directory_write_activity"]:
-        benign_context.append(
-            "No clear LDAP modify/add/delete operation burst detected"
-        )
-    if not deterministic_checks["sensitive_attribute_access"]:
-        benign_context.append("No repeated sensitive-attribute query pattern observed")
-
+    logons: Dict[tuple, LdapLogon] = {}
+    for session in read.sessions:
+        link = session.link
+        row = logons.setdefault((session.account.lower(), link.client, link.server, link.port, session.how),
+                                LdapLogon(session.account, link.client, link.server, link.port, session.how))
+        _span(row, session.origin.ts)
+        if session.accepted:
+            row.accepted_count += 1
+        elif session.accepted is None:
+            row.unanswered_count += 1
+        else:
+            row.refused_count += 1
+            row.reasons[session.reason] += 1
+    searches: Dict[tuple, LdapSearch] = {}
+    for row, session, _origin in read.searches.values():
+        row.account = session.account
+        key = (row.client, row.server, row.account.lower(), row.base.lower(), row.scope, row.filter.lower(), row.attributes.lower())
+        other = searches.setdefault(key, row)
+        if other is not row:
+            for name in ("asked_count", "entry_count", "failed_count", "unanswered_count"):
+                setattr(other, name, getattr(other, name) + getattr(row, name))
+            other.reasons.update(row.reasons)
+            _span(other, row.first_seen)
+            _span(other, row.last_seen)
+    for item in read.changes:
+        item.change.account = item.session.account
+    secrets = [
+        LdapSecret(kind, account, attribute, value, session.link.client, session.link.server, session.link.port, *origin,
+                   session.accepted if is_logon else None) for kind, account, attribute, value, session, origin, is_logon in read.secrets]
     return LdapAnalysis(
-        path=path,
-        duration=duration,
-        total_packets=total_packets,
-        ldap_domains=ldap_domains,
-        servers=servers,
-        clients=clients,
-        service_counts=service_counts,
-        response_codes=response_codes,
-        ldap_error_codes=ldap_error_codes,
-        request_counts=request_counts,
-        http_methods=http_methods,
-        http_clients=http_clients,
-        urls=urls,
-        user_agents=user_agents,
-        ldap_queries=ldap_queries,
-        ldap_filter_types=ldap_filter_types,
-        ldap_users=ldap_users,
-        ldap_systems=ldap_systems,
-        ldap_binds=ldap_binds,
-        suspicious_attributes=suspicious_attributes,
-        secrets=secrets,
-        files=files,
-        conversations=conversations,
-        session_stats=session_stats,
-        cleartext_packets=cleartext_packets,
-        ldaps_packets=ldaps_packets,
-        public_endpoints=public_endpoints,
-        bind_bursts=bind_bursts,
-        bind_identities=bind_identities,
-        user_evidence=user_evidence,
-        artifacts=sorted(artifacts),
-        anomalies=anomalies,
-        detections=detections,
-        errors=errors,
-        deterministic_checks=deterministic_checks,
-        threat_hypotheses=threat_hypotheses,
-        benign_context=benign_context[:20],
-        operations=operations,
-        search_requests=search_requests,
-        writes=writes,
-        entries_returned=entries_returned,
-        spns=spns,
-        diagnostics=diagnostics,
-        secret_records=secret_records,
+        path=path, total_packets=total, message_counts=read.counts, connections=read.connections, clients=read.clients, servers=read.servers,
+        logons=sorted(logons.values(), key=lambda row: (row.account == "", -(row.accepted_count + row.refused_count), row.first_seen or 0.0)),
+        searches=sorted(searches.values(), key=lambda row: (row.scope == "base", -row.asked_count, row.first_seen or 0.0)),
+        changes=[item.change for item in read.changes], entries={name: names for name, names in read.entries.items() if names}, ping_count=read.pings,
+        malformed_count=read.counts["(malformed)"], secrets=secrets,
+        detections=[*_tried(read), *_secrets_read(read), *_changed(read), *_searched(read), *_odd(read), *_given_away(secrets)],
+        errors=errors, first_seen=read.first_seen, last_seen=read.last_seen,
     )

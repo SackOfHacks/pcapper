@@ -7,46 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from pcapper import exporting, ioc, pcap_cache, protocols, tcp
+from pcapper import exporting, pcap_cache, protocols, tcp
 from pcapper.exporting import ExportBundle
 from pcapper.pcap_cache import PcapMeta
-
-
-def test_ioc_analysis_preserves_capture_metadata(tmp_path: Path, monkeypatch) -> None:
-    capture_meta = PcapMeta(
-        path=tmp_path / "capture.pcap",
-        file_type="pcap",
-        size_bytes=0,
-        linktype=None,
-        snaplen=None,
-        interfaces=None,
-    )
-    ioc_path = tmp_path / "indicators.json"
-    ioc_path.write_text(
-        '{"indicators":[{"type":"ip","value":"192.0.2.1","source":"feed"}]}',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        ioc,
-        "analyze_files",
-        lambda *args, **kwargs: SimpleNamespace(artifacts=[]),
-    )
-
-    def fake_iter_packets(path, *, packets, meta, show_status):
-        assert meta is capture_meta
-        return iter(())
-
-    monkeypatch.setattr(ioc, "iter_packets", fake_iter_packets)
-
-    summary = ioc.analyze_iocs(
-        capture_meta.path,
-        ioc_path,
-        show_status=False,
-        packets=[],
-        meta=capture_meta,
-    )
-
-    assert summary.indicator_meta["192.0.2.1"]["source"] == "feed"
 
 
 def test_sqlite_export_failure_keeps_existing_database(tmp_path: Path, monkeypatch) -> None:
@@ -75,11 +38,11 @@ def test_sqlite_export_failure_keeps_existing_database(tmp_path: Path, monkeypat
 
 
 @pytest.mark.parametrize(
-    ("transport", "dport", "expected"),
-    [("TCP", 443, "HTTPS"), ("UDP", 53, "DNS")],
+    ("transport", "dport", "said", "expected"),
+    [("TCP", 502, bytes.fromhex("000100000006010300000001"), "Modbus/TCP"), ("UDP", 123, b"\x23" + bytes(47), "NTP"), ("TCP", 443, b"", "TCP without data")],
 )
 def test_ipv6_transport_is_attributed_in_protocol_summary(
-    tmp_path: Path, transport: str, dport: int, expected: str
+    tmp_path: Path, transport: str, dport: int, said: bytes, expected: str
 ) -> None:
     scapy = pytest.importorskip("scapy.all")
     sport = 49152
@@ -87,6 +50,7 @@ def test_ipv6_transport_is_attributed_in_protocol_summary(
         scapy.Ether()
         / scapy.IPv6(src="2001:db8::1", dst="2001:db8::2")
         / getattr(scapy, transport)(sport=sport, dport=dport)
+        / scapy.Raw(said)
     )
     summary = protocols.analyze_protocols(
         tmp_path / "capture.pcap", show_status=False, packets=[packet]

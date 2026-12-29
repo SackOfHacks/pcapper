@@ -254,7 +254,6 @@ def test_prefilter_stats_report_every_record(tmp_path: Path) -> None:
     assert stats.active and stats.packets == len(reference)
     assert stats.bytes == sum(len(p.original) for p in reference)
     times = [p.time for p in reference]
-    assert stats.first.time == times[0] and stats.last.time == times[-1]
     assert stats.earliest.time == min(times) and stats.latest.time == max(times)
 
 
@@ -300,9 +299,9 @@ def test_fan_out_shared_pass_matches_separate_reads(tmp_path: Path, monkeypatch:
 
 def test_planning_reads_nothing_from_the_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A shared pass plans by running each orchestrator over an empty packet
-    view. The --files dpkt export read the capture from disk instead, once per
-    call: 15 full reads on one core before a --threats run of a 6 GB capture
-    started any analysis (21 for --compromised)."""
+    view. The file analysis's own HTTP export read the capture from disk
+    instead, once per call: 15 full reads on one core before a --threats run of
+    a 6 GB capture started any analysis (21 for --compromised)."""
     import builtins
 
     from pcapper import compromised, overview, threats
@@ -538,12 +537,12 @@ def test_split_reports_each_window(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     path = tmp_path / "numbered.pcap"
     _numbered_capture(path, 3000)  # window cuts snap to every 256th record
     monkeypatch.setattr(cli, "_MIN_WINDOW_PACKETS", 100)
-    out = _render_steps(path, ["--dnp3", "--split", "3"], monkeypatch)
+    out = _render_steps(path, ["--udp", "--split", "3"], monkeypatch)
     plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
     headers = re.findall(r"WINDOW (\d)/3\s+numbered\.pcap · packets ~([\d,]+)–([\d,]+)", plain)
     assert [h[0] for h in headers] == ["1", "2", "3"]
     assert headers[0][1] == "1" and headers[-1][2].rstrip(",") == "3,000"
-    totals = [int(n) for n in re.findall(r"(\d+) DNP3 packets", out.replace(",", ""))]
+    totals = [int(n) for n in re.findall(r"(\d+) UDP packets", out.replace(",", ""))]
     assert sum(totals) == 3000
 
 
@@ -609,8 +608,8 @@ def test_simple_step_table_matches_step_loop() -> None:
     """The steps a shared pass prefetches must call exactly
     analyze_x(path, show_status=..., packets=..., meta=...) in the step loop."""
     src = Path(cli.__file__).read_text(encoding="utf-8")
-    start = src.index("        for step in ordered_steps:")
-    end = src.index("        if forced_view_for_path:", start)
+    start = src.index("        def _report(step: str) -> None:")
+    end = src.index("        for step in ordered_steps:", start)
     loop = src[start:end]
     marks = [(m.start(), m.group(1)) for m in re.finditer(r'step == "([a-z0-9_]+)"', loop)]
     simple = {}
@@ -642,12 +641,12 @@ def test_overview_from_disk_keeps_capture_metadata(tmp_path: Path, monkeypatch: 
 _OWN_LOOP_ANALYZERS = (
     ("sv", "analyze_sv", "sv_packets"),
     ("goose", "analyze_goose", "goose_packets"),
-    ("synchrophasor", "analyze_synchrophasor", "synchrophasor_packets"),
-    ("safety", "analyze_safety", "tristation_frames"),
-    ("opc_classic", "analyze_opc_classic", "opc_packets"),
+    ("synchrophasor", "analyze_synchrophasor", "protocol_packets"),
+    ("safety", "analyze_safety", "protocol_packets"),
+    ("opc_classic", "analyze_opc_classic", "protocol_packets"),
     ("cip", "analyze_cip", "cip_packets"),
     ("enip", "analyze_enip", "enip_packets"),
-    ("iec101_103", "analyze_iec101_103", "candidate_packets"),
+    ("iec101_103", "analyze_iec101_103", "protocol_packets"),
     ("ptp", "analyze_ptp", "ptp_packets"),
     ("lldp_dcp", "analyze_lldp_dcp", "lldp_packets"),
 )
@@ -674,80 +673,64 @@ def _ot_ip_packets() -> list:
     """IP-borne traffic for the own-loop OT analyzers, with the variants their
     lite paths must hand to scapy: a session on a port scapy dissects,
     Ethernet tunnelled inside IP, coalesced frames."""
-    from test_cip_forensics import _request as _cip_request
-    from test_enip_forensics import _encapsulation, _identity_cpf
-    from test_iec101_103_forensics import _iec101_frame
-    from test_ptp_forensics import _ptp_message
-    from test_rgoose import _goose_pdu, _session
-    from test_sv_forensics import _sv_payload
-    from test_synchrophasor_forensics import _frame as _c37118
-    from test_tristation import _cp_status_reply, _tcm, _ts
-
-    from pcapper.goose import _l2_goose_payload
+    from test_enip_forensics import identity
+    from test_synchrophasor_forensics import _command, _frame
+    from ot_talk import cip_ask, cip_path, enip, enip_items, ft12, goose, ptp, ptp_manage, rgoose, sv, tri, tri_ask, tri_say, tri_status
 
     plc, hmi, ews, sis = "10.20.0.10", "10.20.0.20", "192.168.1.88", "192.168.1.2"
-    send_rr = b"\x00" * 6 + b"\x02\x00" + b"\x00\x00\x00\x00" + b"\xb2\x00"
-    cip = _cip_request(b"\x20\x01\x24\x01\x30\x01")
-    send_rr += len(cip).to_bytes(2, "little") + cip
     return [
-        IP(src=hmi, dst=plc) / TCP(sport=40100, dport=4712, flags="PA") / (_c37118(0) + _c37118(4, command=1)),
-        IP(src=plc, dst=hmi) / UDP(sport=4713, dport=40101) / _c37118(3),
-        IPv6(src="fd00::1", dst="2001:db8::5") / TCP(sport=40102, dport=4712, flags="PA") / _c37118(4, command=2),
-        IP(src=ews, dst=sis) / TCP(sport=33280, dport=1502, flags="PA") / _tcm(0x01),
-        IP(src=ews, dst=sis) / UDP(sport=33279, dport=1502) / _ts(0, 0x41, 1, b"\x00" * 12),
-        IP(src=sis, dst=ews) / UDP(sport=1502, dport=33279) / _cp_status_reply(1, 1),
-        IP(src=hmi, dst=plc) / TCP(sport=40103, dport=44818, flags="PA") / _encapsulation(0x0065, b"\x01\x00\x00\x00"),
-        IP(src=plc, dst=hmi) / TCP(sport=44818, dport=40103, flags="PA") / _encapsulation(0x0063, _identity_cpf()),
-        IP(src=hmi, dst=plc) / TCP(sport=40103, dport=44818, flags="PA") / _encapsulation(0x006F, send_rr),
-        IP(src=hmi, dst=plc) / TCP(sport=40104, dport=5555, flags="PA") / _encapsulation(0x0004),
-        IP(src=hmi, dst=plc) / UDP(sport=2222, dport=2222) / (b"\x02\x00\x02\x80\x08\x00" + b"\x00" * 10),
-        IP(src=hmi, dst=plc) / TCP(sport=40105, dport=2404, flags="PA") / (_iec101_frame(45, 6) + _iec101_frame(100, 6)),
-        IP(src="10.30.0.1", dst="224.0.1.129") / UDP(sport=319, dport=319) / _ptp_message(0, 7),
-        IP(src="10.30.0.1", dst="10.30.0.9") / UDP(sport=320, dport=320) / _ptp_message(0xD, 8),
-        IP(src="10.100.3.30", dst="232.0.2.3") / UDP(sport=45477, dport=102) / _session(5, _goose_pdu(1, 0, True)),
+        IP(src=hmi, dst=plc) / TCP(sport=40100, dport=4712, flags="PA") / (_frame(0) + _command(1)),
+        IP(src=plc, dst=hmi) / UDP(sport=4713, dport=40101) / _frame(3),
+        IPv6(src="fd00::1", dst="2001:db8::5") / TCP(sport=40102, dport=4712, flags="PA") / _command(2),
+        IP(src=ews, dst=sis) / TCP(sport=33280, dport=1502, flags="PA") / tri(1),
+        IP(src=ews, dst=sis) / UDP(sport=33279, dport=1502) / tri_ask(0x13)[1],
+        IP(src=sis, dst=ews) / UDP(sport=1502, dport=33279) / tri_say(0x6C, data=b"\0\0" + tri_status(1))[1],
+        IP(src=hmi, dst=plc) / TCP(sport=40103, dport=44818, flags="PA") / enip(0x65, b"\x01\x00\x00\x00", session=0),
+        IP(src=plc, dst=hmi) / TCP(sport=44818, dport=40103, flags="PA") / enip(0x63, identity()),
+        IP(src=hmi, dst=plc) / TCP(sport=40103, dport=44818, flags="PA", seq=len(enip(0x65, bytes(4)))) / cip_ask(0x0E, cip_path(1, 1, 1))[1],
+        IP(src=hmi, dst=plc) / TCP(sport=40104, dport=5555, flags="PA") / enip(0x04),
+        IP(src=hmi, dst=plc) / UDP(sport=2222, dport=2222) / enip_items((0x8002, bytes(8)), (0xB1, bytes(12)))[6:],
+        IP(src=hmi, dst=plc) / TCP(sport=40105, dport=2404, flags="PA") / (ft12(0x73, 1, 45, 1, 6, 1, 7, 1) + ft12(0x73, 1, 100, 1, 6, 1, 0, 20)),
+        IP(src="10.30.0.1", dst="224.0.1.129") / UDP(sport=319, dport=319) / ptp(0, bytes(10), number=7),
+        IP(src="10.30.0.1", dst="10.30.0.9") / UDP(sport=320, dport=320) / ptp_manage(1, 0x2005, b"\1\0", number=8),
+        IP(src="10.100.3.30", dst="232.0.2.3") / UDP(sport=45477, dport=102) / rgoose(5, goose(1, 0)[8:]),
         # scapy dissects port 53 as DNS: only the scapy packet has this payload
-        IP(src="10.100.3.31", dst="232.0.2.3") / UDP(sport=53, dport=53) / _session(6, _goose_pdu(2, 0, False)),
+        IP(src="10.100.3.31", dst="232.0.2.3") / UDP(sport=53, dport=53) / rgoose(6, goose(2, 0)[8:]),
         # Ethernet tunnelled in IP: getlayer(Ether) finds it even in a cooked
         # or raw-IP capture, which has no Ethernet header of its own
         IP(src="10.40.0.1", dst="10.40.0.2") / UDP(sport=40106, dport=4789) / VXLAN()
-        / Ether(dst="01:0c:cd:01:00:09", type=0x88B8) / _l2_goose_payload(9, _goose_pdu(3, 0, True)),
-        IP(src="10.40.0.1", dst="10.40.0.2") / GRE(proto=0x6558) / Ether(dst="01:0c:cd:04:00:09", type=0x88BA) / _sv_payload(),
+        / Ether(dst="01:0c:cd:01:00:09", type=0x88B8) / goose(3, 0, app_id=9),
+        IP(src="10.40.0.1", dst="10.40.0.2") / GRE(proto=0x6558) / Ether(dst="01:0c:cd:04:00:09", type=0x88BA) / sv(1),
         IP(src="10.40.0.1", dst="10.40.0.2") / GRE(proto=0x6558) / Ether(type=0x88CC) / _lldp_payload(),
     ]
 
 
 def _ot_ether_packets(tmp_path: Path) -> list:
-    from test_opc_classic_dcom import _build_capture
-    from test_ptp_forensics import _ptp_message
-    from test_rgoose import _goose_pdu
-    from test_sv_forensics import _sv_payload
+    from opc_talk import one_client
+    from ot_talk import goose, ptp, save, sv
 
-    from pcapper.goose import _l2_goose_payload
-
-    goose = _l2_goose_payload(1, _goose_pdu(1, 0, True))
+    state, sample = goose(1, 0), sv(1)
     dcp = b"\xfe\xfe\x05\x00\x00\x00\x00\x01\x00\x01\x00\x04\xff\xff\x00\x00"
     pkts = [Ether() / pkt for pkt in _ot_ip_packets()]
     pkts[0] = Ether() / Dot1Q(vlan=7) / pkts[0].payload
     pkts += [
-        Ether(dst="01:0c:cd:04:00:01", type=0x88BA) / _sv_payload(),
-        Ether(dst="01:0c:cd:04:00:01") / Dot1Q(vlan=4, type=0x88BA) / _sv_payload(),
-        Ether(dst="01:0c:cd:04:00:01") / Dot1AD(vlan=3) / Dot1Q(vlan=4, type=0x88BA) / _sv_payload(),
-        Ether(dst="00:11:22:33:44:55", type=0x88BA) / _sv_payload(declared_length=200),
-        Ether(type=0x9100) / Raw(b"\x00\x04\x88\xba" + _sv_payload()),
-        Ether(dst="01:0c:cd:01:00:01", type=0x88B8) / goose,
-        Ether(dst="01:0c:cd:01:00:01") / Dot1Q(vlan=9, type=0x88B8) / goose,
-        Ether(dst="01:1b:19:00:00:00", type=0x88F7) / _ptp_message(0, 9),
-        Ether(dst="01:1b:19:00:00:00") / Dot1Q(vlan=2, type=0x88F7) / _ptp_message(8, 9),
+        Ether(dst="01:0c:cd:04:00:01", type=0x88BA) / sample,
+        Ether(dst="01:0c:cd:04:00:01") / Dot1Q(vlan=4, type=0x88BA) / sample,
+        Ether(dst="01:0c:cd:04:00:01") / Dot1AD(vlan=3) / Dot1Q(vlan=4, type=0x88BA) / sample,
+        Ether(dst="00:11:22:33:44:55", type=0x88BA) / (sample[:2] + b"\x00\xc8" + sample[4:]),
+        Ether(type=0x9100) / Raw(b"\x00\x04\x88\xba" + sample),
+        Ether(dst="01:0c:cd:01:00:01", type=0x88B8) / state,
+        Ether(dst="01:0c:cd:01:00:01") / Dot1Q(vlan=9, type=0x88B8) / state,
+        Ether(dst="01:1b:19:00:00:00", type=0x88F7) / ptp(0, bytes(10), number=9),
+        Ether(dst="01:1b:19:00:00:00") / Dot1Q(vlan=2, type=0x88F7) / ptp(8, bytes(10), number=9),
         Ether(dst="01:80:c2:00:00:0e", type=0x88CC) / _lldp_payload(),
         Ether(dst="01:80:c2:00:00:0e") / Dot1Q(vlan=2, type=0x88CC) / _lldp_payload(),
         Ether(dst="01:0e:cf:00:00:00", type=0x8892) / dcp,
         # short frames a NIC padded to 60 bytes
-        Ether(bytes(Ether() / IP(src="10.30.0.2", dst="224.0.1.129") / UDP(sport=319, dport=319) / _ptp_message(1, 3)) + b"\x00" * 6),
+        Ether(bytes(Ether() / IP(src="10.30.0.2", dst="224.0.1.129") / UDP(sport=319, dport=319) / ptp(1, bytes(10), number=3)) + b"\x00" * 6),
         Ether(bytes(Ether() / IP(src="10.20.0.20", dst="10.20.0.10") / TCP(sport=40107, dport=4712, flags="A")) + b"\x00" * 6),
     ]
-    opc = tmp_path / "opc_part.pcap"
-    _build_capture(opc)
-    pkts += list(rdpcap(str(opc)))
+    pkts += list(rdpcap(str(save(tmp_path, *one_client(), name="opc_part.pcap"))))
     return pkts + _edge_packets()
 
 
@@ -785,7 +768,11 @@ def test_own_loop_ot_analyzers_same_from_disk_and_memory(
         utils.clear_analysis_memo()
         disk = func(path, show_status=False)
         utils.clear_analysis_memo()
-        memory = func(path, show_status=False, packets=reference)
+        pcap_cache.set_forced_packet_view(path, reference)  # not all of them take a packet list
+        try:
+            memory = func(path, show_status=False)
+        finally:
+            pcap_cache.clear_forced_packet_view(path)
         assert repr(disk) == repr(memory), module_name
         assert disk.total_packets == len(reference), module_name
         seen[module_name] = getattr(disk, counter)
@@ -863,31 +850,6 @@ def test_multi_protocol_analyzers_read_once_and_match_memory(
     assert disk.protocol_packets > 0
 
 
-def test_epl_state_absorb_matches_one_state_fed_in_order() -> None:
-    from pcapper.powerlink import _EplState
-
-    frames = [
-        (bytes([0x06, 1, 240, 4, 0x28]), "a"), (bytes([0x06, 1, 240, 4, 0x22]), "b"),
-        (bytes([0x06, 2, 240, 4, 0x22]), "a"), (bytes([0x01, 255, 240]), "mn1"),
-    ]
-    later = [
-        (bytes([0x06, 1, 240, 4, 0x2B]), "c"), (bytes([0x06, 1, 240, 4, 0x28]), "c"),
-        (bytes([0x01, 255, 240]), "mn2"), (bytes([0x06, 3, 240, 4, 0x22]), "d"),
-    ]
-    one = _EplState()
-    for payload, src in frames + later:
-        one.feed(payload, src, "x", 0.0, [])
-    first, second = _EplState(), _EplState()
-    for payload, src in frames:
-        first.feed(payload, src, "x", 0.0, [])
-    for payload, src in later:
-        second.feed(payload, src, "x", 0.0, [])
-    first.absorb(second)
-    assert repr(first.findings()) == repr(one.findings())
-    assert list(first.nmt.items()) == list(one.nmt.items())
-    assert {k: list(v.items()) for k, v in first.nmt_src.items()} == {k: list(v.items()) for k, v in one.nmt_src.items()}
-
-
 def test_lite_records_match_scapy_bsd_loopback(tmp_path: Path) -> None:
     """Loopback captures (linktype 0 and OpenBSD's 108) take the fast path;
     the family is read by scapy's own field, so on Linux only the first byte
@@ -946,10 +908,10 @@ def test_gzip_capture_is_read_like_its_contents(
 
     def masked(text: str, path: Path) -> list[str]:
         # File size and hashes legitimately differ (compressed vs. plain):
-        # the capture summary's hash lines and the size in its headline.
+        # the capture summary's hash lines and the size it gives.
         text = text.replace(str(path), "PATH").replace(path.name, "NAME").replace(" (gzip)", "")
         return [
-            re.sub(r"(packets · )[\d.,]+ (?:B|KB|MB|GB)( · )", r"\1SIZE\2", line)
+            re.sub(r"(pcap(?:ng)? of )[\d.,]+ (?:B|KB|MB|GB)( · )", r"\1SIZE\2", line)
             for line in text.splitlines()
             if not re.match(r"^\s+(SHA-256|SHA-1):", line)
         ]

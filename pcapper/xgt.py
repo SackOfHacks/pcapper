@@ -1,214 +1,166 @@
-"""LS ELECTRIC (LSIS) XGT FEnet: the dedicated Ethernet protocol of XGT/XGK PLCs.
+"""XGT FEnet, how LS ELECTRIC's controllers (XGK, XGI, XGR, XGB) are read and
+written (TCP 2004, UDP 2005): variables by their names, what the controller
+says to it, and its state, which stands in every answer.
 
-TCP 2004 / UDP 2005. Every frame starts with a 20-byte application header:
-
-    company ID (10, "LSIS-XGT" or "LGIS-GLOFA") | PLC info (2) | CPU info (1)
-    | source (1: 0x33 client->PLC, 0x11 PLC->client) | invoke ID (2)
-    | length (2, LE, bytes after the header) | FEnet position (1) | BCC (1)
-
-followed by the instruction: command (2, LE: 0x54/0x55 read, 0x58/0x59
-write, 0xB0/0xB1 status), data type (2), reserved (2), then for requests a
-block count and per block a variable name (``%MB200``, ``%DW10`` ...) and,
-for writes, the data; responses carry an error status, then the data.
-"""
+The layout is that of the maker's manual for the FEnet module XBL-EMTA, the
+names of the errors are Wireshark's."""
 
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, Optional
 
-from .industrial_helpers import (
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    IndustrialArtifact,
-    analyze_port_protocol,
-    append_public_exposure_anomaly,
-)
+from .industrial_helpers import IndustrialAnalysis, analyze_port_protocol
+from .ot_acts import SENT, Act, Exchanges, Identities, Talk, Tally
 from .utils import memoize_analysis
 
-XGT_TCP_PORT = 2004
-XGT_UDP_PORT = 2005
-
-COMMANDS = {
-    0x54: "Read request", 0x55: "Read response",
-    0x58: "Write request", 0x59: "Write response",
-    0xB0: "Status request", 0xB1: "Status response",
+XGT_TCP_PORT, XGT_UDP_PORT = 2004, 2005
+_COMPANIES = (b"LSIS-XGT", b"LGIS-GLOFA")
+_HEADER, _LONGEST_TEXT = 20, 1_000
+_READ, _WRITE, _STATUS = 0x54, 0x58, 0xB0  # an answer has one more
+_REQUESTS = {_READ: ("Read variables", "read"), _WRITE: ("Write variables", "write"), _STATUS: ("Read status", "read")}
+_BLOCK = 0x14  # the data type of bytes one behind the other; the others are single values
+_SERIES = {0xA0: "XGK", 0xA4: "XGI", 0xA8: "XGR", 0xB0: "XGB", 0xB4: "XGB (IEC)"}
+_MODELS = {1: "-CPUH", 2: "-CPUS", 5: "-CPUU"}
+_STATES = {1: "RUN", 2: "STOP", 4: "ERROR", 8: "DEBUG"}
+_ERRORS = {
+    0x1101: "no such instruction", 0x1102: "no such device", 0x1104: "invalid data size", 0x1105: "outside the range", 0x1106: "protected",
+    0x1107: "invalid number of blocks", 0x1108: "no such variable", 0x1109: "variable given twice", 0x110A: "reading not allowed",
+    0x110B: "writing not allowed", 0x1201: "controller is in STOP", 0x1202: "controller is in RUN", 0x1203: "CPU error", 0x1301: "wrong password",
+    0x1302: "mode change not allowed", 0x1303: "timed out",
 }
-DATA_TYPES = {0x00: "bit", 0x01: "byte", 0x02: "word", 0x03: "dword", 0x04: "lword", 0x14: "block"}
+_WRITTEN = Act("MEDIUM", "Values written over XGT FEnet", "Values written", "T0836")
+_IMAGE = Act("HIGH", "Inputs or outputs written over XGT FEnet", "I/O written", "T0835")
+_IN_AND_OUT = ("%P", "%I", "%Q")  # the P area of the XGK and XGB, I and Q of the XGI and XGR
 
 
-@dataclass(frozen=True)
-class XgtFrame:
-    from_plc: bool
-    invoke_id: int
-    command: int
-    data_type: int
-    variables: tuple[str, ...]
-    values: tuple[bytes, ...]
-    error: int | None
-
-    @property
-    def name(self) -> str:
-        return COMMANDS.get(self.command, f"Command 0x{self.command:04x}")
+def _word(data: bytes, at: int) -> int:
+    return int.from_bytes(data[at : at + 2], "little")
 
 
-def parse_xgt(payload: bytes) -> XgtFrame | None:
-    if len(payload) < 26:
-        return None
-    if not (payload[:8] == b"LSIS-XGT" or payload[:10] == b"LGIS-GLOFA"):
-        return None
-    length = int.from_bytes(payload[16:18], "little")
-    if 20 + length != len(payload):
-        return None
-    body = payload[20:]
-    from_plc = payload[13] == 0x11
-    command = int.from_bytes(body[0:2], "little")
-    data_type = int.from_bytes(body[2:4], "little")
-    invoke = int.from_bytes(payload[14:16], "little")
-    variables: list[str] = []
-    values: list[bytes] = []
-    error: int | None = None
-    try:
-        if command in (0x54, 0x58):
-            blocks = int.from_bytes(body[6:8], "little")
-            pos = 8
-            for _ in range(min(blocks, 64)):
-                size = int.from_bytes(body[pos:pos + 2], "little")
-                variables.append(body[pos + 2:pos + 2 + size].decode("ascii", errors="replace"))
-                pos += 2 + size
-            if command == 0x58:
-                for _ in range(len(variables)):
-                    size = int.from_bytes(body[pos:pos + 2], "little")
-                    values.append(bytes(body[pos + 2:pos + 2 + size]))
-                    pos += 2 + size
-        elif command in (0x55, 0x59, 0xB1):
-            error = int.from_bytes(body[6:8], "little")
-            if command == 0x55 and error == 0:
-                blocks = int.from_bytes(body[8:10], "little")
-                pos = 10
-                for _ in range(min(blocks, 64)):
-                    size = int.from_bytes(body[pos:pos + 2], "little")
-                    values.append(bytes(body[pos + 2:pos + 2 + size]))
-                    pos += 2 + size
-    except (IndexError, ValueError):
-        pass
-    return XgtFrame(from_plc, invoke, command, data_type, tuple(variables), tuple(values), error)
+def _pieces(data: bytes, most: int) -> list[bytes]:
+    """What stands there, each behind its length."""
+    pieces, at = [], 0
+    while len(pieces) < most and at + 2 <= len(data):
+        pieces.append(data[at + 2 : at + 2 + _word(data, at)])
+        at += 2 + len(pieces[-1])
+    return pieces
+
+
+def _written(body: bytes) -> list[tuple[str, bytes]]:
+    """The variables of a write with their data. Of several, each name has its
+    data behind it, as Wireshark reads them, or all names come first."""
+    count = _word(body, 6)
+    pieces = _pieces(body[8:], 2 * count)
+    names, data = pieces[::2], pieces[1::2]
+    if not all(name[:1] == b"%" for name in names):
+        names, data = pieces[:count], pieces[count:]
+    return [(name.decode("ascii", "replace"), value) for name, value in zip(names, data)]
+
+
+class _Reader(Exchanges):
+    shared = frozenset({XGT_TCP_PORT, XGT_UDP_PORT})
+    protocol = "XGT FEnet"
+    unknown = frozenset({"no such instruction"})
+    absent = frozenset({"no such device", "no such variable", "outside the range"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.known = Identities()
+        self.states: dict[str, str] = {}
+        self.stops: dict[tuple[str, str], Tally] = {}
+        self.faults: dict[tuple[str, str], tuple[Tally, dict[str, None]]] = {}
+        self.texts: dict[tuple[str, str, str], tuple[Any, bytearray]] = {}  # what was written to a variable, one after another
+
+    def size(self, data: bytes) -> Optional[int]:
+        if not any(company.startswith(data[: len(company)]) for company in _COMPANIES):
+            return 0
+        return _HEADER + _word(data, 16) if len(data) >= 18 else None
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        return {b"\x33": True, b"\x11": False}.get(payload[13:14])
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        body, number = raw[_HEADER:], raw[14:16]
+        command, single = _word(body, 0), _word(body, 2) != _BLOCK
+        if not asks:
+            self._heard(raw, talk, origin)
+            return [self._answer(command, single, body, talk, number, origin)]
+        name, kind = _REQUESTS.get(command, (f"Command 0x{command:02X}", "other"))
+        if command == _READ:
+            names = [name.decode("ascii", "replace") for name in _pieces(body[8:], _word(body, 6))]
+            self.asked(talk, number, name, kind, origin, None, names[0] if names else "", names)
+        elif command == _WRITE:
+            rows = _written(body)
+            self.asked(talk, number, name, kind, origin, None, "", [(place, int.from_bytes(data, "little")) for place, data in rows if single])
+            for index, (place, data) in enumerate(rows):
+                value = str(int.from_bytes(data, "little")) if single else data[:8].hex(" ") + ("…" if len(data) > 8 else "")
+                self.asked(talk, (number, index), "", kind, origin, _IMAGE if place[:2] in _IN_AND_OUT else _WRITTEN, f"{place}: {value}")
+                self._spell((*talk.pair, place), data, origin)
+        else:
+            self.asked(talk, number, name, kind, origin)
+        return [name]
+
+    def _answer(self, command: int, single: bool, body: bytes, talk: Talk, number: bytes, origin: Any) -> str:
+        refusal = ""
+        if _word(body, 6):
+            code = _word(body, 8) or _word(body, 6)
+            refusal = _ERRORS.get(code, f"error 0x{code:04X}")
+        request = self.answered_each(talk, number, refusal, [])
+        if request is None:
+            return f"{_REQUESTS.get(command - 1, (f'Command 0x{command - 1:02X}',))[0]} (answer)"
+        if request.kind == "write" and not refusal:
+            for place, value in request.about:
+                self.values.wrote((talk.server, place), value, talk.client, request.origin)
+        elif command == _READ + 1 and request.about and single and not refusal:
+            for place, data in zip(request.about, _pieces(body[10:], _word(body, 8))):
+                self.values.saw((talk.server, place), int.from_bytes(data, "little"), origin[1])
+        return f"{request.name} (answer)"
+
+    def _heard(self, raw: bytes, talk: Talk, origin: Any) -> None:
+        """What the controller says about itself in the header."""
+        said = _word(raw, 10)
+        series, state = _SERIES.get(raw[12], ""), _STATES.get(said >> 8 & 0x1F, "")
+        fault = "CPU error" if said & 0x80 else "state ERROR" if state == "ERROR" else ""
+        self.known.learn(talk.server, "model", series and series + _MODELS.get(said & 0x3F, ""), talk.client, origin)
+        self.known.learn(talk.server, "state", state and f"in {state}", talk.client, origin)
+        if state == "STOP" and self.states.get(talk.server) == "RUN":
+            self.stops.setdefault(talk.pair, Tally()).add(origin, SENT)
+        if state:
+            self.states[talk.server] = state
+        if fault:
+            tally, faults = self.faults.setdefault(talk.pair, (Tally(), {}))
+            tally.add(origin, SENT)
+            faults[fault] = None
+
+    def _spell(self, where: tuple[str, str, str], data: bytes, origin: Any) -> None:
+        said = self.texts.get(where)
+        if said is None and len(self.texts) < 10_000:
+            said = self.texts[where] = origin, bytearray()
+        if said is not None and len(said[1]) < _LONGEST_TEXT:
+            said[1].extend(data.strip(b"\0"))
+
+    def tell(self) -> None:
+        super().tell()
+        self.known.tell(self)
+        for pair, tally in self.stops.items():
+            self.acts.note(*pair, tally, "MEDIUM", "Controller went to STOP", "its XGT FEnet answers say so")
+        for pair, (tally, faults) in self.faults.items():
+            self.acts.note(*pair, tally, "LOW", "Device reports a fault over XGT FEnet", ", ".join(faults))
+        for (client, device, place), (origin, data) in self.texts.items():
+            text = data.decode("latin-1")
+            if text.isascii() and text.isprintable() and (len(text) >= 8 or "{" in text) and 2 * sum(map(str.isalpha, text)) >= len(text):
+                backwards = 0 <= text.find("}") < text.find("{")
+                self.artifact("text written", f"{place}: {text[::-1] + ' (backwards)' if backwards else text}", client, device, origin)
 
 
 def _signature(payload: bytes) -> bool:
-    return parse_xgt(payload) is not None
-
-
-def _commands(payload: bytes) -> list[str]:
-    frame = parse_xgt(payload)
-    if frame is None:
-        return []
-    names = [frame.name]
-    if frame.error:
-        names.append(f"Error response (status 0x{frame.error:04x})")
-    return names
-
-
-def _artifacts(payload: bytes) -> list[tuple[str, str]]:
-    frame = parse_xgt(payload)
-    if frame is None:
-        return []
-    if frame.command == 0x58:
-        return [
-            ("xgt_write", f"{name} = {value.hex()}")
-            for name, value in zip(frame.variables, frame.values)
-        ]
-    return [("xgt_variable", name) for name in frame.variables]
-
-
-class _XgtState:
-    def __init__(self) -> None:
-        self.writes: list[tuple[float, str, str, str, bytes]] = []
-        self.writers: Counter[str] = Counter()
-        self.reads: Counter[str] = Counter()
-        self.errors: Counter[str] = Counter()
-        self.variables_written: Counter[str] = Counter()
-
-    def feed(self, payload: bytes, src: str, dst: str, ts: float, _commands: object) -> list[IndustrialAnomaly]:
-        frame = parse_xgt(payload)
-        if frame is None:
-            return []
-        if frame.command == 0x58:
-            self.writers[src] += 1
-            for name, value in zip(frame.variables, frame.values):
-                self.variables_written[name] += 1
-                if len(self.writes) < 5000:
-                    self.writes.append((ts, src, dst, name, value))
-        elif frame.command == 0x54:
-            for name in frame.variables:
-                self.reads[name] += 1
-        if frame.error:
-            self.errors[f"{frame.name} 0x{frame.error:04x}"] += 1
-        return []
-
-    def written_text(self) -> str:
-        """Written bytes in order, when they read as text (CTF flags hide here)."""
-        data = b"".join(value for *_rest, value in self.writes)
-        chars = [chr(b) for b in data if b]
-        text = "".join(chars)
-        return text if len(text) >= 4 and all(32 <= ord(c) < 127 for c in text) else ""
-
-    def findings(self) -> list[IndustrialAnomaly]:
-        found: list[IndustrialAnomaly] = []
-        if self.writes:
-            evidence = [
-                f"{src} -> {dst} {name} = {value.hex()}" for _ts, src, dst, name, value in self.writes[:10]
-            ]
-            text = self.written_text()
-            if text:
-                if "{" in text or "}" in text:
-                    evidence.insert(0, f"written bytes reversed: {text[::-1]!r}")
-                evidence.insert(0, f"written bytes as text: {text!r}")
-            found.append(IndustrialAnomaly(
-                "HIGH", "XGT memory writes",
-                f"{len(self.writes)} variable write(s) from {len(self.writers)} client(s) to "
-                + ", ".join(f"{n} x{c}" for n, c in self.variables_written.most_common(5))
-                + "; confirm the writer is the engineering/HMI host.",
-                self.writes[0][1], self.writes[0][2], self.writes[0][0],
-                attack="T0836 Modify Parameter; T0855 Unauthorized Command Message",
-                evidence=evidence,
-            ))
-        if len(self.reads) >= 50:
-            found.append(IndustrialAnomaly(
-                "MEDIUM", "XGT memory sweep",
-                f"{len(self.reads)} distinct variables read (enumeration of PLC memory).",
-                "*", "*", 0.0, attack="T0861 Point & Tag Identification",
-                evidence=sorted(self.reads)[:8],
-            ))
-        if self.errors:
-            found.append(IndustrialAnomaly(
-                "LOW", "XGT error responses",
-                ", ".join(f"{n} x{c}" for n, c in self.errors.most_common(5)),
-                "*", "*", 0.0,
-            ))
-        return found
+    return payload.startswith(_COMPANIES) and len(payload) >= _HEADER + 2
 
 
 @memoize_analysis
 def analyze_xgt(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    state = _XgtState()
-    analysis = analyze_port_protocol(
-        port_key="xgt",
-        path=path,
-        protocol_name="LS XGT FEnet",
-        tcp_ports={XGT_TCP_PORT},
-        udp_ports={XGT_UDP_PORT},
-        signature_matcher=_signature,
-        command_parser=_commands,
-        artifact_parser=_artifacts,
-        anomaly_detector=state.feed,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    analysis.anomalies.extend(state.findings())
-    text = state.written_text()
-    if text:
-        analysis.artifacts.append(IndustrialArtifact("xgt_written_text", text, "*", "*", 0.0))
-    append_public_exposure_anomaly(analysis, "XGT FEnet")
-    return analysis
+    return analyze_port_protocol(
+        port_key="xgt", path=path, protocol_name="XGT FEnet", tcp_ports={XGT_TCP_PORT}, udp_ports={XGT_UDP_PORT}, signature_matcher=_signature,
+        reader=_Reader(), show_status=show_status)

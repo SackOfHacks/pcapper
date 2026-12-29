@@ -1,4 +1,4 @@
-"""The beacon, exfil and IP analyses read lite records from disk and account
+"""The beacon, data flow and IP analyses read lite records from disk and account
 plain TCP/UDP packets from their bytes: their results, and the state their
 packet loops build, must equal the ones computed over scapy packets (in
 memory), and every value they read from a record must be scapy's."""
@@ -38,7 +38,7 @@ from scapy.all import (  # noqa: E402
 )
 from test_lite_it_paths import _frames as _it_frames  # noqa: E402
 
-from pcapper import beacon, exfil, ips, pcap_cache, utils  # noqa: E402
+from pcapper import beacon, data_flows, exfil, ips, pcap_cache, utils  # noqa: E402
 from pcapper.lite import UNSUPPORTED, LitePacket  # noqa: E402
 from pcapper.openvpn import is_openvpn_tcp_control  # noqa: E402
 
@@ -244,51 +244,19 @@ def _fresh(monkeypatch: pytest.MonkeyPatch):
 
 # What each packet loop builds: the locals initialised before it.
 _LOOPS = {
-    "beacon": (
-        beacon,
-        "analyze_beacons",
-        (
-            "udp_session_times", "udp_session_sizes", "udp_session_packets",
-            "icmp_session_times", "icmp_session_sizes", "icmp_session_packets",
-            "l2_session_times", "l2_session_sizes", "l2_session_packets",
-            "conn_first_ts", "conn_syn_ts", "conn_first_idx", "conn_syn_idx",
-            "conn_bytes", "conn_data_bytes", "conn_established", "conn_request_times",
-            "conn_request_sizes", "conn_request_packets", "openvpn_conn_keys",
-            "untracked_connections", "total_packets", "skipped_packets", "first_skip_error",
-        ),
-    ),
-    "exfil": (
-        exfil,
-        "analyze_exfil",
-        (
-            "total_packets", "total_bytes", "outbound_bytes", "outbound_flow_bytes",
-            "outbound_flow_packets", "outbound_flow_first", "outbound_flow_last",
-            "outbound_port_bytes", "external_dsts", "internal_flow_bytes",
-            "internal_flow_packets", "internal_flow_first", "internal_flow_last",
-            "ot_flow_bytes", "ot_flow_packets", "ot_flow_first", "ot_flow_last",
-            "remote_mgmt_bytes", "dns_query_counts", "dns_unique_queries", "dns_long_queries",
-            "dns_entropy_total_by_src", "dns_max_label_by_src", "icmp_outbound_packets",
-            "icmp_outbound_bytes", "icmp_large_payload_packets", "icmp_dst_counts",
-            "ntp_outbound_packets", "ntp_outbound_bytes", "ntp_dst_counts",
-            "websocket_handshakes", "first_seen", "last_seen", "skipped_packets",
-            "first_skip_error",
-        ),
-    ),
-    "ips": (
-        ips,
-        "analyze_ips",
-        (
-            "total_packets", "total_bytes", "protocol_counts", "src_counts", "dst_counts",
-            "ip_category_counts", "ip_mac_counts", "ip_hostnames", "endpoints", "conversations",
-            "unique_ips", "src_ips", "dst_ips", "ipv4_set", "ipv6_set", "src_to_ports",
-            "src_to_dsts", "dst_to_ports", "dst_to_srcs", "syn_seen", "syn_ack_seen",
-            "handshake_complete", "confirmed_tcp_service_ports", "tls_client_hellos",
-            "ja3_counts", "ja4_counts", "ja4s_counts", "sni_counts", "sni_entropy",
-            "tls_cert_risks", "cert_seen", "first_seen", "last_seen", "skipped_endpoints",
-            "skipped_conversations", "skipped_packets", "first_skip_error",
-        ),
-    ),
+    "beacon": (beacon, "analyze_beacons", ("traffic", "total")),
 }
+
+
+def _shown(value: object) -> str:
+    """``value`` as text, the records of the beacon loop field by field."""
+    if isinstance(value, beacon._Traffic):
+        fields = lambda records: [[getattr(record, name) for name in record.__slots__] for record in records]  # noqa: E731
+        return repr({
+            "flows": {key: fields(conns) for key, conns in value.flows.items()}, "names": value.names, "untracked": value.untracked,
+            "lookups": {key: fields([asked]) for key, asked in value.lookups.items()}, "requests": value.requests,
+        })
+    return repr(dict(value) if isinstance(value, defaultdict) else value)
 
 
 def _loop_state(monkeypatch: pytest.MonkeyPatch, name: str, path: Path, **kwargs) -> dict:  # type: ignore[no-untyped-def]
@@ -305,8 +273,7 @@ def _loop_state(monkeypatch: pytest.MonkeyPatch, name: str, path: Path, **kwargs
         assert frame.f_code is func.__code__
         local = frame.f_locals
         for local_name in names:
-            value = local[local_name]
-            state[local_name] = repr(dict(value) if isinstance(value, defaultdict) else value)
+            state[local_name] = _shown(local[local_name])
 
     with monkeypatch.context() as patch:
         patch.setattr(module, "iter_packets", spy)
@@ -318,14 +285,14 @@ def _loop_state(monkeypatch: pytest.MonkeyPatch, name: str, path: Path, **kwargs
 
 _ANALYSES = [
     (beacon.analyze_beacons, {}),
-    (beacon.analyze_beacons, {"min_events": 3}),
+    (data_flows.analyze_data_flows, {}),
     (exfil.analyze_exfil, {}),
     (ips.analyze_ips, {}),
 ]
 
 
 @pytest.mark.parametrize(
-    "analyze,kwargs", _ANALYSES, ids=["beacon", "beacon-min3", "exfil", "ips"]
+    "analyze,kwargs", _ANALYSES, ids=["beacon", "data_flows", "exfil", "ips"]
 )
 def test_from_disk_equals_scapy_packets(captures: list[Path], analyze, kwargs) -> None:  # type: ignore[no-untyped-def]
     for path in captures:
@@ -342,8 +309,8 @@ def test_from_disk_equals_scapy_packets(captures: list[Path], analyze, kwargs) -
 def test_loop_state_from_disk_equals_scapy_packets(
     monkeypatch: pytest.MonkeyPatch, captures: list[Path], name: str
 ) -> None:
-    """Summaries keep only part of what the loops count (beacon reports the
-    flows that score, exfil the 15 largest): compare all of it."""
+    """Summaries keep only part of what the loops count (beacon reports what
+    keeps a schedule): compare all of it."""
     for path in captures:
         from_disk = _loop_state(monkeypatch, name, path)
         packets, meta = pcap_cache.load_packets(path, show_status=False)
@@ -353,14 +320,10 @@ def test_loop_state_from_disk_equals_scapy_packets(
 
 
 _SMALL_CAPS = {
-    "beacon": {"MAX_TRACKED_CONNECTIONS": 5, "MAX_SESSION_SAMPLES": 3, "MAX_BEACON_PACKET_SAMPLES": 2},
-    "exfil": {"_MAX_WEBSOCKET_HANDSHAKES": 1},
-    "ips": {"MAX_ENDPOINTS": 4, "MAX_CONVERSATIONS": 6, "MAX_UNIQUE_IPS": 5, "MAX_SET_VALUES": 2},
+    "beacon": {"MAX_TRACKED_CONNECTIONS": 5, "MAX_REQUESTS": 3, "MAX_LOOKED_UP_NAMES": 1},
 }
 _CAP_REACHED = {
-    "beacon": lambda state: state["untracked_connections"] != "0",
-    "exfil": lambda state: state["websocket_handshakes"].count("'marker'") == 1,
-    "ips": lambda state: state["skipped_endpoints"] != "0" and state["skipped_conversations"] != "0",
+    "beacon": lambda state: "'untracked': 0" not in state["traffic"],
 }
 
 
@@ -369,7 +332,7 @@ def test_loop_state_with_small_caps(
     monkeypatch: pytest.MonkeyPatch, captures: list[Path], name: str
 ) -> None:
     """The branches taken once a cap is reached (untracked connections,
-    skipped endpoints, no more WebSocket payload reads ...) are the same."""
+    skipped endpoints ...) are the same."""
     module = _LOOPS[name][0]
     for attr, value in _SMALL_CAPS[name].items():
         assert hasattr(module, attr), attr
@@ -392,9 +355,6 @@ def test_the_edge_captures_reach_every_path(captures: list[Path]) -> None:
     for path in captures[:3]:
         for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
             l3, l4 = record.headers()[1], record.lite_l4()
-            src, dst = utils.extract_packet_endpoints(record)
-            if src and dst and utils.is_valid_ip(dst) and not utils.is_unicast_host_ip(dst):
-                kinds.add("beacon-skips-" + ("tcp/udp" if isinstance(l4, tuple) else "other"))
             if l4 is UNSUPPORTED:
                 kinds.add("unsupported")
             elif l4 is None:
@@ -407,10 +367,8 @@ def test_the_edge_captures_reach_every_path(captures: list[Path]) -> None:
                     kinds.add(kind + ("/raw" if l4[6] > l4[5] else "/empty"))
                     if len(record.original) > l4[6]:
                         kinds.add(kind + "/padded")
-                flow = beacon._lite_flow(record)
-                if flow is None:
-                    kinds.add("beacon-dissects-" + kind)
-                elif flow[2] and flow[6] and is_openvpn_tcp_control(record.original[flow[7] :][: flow[6]]):
+                segment = utils.transport_of(record)
+                if segment and segment[0] and is_openvpn_tcp_control(segment[7]):
                     openvpn = True
             if record.lite_first_ether() is None:
                 kinds.add("no-ether")
@@ -419,7 +377,6 @@ def test_the_edge_captures_reach_every_path(captures: list[Path]) -> None:
         "unsupported", "no-l3", "no-l4/4", "no-l4/6", "no-l4/1", "no-ether",
         "tcp/v4/raw", "tcp/v4/empty", "tcp/v4/padded", "tcp/v6/raw", "tcp/v6/empty",
         "udp/v4/raw", "udp/v6/raw", "udp/v4/app", "udp/v6/app", "tcp/v4/app", "tcp/v6/app",
-        "beacon-dissects-tcp/v4", "beacon-skips-tcp/udp", "beacon-skips-other",
     } <= kinds, kinds
 
 
@@ -430,14 +387,11 @@ def _check_record(record: LitePacket) -> None:
     l3, l4 = record.headers()[1], record.lite_l4()
     tcp, udp = pkt.getlayer(TCP), pkt.getlayer(UDP)
     src, dst = utils.extract_packet_endpoints(record)
-    if src and dst and utils.is_valid_ip(dst) and not utils.is_unicast_host_ip(dst):
-        # beacon skips it: _flow_key gives it no key, whatever it carries.
-        icmp = pkt.getlayer(ICMP) if tcp is None and udp is None else None
-        layer = None if tcp is not None else udp
-        assert beacon._flow_key(pkt, pkt.getlayer(Ether), tcp, layer, icmp) is None
+    assert (src, dst) == utils.extract_packet_endpoints(pkt)
+    assert utils.transport_of(record) == utils.transport_of(pkt)  # beacon
     if l3 is None:  # ips skips it: no IP, IPv6 or ARP layer
         assert pkt.getlayer(IP) is None and pkt.getlayer(IPv6) is None and pkt.getlayer(ARP) is None
-    if l4 is None:  # exfil: neither layer, so proto "IP" and no ports
+    if l4 is None:
         assert tcp is None and udp is None
     if l4 is None or l4 is UNSUPPORTED:
         return
@@ -460,37 +414,9 @@ def _check_record(record: LitePacket) -> None:
     if l4[0]:
         assert utils.tcp_flags_int(tcp.flags) == l4[4]
         if l4[5] >= 0:
-            # exfil's WebSocket check reads it; ips looks for TLS layers.
             assert bytes(tcp.payload) == record.original[l4[7] :]
-            for cls in (ips.TLSClientHello, ips.TLSServerHello, ips.TLSCertificate):
-                assert pkt.getlayer(cls) is None
     elif l4[5] >= 0:
-        assert udp.getlayer(exfil.DNS) is None  # exfil's DNS check
-    flow = beacon._lite_flow(record)
-    if flow is None:
-        return
-    # beacon: _flow_key's answer, the flags, the segment length and payload.
-    src, dst = utils.extract_packet_endpoints(pkt)
-    assert flow[:5] == (src, dst, l4[0], l4[1], l4[2])
-    key = beacon._flow_key(pkt, eth, tcp, None if tcp is not None else udp, None)
-    unicast = not (utils.is_valid_ip(dst) and not utils.is_unicast_host_ip(dst))
-    if not unicast:
-        assert key is None
-    elif l4[0]:
-        assert key == (src, dst, "TCP", l4[1], l4[2])
-    else:  # the lower port alone: the fast path keys the session on min()
-        lower = (None, l4[2]) if l4[1] > l4[2] else (l4[1], None)
-        assert key == (src, dst, "UDP", *lower)
-        assert [port for port in lower if port is not None] == [min(l4[1], l4[2])]
-    if flow[2]:
-        assert utils.tcp_flags_int(getattr(tcp, "flags", None)) == flow[5]
-        seg_len = utils.tcp_segment_length(tcp, ip4 if ip4 is not None else ip6)
-        assert seg_len is not None and seg_len == flow[6]
-        if seg_len:
-            payload = bytes(getattr(tcp, "payload", b"") or b"")[: int(seg_len)]
-            assert payload == record.original[flow[7] : flow[7] + flow[6]]
-
-
+        assert udp.getlayer(DNS) is None
 def test_lite_answers_match_scapy_record_for_record(captures: list[Path]) -> None:
     checked = 0
     for path in captures:
@@ -502,8 +428,7 @@ def test_lite_answers_match_scapy_record_for_record(captures: list[Path]) -> Non
 
 def test_tcp_flags_of_every_value(tmp_path: Path) -> None:
     """The 9-bit flags value the lite parser reads is tcp_flags_int() of
-    scapy's FlagValue, for every value, over IPv4 and IPv6, and the SYN /
-    SYN-ACK / final-ACK tests ips makes on it agree."""
+    scapy's FlagValue, for every value, over IPv4 and IPv6."""
     eth = Ether(src=MAC_A, dst=MAC_B)
     frames = []
     for value in range(512):
@@ -516,9 +441,6 @@ def test_tcp_flags_of_every_value(tmp_path: Path) -> None:
         l4 = record.lite_l4()
         flags = record.materialize()[TCP].flags
         assert l4[4] == utils.tcp_flags_int(flags) == int(flags)
-        for test in (ips._tcp_is_syn, ips._tcp_is_synack, ips._tcp_is_final_handshake_ack):
-            assert test(l4[4]) == test(flags)
-        flow = beacon._lite_flow(record)
-        assert flow is not None and flow[5] == l4[4]
+        assert utils.transport_of(record)[6] == l4[4]
         seen.append(l4[4])
     assert sorted(seen) == sorted(list(range(512)) * 2)

@@ -1,248 +1,239 @@
+"""CoAP (RFC 7252), the HTTP of small devices: which resources were read,
+written or deleted, by whom, and what the device answered."""
+
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Any, NamedTuple, Optional
 
-from .industrial_helpers import (
-    append_public_exposure_anomaly,
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-)
-from .utils import memoize_analysis
+from .industrial_helpers import IndustrialAnalysis, analyze_port_protocol
+from .ot_acts import Act, Exchanges, Lookers, Talk
+from .utils import env_int, memoize_analysis, plural
 
-COAP_PORTS = {5683, 5684}
-
-METHODS = {
-    1: "GET",
-    2: "POST",
-    3: "PUT",
-    4: "DELETE",
+COAP_PORT, COAPS_PORT = 5683, 5684
+_MOST = env_int("PCAPPER_MAX_COAP_RESOURCES", 20_000, minimum=1)
+_SAID, _SHOWN = 20, 60  # different values of a resource; characters of one
+_METHODS = {1: "GET", 2: "POST", 3: "PUT", 4: "DELETE", 5: "FETCH", 6: "PATCH", 7: "iPATCH"}  # RFC 7252, 8132
+_KINDS = {"GET": "read", "FETCH": "read", "POST": "other", "DELETE": "control"}  # the others write
+_ANSWERS = {
+    (4, 0): "bad request", (4, 1): "unauthorized", (4, 2): "bad option", (4, 3): "forbidden", (4, 4): "not found", (4, 5): "method not allowed",
+    (4, 6): "not acceptable", (4, 8): "request incomplete", (4, 9): "conflict", (4, 12): "precondition failed", (4, 13): "request too large",
+    (4, 15): "unsupported format", (4, 22): "not processable", (4, 29): "too many requests", (5, 0): "internal error", (5, 1): "not implemented",
+    (5, 2): "bad gateway", (5, 3): "service unavailable", (5, 4): "gateway timeout", (5, 5): "proxying not supported",
 }
-
-TYPES = {
-    0: "CON",
-    1: "NON",
-    2: "ACK",
-    3: "RST",
-}
-
-COAP_OPTIONS = {
-    6: "Observe",
-    7: "Uri-Port",
-    11: "Uri-Path",
-    12: "Content-Format",
-    14: "Max-Age",
-    15: "Uri-Query",
-    17: "Accept",
-    23: "Block2",
-    27: "Block1",
-    28: "Size2",
-    60: "Size1",
-}
+_OBSERVE, _HOST, _PATH, _FORMAT, _QUERY, _PROXY = 6, 3, 11, 12, 15, 35  # options
+_FORMATS = {0: "text", 40: "links", 41: "XML", 42: "bytes", 47: "EXI", 50: "JSON", 60: "CBOR", 110: "SenML", 112: "SenML CBOR", 11542: "LwM2M TLV",
+            11543: "LwM2M JSON"}
+_DIRECTORY = "/.well-known/core"  # what a device offers
+_WRITTEN = Act("MEDIUM", "Resources written over CoAP", "Resource written", "T0836")
+_DELETED = Act("MEDIUM", "Resources deleted over CoAP", "Resource deleted", "T0809")
 
 
-def _decode_option_value(opt_number: int, opt_value: bytes) -> str:
-    if not opt_value:
-        return ""
-    if opt_number in {7, 11, 15}:
-        return opt_value.decode("utf-8", errors="ignore")
-    # At most four bytes each (RFC 7252 section 5.10); longer is not a number.
-    if opt_number in {6, 12, 14, 17, 23, 27, 28, 60} and len(opt_value) <= 8:
-        return str(int.from_bytes(opt_value, "big"))
-    return opt_value.hex()
+class Message(NamedTuple):
+    kind: int  # 0 confirmable, 1 not, 2 acknowledgement, 3 reset
+    code: tuple[int, int]
+    number: int
+    token: bytes
+    options: dict[int, list[bytes]]
+    payload: bytes
+
+    @property
+    def place(self) -> str:
+        """The resource, as a URI writes it."""
+        texts = {number: [value.decode("utf-8", errors="replace") for value in self.options.get(number, ())]
+                 for number in (_HOST, _PATH, _QUERY, _PROXY)}
+        if texts[_PROXY]:
+            return texts[_PROXY][0]
+        return "".join(texts[_HOST][:1]) + "/" + "/".join(texts[_PATH]) + ("?" + "&".join(texts[_QUERY]) if texts[_QUERY] else "")
+
+    def option(self, number: int) -> Optional[int]:
+        values = self.options.get(number)
+        return int.from_bytes(values[0][:4], "big") if values else None
+
+    def content(self) -> str:
+        """The text of a payload, or its format and size."""
+        if not self.payload:
+            return ""
+        shape = self.option(_FORMAT)
+        text = self.payload.decode("ascii", errors="replace")
+        if shape in (None, 0, 50) and text.isprintable() and "\ufffd" not in text:
+            return text if len(text) <= _SHOWN else text[:_SHOWN] + "…"
+        return f"{_FORMATS.get(shape, f'format {shape}')}, {plural(len(self.payload), 'byte')}" if shape is not None else plural(len(self.payload),
+            "byte")
 
 
-def _parse_coap_options(
-    payload: bytes,
-) -> tuple[list[str], list[tuple[str, str]], dict[str, object]]:
-    commands: list[str] = []
-    artifacts: list[tuple[str, str]] = []
-    info: dict[str, object] = {"uri": "", "observe": None}
-    if len(payload) < 4:
-        return commands, artifacts, info
-    ver = payload[0] >> 6
-    tkl = payload[0] & 0x0F
-    if ver != 1 or tkl > 8:
-        return commands, artifacts, info
-    idx = 4 + tkl
-    if idx > len(payload):
-        return commands, artifacts, info
-
-    current_opt = 0
-    uri_paths: list[str] = []
-    uri_queries: list[str] = []
-    observe_val = None
-
-    while idx < len(payload):
-        if payload[idx] == 0xFF:
-            break
-        byte = payload[idx]
-        idx += 1
-        delta = (byte >> 4) & 0x0F
-        length = byte & 0x0F
-        if delta == 15 or length == 15:
-            break
-        if delta == 13:
-            if idx >= len(payload):
-                break
-            delta = 13 + payload[idx]
-            idx += 1
-        elif delta == 14:
-            if idx + 1 >= len(payload):
-                break
-            delta = 269 + int.from_bytes(payload[idx : idx + 2], "big")
-            idx += 2
-        if length == 13:
-            if idx >= len(payload):
-                break
-            length = 13 + payload[idx]
-            idx += 1
-        elif length == 14:
-            if idx + 1 >= len(payload):
-                break
-            length = 269 + int.from_bytes(payload[idx : idx + 2], "big")
-            idx += 2
-        if idx + length > len(payload):
-            break
-        current_opt += delta
-        value = payload[idx : idx + length]
-        idx += length
-        decoded = _decode_option_value(current_opt, value)
-        opt_name = COAP_OPTIONS.get(current_opt, f"Option {current_opt}")
-
-        if current_opt == 11 and decoded:
-            uri_paths.append(decoded)
-        if current_opt == 15 and decoded:
-            uri_queries.append(decoded)
-        if current_opt == 6 and decoded:
-            try:
-                observe_val = int(decoded)
-            except ValueError:
-                observe_val = None
-
-        commands.append(f"{opt_name}={decoded}")
-        if current_opt in {11, 15} and decoded:
-            artifacts.append(("coap_option", f"{opt_name}={decoded}"))
-
-    uri = "/" + "/".join(uri_paths) if uri_paths else ""
-    if uri_queries:
-        uri = f"{uri}?{'&'.join(uri_queries)}" if uri else f"?{'&'.join(uri_queries)}"
-    if uri:
-        artifacts.append(("coap_uri", uri))
-        commands.append(f"URI {uri}")
-    if observe_val is not None:
-        info["observe"] = observe_val
-        artifacts.append(("coap_observe", str(observe_val)))
-        if payload[1] == 1 and observe_val == 0:
-            commands.append("Observe Register")
-        elif payload[1] == 1 and observe_val == 1:
-            commands.append("Observe Cancel")
-        elif payload[1] >= 64:
-            commands.append("Observe Notification")
-
-    info["uri"] = uri
-    return commands, artifacts, info
+def parse(data: bytes) -> Optional[Message]:
+    """A message, None when the bytes are none."""
+    if len(data) < 4 or data[0] >> 6 != 1:
+        return None
+    size, code = data[0] & 0x0F, (data[1] >> 5, data[1] & 0x1F)
+    if size > 8 or len(data) < 4 + size or not (code[0] == 0 and (code[1] in _METHODS or data[1] == 0 and len(data) == 4) or code[0] == 2
+                                                and code[1] in (1, 2, 3, 4, 5, 31)
+                                                or code in _ANSWERS):
+        return None
+    options: dict[int, list[bytes]] = {}
+    at, number = 4 + size, 0
+    try:
+        while at < len(data) and data[at] != 0xFF:
+            step, length = data[at] >> 4, data[at] & 0x0F
+            at += 1
+            step, at = _extended(data, at, step)
+            length, at = _extended(data, at, length)
+            if at + length > len(data):
+                return None
+            number += step
+            options.setdefault(number, []).append(data[at : at + length])
+            at += length
+    except IndexError:
+        return None
+    return Message(data[0] >> 4 & 3, code, int.from_bytes(data[2:4], "big"), data[4 : 4 + size], options, data[at + 1 :])
 
 
-def _parse_commands(payload: bytes) -> list[str]:
-    if len(payload) < 2:
-        return []
-    ver = payload[0] >> 6
-    msg_type = (payload[0] >> 4) & 0x03
-    tkl = payload[0] & 0x0F
-    code = payload[1]
-    if ver != 1 or tkl > 8 or len(payload) < 4 + tkl:
-        return []
-    prefix = TYPES.get(msg_type, "UNK")
-    if code in METHODS:
-        commands = [f"{prefix} REQ {METHODS[code]}"]
-        opt_cmds, _artifacts, _info = _parse_coap_options(payload)
-        commands.extend(opt_cmds)
-        return commands
-    if code >= 64:
-        commands = [f"{prefix} RESP {code // 32}.{code % 32:02d}"]
-        opt_cmds, _artifacts, _info = _parse_coap_options(payload)
-        commands.extend(opt_cmds)
-        return commands
-    return []
+def _extended(data: bytes, at: int, value: int) -> tuple[int, int]:
+    if value == 13:
+        return 13 + data[at], at + 1
+    if value == 14:
+        return 269 + (data[at] << 8 | data[at + 1]), at + 2
+    if value == 15:
+        raise IndexError("reserved")
+    return value, at
 
 
-def _parse_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    if len(payload) < 4:
-        return []
-    opt_cmds, artifacts, _info = _parse_coap_options(payload)
-    _ = opt_cmds
-    return artifacts
+@dataclass
+class CoapResource:
+    """A resource of a device, and what was asked of it."""
+
+    device: str
+    resource: str
+    methods: Counter[str] = field(default_factory=Counter)
+    clients: Counter[str] = field(default_factory=Counter)
+    refused_count: int = 0
+    report_count: int = 0  # sent by the device because somebody observes it
+    said: Counter[str] = field(default_factory=Counter)  # what it stood at, or was set to
 
 
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    if any(
-        cmd.endswith("REQ PUT")
-        or cmd.endswith("REQ POST")
-        or cmd.endswith("REQ DELETE")
-        for cmd in commands
-    ):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="CoAP Write/Control Operation",
-                description="CoAP modification request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if any(cmd.startswith("RST") for cmd in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="CoAP Reset",
-                description="CoAP reset (RST) message observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if any(cmd == "Observe Register" for cmd in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="CoAP Observe Registration",
-                description="Observe registration request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if any(cmd == "Observe Cancel" for cmd in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="CoAP Observe Cancel",
-                description="Observe cancellation request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    return anomalies
+@dataclass
+class CoapAnalysis(IndustrialAnalysis):
+    resources: list[CoapResource] = field(default_factory=list)
+
+
+class _Reader(Exchanges):
+    home, shared = frozenset({COAP_PORT}), frozenset({COAPS_PORT})
+    protocol = "CoAP"
+    unknown = frozenset({"not implemented"})
+    absent = frozenset({"not found"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: dict[tuple[str, str], CoapResource] = {}
+        self.full = False
+        self.seen: dict[tuple[Talk, bool, int], float] = {}  # message numbers: one that comes again is sent again
+        self.watched: dict[tuple[Talk, bytes], str] = {}
+        self.looked = Lookers()
+        self.sealed: Counter[tuple[str, str]] = Counter()
+
+    def size(self, data: bytes) -> Optional[int]:
+        return len(data) if parse(data) is not None else 0
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        said = parse(payload)
+        return None if said is None or said.code == (0, 0) else said.code[0] == 0
+
+    def misread(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> None:
+        super().misread(raw, talk, asks, origin)
+        if 20 <= raw[0] <= 26 and raw[1:2] == b"\xfe":
+            self.sealed[talk.pair] += 1
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        said = parse(raw)
+        if said is None:
+            return []
+        key, ts = (talk, asks, said.number), origin[1] or 0.0
+        again = said.kind < 2 and key in self.seen and ts - self.seen[key] < 247  # EXCHANGE_LIFETIME
+        self.seen[key] = ts
+        if said.code == (0, 0):
+            return ["Reset" if said.kind == 3 else "Acknowledged" if said.kind == 2 else "Ping"]
+        if again:
+            return ["Sent again"]
+        if said.code[0] == 0:
+            return [self._request(said, talk, origin)]
+        return [self._answer(said, talk, origin)]
+
+    def _request(self, said: Message, talk: Talk, origin: Any) -> str:
+        method, place = _METHODS[said.code[1]], said.place
+        act = _DELETED if method == "DELETE" else None if method in _KINDS else _WRITTEN
+        content = said.content() if method != "GET" else ""
+        self.asked(talk, said.token, method, _KINDS.get(method, "write"), origin, act, f"{place}: {content}" if act is _WRITTEN and content
+                   else place,
+                   (place, method, content))
+        if place == _DIRECTORY:
+            self.looked.ask(talk, origin)
+        else:
+            self.looked.busy.add(talk.client)
+        if said.option(_OBSERVE) == 0 and len(self.watched) < _MOST:
+            self.watched[talk, said.token] = place
+        elif said.option(_OBSERVE) == 1:
+            self.watched.pop((talk, said.token), None)
+        row = self._row(talk.server, place)
+        if row is not None:
+            row.methods[method] += 1
+            row.clients[talk.client] += 1
+        return method
+
+    def _answer(self, said: Message, talk: Talk, origin: Any) -> str:
+        refusal = _ANSWERS.get(said.code, "") if said.code[0] > 2 else ""
+        waiting = self.waits(talk, said.token)
+        if waiting is None:
+            place = self.watched.get((talk, said.token))
+            row = self._row(talk.server, place) if place is not None else None
+            if row is None:
+                return "Answer"
+            row.report_count += 1
+            self._said(row, said.content())
+            return "Report"
+        place, method, content = waiting.about
+        self.answered(talk, said.token, refusal)
+        row = self._row(talk.server, place)
+        if row is not None:
+            row.refused_count += bool(refusal)
+            if not refusal and place != _DIRECTORY:
+                self._said(row, said.content() if method in ("GET", "FETCH") else content)
+        return f"{method} (answer)"
+
+    def _row(self, device: str, place: str) -> Optional[CoapResource]:
+        row = self.rows.get((device, place))
+        if row is None:
+            if len(self.rows) >= _MOST:
+                self.full = True
+                return None
+            row = self.rows[device, place] = CoapResource(device, place)
+        return row
+
+    @staticmethod
+    def _said(row: CoapResource, text: str) -> None:
+        if text and (text in row.said or len(row.said) < _SAID):
+            row.said[text] += 1
+
+    def tell(self) -> None:
+        super().tell()
+        self.looked.tell(self.acts, "CoAP devices identified", "for what they offer")
+
+    def finish(self, analysis: IndustrialAnalysis) -> None:
+        super().finish(analysis)
+        analysis.errors += [f"{plural(count, 'packet')} between {client} and {device} not read: CoAP over DTLS is encrypted."
+                            for (client, device), count in self.sealed.items()]
+        if self.full:
+            analysis.errors.append(f"More than {_MOST:,} resources: the others are not listed (PCAPPER_MAX_COAP_RESOURCES).")
 
 
 @memoize_analysis
-def analyze_coap(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    analysis = analyze_port_protocol(
-        port_key="coap",
-        path=path,
-        protocol_name="CoAP",
-        udp_ports=COAP_PORTS,
-        command_parser=_parse_commands,
-        artifact_parser=_parse_artifacts,
-        anomaly_detector=_detect_anomalies,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    append_public_exposure_anomaly(analysis, "CoAP")
-    return analysis
+def analyze_coap(path: Path, show_status: bool = True) -> CoapAnalysis:
+    reader = _Reader()
+    seen = analyze_port_protocol(port_key="coap", path=path, protocol_name="CoAP", udp_ports={COAP_PORT, COAPS_PORT}, reader=reader,
+                                 show_status=show_status)
+    return CoapAnalysis(**{part.name: getattr(seen, part.name) for part in fields(IndustrialAnalysis)},
+                        resources=sorted(reader.rows.values(), key=lambda row: (-sum(row.methods.values()) - row.report_count, row.device,
+                            row.resource)))

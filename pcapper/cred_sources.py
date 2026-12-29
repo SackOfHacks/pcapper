@@ -25,13 +25,19 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
-from . import bacnet, melsec, mms, mqtt, s7
+from . import bacnet, melsec, mms, mqtt, opc, s7
+from .lite import WLAN_LINKTYPES
+
+if TYPE_CHECKING:
+    from .ldap import LdapSecret
+    from .logon_tokens import Logon
 
 Cred = tuple[str, Optional[str], Optional[str], str]
 
 OFFLINE_GUESSABLE = "offline-guessable"
+KERBEROS_UNPROVEN = "Kerberos AS-REP"  # a ticket for an account that needs no pre-authentication
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,10 @@ class SourcedHit:
     dst_port: Optional[int] = None
     packet_number: int = 0
     ts: Optional[float] = None
+    outcome: str = ""  # as CredentialHit.outcome
+
+
+_OUTCOMES = {True: "ok", False: "failed", None: ""}
 
 
 # --- stateless per-payload readers ---------------------------------------------
@@ -137,6 +147,28 @@ def aws_keys(text: str, lowered: str) -> list[Cred]:
     ]
 
 
+# Tokens whose form says what they open, by a text that all of a kind have.
+# Google's "AIza..." isn't among them: every page with a map shows one.
+_SERVICE_TOKENS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("GitHub", "gh", re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})\b")),
+    ("GitLab", "glpat-", re.compile(r"\b(glpat-[\w-]{20,})")),
+    ("Slack", "xox", re.compile(r"\b(xox[abeprs]-[\w-]{20,})")),
+    ("Slack Webhook", "hooks.slack.com", re.compile(r"hooks\.slack\.com/services/(T[0-9A-Z]{8,12}/B[0-9A-Z]{8,12}/[0-9A-Za-z]{20,})")),
+    ("Discord Webhook", "/api/webhooks/", re.compile(r"/api/webhooks/(\d{17,20}/[\w-]{60,})")),
+    ("Telegram Bot", "/bot", re.compile(r"/bot(\d{8,10}:[\w-]{35})/")),
+    ("Stripe", "k_live_", re.compile(r"\b([rs]k_live_[0-9A-Za-z]{24,})")),
+    ("SendGrid", "SG.", re.compile(r"\b(SG\.[\w-]{22}\.[\w-]{43})(?![\w-])")),
+    ("npm", "npm_", re.compile(r"\b(npm_[A-Za-z0-9]{36})\b")),
+)
+
+
+def service_tokens(text: str, lowered: str) -> list[Cred]:
+    """Tokens of well-known services, wherever in a text they stand. Bots of
+    Telegram and webhooks are also how stealers send home what they found."""
+    return [(f"{service} Access Token", None, match.group(1), f"token in the form of {service}")
+            for service, sign, shape in _SERVICE_TOKENS if sign in text for match in shape.finditer(text)]
+
+
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 
 
@@ -194,6 +226,7 @@ TEXT_READERS: tuple[Callable[[str, str], list[Cred]], ...] = (
     provisioning_passwords,
     rdp_cookie,
     aws_keys,
+    service_tokens,
     json_web_tokens,
     hash_dump_lines,
 )
@@ -264,6 +297,7 @@ PAYLOAD_READERS: tuple[tuple[str, Callable[[bytes], list[Cred]]], ...] = (
     ("ACSE (MMS/ICCP)", mms.credentials),
     ("S7", s7.credentials),
     ("MELSEC", melsec.credentials),
+    ("OPC UA", opc.credentials),
 )
 
 
@@ -294,20 +328,11 @@ def _socks_collect(path: Path, packets: Optional[list], meta: object) -> Iterabl
     from .socks import analyze_socks
 
     summary = analyze_socks(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for item in summary.credential_items or []:
-        proxy = str(item.get("proxy", "-"))
-        host, _sep, port = proxy.rpartition(":")
+    for logon in summary.logons:
         yield SourcedHit(
-            protocol="SOCKS",
-            kind="SOCKS5 Username/Password",
-            user=str(item.get("user") or "") or None,
-            secret=str(item.get("secret") or "") or None,
-            evidence=f"proxy {proxy}: authentication {item.get('result', '-')}",
-            src_ip=str(item.get("client") or "-"),
-            dst_ip=host or proxy,
-            dst_port=int(port) if port.isdigit() else None,
-            ts=item.get("first_seen"),  # type: ignore[arg-type]
-        )
+            protocol="SOCKS", kind="SOCKS5 Username/Password", user=logon.account or None, secret=logon.secret or None,
+            evidence=f"SOCKS5 logon at the proxy {logon.server}:{logon.port}", outcome={"accepted": "ok", "refused": "failed"}.get(logon.outcome, ""),
+            src_ip=logon.client, dst_ip=logon.server, dst_port=logon.port, packet_number=logon.packet, ts=logon.ts)
 
 
 _VOIP_PORTS = {5060, 5061, 4569, 3478, 3479}
@@ -328,15 +353,15 @@ def _voip_collect(path: Path, packets: Optional[list], meta: object) -> Iterable
         if protocol == "IAX2" and "plaintext" in context.lower():
             kind, secret, evidence = "IAX2 Plaintext Password", str(cred.secret or "") or None, f"IAX2 {context}"
         elif protocol == "SIP":
-            kind, secret = "SIP Digest Challenge Response", None
-            evidence = f"SIP {context}{realm}: {OFFLINE_GUESSABLE} digest response (the password itself is not sent)"
+            kind, secret = "SIP Digest Challenge Response", str(cred.crackable or "") or None
+            evidence = f"SIP {context}{realm}: {OFFLINE_GUESSABLE} digest response" + (", hashcat -m 11400" if secret else "")
         elif protocol == "IAX2":
             kind, secret = "IAX2 MD5 Challenge Response", None
             evidence = f"IAX2 {context}: {OFFLINE_GUESSABLE} MD5 challenge-response"
         else:
             kind, secret = f"{protocol} Long-Term Credential Challenge Response", None
             evidence = f"{protocol} {context}{realm}: {OFFLINE_GUESSABLE} message integrity"
-        yield SourcedHit(protocol, kind, user, secret, evidence, src_ip=cred.src_ip, dst_ip=cred.dst_ip, ts=cred.ts)
+        yield SourcedHit(protocol, kind, user, secret, evidence, src_ip=cred.src_ip, dst_ip=cred.dst_ip, ts=cred.ts, outcome=cred.outcome)
     for media in summary.media or []:
         for key in media.cleartext_keys:
             yield SourcedHit(
@@ -354,7 +379,7 @@ def _voip_collect(path: Path, packets: Optional[list], meta: object) -> Iterable
             )
 
 
-_ROUTING_UDP_PORTS = {520, 1985, 2029}
+_ROUTING_UDP_PORTS = {520, 1985, 2029, 3222, 3784, 4784}
 _ROUTING_IP_PROTOCOLS = {89, 112}  # OSPF, VRRP
 
 
@@ -371,18 +396,19 @@ def _routing_collect(path: Path, packets: Optional[list], meta: object) -> Itera
     from .routing import analyze_routing
 
     summary = analyze_routing(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for row in getattr(summary, "cleartext_auth", []) or []:
-        protocol = str(row.get("protocol", "Routing"))
-        yield SourcedHit(
-            protocol=protocol,
-            kind=f"{protocol} Cleartext Authentication",
-            user=None,
-            secret=str(row.get("password") or "") or None,
-            evidence=f"{protocol} cleartext authentication key (every neighbour on the segment reads it)",
-            src_ip=str(row.get("src") or "-"),
-            dst_ip=str(row.get("dst") or "-"),
-            ts=row.get("ts"),  # type: ignore[arg-type]
-        )
+    yield from map(routing_hit, summary.cleartext_auth)
+
+
+BETWEEN_ROUTERS = " Cleartext Authentication"  # ends the kind of such a password
+
+
+def routing_hit(row: dict) -> SourcedHit:
+    """A password that a router shows its neighbours (``RoutingSummary.cleartext_auth``)."""
+    protocol = row["protocol"]
+    return SourcedHit(
+        protocol, protocol + BETWEEN_ROUTERS, None, row["password"],
+        f"{protocol} cleartext authentication key (every neighbour on the segment reads it)", row["src"], row["dst"] or "-",
+        packet_number=row["packet"], ts=row["ts"])
 
 
 _LDAP_PORTS = {389, 3268}
@@ -392,38 +418,48 @@ def _ldap_gate(sport: Optional[int], dport: Optional[int], payload: bytes) -> bo
     return payload[:1] == b"\x30" and _either_port(sport, dport, _LDAP_PORTS)
 
 
+def ldap_hit(row: "LdapSecret") -> SourcedHit:
+    """A password in LDAP as ``--creds`` lists it."""
+    kind, evidence = {
+        "bind": ("LDAP Simple Bind (cleartext)", "LDAP bind, simple"),
+        "PLAIN bind": ("LDAP SASL PLAIN Bind", "LDAP bind, sasl:PLAIN"),
+        "returned": ("LDAP Password Attribute Returned", f"{row.attribute} returned in a search result for {row.account}"),
+        "written": ("LDAP Password Attribute Written", f"{row.attribute} set on {row.account}"),
+    }[row.kind]
+    ends = (row.client, row.server, None, row.port)
+    if row.kind == "returned":  # from the server
+        ends = (row.server, row.client, row.port, None)
+    return SourcedHit("LDAP", kind, row.account or None, row.secret or None, evidence, *ends, row.packet, row.ts, _OUTCOMES[row.accepted])
+
+
 def _ldap_collect(path: Path, packets: Optional[list], meta: object) -> Iterable[SourcedHit]:
     from .ldap import analyze_ldap
 
-    summary = analyze_ldap(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for row in getattr(summary, "secret_records", []) or []:
-        op = str(row.get("op", ""))
-        if op == "simple bind":
-            continue  # --creds reads simple binds itself
-        if op == "SASL PLAIN bind":
-            kind, user = "LDAP SASL PLAIN Bind", str(row.get("dn") or "") or None
-            evidence = "SASL PLAIN bind: identity and password in the clear"
-        elif op == "SearchResultEntry":
-            kind, user = "LDAP Password Attribute Returned", str(row.get("dn") or "") or None
-            evidence = f"{row.get('attr')} returned in a search result for {row.get('dn')}"
-        else:
-            kind, user = "LDAP Password Attribute Written", str(row.get("dn") or "") or None
-            evidence = f"{op} sets {row.get('attr')} on {row.get('dn')}"
-        port = row.get("port") if isinstance(row.get("port"), int) else None
-        # A search result flows server -> client: the LDAP port is the source.
-        returned = op == "SearchResultEntry"
-        yield SourcedHit(
-            protocol="LDAP",
-            kind=kind,
-            user=user,
-            secret=str(row.get("value") or "") or None,
-            evidence=evidence,
-            src_ip=str(row.get("src") or "-"),
-            dst_ip=str(row.get("dst") or "-"),
-            src_port=port if returned else None,  # type: ignore[arg-type]
-            dst_port=None if returned else port,  # type: ignore[arg-type]
-            ts=row.get("ts"),  # type: ignore[arg-type]
-        )
+    return [ldap_hit(row) for row in analyze_ldap(path, show_status=False, packets=packets, meta=meta).secrets if row.secret]  # type: ignore[arg-type]
+
+
+def _ntlm_gate(sport: Optional[int], dport: Optional[int], payload: bytes) -> bool:
+    return b"NTLMSSP\x00\x03" in payload or b"TlRMTVNT" in payload or b"egotiate " in payload
+
+
+def ntlm_hit(logon: "Logon") -> SourcedHit:
+    """An NTLM logon: with the server's challenge a hash that hashcat takes,
+    without it only who logged on."""
+    from .ntlm_wire import guess_line
+
+    proof = logon.proof
+    mode, line = guess_line(proof, logon.challenge.challenge if logon.challenge else b"")  # type: ignore[arg-type]
+    kind = {5600: "NetNTLMv2 Hash", 5500: "NetNTLMv1 Hash"}.get(mode, "NTLM Authenticate User")
+    evidence = f"offline-crackable: hashcat -m {mode}" if line else f"{logon.carrier} NTLM logon; the server's challenge is not in the capture"
+    return SourcedHit(logon.carrier, kind, proof.account, line or None, evidence, logon.client, logon.server, logon.client_port, logon.port, logon.packet,  # type: ignore[union-attr]
+                      logon.ts, _OUTCOMES[logon.accepted])
+
+
+def _ntlm_collect(path: Path, packets: Optional[list], meta: object) -> Iterable[SourcedHit]:
+    from .logon_tokens import analyze_logon_tokens
+
+    reading = analyze_logon_tokens(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
+    return [ntlm_hit(logon) for logon in reading.logons if logon.proof is not None and logon.proof.user]
 
 
 def _snmpv3_gate(sport: Optional[int], dport: Optional[int], payload: bytes) -> bool:
@@ -434,15 +470,10 @@ def _snmpv3_collect(path: Path, packets: Optional[list], meta: object) -> Iterab
     from .snmp import analyze_snmp
 
     summary = analyze_snmp(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for name in sorted(getattr(summary, "usm_users", {}) or {}):
-        if name:
-            yield SourcedHit(
-                protocol="SNMP",
-                kind="SNMPv3 USM User Name",
-                user=str(name),
-                secret=None,
-                evidence="SNMPv3 user name sent in the clear (the authentication key is not)",
-            )
+    for user in summary.users:
+        yield SourcedHit(
+            "SNMP", "SNMPv3 USM User Name", user.name, None, "SNMPv3 user name sent in the clear (the authentication key is not)",
+            user.manager, user.agent, None, 161, user.packet_min, user.first_seen)
 
 
 def _kerberos_gate(sport: Optional[int], dport: Optional[int], payload: bytes) -> bool:
@@ -452,21 +483,19 @@ def _kerberos_gate(sport: Optional[int], dport: Optional[int], payload: bytes) -
 def _kerberos_collect(path: Path, packets: Optional[list], meta: object) -> Iterable[SourcedHit]:
     from .kerberos import analyze_kerberos
 
-    summary = analyze_kerberos(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for row in getattr(summary, "asrep_roastable", []) or []:
+    for row in analyze_kerberos(path, show_status=False, packets=packets, meta=meta).guessable:  # type: ignore[arg-type]
         yield SourcedHit(
             protocol="Kerberos",
-            kind="Kerberos AS-REP Without Pre-Authentication",
-            user=str(row.get("account") or "") or None,
-            secret=None,
-            evidence=(
-                f"the KDC answered an AS-REQ that carried no pre-authentication: the AS-REP is "
-                f"{OFFLINE_GUESSABLE} against the account's password"
-            ),
-            src_ip=str(row.get("client") or "-"),
-            dst_ip=str(row.get("server") or "-"),
+            kind="Kerberos Timestamp" if row.kind == "timestamp" else KERBEROS_UNPROVEN,
+            user=row.account,
+            secret=row.secret,
+            evidence=f"offline-crackable: hashcat -m {row.mode}",
+            src_ip=row.client,
+            dst_ip=row.kdc,
             dst_port=88,
-            ts=row.get("ts"),  # type: ignore[arg-type]
+            packet_number=row.packet,
+            ts=row.ts,
+            outcome=_OUTCOMES[row.accepted],
         )
 
 
@@ -477,49 +506,42 @@ def _vnc_gate(sport: Optional[int], dport: Optional[int], payload: bytes) -> boo
 def _vnc_collect(path: Path, packets: Optional[list], meta: object) -> Iterable[SourcedHit]:
     from .vnc import analyze_vnc
 
-    summary = analyze_vnc(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for conv in getattr(summary, "conversations", []) or []:
-        if "VNC Authentication" not in str(getattr(conv, "security", "") or ""):
-            continue
+    for login in analyze_vnc(path, show_status=False, packets=packets, meta=meta).logins:  # type: ignore[arg-type]
+        clear = login.kind == "VNC Account"
         yield SourcedHit(
             protocol="VNC",
-            kind="VNC Authentication Challenge Response",
-            user=None,
-            secret=None,
-            evidence=f"VNC password authentication: the DES challenge-response is {OFFLINE_GUESSABLE}",
-            src_ip=conv.client_ip,
-            dst_ip=conv.server_ip,
-            src_port=conv.client_port,
-            dst_port=conv.server_port,
-            ts=conv.first_seen,
+            kind=login.kind,
+            user=login.account or None,
+            secret=(login.secret if clear else f"$vnc$*{login.challenge.hex().upper()}*{login.secret.upper()}") or None,
+            evidence="account and password sent as they are" if clear else
+                     f"VNC password authentication: the DES challenge-response is {OFFLINE_GUESSABLE} (John the Ripper's format vnc)",
+            src_ip=login.client,
+            dst_ip=login.server,
+            src_port=login.client_port,
+            dst_port=login.server_port,
+            packet_number=login.packet,
+            ts=login.ts,
+            outcome={True: "ok", False: "failed", None: ""}[login.accepted],
         )
 
 
-_WLAN_LINKTYPES = {105, 119, 127, 163, 192}
-
-
 def _wlan_frame_gate(raw: bytes, linktype: int) -> bool:
-    return linktype in _WLAN_LINKTYPES and b"\xaa\xaa\x03\x00\x00\x00\x88\x8e" in raw
+    return linktype in WLAN_LINKTYPES and b"\xaa\xaa\x03\x00\x00\x00\x88\x8e" in raw
 
 
 def _wlan_collect(path: Path, packets: Optional[list], meta: object) -> Iterable[SourcedHit]:
     from .wlan import analyze_wlan
 
     summary = analyze_wlan(path, show_status=False, packets=packets, meta=meta)  # type: ignore[arg-type]
-    for row in getattr(summary, "wpa_handshakes", []) or []:
-        yield SourcedHit(
-            protocol="WLAN",
-            kind="WPA Handshake",
-            user=None,
-            secret=None,
-            evidence=(
-                f"EAPOL 4-way handshake ({row.get('eapol_frames', '?')} frames) between AP "
-                f"{row.get('bssid', '-')} and station {row.get('station', '-')}: the network's "
-                f"passphrase is {OFFLINE_GUESSABLE}"
-            ),
-            src_ip=str(row.get("station") or "-"),
-            dst_ip=str(row.get("bssid") or "-"),
-        )
+    for row in summary.logons:
+        for line in row.hashes:
+            kind = "PMKID" if line.startswith("WPA*01") else "Handshake"
+            yield SourcedHit(
+                protocol="Wi-Fi", kind=f"WPA {kind} Hash", user=row.ssid, secret=line,
+                evidence="password of the network -- offline-crackable: hashcat -m 22000",
+                src_ip=row.client, dst_ip=row.bssid, ts=row.first_seen,
+                outcome="accepted" if row.accepted_count else "refused" if row.refused_count else "",
+            )
 
 
 ANALYZER_SOURCES: tuple[AnalyzerSource, ...] = (
@@ -527,6 +549,7 @@ ANALYZER_SOURCES: tuple[AnalyzerSource, ...] = (
     AnalyzerSource("VoIP", _voip_gate, None, _voip_collect),
     AnalyzerSource("Routing", _routing_gate, _routing_frame_gate, _routing_collect),
     AnalyzerSource("LDAP", _ldap_gate, None, _ldap_collect),
+    AnalyzerSource("NTLM", _ntlm_gate, None, _ntlm_collect),
     AnalyzerSource("SNMPv3", _snmpv3_gate, None, _snmpv3_collect),
     AnalyzerSource("Kerberos", _kerberos_gate, None, _kerberos_collect),
     AnalyzerSource("VNC", _vnc_gate, None, _vnc_collect),

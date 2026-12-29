@@ -1,171 +1,107 @@
-"""Rendered output for webrequests analysis.
-
-Split out of the former 30,000-line ``reporting.py``; the code is
-verbatim, only its location changed.
-"""
+"""Rendered output for --webrequests: the requests that show something by
+themselves, each with what it is, then every request with its answer, one per row
+or in full with headers and body."""
 
 from __future__ import annotations
 
-import ipaddress
-import re
-
-from ..webrequests import WebRequestSummary
+from ..webrequests import MARKS, PROGRAM, WebRequestEntry, WebRequestSummary
 from . import _style as st
 from ._common import _redact_in_text
-from ._kv import counter_line
 
-_EXE_RE = re.compile(r"(?i)\.(exe|elf|dll|sys|msi|scr|jar|apk|bin)(?:$|[?#])")
-
-
-def _host_is_ip_literal(host_value: str) -> bool:
-    text = str(host_value or "").strip()
-    if not text:
-        return False
-    if text.startswith("[") and "]" in text:
-        text = text[1:text.index("]")]
-    elif ":" in text and text.count(":") == 1:
-        candidate, maybe_port = text.rsplit(":", 1)
-        if maybe_port.isdigit():
-            text = candidate
-    try:
-        ipaddress.ip_address(text)
-        return True
-    except ValueError:
-        return False
+_FIRST_HEADERS = ("host", "referer", "user-agent", "content-type", "content-length", "origin", "cookie", "authorization")
+_ROWS = 15
 
 
-def _status(item: object) -> str:
-    if item.response_code is None:
-        return "-"
-    name = item.response_name if item.response_name and item.response_name != "-" else ""
-    return f"{item.response_code} {name}".strip()
+def _status(item: WebRequestEntry) -> str:
+    return "-" if item.response_code is None else f"{item.response_code} {item.response_name}".strip()
 
 
-def render_webrequests_summary(summary: WebRequestSummary, limit: int = 15, verbose: bool = False, view: str = "minimal") -> str:
-    """HTTP requests one per row (minimal / simple) or one block each with
-    headers, parameters and body (full): executable downloads and requests to
-    bare-IP hosts first, VirusTotal hits next."""
-    view_mode = str(view or "minimal").strip().lower()
-    if view_mode not in {"minimal", "simple", "full"}:
-        view_mode = "minimal"
-    rep = st.Report("Web requests", summary.path)
-    rep.headline(False, st.plural(summary.matched_requests, "request"), st.join([
-        st.caution(f"{summary.suspicious_requests} suspicious") if summary.suspicious_requests else "",
-        f"{st.count(summary.http_packets)} HTTP packets", st.top(summary.method_counts, 6),
-    ]))
-    rep.scope(st.join([
-        f"scope {summary.target_ip}" if summary.scoped else "",
-        f"search {summary.search_query!r}" if str(getattr(summary, "search_query", "") or "").strip() else "",
-        "POST only" if getattr(summary, "post_only", False) else "", "high risk only" if getattr(summary, "high_only", False) else "",
-        "hosts " + st.top(summary.host_counts, 4) if summary.host_counts else "",
-    ]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    requests = list(summary.requests or [])
-    if not requests:
-        rep.section("Requests", [f"  {st.dim('no web requests matched the current scope')}"])
-        return rep.render()
+def _address(item: WebRequestEntry) -> str:
+    return _redact_in_text(f"{item.host}{item.uri}" if item.host != "-" and "://" not in item.uri[:9] and item.method != "CONNECT" else item.uri)
 
-    # One row per repeated request (a beacon's eighteen identical check-ins
-    # are one row with its count and first time).
-    grouped: dict[tuple, dict] = {}
+
+def _flow(item: WebRequestEntry) -> str:
+    return st.flow(item.src_ip, f"{item.dst_ip}:{item.dst_port}" if item.dst_port else item.dst_ip)
+
+
+def _marked(requests: list[WebRequestEntry]) -> list[str]:
+    """What shows something by itself, the same request sent again as one row."""
+    groups: dict[tuple, list[WebRequestEntry]] = {}
     for item in requests:
-        reasons = []
-        if _EXE_RE.search(item.uri or "") or _EXE_RE.search(item.response_location or ""):
-            reasons.append("executable target")
-        if _host_is_ip_literal(item.host or ""):
-            reasons.append("host is an IP")
-        if reasons:
-            target = f"{item.host}{item.uri}" if item.host else item.uri
-            key = (item.method, target, f"{item.dst_ip}:{item.dst_port or '-'}", ", ".join(reasons))
-            entry = grouped.setdefault(key, {"first": item.ts, "n": 0, "status": _status(item)})
-            entry["n"] += 1
-            if entry["status"] == "-":
-                entry["status"] = _status(item)
-    interesting = [[st.ts(e["first"]), method, target, remote, st.count(e["n"]), e["status"], st.caution(why)]
-                   for (method, target, remote, why), e in sorted(grouped.items(), key=lambda kv: (kv[1]["first"] or 0, kv[0]))]
-    rep.section("Interesting", st.table(["First", "Method", "Request", "Remote", "Times", "Status", "Why"], interesting,
-                                        align="llllrll", widths=(None, None, 40, None, None, None, 20),
-                                        max_rows=max(limit, 8), noun="request"))
-    vt = dict(getattr(summary, "vt_results", None) or {})
-    ranked = sorted(vt.items(), key=lambda kv: (int(kv[1].get("malicious", 0) or 0), int(kv[1].get("suspicious", 0) or 0),
-                                                int(kv[1].get("reputation", 0) or 0)), reverse=True)
+        if item.marks:
+            groups.setdefault((item.method, _address(item), _flow(item), tuple(map(tuple, item.marks))), []).append(item)
+    ranked = sorted(groups.items(), key=lambda group: (MARKS.index(group[0][3][0][0]), group[1][0].ts or 0.0))
+    return st.table(
+        ["First", "Method", "Request", "Flow", "Times", "Answer"],
+        [[st.ts(items[0].ts), method, address, flow, st.count(len(items)), next((_status(item) for item in items if item.response_code is not None),
+                                                                                "-")]
+         for (method, address, flow, _marks), items in ranked],
+        align="llllrl", noun="request", beneath=[_redact_in_text("; ".join(text for _kind, text in marks)) for (*_rest, marks), _items in ranked])
+
+
+def _in_full(item: WebRequestEntry, number: int) -> list[str]:
+    out = [f"  {st.strong(f'[{number}]')} {st.ts(item.ts)}  {item.method} {_address(item)}"]
+    out += st.kv([
+        ("Flow", f"{item.src_ip}:{item.src_port or '-'} -> {item.dst_ip}:{item.dst_port or '-'}"), ("Packet", st.count(item.packet_number)),
+        ("Request line", _redact_in_text(item.request_line)), ("Answer", _status(item)), ("Sent on to", item.response_location),
+        ("Look at", _redact_in_text("; ".join(text for _kind, text in item.marks))),
+        ("Parameters", _redact_in_text(", ".join(f"{key}={value}" for key, value in item.params))),
+    ], indent=4)
+    names = [name for name in _FIRST_HEADERS if item.headers.get(name)] + sorted(name for name, value in item.headers.items()
+                                                                                 if name not in _FIRST_HEADERS and value)
+    if names:
+        out.append(f"    {st.dim('headers')}")
+        out += [f"      {name}: {st.cut(_redact_in_text(item.headers[name]), 100)}" for name in names]
+    if item.body:
+        characters, most = (6000, 200) if st.verbose() else (1500, 60)
+        lines = item.body[:characters].splitlines() or [item.body[:characters]]
+        out.append(f"    {st.dim('body')}")
+        out += [f"      {st.cut(_redact_in_text(line), 112)}" for line in lines[:most]]
+        if len(item.body) > characters or len(lines) > most:
+            out.append(st.dim(f"      … {len(item.body):,} characters in all" + ("" if st.verbose() else " (-v shows more)")))
+    return [*out, ""]
+
+
+def render_webrequests_summary(summary: WebRequestSummary, limit: int = _ROWS, verbose: bool = False, view: str = "minimal") -> str:
+    """One request per row, or (``view="full"``) one block each."""
+    rep = st.Report("Web requests", summary.path)
+    asked = st.join([f"from or to {summary.target_ip}" if summary.target_ip else "", f'with "{summary.search_query}"' if summary.search_query else "",
+                     "POST only" if summary.post_only else "", "that attack, search or give something away" if summary.marked_only else ""], ", ")
+    if not summary.matched_requests:
+        return rep.absent("HTTP request " + asked if asked else "HTTP requests", summary.errors)
+    rep.headline(False, st.plural(summary.matched_requests, "request") + (f" {asked}" if asked else "")
+                 + (f", {summary.marked_requests:,} to look at" if summary.marked_requests and not summary.marked_only else ""), st.join([
+                     st.top(summary.method_counts, 6),
+                     f"{st.plural(len(summary.client_counts), 'client')} -> {st.plural(len(summary.server_counts), 'server')}"]))
+    rep.scope("hosts " + st.top(summary.host_counts, 4) if summary.host_counts else "")
+    rep.errors(summary.errors)
+    rep.section("To look at", _marked(summary.requests))
+    ranked = sorted(summary.vt_results.items(), key=lambda row: (-int(row[1].get("malicious", 0) or 0), -int(row[1].get("suspicious", 0) or 0),
+                                                                 row[0]))  # type: ignore[call-overload]
     rep.section("VirusTotal", st.table(
         ["Domain", "Malicious", "Suspicious", "Reputation", "Report"],
-        [[d, st.bad(str(i.get("malicious", 0))) if int(i.get("malicious", 0) or 0) else "0", i.get("suspicious", 0),
-          i.get("reputation", "-"), i.get("report_url", "-")] for d, i in ranked
-         if st.verbose() or int(i.get("malicious", 0) or 0) or int(i.get("suspicious", 0) or 0)],
-        align="lrrrl", max_rows=12, noun="domain",
-    ) + st.bullets([str(e) for e in (getattr(summary, "vt_errors", None) or [])], max_items=None))
-
-    shown = requests if (st.verbose() or verbose) else requests[:limit]
-    if view_mode == "minimal":
-        rep.section("Requests", st.table(
-            ["Time", "Packet", "Method", "Request", "Remote", "Status", "User agent"] + (["Referer"] if st.verbose() else []),
-            [[st.ts(i.ts), i.packet_number, i.method, f"{i.host}{i.uri}", f"{i.dst_ip}:{i.dst_port or '-'}", _status(i),
-              str(i.headers.get("user-agent", "") or "-")] + ([str(i.headers.get("referer", "") or "-")] if st.verbose() else [])
-             for i in shown],
-            align="lrllllll", widths=(None, None, None, 34, None, None, 18), max_rows=None, noun="request",
-        ) + ([st.more(len(requests) - len(shown), "request")] if len(requests) > len(shown) else []))
-    elif view_mode == "simple":
-        rep.section("Requests", st.table(
-            ["Time", "Packet", "Method", "Host", "URI", "Source", "Destination", "Status", "Risk"],
-            [[st.ts(i.ts), i.packet_number, i.method, i.host or "-", i.uri or "-", f"{i.src_ip}:{i.src_port or '-'}",
-              f"{i.dst_ip}:{i.dst_port or '-'}", i.response_code if i.response_code is not None else "-",
-              f"{i.risk_level} ({i.risk_score})"] for i in shown],
-            align="lrlllllll", widths=(None, None, None, 28, 44), max_rows=None, noun="request",
-        ) + ([st.more(len(requests) - len(shown), "request")] if len(requests) > len(shown) else []))
+        [[name, st.bad(str(row.get("malicious", 0))) if row.get("malicious") else "0", row.get("suspicious", 0), row.get("reputation", "-"),
+          row.get("report_url", "-")]
+         for name, row in ranked if st.verbose() or row.get("malicious") or row.get("suspicious")],
+        align="lrrrl", noun="domain",
+    ) + st.bullets(summary.vt_errors))
+    wide = st.verbose() or verbose
+    if view == "full":
+        shown = summary.requests if wide else summary.requests[:limit]
+        blocks = [line for number, item in enumerate(shown, 1) for line in _in_full(item, number)]
+        rep.section("Requests", blocks + ([st.more(len(summary.requests) - len(shown), "request")] if len(shown) < len(summary.requests) else []))
     else:
-        blocks: list[str] = []
-        for idx, item in enumerate(shown, start=1):
-            target = f"{item.host}{item.uri}" if item.host else item.uri
-            blocks.append(f"  {st.strong(f'[{idx}]')} {st.ts(item.ts)}  {item.method} {target or '-'}")
-            blocks += st.kv([
-                ("Flow", f"{item.src_ip}:{item.src_port or '-'} -> {item.dst_ip}:{item.dst_port or '-'}"),
-                ("Packet", str(item.packet_number)),
-                ("Request line", item.request_line or f"{item.method} {item.uri} HTTP/{item.http_version}"),
-                ("Status", _status(item)),
-                ("Risk", f"{item.risk_level} ({item.risk_score})"),
-                ("Reasons", ", ".join(item.risk_reasons) if item.risk_reasons else ""),
-                ("Location", item.response_location or ""),
-                ("Query params", ", ".join(f"{k}={v}" for k, v in (item.params or []))),
-            ], indent=4)
-            headers = dict(item.headers or {})
-            order = ["host", "referer", "user-agent", "content-type", "content-length", "origin", "cookie", "authorization"]
-            keys = [k for k in order if str(headers.get(k, "") or "").strip()] + sorted(
-                k for k in headers if k not in order and str(headers.get(k, "") or "").strip())
-            if keys:
-                blocks.append(f"    {st.dim('headers')}")
-                blocks += [f"      {k}: {st.cut(_redact_in_text(str(headers[k])), 220 if st.verbose() else 140)}" for k in keys]
-            body = str(item.body or "")
-            if body:
-                max_chars, max_lines = (6000, 200) if st.verbose() else (1500, 60)
-                body_lines = body[:max_chars].splitlines() or [body[:max_chars]]
-                blocks.append(f"    {st.dim('body')}")
-                blocks += [f"      {_redact_in_text(line)}" for line in body_lines[:max_lines]]
-                if len(body) > max_chars or len(body_lines) > max_lines:
-                    blocks.append(st.dim(f"      … body truncated ({len(body)} chars)"))
-            blocks.append("")
-        if len(requests) > len(shown):
-            blocks.append(st.more(len(requests) - len(shown), "request"))
-        rep.section("Requests", blocks)
-
-    rep.section("Counters", st.kv([
-        counter_line("Request ports", getattr(summary, "request_port_counts", None), None),
-        counter_line("Proxy ports", getattr(summary, "proxy_port_counts", None), None),
-        counter_line("URIs", getattr(summary, "uri_counts", None), None),
-        counter_line("Clients", getattr(summary, "client_counts", None), None),
-        counter_line("Servers", getattr(summary, "server_counts", None), None),
-        counter_line("Risk levels", getattr(summary, "risk_level_counts", None), None),
-        ("Packets scanned", str(summary.total_packets)),
-    ]), detail=True)
-
-    # One request in full, the objects, and the cadence of what repeats.
-    lead = next(iter(grouped), None) if grouped else None
+        rep.section("Requests", st.table(
+            ["Time", "Packet", "Client", "Method", "Request", "Answer", "User agent"] + (["Server", "Referer"] if wide else []),
+            [[st.ts(item.ts), st.count(item.packet_number), item.src_ip, item.method, _address(item), _status(item), item.headers.get("user-agent")
+              or "-"]
+             + ([f"{item.dst_ip}:{item.dst_port}", item.headers.get("referer") or "-"] if wide else []) for item in summary.requests],
+            align="lrlllll", widths=(None, None, None, None, None, None, 24), max_rows=None if wide else limit, noun="request",
+        ))
     rep.chain(
-        ("--webrequests -host", "each request's request line, headers and body") if view_mode == "minimal" else None,
-        ("--files", "the objects the responses carried, hashed") if any(k[3].startswith("executable") for k in grouped) else None,
-        ("--beacon", "the cadence of the repeated requests") if lead and any(e["n"] >= 5 for e in grouped.values()) else None,
-        ("--webrequests -post", "only the uploads"),
+        ("--http", "what the requests show together: attacks, guessing, programs that pose as a browser"),
+        ("--files", "the programs that came back, with their hashes") if summary.mark_counts[PROGRAM] else None,
+        ("--webrequests -host", "each request with its headers and body") if view != "full" else None,
+        ("--webrequests -post", "only what was sent with POST") if summary.method_counts["POST"] and not summary.post_only else None,
     )
     return rep.render()

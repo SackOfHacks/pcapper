@@ -1,98 +1,76 @@
-"""Baselines: record what a network normally does, then report what deviates.
+"""Baselines: what a network normally does, and what is different now.
 
-``--baseline`` writes a snapshot of a capture (or, with -summarize, of several
-merged): hosts and services, OT/ICS/IoT communication pairs with their volume
-and polling cadence, the commands each pair exchanges (reads and writes),
-layer-2 industrial streams and the IP -> MAC bindings. ``--baseline-diff``
-compares a capture against a saved snapshot, or against a second capture, and
-turns every deviation into a finding with a severity.
-
-Every rule that turns a difference into a finding is a fixed rule in this
-module (``compare_baseline``) with its thresholds named below, so a verdict is
-inspectable and regression-tested rather than a judgment made at render time.
-
-Schema 2 (this module) extends schema 1 (what ``--baseline-save`` wrote before):
-a schema-1 file still loads and compares; the sections it lacks are reported
-as not in the baseline, never as drift.
-"""
+``--baseline`` writes what a capture shows (with -summarize several together)
+into a JSON file: hosts and services, conversations with their volume and
+rhythm, what clients of industrial devices asked of them, the values the
+devices stood at, and the MAC address behind each address. ``--baseline-diff``
+holds another capture against it. Every difference that counts is a finding of
+one fixed rule below, with what was before and what is now."""
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
-from collections import defaultdict
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Optional
 
-from .baseline_profile import TrafficProfile, classify_port, interval_stats
+from .baseline_profile import Binding, FlowStats, TrafficProfile, classify_port, interval_stats, passing
+from .coloring import severity_rank
+from .control_loop import ControlLoopSummary, number_text
 from .hosts import HostSummary, merge_hosts_summaries
 from .ipmac import mac_manufacturer
 from .ot_commands import OtCommandSummary
 from .services import ServiceSummary, merge_services_summaries
-from .utils import is_unicast_host_ip, safe_read_text
+from .utils import env_int, format_duration, is_public_ip, plural, safe_read_text, some
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BASELINE_SUFFIX = ".baseline.json"
+MAX_VALUES = env_int("PCAPPER_MAX_BASELINE_VALUES", 20_000, minimum=1)
 
-# --- Deviation thresholds (the rules compare_baseline applies) --------------
-# Rates are only compared when both captures span at least this long; a
-# 10-second capture says nothing about a per-minute rate.
-MIN_RATE_WINDOW_SECONDS = 30.0
-# A conversation's rate must change by this factor (either way) ...
-RATE_CHANGE_FACTOR = 3.0
-# ... on at least this many packets in the baseline.
-MIN_RATE_PACKETS = 20
-# Cadence: median request interval changes by this factor (either way) and by
-# at least this many seconds; both sides need this many interval samples.
-CADENCE_CHANGE_FACTOR = 1.5
-CADENCE_MIN_DELTA_SECONDS = 0.05
-MIN_CADENCE_SAMPLES = 10
-# Jitter (median absolute deviation / median): regular below, irregular above.
-REGULAR_JITTER = 0.10
-IRREGULAR_JITTER = 0.30
-# A missing conversation matters when the current capture lasted this many
-# baseline intervals (it would have polled); otherwise it is informational.
-MISSING_INTERVALS = 3
-# A MAC that fronts this many IPs is a router/gateway: an IP "moving" behind
-# a different gateway MAC is routing, not a host being replaced.
-GATEWAY_MAC_IPS = 3
-# Register values: a register needs this many samples on both sides; a value
-# beyond the baseline range by more than this share of its span (at least 1)
-# is out of range. Registers kept in a baseline, busiest first.
-MIN_REGISTER_SAMPLES = 5
-REGISTER_RANGE_MARGIN = 0.10
-MAX_BASELINE_REGISTERS = 20_000
-# Remote-access, file-transfer and admin protocols: on an OT host they are
-# the classic lateral-movement or misuse cue.
-REMOTE_ADMIN_PORTS = {21, 22, 23, 69, 135, 139, 445, 3389, 5800, 5900, 5985, 5986}
-# A rate this many times the baseline on an OT conversation reads as flooding.
-FLOOD_FACTOR = 10.0
+# --- What the rules go by ---------------------------------------------------
+# Rates are compared when both captures span this many seconds ...
+MIN_WINDOW = 30.0
+# ... on conversations of this many packets, commands of this many requests.
+MIN_RATE_PACKETS, MIN_RATE_COMMANDS = 20, 5
+# So many times more or less than before is a change; so many times more, and
+# at least so many packets a minute, is a flood.
+RATE_FACTOR, FLOOD_FACTOR, FLOOD_PER_MINUTE = 3.0, 5.0, 6_000.0
+# Of other traffic only this many times more, and this many bytes more, counts.
+VOLUME_FACTOR, VOLUME_BYTES = 10.0, 10 * 1024 * 1024
+# The time between two polls, over this many of them on both sides: a change by
+# this factor and this many seconds.
+MIN_INTERVALS, INTERVAL_FACTOR, INTERVAL_SECONDS = 10, 1.5, 0.05
+# The share by which it varies: regular up to the first, irregular from the second on.
+REGULAR, IRREGULAR = 0.10, 0.30
+# A conversation is missing once so many of its polls should have come.
+MISSING_POLLS = 3
+# A MAC address with so many addresses behind it is a router's.
+ROUTER_ADDRESSES = 3
+MOST_NAMED = 20  # hosts at one end of a finding
+MANY_PORTS = 10  # of one server, new to one client: told together
+# A value: seen this often on both sides; beyond its range by this share of it, and by 1 at least.
+MIN_SAMPLES, RANGE_MARGIN = 5, 0.10
 
-# ATT&CK for ICS techniques a deviation is evidence of (only where the
-# deviation itself is that behaviour, not merely compatible with it).
-ATTACK_ROGUE_MASTER = "T0848 Rogue Master"
-ATTACK_UNAUTH_COMMAND = "T0855 Unauthorized Command Message"
-ATTACK_MODIFY_PARAMETER = "T0836 Modify Parameter"
-ATTACK_AITM = "T0830 Adversary-in-the-Middle"
-ATTACK_REMOTE_SERVICES = "T0886 Remote Services"
-ATTACK_MANIPULATION = "T0831 Manipulation of Control; T0832 Manipulation of View"
-ATTACK_SPOOF_REPORTING = "T0856 Spoof Reporting Message"
-ATTACK_DOS = "T0814 Denial of Service"
-ATTACK_BRUTE_IO = "T0806 Brute Force I/O"
-
-# pcapper flags that dissect a protocol a deviation names: the next step.
-PROTOCOL_FLAGS = {
-    "Modbus": "--modbus", "DNP3": "--dnp3", "IEC-104": "--iec104", "S7": "--s7", "ENIP": "--enip", "CIP": "--cip",
-    "BACnet": "--bacnet", "MMS": "--mms", "OPC UA": "--opc", "OPC-UA": "--opc", "PROFINET": "--profinet",
-    "PROFINET RT": "--profinet", "MQTT": "--mqtt", "MQTT-TLS": "--mqtt", "CoAP": "--coap", "FINS": "--fins",
-    "MELSEC": "--melsec", "CODESYS": "--codesys", "IEC 61850 GOOSE": "--goose", "IEC 61850 SV": "--sv",
-    "RDP": "--rdp", "SMB": "--smb", "SSH": "--ssh", "Telnet": "--telnet", "FTP": "--ftp", "VNC": "--vnc",
-}
+REMOTE_ACCESS = {21: "FTP", 22: "SSH", 23: "Telnet", 69: "TFTP", 135: "RPC", 139: "SMB", 445: "SMB", 512: "rexec", 513: "rlogin", 514: "rsh",
+                 3389: "RDP", 5800: "VNC", 5900: "VNC", 5901: "VNC", 5985: "WinRM", 5986: "WinRM"}
+SHARING = (135, 139, 445)  # what Windows hosts of one network do among themselves
+_ONE_WAY = (138, 162, 514, 1900, 2055, 4739, 5353, 5355, 6343, 9995, 9996)  # datagrams that nobody answers
+_KIN = {"Apple": ("Apple", "macOS", "iOS", "iPadOS", "Mac OS"),
+        "Linux": ("Linux", "Android", "Ubuntu", "Debian", "Red Hat", "CentOS", "Fedora", "SUSE", "Raspbian")}
+_BETWEEN_SWITCHES = ("LLDP", "PTP")  # layer 2, but no control
+_VIRTUAL_MACS = ("00:00:5e:00:01", "00:00:5e:00:02", "00:00:0c:07:ac", "00:00:0c:9f:f")  # VRRP, CARP, HSRP: they move by design
+# What an OT port is called, by the analyzers that decode it.
+_DECODED_AS = {"ENIP": ("EtherNet/IP", "CIP"), "CIP": ("CIP", "EtherNet/IP"), "S7": ("S7", "MMS", "ICCP/TASE.2"), "SRTP": ("GE SRTP",),
+               "Synchrophasor": ("C37.118",), "LonTalk CN/IP": ("LonTalk",), "Crimson": ("Crimson V3",), "Modbus": ("Modbus", "Modicon UMAS")}
+_NO_DECODER = ("P-NET", "CIP Security")
+_IT_SPOKEN = frozenset({"HTTP", "HTTPS", "TLS", "SSH", "SMB", "RDP", "FTP", "SMTP", "Telnet", "VNC", "DNS"})
+_OLD_NAMES = {"ICCP": "ICCP/TASE.2", "OPC-UA": "OPC UA"}  # protocols, up to version 3.7.0
 
 
 @dataclass(frozen=True)
@@ -100,448 +78,35 @@ class BaselineSnapshot:
     created_at: str
     pcapper_version: str
     sources: list[str]
-    hosts: list[dict[str, object]] = field(default_factory=list)
-    services: list[dict[str, object]] = field(default_factory=list)
-    ot_commands: dict[str, int] = field(default_factory=dict)
-    control_targets: dict[str, dict[str, int]] = field(default_factory=dict)
-    notes: list[str] = field(default_factory=list)
-    # --- schema 2 ---
-    schema_version: int = SCHEMA_VERSION
-    capture: dict[str, object] = field(default_factory=dict)
-    flows: list[dict[str, object]] = field(default_factory=list)
-    l2_flows: list[dict[str, object]] = field(default_factory=list)
-    ip_macs: dict[str, list[dict[str, object]]] = field(default_factory=dict)
-    pair_commands: list[dict[str, object]] = field(default_factory=list)
+    hosts: list[dict[str, Any]] = field(default_factory=list)
+    services: list[dict[str, Any]] = field(default_factory=list)
+    flows: list[dict[str, Any]] = field(default_factory=list)
+    l2_flows: list[dict[str, Any]] = field(default_factory=list)
+    ip_macs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    pair_commands: list[dict[str, Any]] = field(default_factory=list)
+    control_targets: dict[str, dict[str, int]] = field(default_factory=dict)  # what was written to, by protocol
+    values: list[dict[str, Any]] = field(default_factory=list)
+    capture: dict[str, Any] = field(default_factory=dict)
     ot_command_mode: str = ""
-    registers: list[dict[str, object]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    schema_version: int = SCHEMA_VERSION
 
     @property
-    def has_profile(self) -> bool:
-        """Whether this snapshot carries the communication profile (schema 2)."""
-        return self.schema_version >= 2
+    def seconds(self) -> float:
+        return float(self.capture.get("duration_seconds") or 0.0)
 
-    @property
-    def duration_seconds(self) -> float:
-        try:
-            return float(self.capture.get("duration_seconds") or 0.0)
-        except (TypeError, ValueError):
-            return 0.0
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": self.schema_version,
-            "created_at": self.created_at,
-            "pcapper_version": self.pcapper_version,
-            "sources": list(self.sources),
-            "capture": self.capture,
-            "hosts": self.hosts,
-            "services": self.services,
-            "flows": self.flows,
-            "l2_flows": self.l2_flows,
-            "ip_macs": self.ip_macs,
-            "pair_commands": self.pair_commands,
-            "ot_command_mode": self.ot_command_mode,
-            "registers": self.registers,
-            "ot_commands": self.ot_commands,
-            "control_targets": self.control_targets,
-            "notes": self.notes,
-        }
+    def to_dict(self) -> dict[str, Any]:
+        first = ("schema_version", "created_at", "pcapper_version", "sources", "capture")
+        return {name: getattr(self, name) for name in (*first, *(name for name in self.__dataclass_fields__ if name not in first))}
 
 
 @dataclass(frozen=True)
 class BaselineDelta:
-    baseline_version: str
-    current_version: str
-    new_hosts: list[str]
-    missing_hosts: list[str]
-    host_changes: list[dict[str, object]]
-    new_services: list[dict[str, object]]
-    missing_services: list[dict[str, object]]
-    service_changes: list[dict[str, object]]
-    new_ot_commands: list[str]
-    missing_ot_commands: list[str]
-    ot_command_changes: list[dict[str, object]]
-    new_control_targets: list[str]
-    missing_control_targets: list[str]
-    notes: list[str]
-    # --- schema 2 ---
-    baseline_sources: list[str] = field(default_factory=list)
-    current_sources: list[str] = field(default_factory=list)
-    baseline_capture: dict[str, object] = field(default_factory=dict)
-    current_capture: dict[str, object] = field(default_factory=dict)
-    new_flows: list[dict[str, object]] = field(default_factory=list)
-    missing_flows: list[dict[str, object]] = field(default_factory=list)
-    flow_changes: list[dict[str, object]] = field(default_factory=list)
-    new_l2_flows: list[dict[str, object]] = field(default_factory=list)
-    missing_l2_flows: list[dict[str, object]] = field(default_factory=list)
-    new_pair_commands: list[dict[str, object]] = field(default_factory=list)
-    missing_pair_commands: list[dict[str, object]] = field(default_factory=list)
-    pair_command_changes: list[dict[str, object]] = field(default_factory=list)
-    mac_changes: list[dict[str, object]] = field(default_factory=list)
-    register_changes: list[dict[str, object]] = field(default_factory=list)
-    deviations: list[dict[str, object]] = field(default_factory=list)
-    # Deviations correlated into what happened, per actor: see correlate_incidents.
-    incidents: list[dict[str, object]] = field(default_factory=list)
-
-    @property
-    def has_changes(self) -> bool:
-        return bool(self.deviations) or any(
-            [
-                self.new_hosts,
-                self.missing_hosts,
-                self.host_changes,
-                self.new_services,
-                self.missing_services,
-                self.service_changes,
-                self.new_ot_commands,
-                self.missing_ot_commands,
-                self.ot_command_changes,
-                self.new_control_targets,
-                self.missing_control_targets,
-            ]
-        )
-
-
-# --- Building ---------------------------------------------------------------
-
-
-def _merge_ot_commands(
-    summaries: Iterable[OtCommandSummary],
-) -> OtCommandSummary | None:
-    summary_list = [item for item in summaries if item is not None]
-    if not summary_list:
-        return None
-
-    command_counts: Counter[str] = Counter()
-    sources: Counter[str] = Counter()
-    destinations: Counter[str] = Counter()
-    command_sessions: Counter[str] = Counter()
-    command_session_times: dict[str, tuple[float | None, float | None]] = {}
-    control_targets: dict[str, Counter[str]] = {}
-    pair_commands: Counter[tuple[str, str, str, str, bool]] = Counter()
-    pair_command_times: dict[tuple, tuple[float, float]] = {}
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    fast_mode = False
-    fast_notes: list[str] = []
-
-    for summary in summary_list:
-        command_counts.update(getattr(summary, "command_counts", Counter()))
-        sources.update(getattr(summary, "sources", Counter()))
-        destinations.update(getattr(summary, "destinations", Counter()))
-        command_sessions.update(getattr(summary, "command_sessions", Counter()))
-        pair_commands.update(getattr(summary, "pair_commands", Counter()) or Counter())
-        for key, (first, last) in (getattr(summary, "pair_command_times", None) or {}).items():
-            if first is None or last is None:
-                continue
-            seen = pair_command_times.get(key)
-            pair_command_times[key] = (first, last) if seen is None else (min(seen[0], first), max(seen[1], last))
-        for key, value in (getattr(summary, "command_session_times", {}) or {}).items():
-            first, last = value
-            prev_first, prev_last = command_session_times.get(key, (first, last))
-            if prev_first is None or (first is not None and first < prev_first):
-                prev_first = first
-            if prev_last is None or (last is not None and last > prev_last):
-                prev_last = last
-            command_session_times[key] = (prev_first, prev_last)
-        for proto, targets in (getattr(summary, "control_targets", {}) or {}).items():
-            counter = control_targets.setdefault(proto, Counter())
-            counter.update(targets)
-        detections.extend(getattr(summary, "detections", []) or [])
-        errors.extend(getattr(summary, "errors", []) or [])
-        fast_mode = fast_mode or bool(getattr(summary, "fast_mode", False))
-        fast_notes.extend(getattr(summary, "fast_notes", []) or [])
-
-    return OtCommandSummary(
-        path=Path("ALL_PCAPS"),
-        command_counts=command_counts,
-        sources=sources,
-        destinations=destinations,
-        command_sessions=command_sessions,
-        command_session_times=command_session_times,
-        control_targets=control_targets,
-        control_rate_per_min=None,
-        control_burst_max=0,
-        control_burst_window=0,
-        fast_mode=fast_mode,
-        fast_notes=list(dict.fromkeys(fast_notes)),
-        detections=detections,
-        errors=list(dict.fromkeys(err for err in errors if err)),
-        pair_commands=pair_commands,
-        pair_command_times=pair_command_times,
-    )
-
-
-def _round(value: Optional[float], digits: int = 6) -> Optional[float]:
-    return None if value is None else round(float(value), digits)
-
-
-def _profile_sections(
-    profiles: list[TrafficProfile],
-) -> tuple[dict[str, object], list[dict[str, object]], list[dict[str, object]], dict[str, list[dict[str, object]]], list[str]]:
-    """(capture, flows, l2_flows, ip_macs, notes) merged across captures.
-
-    Request intervals are pooled per conversation, never bridged across
-    captures: the gap between two captures is not a polling interval.
-    Duration is the sum of the captures' own spans, so rates stay per minute
-    of traffic actually observed.
-    """
-    notes: list[str] = []
-    packets = sum(p.total_packets for p in profiles)
-    firsts = [p.first_seen for p in profiles if p.first_seen is not None]
-    lasts = [p.last_seen for p in profiles if p.last_seen is not None]
-    capture = {
-        "packets": packets,
-        "first_seen": min(firsts) if firsts else None,
-        "last_seen": max(lasts) if lasts else None,
-        "duration_seconds": round(sum(p.duration_seconds for p in profiles), 6),
-        "captures": len(profiles),
-    }
-
-    merged: dict[tuple, dict[str, object]] = {}
-    intervals: dict[tuple, list[float]] = {}
-    for prof in profiles:
-        for key, stats in prof.flows.items():
-            entry = merged.get(key)
-            if entry is None:
-                entry = merged[key] = {"packets": 0, "bytes": 0, "requests": 0, "first_seen": None, "last_seen": None}
-                intervals[key] = []
-            entry["packets"] += stats.packets
-            entry["bytes"] += stats.bytes
-            entry["requests"] += stats.requests
-            if stats.first_seen is not None and (entry["first_seen"] is None or stats.first_seen < entry["first_seen"]):
-                entry["first_seen"] = stats.first_seen
-            if stats.last_seen is not None and (entry["last_seen"] is None or stats.last_seen > entry["last_seen"]):
-                entry["last_seen"] = stats.last_seen
-            intervals[key].extend(stats.intervals)
-        for err in prof.errors:
-            notes.append(f"{prof.path.name}: {err}")
-
-    flows: list[dict[str, object]] = []
-    for key in sorted(merged, key=lambda k: (k[0], k[1], k[2], k[3])):
-        client, server, transport, port = key
-        entry = merged[key]
-        protocol, category = classify_port(port) if transport in ("TCP", "UDP") else (transport, "other")
-        median, jitter = interval_stats(intervals[key])
-        flows.append({
-            "client": client,
-            "server": server,
-            "transport": transport,
-            "port": port,
-            "protocol": protocol or f"{transport.lower()}/{port}",
-            "category": category,
-            "packets": entry["packets"],
-            "bytes": entry["bytes"],
-            "requests": entry["requests"],
-            "first_seen": entry["first_seen"],
-            "last_seen": entry["last_seen"],
-            "interval_median": _round(median),
-            "interval_jitter": _round(jitter, 4),
-            "interval_samples": len(intervals[key]),
-        })
-
-    l2_merged: dict[tuple, dict[str, object]] = {}
-    l2_intervals: dict[tuple, list[float]] = {}
-    for prof in profiles:
-        for key, stats in prof.l2_flows.items():
-            entry = l2_merged.get(key)
-            if entry is None:
-                entry = l2_merged[key] = {"packets": 0, "bytes": 0, "first_seen": None, "last_seen": None}
-                l2_intervals[key] = []
-            entry["packets"] += stats.packets
-            entry["bytes"] += stats.bytes
-            if stats.first_seen is not None and (entry["first_seen"] is None or stats.first_seen < entry["first_seen"]):
-                entry["first_seen"] = stats.first_seen
-            if stats.last_seen is not None and (entry["last_seen"] is None or stats.last_seen > entry["last_seen"]):
-                entry["last_seen"] = stats.last_seen
-            l2_intervals[key].extend(stats.intervals)
-    l2_flows: list[dict[str, object]] = []
-    for key in sorted(l2_merged):
-        src_mac, dst_mac, protocol = key
-        entry = l2_merged[key]
-        median, jitter = interval_stats(l2_intervals[key])
-        l2_flows.append({
-            "src_mac": src_mac,
-            "dst_mac": dst_mac,
-            "protocol": protocol,
-            "packets": entry["packets"],
-            "bytes": entry["bytes"],
-            "first_seen": entry["first_seen"],
-            "last_seen": entry["last_seen"],
-            "interval_median": _round(median),
-            "interval_jitter": _round(jitter, 4),
-            "interval_samples": len(l2_intervals[key]),
-        })
-
-    mac_counts: dict[str, Counter[str]] = {}
-    mac_times: dict[tuple[str, str], tuple[float, float]] = {}
-    for prof in profiles:
-        for ip, macs in prof.ip_macs.items():
-            mac_counts.setdefault(ip, Counter()).update(macs)
-        for key, (first, last) in (getattr(prof, "ip_mac_times", None) or {}).items():
-            seen = mac_times.get(key)
-            mac_times[key] = (first, last) if seen is None else (min(seen[0], first), max(seen[1], last))
-    ip_macs = {
-        ip: [{"mac": mac, "vendor": _vendor(mac), "frames": int(count),
-              "first_seen": mac_times.get((ip, mac), (None, None))[0],
-              "last_seen": mac_times.get((ip, mac), (None, None))[1]}
-             for mac, count in sorted(counter.items())]
-        for ip, counter in sorted(mac_counts.items())
-        if is_unicast_host_ip(ip)
-    }
-    return capture, flows, l2_flows, ip_macs, notes
-
-
-def _register_section(modbus_summaries: list, notes: list[str]) -> list[dict[str, object]]:
-    """Modbus register value ranges merged across captures, busiest kept,
-    with the time each extreme value was first seen."""
-    merged: dict[tuple, list] = {}
-    for summary in modbus_summaries:
-        for key, entry_in in (getattr(summary, "register_ranges", None) or {}).items():
-            low, high, count = entry_in[0], entry_in[1], entry_in[2]
-            low_ts = entry_in[3] if len(entry_in) > 3 else 0.0
-            high_ts = entry_in[4] if len(entry_in) > 4 else 0.0
-            entry = merged.get(key)
-            if entry is None:
-                merged[key] = [low, high, count, low_ts, high_ts]
-                continue
-            if low < entry[0] or (low == entry[0] and low_ts and (not entry[3] or low_ts < entry[3])):
-                entry[0], entry[3] = low, low_ts
-            if high > entry[1] or (high == entry[1] and high_ts and (not entry[4] or high_ts < entry[4])):
-                entry[1], entry[4] = high, high_ts
-            entry[2] += count
-    ranked = sorted(merged.items(), key=lambda kv: (-kv[1][2], kv[0]))
-    if len(ranked) > MAX_BASELINE_REGISTERS:
-        notes.append(f"Register values: the {MAX_BASELINE_REGISTERS:,} busiest of {len(ranked):,} registers kept.")
-        ranked = ranked[:MAX_BASELINE_REGISTERS]
-    return [
-        {"protocol": "Modbus", "server": server, "unit": unit, "type": reg_type, "address": address,
-         "min": low, "max": high, "samples": count, "min_first_seen": low_ts or None, "max_first_seen": high_ts or None}
-        for (server, unit, reg_type, address), (low, high, count, low_ts, high_ts) in sorted(ranked, key=lambda kv: kv[0])
-    ]
-
-
-def _vendor(mac: str) -> str:
-    name = str(mac_manufacturer(mac) or "").strip()
-    return "" if name in ("-", "Unknown", "unknown") else name
-
-
-def build_baseline(
-    pcapper_version: str,
-    sources: list[str],
-    host_summaries: Iterable[HostSummary],
-    service_summaries: Iterable[ServiceSummary],
-    ot_summaries: Iterable[OtCommandSummary],
-    profiles: Iterable[TrafficProfile] = (),
-    modbus_summaries: Iterable[object] = (),
-) -> BaselineSnapshot:
-    created_at = datetime.now(timezone.utc).isoformat()
-    notes: list[str] = []
-    host_summaries = [item for item in host_summaries if item is not None]
-    service_summaries = [item for item in service_summaries if item is not None]
-    ot_summaries = [item for item in ot_summaries if item is not None]
-    profile_list = [item for item in profiles if item is not None]
-
-    host_summary = merge_hosts_summaries(host_summaries) if host_summaries else None
-    service_summary = merge_services_summaries(service_summaries) if service_summaries else None
-    ot_summary = _merge_ot_commands(ot_summaries) if ot_summaries else None
-
-    hosts: list[dict[str, object]] = []
-    services: list[dict[str, object]] = []
-    ot_commands: dict[str, int] = {}
-    control_targets: dict[str, dict[str, int]] = {}
-    pair_commands: list[dict[str, object]] = []
-
-    if host_summary and host_summary.hosts:
-        for host in host_summary.hosts:
-            if not is_unicast_host_ip(str(getattr(host, "ip", "") or "")):
-                continue  # multicast / broadcast: not a host to baseline
-            ports = []
-            for port in getattr(host, "open_ports", []) or []:
-                ports.append(
-                    {
-                        "port": int(getattr(port, "port", 0) or 0),
-                        "protocol": str(getattr(port, "protocol", "") or ""),
-                        "service": str(getattr(port, "service", "") or ""),
-                        "software": str(getattr(port, "software", "") or ""),
-                    }
-                )
-            hosts.append(
-                {
-                    "ip": str(getattr(host, "ip", "") or ""),
-                    "macs": list(getattr(host, "mac_addresses", []) or []),
-                    "hostnames": list(getattr(host, "hostnames", []) or []),
-                    "os": str(getattr(host, "operating_system", "") or ""),
-                    "open_ports": ports,
-                }
-            )
-    else:
-        notes.append("Host inventory unavailable: the host analysis did not run or failed for this baseline.")
-
-    if service_summary and service_summary.assets:
-        for asset in service_summary.assets:
-            services.append(
-                {
-                    "ip": str(getattr(asset, "ip", "") or ""),
-                    "port": int(getattr(asset, "port", 0) or 0),
-                    "protocol": str(getattr(asset, "protocol", "") or ""),
-                    "service": str(getattr(asset, "service_name", "") or ""),
-                    "software": str(getattr(asset, "software", "") or ""),
-                    "clients": sorted(getattr(asset, "clients", []) or []),
-                }
-            )
-    elif not service_summaries:
-        notes.append("Service inventory unavailable: the service analysis did not run or failed for this baseline.")
-
-    if ot_summary:
-        ot_commands = {str(k): int(v) for k, v in (ot_summary.command_counts or {}).items()}
-        control_targets = {
-            str(proto): {str(target): int(count) for target, count in targets.items()}
-            for proto, targets in (ot_summary.control_targets or {}).items()
-        }
-        times = getattr(ot_summary, "pair_command_times", None) or {}
-        for key, count in sorted(
-            (ot_summary.pair_commands or {}).items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3], kv[0][4])
-        ):
-            proto, src, dst, command, is_write = key
-            first, last = times.get(key, (None, None))
-            pair_commands.append(
-                {"protocol": proto, "src": src, "dst": dst, "command": command, "write": bool(is_write), "count": int(count),
-                 "first_seen": first, "last_seen": last}
-            )
-    else:
-        notes.append("OT command inventory unavailable: the OT command analysis did not run or failed for this baseline.")
-
-    capture: dict[str, object] = {}
-    flows: list[dict[str, object]] = []
-    l2_flows: list[dict[str, object]] = []
-    ip_macs: dict[str, list[dict[str, object]]] = {}
-    if profile_list:
-        capture, flows, l2_flows, ip_macs, profile_notes = _profile_sections(profile_list)
-        notes.extend(profile_notes)
-    else:
-        notes.append("Communication profile unavailable: the traffic profile did not run for this baseline.")
-
-    registers = _register_section([m for m in modbus_summaries if m is not None], notes)
-
-    return BaselineSnapshot(
-        created_at=created_at,
-        pcapper_version=pcapper_version,
-        sources=sources,
-        hosts=hosts,
-        services=services,
-        ot_commands=ot_commands,
-        control_targets=control_targets,
-        notes=notes,
-        schema_version=SCHEMA_VERSION,
-        capture=capture,
-        flows=flows,
-        l2_flows=l2_flows,
-        ip_macs=ip_macs,
-        pair_commands=pair_commands,
-        ot_command_mode=("fast" if ot_summary.fast_mode else "full") if ot_summary else "",
-        registers=registers,
-    )
+    path: Path
+    baseline: dict[str, Any] = field(default_factory=dict)  # which captures, how long, by which version
+    current: dict[str, Any] = field(default_factory=dict)
+    detections: list[dict[str, Any]] = field(default_factory=list)  # the gravest first; each with ``before`` and ``now``
+    notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -553,7 +118,8 @@ class CaptureParts:
     services: Optional[ServiceSummary] = None
     ot_commands: Optional[OtCommandSummary] = None
     profile: Optional[TrafficProfile] = None
-    modbus: Optional[object] = None
+    modbus: Optional[Any] = None  # every register, also those that never moved
+    values: Optional[ControlLoopSummary] = None  # of the other protocols those that moved or were written
     errors: list[str] = field(default_factory=list)
 
 
@@ -566,10 +132,10 @@ def collect_capture_parts(
     meta: object = None,
     show_status: bool = False,
 ) -> CaptureParts:
-    """Run the analyses a baseline is built from. Each is memoized, so a step
-    the run already printed (--services, --ot-commands ...) is not re-read; one
-    that fails is named and the others still contribute."""
+    """Runs the analyses that a baseline is built from. Each is memoized; when
+    one fails, the others still count."""
     from .baseline_profile import analyze_baseline_profile
+    from .control_loop import analyze_control_loop
     from .hosts import analyze_hosts
     from .modbus import analyze_modbus
     from .ot_commands import analyze_ot_commands
@@ -577,68 +143,233 @@ def collect_capture_parts(
 
     parts = CaptureParts(path=path)
     view = {"packets": packets, "meta": meta, "show_status": show_status}
-    for attr, label, func, extra in (
-        ("hosts", "host inventory", analyze_hosts, {}),
-        ("services", "service inventory", analyze_services, {}),
-        ("ot_commands", "OT commands", analyze_ot_commands, {"fast": fast, "config": config}),
-        ("profile", "communication profile", analyze_baseline_profile, {}),
-        # The full OT command scan has run it already (memoized); fast mode has not.
-        ("modbus", "Modbus register values", analyze_modbus, {}),
-    ):
+    runs = [("profile", "the conversations", analyze_baseline_profile, {}), ("hosts", "the hosts", analyze_hosts, {}),
+            ("services", "the services", analyze_services, {}),
+            ("ot_commands", "the OT commands", analyze_ot_commands, {"fast": fast, "config": config}),
+            ("modbus", "the Modbus registers", analyze_modbus, {})]
+    if not fast:  # it asks some analyzers that the fast mode leaves out
+        runs.append(("values", "the process values", analyze_control_loop, {}))
+    for name, what, analyze, extra in runs:
         try:
-            setattr(parts, attr, func(path, **view, **extra))
+            setattr(parts, name, analyze(path, **view, **extra))
         except Exception as exc:  # noqa: BLE001 - the rest of the baseline stands
-            parts.errors.append(f"{label} failed on {path.name}: {exc}")
+            parts.errors.append(f"{what} of {path.name} could not be read: {exc}")
     return parts
 
 
+# --- Building ---------------------------------------------------------------
+
+
+def _round(value: Optional[float], digits: int = 6) -> Optional[float]:
+    return None if value is None else round(float(value), digits)
+
+
+def _earlier(one: Optional[float], other: Optional[float]) -> Optional[float]:
+    return min((ts for ts in (one, other) if ts is not None), default=None)
+
+
+def _later(one: Optional[float], other: Optional[float]) -> Optional[float]:
+    return max((ts for ts in (one, other) if ts is not None), default=None)
+
+
+def _joined(tables: Iterable[dict[tuple, FlowStats]]) -> dict[tuple, FlowStats]:
+    """The conversations of several captures. The time between two of them is no
+    interval between requests."""
+    out: dict[tuple, FlowStats] = {}
+    for table in tables:
+        for key, stats in table.items():
+            have = out.setdefault(key, FlowStats())
+            for name in ("packets", "bytes", "requests", "answers", "refusals"):
+                setattr(have, name, getattr(have, name) + getattr(stats, name))
+            have.first_seen, have.last_seen = _earlier(have.first_seen, stats.first_seen), _later(have.last_seen, stats.last_seen)
+            have.certain, have.client_port = have.certain or stats.certain, have.client_port or stats.client_port
+            have.intervals = have.intervals + stats.intervals
+    return out
+
+
+def _rhythm(stats: FlowStats) -> dict[str, Any]:
+    usual, jitter = interval_stats(stats.intervals)
+    return {"first_seen": stats.first_seen, "last_seen": stats.last_seen, "interval_median": _round(usual), "interval_jitter": _round(jitter, 4),
+            "interval_samples": len(stats.intervals)}
+
+
+@lru_cache(maxsize=1)
+def fast_protocols() -> frozenset[str]:
+    """Those that --baseline-fast looks for."""
+    from .ot_commands import _FAST
+    from .threats import sources
+
+    return frozenset(source.protocol for source in sources() if source.protocol and source.flag in _FAST)
+
+
+def _other_use(name: str, stats: FlowStats, decoded: set[str], fast: bool) -> bool:
+    """Whether something else than its protocol used an OT port: now and then a
+    client is given one by chance."""
+    if not stats.requests or not stats.answers or name in _NO_DECODER:
+        return False
+    readers = _DECODED_AS.get(name, (name,))
+    return not decoded.intersection(readers) and not (fast and not fast_protocols().intersection(readers))
+
+
+def _flows(parts: list[CaptureParts], services: list[Any]) -> list[dict[str, Any]]:
+    spoken = {(asset.ip, asset.port, asset.protocol): asset.service_name for asset in services}
+    decoded = {name for part in parts if part.ot_commands for name in part.ot_commands.protocol_packets}
+    fast = any(part.ot_commands.fast_mode for part in parts if part.ot_commands)
+    asked = {(client, device): protocol for part in parts if part.ot_commands
+             for protocol, client, device, _name, _write in part.ot_commands.pair_commands}
+    flows = []
+    for (client, server, transport, port), stats in sorted(_joined(part.profile.flows for part in parts if part.profile).items()):
+        protocol, category = classify_port(port, transport) if port else (transport, "IT")
+        says = spoken.get((server, port, transport), "")
+        if category == "OT" and (says in _IT_SPOKEN or _other_use(protocol, stats, decoded, fast)):
+            protocol, category = says if says in _IT_SPOKEN else "", "IT"
+        elif category == "IT" and port:
+            if not protocol and (client, server) in asked and stats.requests and stats.answers:
+                protocol, category = asked[(client, server)], "OT"  # on a port of its own
+            else:
+                protocol = says or protocol
+        flows.append({
+            "client": client, "server": server, "transport": transport, "port": port,
+            "protocol": protocol or f"{transport}/{port}", "category": category,
+            "packets": stats.packets, "bytes": stats.bytes, "requests": stats.requests,
+            "answered": stats.answers > 0, "refused": stats.refusals > 0 and not stats.answers,
+            "certain": stats.certain, **({} if stats.certain else {"client_port": stats.client_port}), **_rhythm(stats)})
+    return flows
+
+
+def _vendor(mac: str) -> str:
+    name = str(mac_manufacturer(mac) or "").strip()
+    return "" if name.lower() in ("-", "unknown") else name
+
+
+def _bindings(profiles: list[TrafficProfile]) -> dict[str, list[dict[str, Any]]]:
+    merged: dict[tuple[str, str], Binding] = {}
+    for profile in profiles:
+        for key, one in profile.ip_macs.items():
+            have = merged.setdefault(key, Binding())
+            have.frames += one.frames
+            have.first_seen, have.last_seen = _earlier(have.first_seen, one.first_seen), _later(have.last_seen, one.last_seen)
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (address, mac), one in sorted(merged.items()):
+        out[address].append({"mac": mac, "vendor": _vendor(mac), "frames": one.frames, "first_seen": one.first_seen, "last_seen": one.last_seen})
+    return dict(out)
+
+
+def _commands(summaries: list[OtCommandSummary]) -> list[dict[str, Any]]:
+    """What each client asked of each device, but for opening and closing the
+    conversation itself."""
+    rows: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for summary in summaries:
+        for command in summary.commands:
+            if command.kind == "setup":
+                continue
+            refused = command.refused_count > 0 and command.refused_count + command.unanswered_count >= command.request_count
+            for flow, count in command.flows.items():
+                client, _, device = flow.partition(" -> ")
+                window = command.windows.get(flow) or {}
+                row = rows.setdefault((command.protocol, client, device, command.name), {
+                    "protocol": command.protocol, "src": client, "dst": device, "command": command.name, "write": False, "kind": command.kind,
+                    "count": 0, "refused": True, "first_seen": None, "last_seen": None})
+                row["write"], row["refused"], row["count"] = row["write"] or command.changes, row["refused"] and refused, row["count"] + count
+                row["first_seen"] = _earlier(row["first_seen"], window.get("first_seen"))
+                row["last_seen"] = _later(row["last_seen"], window.get("last_seen"))
+    return [rows[key] for key in sorted(rows)]
+
+
+def _values(parts: list[CaptureParts], notes: list[str]) -> list[dict[str, Any]]:
+    rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def add(protocol: str, device: str, place: str, low: float, high: float, seen: int, low_ts: Optional[float], high_ts: Optional[float]) -> None:
+        row = rows.setdefault((protocol, device, place), {
+            "protocol": protocol, "device": device, "place": place, "min": low, "max": high, "samples": 0,
+            "min_first_seen": low_ts, "max_first_seen": high_ts})
+        if low < row["min"]:
+            row["min"], row["min_first_seen"] = low, low_ts
+        if high > row["max"]:
+            row["max"], row["max_first_seen"] = high, high_ts
+        row["samples"] += seen
+
+    for part in parts:
+        for (server, unit, kind, number), (low, high, seen, low_ts, high_ts) in (getattr(part.modbus, "register_ranges", None) or {}).items():
+            add("Modbus", server, _register(unit, kind, number), low, high, seen, low_ts or None, high_ts or None)
+        for value in part.values.values if part.values else ():
+            if value.protocol != "Modbus":
+                add(value.protocol, value.device, value.place, value.min_value, value.max_value, value.seen_count, value.first_seen, value.first_seen)
+    ranked = sorted(rows.values(), key=lambda row: (-row["samples"], row["protocol"], row["device"], row["place"]))
+    if len(ranked) > MAX_VALUES:
+        notes.append(f"Of {len(ranked):,} process values the {MAX_VALUES:,} seen most often are kept (PCAPPER_MAX_BASELINE_VALUES).")
+    return sorted(ranked[:MAX_VALUES], key=lambda row: (row["protocol"], row["device"], row["place"]))
+
+
+def _register(unit: object, kind: object, number: object) -> str:
+    return f"unit {unit} {str(kind).replace('_', ' ')} {number}"
+
+
 def build_baseline_from_parts(pcapper_version: str, parts: list[CaptureParts]) -> BaselineSnapshot:
-    snapshot = build_baseline(
-        pcapper_version,
-        [str(p.path) for p in parts],
-        [p.hosts for p in parts],
-        [p.services for p in parts],
-        [p.ot_commands for p in parts],
-        [p.profile for p in parts],
-        [p.modbus for p in parts],
+    notes: list[str] = []
+    profiles = [part.profile for part in parts if part.profile]
+    services = merge_services_summaries([part.services for part in parts if part.services]).assets
+    hosts = merge_hosts_summaries([part.hosts for part in parts if part.hosts]).hosts
+    # A public address is a host of this network when its own MAC address is known.
+    here = [host for host in hosts if not passing(host.ip) and (host.mac_addresses or not is_public_ip(host.ip))]
+    inside = {host.ip for host in here}
+    commands = [part.ot_commands for part in parts if part.ot_commands]
+    targets: dict[str, Counter[str]] = defaultdict(Counter)
+    for summary in commands:
+        for protocol, places in summary.control_targets.items():
+            targets[protocol].update(places)
+    firsts = [one.first_seen for one in profiles if one.first_seen is not None]
+    lasts = [one.last_seen for one in profiles if one.last_seen is not None]
+    values = _values(parts, notes)
+    for part in parts:
+        notes += part.errors + [f"{part.path.name}: {error}" for error in (part.profile.errors if part.profile else ())]
+    return BaselineSnapshot(
+        created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        pcapper_version=pcapper_version,
+        sources=[str(part.path) for part in parts],
+        hosts=[{"ip": host.ip, "macs": list(host.mac_addresses), "hostnames": list(host.hostnames), "os": host.operating_system} for host in here],
+        services=[{"ip": asset.ip, "port": asset.port, "protocol": asset.protocol, "service": asset.service_name, "software": asset.software or "",
+                   "clients": sorted(asset.clients)} for asset in services if asset.ip in inside],
+        flows=_flows(parts, services),
+        l2_flows=[{"src_mac": source, "dst_mac": destination, "protocol": protocol, "packets": stats.packets, "bytes": stats.bytes, **_rhythm(stats)}
+                  for (source, destination, protocol), stats in sorted(_joined(one.l2_flows for one in profiles).items())],
+        ip_macs=_bindings(profiles),
+        pair_commands=_commands(commands),
+        control_targets={protocol: dict(sorted(places.items())) for protocol, places in sorted(targets.items())},
+        values=values,
+        # The spans added up: the time between two captures counts for no rate.
+        capture={"packets": sum(one.total_packets for one in profiles),
+                 "first_seen": min(firsts, default=None), "last_seen": max(lasts, default=None),
+                 "duration_seconds": round(sum(one.duration_seconds for one in profiles), 6), "captures": len(parts)},
+        ot_command_mode=("fast" if any(one.fast_mode for one in commands) else "full") if commands else "",
+        notes=notes,
     )
-    errors = [err for p in parts for err in p.errors]
-    if errors:
-        snapshot.notes.extend(errors)
-    return snapshot
+
+
+# --- The file ---------------------------------------------------------------
 
 
 def baseline_file_name(paths: list[Path]) -> str:
-    """``X.pcap`` -> ``X.baseline.json``; several captures -> their common name
-    prefix (``Site-A-1.pcap``, ``Site-A-2.pcap`` -> ``Site-A.baseline.json``)."""
-    stems = [_capture_stem(Path(p)) for p in paths]
+    """``X.pcap`` -> ``X.baseline.json``; several captures by what their names
+    begin with: ``Site-A-1.pcap``, ``Site-A-2.pcap`` -> ``Site-A.baseline.json``."""
+    stems = [re.sub(r"(?i)(?:\.(?:pcapng|pcap|cap))?(?:\.gz)?$", "", path.name, count=1) or path.stem for path in map(Path, paths)]
     if len(stems) == 1:
         return stems[0] + BASELINE_SUFFIX
     prefix = os.path.commonprefix(stems).rstrip(" ._-")
-    # A prefix cut mid-number ("capture-1" / "capture-12" -> "capture-1") names
-    # one of the captures; drop the dangling digits.
-    prefix = re.sub(r"[ ._-]*\d+$", "", prefix) if prefix and any(s != prefix for s in stems) else prefix
+    if any(stem != prefix for stem in stems):  # "capture-1", "capture-12": the number belongs to one of them
+        prefix = re.sub(r"[ ._-]*\d+$", "", prefix)
     return (prefix or f"merged-{len(stems)}-captures") + BASELINE_SUFFIX
 
 
-def _capture_stem(path: Path) -> str:
-    name = path.name
-    for suffix in (".gz", ".pcapng", ".pcap", ".cap"):
-        if name.lower().endswith(suffix):
-            name = name[: -len(suffix)]
-    return name or path.stem
-
-
 def is_baseline_file(path: Path) -> bool:
-    """A saved snapshot (JSON) rather than a capture to profile."""
+    """A baseline (JSON) rather than a capture."""
     if path.suffix.lower() == ".json":
         return True
     try:
         with open(path, "rb") as handle:
-            head = handle.read(64).lstrip()
+            return handle.read(64).lstrip().startswith(b"{")
     except OSError:
         return False
-    return head.startswith(b"{")
 
 
 def write_baseline(snapshot: BaselineSnapshot, path: Path) -> None:
@@ -647,876 +378,656 @@ def write_baseline(snapshot: BaselineSnapshot, path: Path) -> None:
     safe_write_text(path, json.dumps(snapshot.to_dict(), indent=2), encoding="utf-8", context="baseline save")
 
 
+def load_baseline(path: Path) -> BaselineSnapshot:
+    """A ValueError says in one sentence why a file can't be used."""
+    text = safe_read_text(path, encoding="utf-8-sig", error_list=None, context="baseline read")
+    if not text.strip():
+        raise ValueError(f"{path} is empty or can't be read")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("hosts"), list) or "pcapper_version" not in data:
+        raise ValueError(f"{path} is no baseline: write one with --baseline")
+    try:
+        schema = int(data.get("schema_version") or 1)
+        if schema > SCHEMA_VERSION:
+            raise ValueError(f"it was written by pcapper {data['pcapper_version']}, which is newer than this one")
+        return _from_dict(data, schema)
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        raise ValueError(f"{path} can't be used as a baseline: {exc}") from exc
+
+
+def _rows(data: dict, name: str) -> list[dict[str, Any]]:
+    rows = data.get(name) or []
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f"{name} is not a list of objects")
+    return rows
+
+
+def _from_dict(data: dict, schema: int) -> BaselineSnapshot:
+    bindings, targets = data.get("ip_macs") or {}, data.get("control_targets") or {}
+    values = _rows(data, "values")
+    for row in _rows(data, "registers"):  # up to version 3.7.0, Modbus only
+        values.append({"protocol": "Modbus", "device": row["server"], "place": _register(row["unit"], row["type"], row["address"]), **{
+            name: row.get(name) for name in ("min", "max", "samples", "min_first_seen", "max_first_seen")}})
+    for row in values:
+        float(row["min"]), float(row["max"]), int(row["samples"])
+    flows = _rows(data, "flows")
+    for row in flows:
+        row["port"], row["packets"], row["bytes"] = int(row["port"]), int(row["packets"]), int(row["bytes"])
+    return BaselineSnapshot(
+        created_at=str(data.get("created_at") or ""),
+        pcapper_version=str(data["pcapper_version"]),
+        sources=[str(item) for item in data.get("sources") or []],
+        hosts=_rows(data, "hosts"),
+        services=_rows(data, "services"),
+        flows=flows,
+        l2_flows=_rows(data, "l2_flows"),
+        ip_macs={str(address): _rows(bindings, address) for address in bindings},
+        pair_commands=_rows(data, "pair_commands"),
+        control_targets={str(protocol): {str(place): int(count) for place, count in places.items()} for protocol, places in targets.items()},
+        values=values,
+        capture=dict(data.get("capture") or {}),
+        ot_command_mode=str(data.get("ot_command_mode") or ""),
+        notes=[str(note) for note in data.get("notes") or []],
+        schema_version=schema,
+    )
+
+
 # --- Comparing --------------------------------------------------------------
 
 
-def _port_key(port: dict[str, object]) -> tuple[int, str, str, str]:
-    return (
-        int(port.get("port", 0) or 0),
-        str(port.get("protocol", "") or ""),
-        str(port.get("service", "") or ""),
-        str(port.get("software", "") or ""),
-    )
+def describe_flow(flow: dict[str, Any]) -> str:
+    """"Modbus on 502/tcp"."""
+    transport, port, protocol = str(flow["transport"]), int(flow["port"]), str(flow["protocol"])
+    where = f"{port}/{transport.lower()}"
+    return protocol if not port else where if protocol.lower() in (f"{transport}/{port}".lower(), "") else f"{protocol} on {where}"
 
 
-def _service_key(service: dict[str, object]) -> tuple[str, int, str]:
-    return (
-        str(service.get("ip", "") or ""),
-        int(service.get("port", 0) or 0),
-        str(service.get("protocol", "") or ""),
-    )
-
-
-def _flow_key(flow: dict[str, object]) -> tuple[str, str, str, int]:
-    return (str(flow.get("client", "")), str(flow.get("server", "")), str(flow.get("transport", "")), int(flow.get("port", 0) or 0))
-
-
-def _l2_key(flow: dict[str, object]) -> tuple[str, str, str]:
-    return (str(flow.get("src_mac", "")), str(flow.get("dst_mac", "")), str(flow.get("protocol", "")))
-
-
-def _command_key(item: dict[str, object]) -> tuple[str, str, str, str]:
-    return (str(item.get("protocol", "")), str(item.get("src", "")), str(item.get("dst", "")), str(item.get("command", "")))
-
-
-def describe_flow(flow: dict[str, object]) -> str:
-    """``Modbus 502/tcp`` -- the protocol and where it was seen."""
-    transport = str(flow.get("transport", "") or "")
-    port = int(flow.get("port", 0) or 0)
-    protocol = str(flow.get("protocol", "") or transport)
-    if transport in ("TCP", "UDP") and port:
-        where = f"{port}/{transport.lower()}"
-        return where if protocol == f"{transport.lower()}/{port}" else f"{protocol} {where}"
-    return protocol
+def _every(seconds: float) -> str:
+    return f"every {seconds * 1000:.0f} ms" if seconds < 1 else f"every {format_duration(seconds)}"
 
 
 def _per_minute(count: object, seconds: float) -> float:
-    return float(count or 0) * 60.0 / seconds if seconds > 0 else 0.0
+    return float(count or 0) * 60.0 / seconds if seconds > 0 else 0.0  # type: ignore[arg-type]
 
 
-def _seconds(value: float) -> str:
-    if value >= 1:
-        return f"{value:.2f}s"
-    return f"{value * 1000:.0f} ms"
+def _span(low: float, high: float) -> str:
+    return number_text(low) if low == high else f"{number_text(low)} to {number_text(high)}"
 
 
-def _known(value: object) -> str:
-    text = str(value or "").strip()
-    return "" if text.lower() in ("unknown", "-", "n/a", "none") else text
+def _lower(severity: str) -> str:
+    return {"high": "warning", "warning": "low"}.get(severity, severity)
 
 
-def _compare_hosts(current: BaselineSnapshot, baseline: BaselineSnapshot):
-    base_hosts = {str(item.get("ip", "")): item for item in baseline.hosts}
-    curr_hosts = {str(item.get("ip", "")): item for item in current.hosts}
+class _Comparison:
+    def __init__(self, before: BaselineSnapshot, now: BaselineSnapshot) -> None:
+        self.before, self.now = before, now
+        self.found: list[dict[str, Any]] = []
+        self.notes: list[str] = []
+        self.old_flows = {self._key(flow): flow for flow in before.flows}
+        self.flows = {self._key(flow): flow for flow in now.flows}
+        self.old_pairs = {(key[2], frozenset(key[:2])) for key, flow in self.old_flows.items() if flow["category"] != "OT"}
+        self.pairs = {(key[2], frozenset(key[:2])) for key in self.flows}
+        self.old_clients: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+        for client, server, transport, port in self.old_flows:
+            self.old_clients[(server, transport, port)].add(client)
+        # Hosts of the baseline, whatever shows them.
+        self.known = {str(host.get("ip")) for host in before.hosts} | set(before.ip_macs) | {end for key in self.old_flows for end in key[:2]}
+        self.masters = {key[0] for key, flow in self.old_flows.items() if flow["category"] == "OT" and flow.get("answered", True)}
+        self.masters |= {row["src"] for row in before.pair_commands}
+        plant = [flow for flow in before.flows if flow["category"] in ("OT", "IoT") and flow.get("answered", True)]
+        self.plant = {end for flow in plant for end in (flow["client"], flow["server"])}
+        self.plant |= {end for row in before.pair_commands for end in (row["src"], row["dst"])}
+        self.plant |= {flow["server"] for flow in now.flows if flow["category"] == "OT" and flow.get("answered", True)}
+        self.plant = {address for address in self.plant if not passing(address)}
+        self.new_hosts = {str(host["ip"]) for host in now.hosts} - self.known
+        self.new_services = {(row["ip"], int(row["port"]), row["protocol"]) for row in now.services if row["ip"] in self.known}
+        self.new_services -= {(row["ip"], int(row["port"]), row["protocol"]) for row in before.services}
+        self.new_services -= {(server, port, transport) for _client, server, transport, port in self.old_flows}
+        self.told_services: set[tuple[str, int, str]] = set()  # with who uses them
+        self.wrote: set[tuple[str, str]] = set()  # pairs whose first commands are told
+        self.flooded: set[tuple[str, str]] = set()
+        # The conversations of both whose client is not certain, by the port that may be the server's as well.
+        self.old_loose, self.loose = ({(key[0], key[1], key[2], int(flow.get("client_port") or 0)) for key, flow in flows.items()
+                                       if not self._certain(flow, snapshot)} for flows, snapshot in ((self.old_flows, before), (self.flows, now)))
+        self.by_pair: tuple[dict, dict] = {}, {}  # the commands of both, by protocol, client and device
 
-    new_hosts = sorted([ip for ip in curr_hosts if ip and ip not in base_hosts])
-    missing_hosts = sorted([ip for ip in base_hosts if ip and ip not in curr_hosts])
-    host_changes: list[dict[str, object]] = []
+    @staticmethod
+    def _certain(flow: dict[str, Any], snapshot: BaselineSnapshot) -> bool:
+        """Up to version 3.7.0 the lower port was the server's, whoever opened the connection."""
+        return bool(flow.get("certain", snapshot.schema_version >= 3))
 
-    for ip, curr in curr_hosts.items():
-        base = base_hosts.get(ip)
-        if not base:
-            continue
-        changes: dict[str, object] = {"ip": ip}
-        curr_hostnames = set(curr.get("hostnames", []) or [])
-        base_hostnames = set(base.get("hostnames", []) or [])
-        added_hostnames = sorted(curr_hostnames - base_hostnames)
-        removed_hostnames = sorted(base_hostnames - curr_hostnames)
-        if added_hostnames:
-            changes["new_hostnames"] = added_hostnames
-        if removed_hostnames:
-            changes["missing_hostnames"] = removed_hostnames
+    @staticmethod
+    def _key(flow: dict[str, Any]) -> tuple[str, str, str, int]:
+        return flow["client"], flow["server"], flow["transport"], int(flow["port"])
 
-        curr_macs = set(curr.get("macs", []) or [])
-        base_macs = set(base.get("macs", []) or [])
-        added_macs = sorted(curr_macs - base_macs)
-        removed_macs = sorted(base_macs - curr_macs)
-        if added_macs:
-            changes["new_macs"] = added_macs
-        if removed_macs:
-            changes["missing_macs"] = removed_macs
+    def tell(self, severity: str, title: str, now: str, before: str, src: str = "", dst: str = "", *, ts: Optional[float] = None, attack: str = "",
+             evidence: Iterable[str] = (), others: Iterable[Any] = (), clients: Iterable[Any] = ()) -> None:
+        row = {"severity": severity, "summary": title, "details": f"{now}; before: {before}" if now != "none" else f"before: {before}",
+               "src": src, "dst": dst, "ts": ts, "attack": attack, "evidence": list(evidence)[:20], "before": before, "now": now,
+               "top_destinations": list(others), "top_sources": list(clients)}
+        for name in ("top_destinations", "top_sources"):
+            if len(row[name]) > MOST_NAMED:  # the text says how many
+                row["evidence"] += [one if isinstance(one, str) else f"{one[0]} ×{one[1]:,}" if one[1] > 1 else one[0]
+                                    for one in row.pop(name)[:MOST_NAMED]]
+        self.found.append({key: value for key, value in row.items() if value not in ("", None, [])})
 
-        # A port is its number and protocol: a changed service name or
-        # banner on the same port is a change to it, not one port closing
-        # and another opening.
-        curr_ports = {key[:2]: key for key in sorted(_port_key(p) for p in (curr.get("open_ports", []) or []))}
-        base_ports = {key[:2]: key for key in sorted(_port_key(p) for p in (base.get("open_ports", []) or []))}
-        added_ports = [curr_ports[k] for k in sorted(curr_ports.keys() - base_ports.keys())]
-        removed_ports = [base_ports[k] for k in sorted(base_ports.keys() - curr_ports.keys())]
-        relabelled = [
-            {"port": k[0], "protocol": k[1], "from": list(base_ports[k][2:]), "to": list(curr_ports[k][2:])}
-            for k in sorted(curr_ports.keys() & base_ports.keys())
-            if curr_ports[k] != base_ports[k]
-        ]
-        if added_ports:
-            changes["new_ports"] = added_ports
-        if removed_ports:
-            changes["missing_ports"] = removed_ports
-        if relabelled:
-            changes["port_changes"] = relabelled
+    # -- commands --
 
-        # "Unknown" is the absence of an OS guess, not a value to compare.
-        base_os = _known(base.get("os"))
-        curr_os = _known(curr.get("os"))
-        if base_os and curr_os and base_os != curr_os:
-            changes["os_change"] = {"from": base_os, "to": curr_os}
+    def _comparable(self, row: dict[str, Any]) -> bool:
+        """Only what both scans look for."""
+        return "fast" not in (self.before.ot_command_mode, self.now.ot_command_mode) or row["protocol"] in fast_protocols()
 
-        if len(changes) > 1:
-            host_changes.append(changes)
-    return new_hosts, missing_hosts, host_changes
-
-
-def _compare_services(current: BaselineSnapshot, baseline: BaselineSnapshot):
-    base_services = {_service_key(item): item for item in baseline.services}
-    curr_services = {_service_key(item): item for item in current.services}
-    # Sorted: these came straight from set-difference iteration, so the
-    # rendered delta changed order from run to run.
-    new_services = [curr_services[key] for key in sorted(curr_services.keys() - base_services.keys())]
-    missing_services = [base_services[key] for key in sorted(base_services.keys() - curr_services.keys())]
-    service_changes: list[dict[str, object]] = []
-    for key in sorted(curr_services.keys() & base_services.keys()):
-        base = base_services[key]
-        curr = curr_services[key]
-        if str(base.get("service", "") or "") != str(curr.get("service", "") or "") or str(
-            base.get("software", "") or ""
-        ) != str(curr.get("software", "") or ""):
-            service_changes.append(
-                {
-                    "ip": key[0],
-                    "port": key[1],
-                    "protocol": key[2],
-                    "from_service": str(base.get("service", "") or ""),
-                    "to_service": str(curr.get("service", "") or ""),
-                    "from_software": str(base.get("software", "") or ""),
-                    "to_software": str(curr.get("software", "") or ""),
-                }
-            )
-    return new_services, missing_services, service_changes
-
-
-def _compare_ot_command_totals(current: BaselineSnapshot, baseline: BaselineSnapshot):
-    base_commands = Counter({str(k): int(v) for k, v in baseline.ot_commands.items()})
-    curr_commands = Counter({str(k): int(v) for k, v in current.ot_commands.items()})
-    new_ot_commands = sorted([cmd for cmd in curr_commands if cmd not in base_commands])
-    missing_ot_commands = sorted([cmd for cmd in base_commands if cmd not in curr_commands])
-    ot_command_changes: list[dict[str, object]] = []
-    for cmd in sorted(curr_commands.keys() & base_commands.keys()):
-        base_val = base_commands.get(cmd, 0)
-        curr_val = curr_commands.get(cmd, 0)
-        diff = curr_val - base_val
-        if base_val == 0:
-            continue
-        if abs(diff) >= 5 and abs(diff) / max(base_val, 1) >= 0.5:
-            ot_command_changes.append({"command": cmd, "baseline": base_val, "current": curr_val, "delta": diff})
-
-    base_targets = {f"{proto}:{target}" for proto, targets in baseline.control_targets.items() for target in targets}
-    curr_targets = {f"{proto}:{target}" for proto, targets in current.control_targets.items() for target in targets}
-    return (
-        new_ot_commands,
-        missing_ot_commands,
-        ot_command_changes,
-        sorted(curr_targets - base_targets),
-        sorted(base_targets - curr_targets),
-    )
-
-
-def _ot_hosts(*snapshots: BaselineSnapshot) -> set[str]:
-    """Hosts on either end of an OT or IoT conversation in any snapshot."""
-    hosts: set[str] = set()
-    for snap in snapshots:
-        for flow in snap.flows:
-            if flow.get("category") in ("OT", "IoT"):
-                hosts.add(str(flow.get("client", "")))
-                hosts.add(str(flow.get("server", "")))
-        for item in snap.pair_commands:
-            hosts.add(str(item.get("src", "")))
-            hosts.add(str(item.get("dst", "")))
-    hosts.discard("")
-    return hosts
-
-
-def _dev(severity: str, summary: str, details: str, src: object = None, dst: object = None, kind: str = "", *,
-         ts: object = None, until: object = None, attack: str = "", protocol: str = "", actors: object = None,
-         background: bool = False) -> dict[str, object]:
-    item: dict[str, object] = {"severity": severity, "summary": summary, "details": details, "kind": kind}
-    if src:
-        item["src"] = src
-    if dst:
-        item["dst"] = dst
-    if ts:
-        item["ts"] = ts
-    if until:
-        item["last_seen"] = until
-    if attack:
-        item["attack"] = attack
-    if protocol:
-        item["protocol"] = protocol
-    if actors:
-        item["actors"] = list(actors)
-    if background:
-        item["background"] = True
-    return item
-
-
-def _background_ip(value: object) -> bool:
-    """Broadcast, multicast, link-local or unspecified: discovery and
-    autoconfiguration chatter that comes and goes, not a host's behaviour."""
-    text = str(value or "")
-    try:
-        addr = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    return addr.is_link_local or addr.is_unspecified or not is_unicast_host_ip(text)
-
-
-def _ot_clients(snapshot: BaselineSnapshot) -> set[str]:
-    """Hosts that acted as an OT/IoT client (master) in a snapshot."""
-    clients = {str(f.get("client", "")) for f in snapshot.flows if f.get("category") in ("OT", "IoT")}
-    clients |= {str(i.get("src", "")) for i in snapshot.pair_commands}
-    clients.discard("")
-    return clients
-
-
-def _host_first_seen(snapshot: BaselineSnapshot) -> dict[str, float]:
-    first: dict[str, float] = {}
-    for flow in snapshot.flows:
-        ts = flow.get("first_seen")
-        if not ts:
-            continue
-        for ip in (flow.get("client"), flow.get("server")):
-            if ip and (str(ip) not in first or float(ts) < first[str(ip)]):
-                first[str(ip)] = float(ts)
-    return first
-
-
-def _compare_flows(current: BaselineSnapshot, baseline: BaselineSnapshot, deviations: list[dict[str, object]]):
-    base = {_flow_key(f): f for f in baseline.flows}
-    curr = {_flow_key(f): f for f in current.flows}
-    ot_hosts = _ot_hosts(baseline, current)
-    base_pairs = {(k[0], k[1]) for k in base} | {(k[1], k[0]) for k in base}
-    base_masters = _ot_clients(baseline)
-
-    new_flows = [curr[k] for k in sorted(curr.keys() - base.keys())]
-    missing_flows = [base[k] for k in sorted(base.keys() - curr.keys())]
-    flow_changes: list[dict[str, object]] = []
-
-    for flow in new_flows:
-        client, server = flow.get("client"), flow.get("server")
-        category = str(flow.get("category", "other"))
-        port = int(flow.get("port", 0) or 0)
-        interval = flow.get("interval_median")
-        what = f"{describe_flow(flow)}, {int(flow.get('packets', 0)):,} packets" + (
-            f", every {_seconds(float(interval))}" if interval else "")
-        known_pair = (client, server) in base_pairs
-        seen = flow.get("first_seen")
-        until = flow.get("last_seen")
-        protocol = str(flow.get("protocol", "") or "")
-        if _background_ip(client) or _background_ip(server):
-            deviations.append(_dev("info", "Background chatter: new conversation", what, client, server, "flow",
-                                   ts=seen, protocol=protocol, background=True))
-        elif category == "OT":
-            rogue = ATTACK_ROGUE_MASTER if client not in base_masters else ""
-            if known_pair:
-                deviations.append(_dev("high", "New OT protocol between known hosts", what, client, server, "flow",
-                                       ts=seen, until=until, attack=rogue, protocol=protocol))
-            else:
-                deviations.append(_dev("high", "New OT communication pair", what, client, server, "flow",
-                                       ts=seen, until=until, attack=rogue, protocol=protocol))
-        elif category == "IoT":
-            deviations.append(_dev("medium", "New IoT communication pair", what, client, server, "flow", ts=seen, until=until,
-                                   protocol=protocol))
-        elif client in ot_hosts or server in ot_hosts:
-            on = server if server in ot_hosts else client
-            if port in REMOTE_ADMIN_PORTS and flow.get("transport") in ("TCP", "UDP"):
-                deviations.append(_dev("high", "Remote-access/file-transfer protocol on OT host", f"{what} (OT host {on})",
-                                       client, server, "flow", ts=seen, until=until, attack=ATTACK_REMOTE_SERVICES,
-                                       protocol=protocol))
-            elif flow.get("transport") not in ("TCP", "UDP"):
-                deviations.append(_dev("low", "New ICMP/IP-level traffic on OT host", f"{what} (OT host {on})", client, server, "flow",
-                                       ts=seen, protocol=protocol))
-            else:
-                deviations.append(_dev("medium", "IT protocol on OT host", f"{what} (OT host {on})", client, server, "flow",
-                                       ts=seen, protocol=protocol))
-        else:
-            deviations.append(_dev("low", "New conversation", what, client, server, "flow", ts=seen, protocol=protocol))
-
-    current_seconds = current.duration_seconds
-    for flow in missing_flows:
-        category = str(flow.get("category", "other"))
-        if _background_ip(flow.get("client")) or _background_ip(flow.get("server")):
-            deviations.append(_dev("info", "Background chatter: conversation absent", describe_flow(flow), flow.get("client"),
-                                   flow.get("server"), "flow", background=True))
-            continue
-        if category not in ("OT", "IoT"):
-            deviations.append(_dev("info", "Conversation absent", describe_flow(flow), flow.get("client"), flow.get("server"), "flow"))
-            continue
-        interval = flow.get("interval_median")
-        would_poll = (
-            int(flow.get("packets", 0) or 0) >= 10
-            and (not interval or current_seconds >= MISSING_INTERVALS * float(interval))
-        )
-        detail = describe_flow(flow)
-        if interval:
-            detail += f", polled every {_seconds(float(interval))} in the baseline"
-        if would_poll:
-            deviations.append(_dev("medium", f"{category} communication absent", detail, flow.get("client"), flow.get("server"), "flow",
-                                   protocol=str(flow.get("protocol", "") or "")))
-        else:
-            deviations.append(_dev("info", f"{category} communication absent (capture too short to tell)", detail,
-                                   flow.get("client"), flow.get("server"), "flow"))
-
-    base_seconds = baseline.duration_seconds
-    rates_comparable = base_seconds >= MIN_RATE_WINDOW_SECONDS and current_seconds >= MIN_RATE_WINDOW_SECONDS
-    for key in sorted(curr.keys() & base.keys()):
-        b, c = base[key], curr[key]
-        change: dict[str, object] = {"flow": c}
-        category = str(c.get("category", "other"))
-        ot_like = category in ("OT", "IoT")
-        if _background_ip(key[0]) or _background_ip(key[1]):
-            continue  # discovery chatter's rate and cadence are not behaviour
-        protocol = str(c.get("protocol", "") or "")
-        if rates_comparable and int(b.get("packets", 0) or 0) >= MIN_RATE_PACKETS:
-            b_rate = _per_minute(b.get("packets"), base_seconds)
-            c_rate = _per_minute(c.get("packets"), current_seconds)
-            if b_rate > 0 and (c_rate >= b_rate * RATE_CHANGE_FACTOR or c_rate <= b_rate / RATE_CHANGE_FACTOR):
-                change["rate"] = {"baseline": round(b_rate, 2), "current": round(c_rate, 2)}
-                flood = ot_like and c_rate >= b_rate * FLOOD_FACTOR
-                deviations.append(_dev("high" if flood else ("medium" if ot_like else "low"),
-                                       "OT traffic flood" if flood else "Traffic rate changed",
-                                       f"{describe_flow(c)}: {b_rate:,.1f} -> {c_rate:,.1f} packets/min",
-                                       key[0], key[1], "rate", attack=ATTACK_DOS if flood else "", protocol=protocol))
-        b_med, c_med = b.get("interval_median"), c.get("interval_median")
-        if (
-            b_med and c_med
-            and int(b.get("interval_samples", 0) or 0) >= MIN_CADENCE_SAMPLES
-            and int(c.get("interval_samples", 0) or 0) >= MIN_CADENCE_SAMPLES
-        ):
-            b_med, c_med = float(b_med), float(c_med)
-            ratio = c_med / b_med if b_med > 0 else 0.0
-            if (ratio >= CADENCE_CHANGE_FACTOR or (ratio and ratio <= 1 / CADENCE_CHANGE_FACTOR)) and abs(c_med - b_med) >= CADENCE_MIN_DELTA_SECONDS:
-                change["cadence"] = {"baseline": b_med, "current": c_med}
-                faster = "faster" if c_med < b_med else "slower"
-                deviations.append(_dev("medium" if ot_like else "low", f"Polling cadence changed ({faster})",
-                                       f"{describe_flow(c)}: every {_seconds(b_med)} -> every {_seconds(c_med)}",
-                                       key[0], key[1], "cadence", protocol=protocol))
-            b_jit, c_jit = b.get("interval_jitter"), c.get("interval_jitter")
-            if b_jit is not None and c_jit is not None and float(b_jit) <= REGULAR_JITTER and float(c_jit) >= IRREGULAR_JITTER:
-                change["jitter"] = {"baseline": float(b_jit), "current": float(c_jit)}
-                deviations.append(_dev("medium" if ot_like else "low", "Regular polling became irregular",
-                                       f"{describe_flow(c)}: jitter {float(b_jit):.2f} -> {float(c_jit):.2f}",
-                                       key[0], key[1], "cadence", protocol=protocol))
-        if len(change) > 1:
-            flow_changes.append(change)
-    return new_flows, missing_flows, flow_changes
-
-
-def _compare_l2(current: BaselineSnapshot, baseline: BaselineSnapshot, deviations: list[dict[str, object]]):
-    base = {_l2_key(f): f for f in baseline.l2_flows}
-    curr = {_l2_key(f): f for f in current.l2_flows}
-    new_l2 = [curr[k] for k in sorted(curr.keys() - base.keys())]
-    missing_l2 = [base[k] for k in sorted(base.keys() - curr.keys())]
-    for flow in new_l2:
-        protocol = str(flow.get("protocol", ""))
-        sev = "low" if protocol in ("LLDP", "PTP") else "high"
-        spoof = ATTACK_SPOOF_REPORTING if protocol in ("IEC 61850 GOOSE", "IEC 61850 SV") else ""
-        deviations.append(_dev(sev, "New layer-2 industrial stream", f"{protocol}, {int(flow.get('packets', 0)):,} frames",
-                               flow.get("src_mac"), flow.get("dst_mac"), "l2", ts=flow.get("first_seen"), attack=spoof,
-                               protocol=protocol))
-    for flow in missing_l2:
-        protocol = str(flow.get("protocol", ""))
-        sev = "info" if protocol in ("LLDP", "PTP") else "medium"
-        deviations.append(_dev(sev, "Layer-2 industrial stream absent", protocol, flow.get("src_mac"), flow.get("dst_mac"), "l2"))
-    return new_l2, missing_l2
-
-
-def _compare_macs(current: BaselineSnapshot, baseline: BaselineSnapshot, deviations: list[dict[str, object]]):
-    def macs_of(snap: BaselineSnapshot) -> dict[str, dict[str, str]]:
-        return {ip: {str(e.get("mac", "")): str(e.get("vendor", "") or "") for e in entries if e.get("mac")}
-                for ip, entries in snap.ip_macs.items()}
-
-    base, curr = macs_of(baseline), macs_of(current)
-    first_seen = {(ip, str(e.get("mac", ""))): e.get("first_seen") for ip, entries in current.ip_macs.items() for e in entries}
-    last_seen = {(ip, str(e.get("mac", ""))): e.get("last_seen") for ip, entries in current.ip_macs.items() for e in entries}
-    fronting: Counter[str] = Counter()
-    for snap in (base, curr):
-        for macs in snap.values():
-            fronting.update(set(macs))
-    changes: list[dict[str, object]] = []
-    for ip in sorted(base.keys() & curr.keys()):
-        new = {m: v for m, v in curr[ip].items() if m not in base[ip]}
-        if not new:
-            continue
-        # A gateway MAC fronts every remote IP; a different gateway is routing.
-        if all(fronting[m] >= GATEWAY_MAC_IPS for m in list(new) + list(base[ip])):
-            continue
-        still = [m for m in curr[ip] if m in base[ip]]
-        change = {"ip": ip, "baseline": base[ip], "current": curr[ip]}
-        changes.append(change)
-
-        def _label(mac: str, vendor: str) -> str:
-            # The other addresses this MAC sends from: an ARP spoofer's own IP.
-            others = sorted(o for o, macs in curr.items() if mac in macs and o != ip)
-            extra = [vendor] if vendor else []
-            if others:
-                extra.append("also " + ", ".join(others[:3]) + (f" +{len(others) - 3}" if len(others) > 3 else ""))
-            return f"{mac} ({'; '.join(extra)})" if extra else mac
-
-        new_text = ", ".join(_label(m, v) for m, v in new.items())
-        old_text = ", ".join(f"{m} ({v})" if v else m for m, v in base[ip].items())
-        spoofers = sorted({o for m in new for o, macs in curr.items() if m in macs and o != ip})
-        seen = min((float(first_seen[(ip, m)]) for m in new if first_seen.get((ip, m))), default=None)
-        until = max((float(last_seen[(ip, m)]) for m in new if last_seen.get((ip, m))), default=None)
-        change["actors"] = spoofers
-        if still:
-            deviations.append(_dev("high", "IP address seen from an additional MAC",
-                                   f"{new_text} alongside baseline {old_text}: possible ARP spoofing or duplicate IP",
-                                   ip, None, "identity", ts=seen, until=until, attack=ATTACK_AITM, actors=spoofers))
-        else:
-            deviations.append(_dev("high", "IP address moved to a different MAC",
-                                   f"was {old_text}, now {new_text}: device replaced or impersonated",
-                                   ip, None, "identity", ts=seen, until=until, attack=ATTACK_AITM, actors=spoofers))
-    return changes
-
-
-def _compare_pair_commands(current: BaselineSnapshot, baseline: BaselineSnapshot, deviations: list[dict[str, object]]):
-    base = {_command_key(i): i for i in baseline.pair_commands}
-    curr = {_command_key(i): i for i in current.pair_commands}
-    base_writers = {(k[0], k[1], k[2]) for k, i in base.items() if i.get("write")}
-    # Writes first, then the busiest: what an analyst reads first.
-    def _rank(items: dict, key: tuple) -> tuple:
-        return (not items[key].get("write"), -int(items[key].get("count", 0) or 0), key)
-
-    new_items = [curr[k] for k in sorted(curr.keys() - base.keys(), key=lambda k: _rank(curr, k))]
-    missing_items = [base[k] for k in sorted(base.keys() - curr.keys(), key=lambda k: _rank(base, k))]
-    changes: list[dict[str, object]] = []
-
-    for item in new_items:
-        proto, src, dst, command = _command_key(item)
-        count = int(item.get("count", 0) or 0)
-        seen = item.get("first_seen")
-        until = item.get("last_seen")
-        if item.get("write"):
-            attack = ATTACK_UNAUTH_COMMAND + (f"; {ATTACK_MODIFY_PARAMETER}" if "write" in command.lower() else "")
-            if (proto, src, dst) not in base_writers:
-                deviations.append(_dev("high", "New writer to OT device",
-                                       f"{proto} {command} (x{count}); this pair never wrote in the baseline",
-                                       src, dst, "command", ts=seen, until=until, attack=attack, protocol=proto))
-            else:
-                deviations.append(_dev("high", "New OT write/control command", f"{proto} {command} (x{count})", src, dst, "command",
-                                       ts=seen, until=until, attack=attack, protocol=proto))
-        else:
-            deviations.append(_dev("low", "New OT read/diagnostic command", f"{proto} {command} (x{count})", src, dst, "command",
-                                   ts=seen, protocol=proto))
-    for item in missing_items:
-        proto, src, dst, command = _command_key(item)
-        deviations.append(_dev("info", "OT command absent", f"{proto} {command}", src, dst, "command"))
-
-    base_seconds, current_seconds = baseline.duration_seconds, current.duration_seconds
-    if base_seconds >= MIN_RATE_WINDOW_SECONDS and current_seconds >= MIN_RATE_WINDOW_SECONDS:
-        for key in sorted(curr.keys() & base.keys()):
-            b, c = base[key], curr[key]
-            if not c.get("write") or int(b.get("count", 0) or 0) < 5:
+    def commands(self) -> None:
+        if not self.before.ot_command_mode or not self.now.ot_command_mode:
+            return
+        renamed = self.before.schema_version < 3
+        old: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
+        new: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
+        for snapshot, table in ((self.before, old), (self.now, new)):
+            for row in snapshot.pair_commands:
+                if self._comparable(row):
+                    table[(_OLD_NAMES.get(row["protocol"], row["protocol"]), row["src"], row["dst"])][row["command"]] = row
+        writers: dict[str, set[str]] = defaultdict(set)
+        for (_protocol, client, device), rows in old.items():
+            if any(row["write"] for row in rows.values()):
+                writers[device].add(client)
+        for pair, rows in sorted(new.items()):
+            protocol, client, device = pair
+            was = old.get(pair, {})
+            fresh = [row for name, row in rows.items() if name not in was]
+            changing = [row for row in fresh if row["write"]]
+            if renamed:  # what that version called the writes of Modbus, they are still called
+                changing = [row for row in changing if was and protocol == "Modbus" and row["command"].startswith("Write ")]
+            if changing and not any(row["write"] for row in was.values()):
+                self._first_write(protocol, client, device, changing, bool(was), writers[device])
+            elif renamed:
                 continue
-            b_rate = _per_minute(b.get("count"), base_seconds)
-            c_rate = _per_minute(c.get("count"), current_seconds)
-            if b_rate > 0 and (c_rate >= b_rate * RATE_CHANGE_FACTOR or c_rate <= b_rate / RATE_CHANGE_FACTOR):
-                changes.append({"item": c, "baseline_per_min": round(b_rate, 2), "current_per_min": round(c_rate, 2)})
-                burst = c_rate >= b_rate * FLOOD_FACTOR
-                deviations.append(_dev("high" if burst else "medium", "OT write/control rate changed",
-                                       f"{key[0]} {key[3]}: {b_rate:,.1f} -> {c_rate:,.1f} per min", key[1], key[2], "command",
-                                       attack=ATTACK_BRUTE_IO if burst else "", protocol=key[0]))
-    return new_items, missing_items, changes
+            elif changing:
+                self._command("warning", "New command to a device", protocol, client, device, changing,
+                              f"it sent {some(sorted(name for name, row in was.items() if row['write']))}")
+            reading = [row for row in fresh if not row["write"]]
+            if reading and was and not renamed:
+                self._command("low", "New request to a device", protocol, client, device, reading, f"it asked for {some(sorted(was))}")
+        if renamed:
+            return
+        for pair, rows in sorted(old.items()):
+            gone = [name for name in rows if name not in new.get(pair, {})]
+            if gone and pair in new:
+                self.tell("info", "Requests missing", "none", f"{pair[0]}: {some(sorted(gone))}", pair[1], pair[2])
+        self._places()
+        self.by_pair = old, new
 
+    def _command(self, severity: str, title: str, protocol: str, client: str, device: str, rows: list[dict[str, Any]], before: str,
+                 attack: str = "") -> None:
+        refused = all(row.get("refused") for row in rows)
+        names = [row["command"] + (f" ×{row['count']:,}" if row["count"] > 1 else "") for row in sorted(rows, key=lambda row: -row["count"])]
+        self.tell(_lower(severity) if refused else severity, title + (" refused" if refused else ""), f"{protocol}: {some(names)}", before,
+                  client, device, ts=_first(rows), attack="" if refused else attack, evidence=names if len(names) > 3 else ())
 
-def _register_key(item: dict[str, object]) -> tuple:
-    return (str(item.get("server", "")), int(item.get("unit", 0) or 0), str(item.get("type", "")),
-            int(item.get("address", 0) or 0))
+    def _first_write(self, protocol: str, client: str, device: str, rows: list[dict[str, Any]], known: bool, writers: set[str]) -> None:
+        self.wrote.add((client, device))
+        others = f"only {some(sorted(writers))} did" if writers else "nobody did"
+        before = "it only read" if known else others if client in self.known else f"{client} wasn't there, {others}"
+        self._command("warning" if known else "high", "First command to a device", protocol, client, device, rows, before,
+                      "" if known else "T1692.001")
 
-
-def _register_name(key: tuple) -> str:
-    return f"unit {key[1]} {key[2]}[{key[3]}]"
-
-
-def _span(low: int, high: int) -> str:
-    return str(low) if low == high else f"{low}..{high}"
-
-
-def _compare_registers(current: BaselineSnapshot, baseline: BaselineSnapshot, deviations: list[dict[str, object]]):
-    """Values a register never held in the baseline: a constant that moved,
-    or a reading beyond the baseline range (a process upset, or a value
-    rewritten in transit). Registers new to a known server are noted."""
-    if not baseline.registers:
-        return []  # no Modbus values recorded: nothing to hold the capture to
-    base = {_register_key(r): r for r in baseline.registers}
-    curr = {_register_key(r): r for r in current.registers}
-    changes: list[dict[str, object]] = []
-    for key in sorted(curr.keys() & base.keys()):
-        b, c = base[key], curr[key]
-        if int(b.get("samples", 0) or 0) < MIN_REGISTER_SAMPLES or int(c.get("samples", 0) or 0) < MIN_REGISTER_SAMPLES:
-            continue
-        bmin, bmax = int(b.get("min", 0)), int(b.get("max", 0))
-        cmin, cmax = int(c.get("min", 0)), int(c.get("max", 0))
-        if bmin == bmax:
-            if cmin == cmax == bmin:
+    def command_rates(self) -> None:
+        old, new = self.by_pair
+        if min(self.before.seconds, self.now.seconds) < MIN_WINDOW:
+            return
+        for pair in sorted(old.keys() & new.keys()):
+            if pair[1:] in self.flooded:
                 continue
-            summary, severity = "Constant register changed value", "high"
-            detail = f"{_register_name(key)}: always {bmin} in the baseline, now {_span(cmin, cmax)}"
-        else:
-            margin = max(1.0, (bmax - bmin) * REGISTER_RANGE_MARGIN)
-            if cmin >= bmin - margin and cmax <= bmax + margin:
+            for name in sorted(old[pair].keys() & new[pair].keys()):
+                one, other = old[pair][name], new[pair][name]
+                was, is_ = _per_minute(one["count"], self.before.seconds), _per_minute(other["count"], self.now.seconds)
+                if other["write"] and one["count"] >= MIN_RATE_COMMANDS and is_ >= was * RATE_FACTOR:
+                    self.tell("warning", "Device commanded more often", f"{pair[0]}: {name} {is_:,.1f} times a minute", f"{was:,.1f} times", pair[1],
+                              pair[2], ts=other["first_seen"])
+
+    def _places(self) -> None:
+        """Points that known writers never wrote to."""
+        told = {device for _client, device in self.wrote}
+        said: set[tuple[str, tuple[str, ...]]] = set()  # CIP is read with EtherNet/IP, too
+        for protocol, places in self.now.control_targets.items():
+            old = self.before.control_targets.get(protocol, {})
+            by_device: dict[str, list[str]] = defaultdict(list)
+            for place in places:
+                device, _, point = place.partition(" ")
+                if place not in old and device not in told and point and (self._comparable({"protocol": protocol})):
+                    by_device[device].append(point)
+            for device, points in sorted(by_device.items()):
+                if (device, tuple(points)) in said:
+                    continue
+                said.add((device, tuple(points)))
+                rows = [row for row in self.now.pair_commands if row["dst"] == device and row["protocol"] == protocol and row["write"]]
+                clients = {row["src"] for row in rows}
+                had = [place.partition(" ")[2] for place in old if place.partition(" ")[0] == device]
+                before = f"{plural(len(had), 'other point')} ({some(had)})" if had else "none"
+                self.tell("warning", "New points written", f"{protocol}: {some(points)}", before,
+                          next(iter(clients)) if len(clients) == 1 else "", device, ts=_first(rows), evidence=points if len(points) > 3 else ())
+
+    # -- conversations --
+
+    def _judge(self, flow: dict[str, Any]) -> tuple[str, str, str]:
+        """(severity, title, technique) of a conversation that is new."""
+        client, server, port = flow["client"], flow["server"], int(flow["port"])
+        if flow["category"] == "OT":
+            if passing(server):
+                return ("warning", "New host calls for OT devices", "") if client not in self.masters else ("low", "New OT conversation", "")
+            return ("high", "New client of an OT device", "") if client not in self.masters else ("warning", "New OT conversation", "")
+        if flow["category"] == "IoT":
+            return ("warning", "New client of an IoT service", "") if client not in self.known else ("low", "New IoT conversation", "")
+        if server in self.plant and is_public_ip(client) and not is_public_ip(server):
+            return "high", "OT host reached from the internet", "T0883"
+        if client in self.plant and is_public_ip(server) and not is_public_ip(client):
+            return "warning", "OT host in touch with the internet", ""
+        if port in REMOTE_ACCESS and server in self.plant:
+            return ("warning" if port in SHARING and client in self.known else "high"), "Remote access to an OT host", "T0886"
+        if port in REMOTE_ACCESS and client in self.plant:
+            return "warning", "Remote access from an OT host", ""
+        if server in self.plant or client in self.plant:
+            return "low", "New conversation of an OT host", ""
+        return ("info" if is_public_ip(server) else "low"), "New conversation", ""
+
+    def floods(self, flows: list[dict[str, Any]]) -> None:
+        """New conversations with a device that bring far more packets than all
+        that it had before, from one sender or, with forged addresses, many."""
+        by_service: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
+        for flow in flows:
+            if flow["server"] in self.plant and flow.get("first_seen") is not None:
+                by_service[(flow["server"], flow["transport"], int(flow["port"]))].append(flow)
+        for (server, _transport, _port), rows in sorted(by_service.items()):
+            packets, last = sum(flow["packets"] for flow in rows), max(flow["last_seen"] for flow in rows)
+            rate = _per_minute(packets, max(1.0, last - min(flow["first_seen"] for flow in rows)))
+            usual = _per_minute(sum(old["packets"] for key, old in self.old_flows.items() if key[1] == server), self.before.seconds)
+            if packets >= FLOOD_PER_MINUTE / 10 and rate >= max(FLOOD_PER_MINUTE, FLOOD_FACTOR * usual):
+                self.flooded.update((flow["client"], server) for flow in rows)
+                before = f"{usual:,.0f} packets a minute from all others" if usual else "none"
+                self._new(["high", "Flood of packets to an OT device", "T0814"], rows, before)
+
+    def _turned(self, key: tuple[str, str, str, int], flow: dict[str, Any], here: BaselineSnapshot) -> bool:
+        """Whether the other capture has it the other way round, which happens to a
+        conversation whose opening is in one of them only."""
+        there, flows, loose = (self.now, self.flows, self.loose) if here is self.before else (self.before, self.old_flows, self.old_loose)
+        back = (key[1], key[0], key[2])
+        if (*back, key[3]) in loose:
+            return True
+        if self._certain(flow, here):
+            return (*back, key[3]) in flows and not self._certain(flows[(*back, key[3])], there)
+        return (*back, key[3]) in flows or (*back, int(flow.get("client_port") or 0)) in flows
+
+    def _was_there(self, key: tuple[str, str, str, int], flow: dict[str, Any]) -> bool:
+        if key in self.old_flows or self._turned(key, flow, self.now):
+            return True
+        return (self.before.schema_version < 3 and flow["category"] == "IT" and key[3] not in REMOTE_ACCESS
+                and (key[2], frozenset(key[:2])) in self.old_pairs)
+
+    def new_conversations(self) -> None:
+        groups: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+        fresh = [(key, flow) for key, flow in sorted(self.flows.items()) if not self._was_there(key, flow)]
+        self.floods([flow for _key, flow in fresh])
+        for key, flow in fresh:
+            if (key[0], key[1]) in self.flooded or flow["category"] == "OT" and (key[0], key[1]) in self.wrote:
                 continue
-            summary, severity = "Register value outside baseline range", "medium"
-            detail = f"{_register_name(key)}: baseline {_span(bmin, bmax)}, now {_span(cmin, cmax)}"
-        changes.append({"register": c, "baseline": [bmin, bmax], "current": [cmin, cmax]})
-        # When the value first left the baseline: the first time the
-        # offending extreme was seen.
-        stamps = []
-        if cmin < bmin and c.get("min_first_seen"):
-            stamps.append(float(c["min_first_seen"]))
-        if cmax > bmax and c.get("max_first_seen"):
-            stamps.append(float(c["max_first_seen"]))
-        deviations.append(_dev(severity, summary, detail, None, key[0], "register", ts=min(stamps) if stamps else None,
-                               attack=ATTACK_MANIPULATION, protocol="Modbus"))
-    known_servers = {k[0] for k in base}
-    for key in sorted(curr.keys() - base.keys()):
-        if key[0] in known_servers:
-            deviations.append(_dev("low", "Register not seen in the baseline", _register_name(key), None, key[0], "register"))
-    return changes
+            severity, title, attack = self._judge(flow)
+            if severity in ("low", "info") and (key[0] in self.new_hosts or (key[1], key[3], key[2]) in self.new_services):
+                continue  # told with the host, or the service
+            if not flow.get("answered", True) and not passing(key[1]) and not (key[2] == "UDP" and key[3] in _ONE_WAY):
+                severity, title, attack = _lower(severity), title + (", refused" if flow.get("refused") else ", no answer"), ""
+            groups[(severity, title, attack, flow["transport"], key[3], key[0])].append(flow)
+        ports: dict[tuple, set[int]] = defaultdict(set)
+        for flows in groups.values():
+            for flow in flows:
+                ports[(flow["client"], flow["server"], flow["transport"])].add(int(flow["port"]))
+        many = {pair for pair, found in ports.items() if len(found) >= MANY_PORTS}
+        scans: dict[tuple, list[tuple[list, dict[str, Any]]]] = defaultdict(list)
+        for what in list(groups):
+            for flow in list(groups[what]):
+                pair = (flow["client"], flow["server"], flow["transport"])
+                if pair in many:
+                    scans[pair].append((list(what[:3]), flow))
+                    groups[what].remove(flow)
+            if not groups[what]:
+                del groups[what]
+        for rows in scans.values():
+            worst, _flow = max(rows, key=lambda row: severity_rank(row[0][0]))
+            self._new(worst, [flow for _what, flow in rows])
+        by_server: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+        for (*what, client), flows in groups.items():
+            if len(flows) > 1:
+                self._new(what, flows)
+            else:
+                by_server[(*what, flows[0]["server"])].append(flows[0])
+        for (*what, _server), flows in by_server.items():
+            self._new(what, flows)
+
+    def _new(self, what: list, flows: list[dict[str, Any]], before: str = "") -> None:
+        severity, title, attack = what[:3]
+        self.told_services.update((flow["server"], int(flow["port"]), flow["transport"]) for flow in flows)
+        clients, servers = Counter(), Counter()
+        for flow in flows:
+            clients[flow["client"]] += flow["packets"]
+            servers[flow["server"]] += flow["packets"]
+        first = flows[0]
+        ports = {(flow["transport"], int(flow["port"])) for flow in flows}
+        text = describe_flow(first)
+        if len(ports) > 1:
+            shown = sorted(flows, key=lambda flow: (not flow.get("answered", True), int(flow["port"])))
+            text = f"{plural(len(ports), 'port')}, such as {some(map(describe_flow, shown), 2)}"
+        if len(servers) > 1 or len(clients) > 1:
+            text += f" with {plural(len(servers), 'host')}" if len(servers) > 1 else f" from {plural(len(clients), 'address')}"
+        text += f", {plural(sum(flow['packets'] for flow in flows), 'packet')}"
+        if len(flows) == 1 and first.get("interval_median") and first.get("interval_samples", 0) >= MIN_INTERVALS:
+            text += f", {_every(float(first['interval_median']))}"
+        self.tell(severity, title, text, before or self._instead(flows),
+                  first["client"] if len(clients) == 1 else "", first["server"] if len(servers) == 1 else "", ts=_first(flows), attack=attack,
+                  others=servers.most_common() if len(servers) > 1 else (), clients=clients.most_common() if len(clients) > 1 else ())
+
+    def _instead(self, flows: list[dict[str, Any]]) -> str:
+        """What the baseline has in the place of a new conversation."""
+        first = flows[0]
+        client, server = first["client"], first["server"]
+        if len({flow["client"] for flow in flows}) == 1 and client not in self.known:
+            return f"{client} wasn't there"
+        if len({flow["server"] for flow in flows}) == 1:
+            if server not in self.known and not passing(server):
+                return f"{server} wasn't there"
+            others = self.old_clients.get((server, first["transport"], int(first["port"])))
+            if others and first["port"]:
+                return f"only {some(sorted(others))} did that"
+        return "they had no such conversation"
+
+    def missing_conversations(self) -> None:
+        groups: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+        for key, flow in sorted(self.old_flows.items()):
+            if key in self.flows or self._turned(key, flow, self.before):
+                continue
+            if flow["category"] not in ("OT", "IoT") and (passing(key[0]) or passing(key[1])):
+                continue  # recorded up to version 3.7.0
+            ordinary = flow["category"] != "OT" and (key[2], frozenset(key[:2])) in self.pairs
+            if self.before.schema_version < 3 and (ordinary or key[2].startswith("ICMP")):
+                continue  # it had an answer to a ping as a conversation of its own, and took the lower port for the server's
+            every = float(flow.get("interval_median") or 0.0)
+            due = self.now.seconds >= MISSING_POLLS * every if every else self.now.seconds >= self.before.seconds / 2
+            polled = flow["category"] == "OT" and flow["packets"] >= 10 and due and not passing(key[1])
+            groups[("warning", "OT conversation missing", key[1]) if polled else ("info", "Conversation missing", key[0])].append(flow)
+        for (severity, title, _host), flows in groups.items():
+            first = flows[0]
+            clients, servers = {flow["client"] for flow in flows}, {flow["server"] for flow in flows}
+            every = float(first.get("interval_median") or 0.0)
+            before = some(dict.fromkeys(describe_flow(flow) for flow in flows)) + f", {plural(sum(flow['packets'] for flow in flows), 'packet')}" + (
+                f", {_every(every)}" if every and len(flows) == 1 else "")
+            self.tell(severity, title, "none", before, first["client"] if len(clients) == 1 else "", first["server"] if len(servers) == 1 else "",
+                      others=sorted(servers) if len(servers) > 1 else (), clients=sorted(clients) if len(clients) > 1 else ())
+
+    def rhythms(self) -> None:
+        long = min(self.before.seconds, self.now.seconds) >= MIN_WINDOW
+        for key in sorted(self.old_flows.keys() & self.flows.keys()):
+            old, new = self.old_flows[key], self.flows[key]
+            if passing(key[1]):
+                continue  # calls to all come as they come
+            plant, what = new["category"] in ("OT", "IoT"), describe_flow(new)
+            where = {"src": key[0], "dst": key[1], "ts": new.get("first_seen")}
+            if long and plant and old["packets"] >= MIN_RATE_PACKETS:
+                was, is_ = _per_minute(old["packets"], self.before.seconds), _per_minute(new["packets"], self.now.seconds)
+                now, then = f"{what}: {is_:,.0f} packets a minute", f"{was:,.0f}"
+                if is_ >= was * FLOOD_FACTOR and is_ >= FLOOD_PER_MINUTE:
+                    self.flooded.add((key[0], key[1]))
+                    self.tell("high", "Flood of packets to an OT device", now, then, attack="T0814", **where)
+                    continue
+                if is_ >= was * RATE_FACTOR or is_ <= was / RATE_FACTOR:
+                    self.tell("warning", "Far more OT traffic" if is_ > was else "Far less OT traffic", now, then, **where)
+                    continue
+            elif long and not plant:
+                expected = old["bytes"] * self.now.seconds / self.before.seconds
+                if new["bytes"] >= expected * VOLUME_FACTOR and new["bytes"] - expected >= VOLUME_BYTES:
+                    self.tell("low", "Far more data than before", f"{what}: {new['bytes'] / 1048576:,.0f} MB",
+                              f"{expected / 1048576:,.1f} MB in the same time", **where)
+            counted = min(old.get("interval_samples") or 0, new.get("interval_samples") or 0)
+            if plant and counted >= MIN_INTERVALS and old.get("interval_median") and new.get("interval_median"):
+                was, is_ = float(old["interval_median"]), float(new["interval_median"])
+                if abs(is_ - was) >= INTERVAL_SECONDS and (is_ >= was * INTERVAL_FACTOR or is_ <= was / INTERVAL_FACTOR):
+                    self.tell("warning", "Device polled slower" if is_ > was else "Device polled faster", f"{what}: {_every(is_)}", _every(was),
+                              **where)
+                elif float(old.get("interval_jitter") or 0.0) <= REGULAR and float(new.get("interval_jitter") or 0.0) >= IRREGULAR:
+                    self.tell("warning", "Device polled irregularly", f"{what}: {_every(is_)}, off by {float(new['interval_jitter']):.0%} usually",
+                              f"{_every(was)}, off by {float(old.get('interval_jitter') or 0.0):.0%}", **where)
+
+    # -- layer 2, addresses, values --
+
+    def layer2(self) -> None:
+        old = {(row["src_mac"], row["dst_mac"], row["protocol"]): row for row in self.before.l2_flows}
+        new = {(row["src_mac"], row["dst_mac"], row["protocol"]): row for row in self.now.l2_flows}
+        macs = {key[0] for key in old} | {one["mac"] for rows in self.before.ip_macs.values() for one in rows}
+        senders: dict[str, set[str]] = defaultdict(set)
+        for source, _destination, protocol in old:
+            senders[protocol].add(source)
+        for key in sorted(new.keys() - old.keys()):
+            source, destination, protocol = key
+            row, others = new[key], senders[protocol]
+            severity = "low" if protocol in _BETWEEN_SWITCHES else "warning" if source in macs else "high"
+            before = "it wasn't there" if source not in macs else "it sent none" if source not in others else "it sent them to others"
+            if others - {source}:
+                before += f", {plural(len(others - {source}), 'other')} sent {protocol}"
+            elif not others:
+                before += f", nobody sent {protocol}"
+            self.tell(severity, "New sender of layer-2 OT frames" if source not in others else "New layer-2 OT stream",
+                      f"{protocol}, {plural(row['packets'], 'frame')}", before, source, destination, ts=row.get("first_seen"))
+        for key in sorted(old.keys() - new.keys()):
+            row, every = old[key], float(old[key].get("interval_median") or 0.0)
+            long = self.now.seconds >= (MISSING_POLLS * every if every else self.before.seconds / 2)
+            before = f"{key[2]}, {plural(row['packets'], 'frame')}" + (f", {_every(every)}" if every else "")
+            self.tell("warning" if long and key[2] not in _BETWEEN_SWITCHES and row["packets"] >= 10 else "info", "Layer-2 OT stream missing",
+                      "none", before, key[0], key[1])
+
+    def addresses(self) -> None:
+        old = {address: {one["mac"]: one for one in rows} for address, rows in self.before.ip_macs.items()}
+        new = {address: {one["mac"]: one for one in rows} for address, rows in self.now.ip_macs.items()}
+        here = {row["ip"] for row in self.before.hosts} if self.before.schema_version >= 3 else set()
+        behind = {mac: max(sum(mac in macs for address, macs in table.items() if ":" not in address) for table in (old, new))
+                  for table in (old, new) for macs in table.values() for mac in macs}
+        for address in sorted(old.keys() & new.keys()):
+            fresh = [one for mac, one in new[address].items() if mac not in old[address] and not mac.startswith(_VIRTUAL_MACS)]
+            if not fresh or passing(address) or is_public_ip(address) and address not in here:
+                continue
+            mine = {one["mac"] for one in fresh}
+            if all(behind[mac] >= ROUTER_ADDRESSES for mac in (*old[address], *mine)):
+                continue  # another router
+            others = sorted(other for other, macs in new.items() if other != address and (":" in other) == (":" in address) and mine & macs.keys())
+            # Its own address: it had it before, or the baseline doesn't know it. The rest are further victims.
+            owners = [other for other in others if mine & old.get(other, {}).keys() or other not in old]
+            beside = "also " if old[address].keys() & new[address].keys() else ""
+            now, before = f"{beside}sent from {some(map(_mac_text, fresh))}", f"from {some(map(_mac_text, old[address].values()))}"
+            if len(owners or others) > 1 or others and not owners:
+                now += f", as {some(owners or others)}"
+            if owners or others and address in self.plant:
+                self.tell("high", "Address taken over by another host", now, before, owners[0] if owners else "", address, ts=_first(fresh),
+                          attack="T0830" if address in self.plant else "T1557")
+            else:
+                self.tell("warning" if address in self.plant else "low", "Address with another MAC address", now, before, "", address,
+                          ts=_first(fresh))
+
+    def values(self) -> None:
+        old = {(row["protocol"], row["device"], row["place"]): row for row in self.before.values}
+        new = {(row["protocol"], row["device"], row["place"]): row for row in self.now.values}
+        moved: dict[tuple[str, str, str], list[tuple[str, str, str, Optional[float]]]] = defaultdict(list)
+        for key in sorted(old.keys() & new.keys()):
+            was, is_ = old[key], new[key]
+            if min(int(was["samples"]), int(is_["samples"])) < MIN_SAMPLES:
+                continue
+            low, high, least, most = float(was["min"]), float(was["max"]), float(is_["min"]), float(is_["max"])
+            still = low == high
+            margin = 0.0 if still else max(1.0, (high - low) * RANGE_MARGIN)
+            if least >= low - margin and most <= high + margin:
+                continue
+            left = _first([{"first_seen": is_.get("min_first_seen")}] * (least < low) + [{"first_seen": is_.get("max_first_seen")}] * (most > high))
+            far = max(low - least, most - high) > high - low
+            title = "Constant value changed" if still else "Value far beyond its range" if far else "Value beyond its range"
+            moved[(key[0], key[1], title)].append((key[2], _span(least, most), ("always " if still else "") + _span(low, high), left))
+        for (protocol, device, title), rows in moved.items():
+            place, now, before, _left = rows[0]
+            texts = [f"{one}: {is_}, before {was}" for one, is_, was, _ts in rows]
+            self.tell("low" if title == "Value beyond its range" else "warning", title,
+                      f"{protocol}: {place} stands at {now}" if len(rows) == 1
+                      else f"{protocol}: {plural(len(rows), 'value')}, such as {place} at {now}", before, "", device,
+                      ts=_first([{"first_seen": row[3]} for row in rows]), evidence=texts if len(rows) > 1 else ())
+        devices = {key[:2] for key in old if key[0] == "Modbus"}
+        unknown: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for protocol, device, place in sorted(new.keys() - old.keys()):
+            if (protocol, device) in devices:
+                unknown[(protocol, device)].append(place)
+        for (protocol, device), places in unknown.items():
+            count = sum(key[:2] == (protocol, device) for key in old)
+            self.tell("low", "New registers in use", f"{protocol}: {plural(len(places), 'register')}, such as {some(places, 2)}",
+                      f"{plural(count, 'other register')}", "", device,
+                      evidence=places if len(places) > 2 else ())
+
+    # -- hosts and services --
+
+    def hosts(self) -> None:
+        told = {end for row in self.found for end in (row.get("src"), row.get("dst"))}
+        first: dict[str, float] = {}
+        talks: dict[str, set[str]] = defaultdict(set)
+        for (client, server, _transport, _port), flow in self.flows.items():
+            for one, other in ((client, server), (server, client)):
+                talks[one].add(other)
+                if flow.get("first_seen") is not None:
+                    first[one] = min(first.get(one, float("inf")), flow["first_seen"])
+        old = {row["ip"]: row for row in self.before.hosts}
+        new = {row["ip"]: row for row in self.now.hosts}
+        behind: dict[str, list[str]] = defaultdict(list)
+        for address in sorted(self.new_hosts - told - {client for client, _server in self.flooded}):
+            behind[next(iter(new[address].get("macs") or []), "")].append(address)
+        for mac, addresses in behind.items():
+            maker = _mac_text({"mac": mac, "vendor": _vendor(mac)}) if mac else ""
+            for some_of in [addresses] if mac and len(addresses) >= ROUTER_ADDRESSES else [[address] for address in addresses]:
+                address = some_of[0]
+                peers = sorted({peer for one in some_of for peer in talks[one]} - set(some_of))
+                plant = [peer for peer in peers if peer in self.plant]
+                severity, seen = "warning" if plant else "low", min((first[one] for one in some_of if one in first), default=None)
+                if len(some_of) > 1:
+                    text = f"{plural(len(some_of), 'address')}, such as {address}, behind {maker}"
+                    text += f", talk with {some(plant or peers)}" if peers else ""
+                    self.tell(severity, "New hosts behind one MAC address", text, "none of them was there", ts=seen, clients=some_of)
+                    continue
+                names = [str(name) for name in (new[address].get("hostnames") or [])[:1]]
+                text = ", ".join(filter(None, (*names, maker, f"talks with {some(plant or peers)}" if peers else "")))
+                self.tell(severity, "New host", text or "seen", "it wasn't there", address, ts=seen)
+        for address in sorted(old.keys() - new.keys() - {end for key in self.flows for end in key[:2]} - set(self.now.ip_macs)):
+            if self.before.schema_version < 3 and address not in self.before.ip_macs or passing(address):
+                continue  # that version counted addresses that never answered, too
+            macs = [_mac_text({"mac": mac, "vendor": _vendor(mac)}) for mac in old[address].get("macs") or []]
+            before = ", ".join(filter(None, (some(old[address].get("hostnames") or [], 1), some(macs, 1))))
+            self.tell("info", "Host missing", "none", before or "there", address)
+        if self.before.schema_version < 3:
+            return  # that version knew other names and systems
+        for address in sorted(old.keys() & new.keys()):
+            if is_public_ip(address):
+                continue
+            was, is_ = (str(row.get("os") or "Unknown") for row in (old[address], new[address]))
+            if "Unknown" not in (was, is_) and not _same_system(was, is_):
+                self.tell("low", "Host with another system", is_, was, address)
+            had, has = (list(row.get("hostnames") or []) for row in (old[address], new[address]))
+            if had and has and not {_short(name) for name in had} & {_short(name) for name in has}:
+                self.tell("low", "Host under another name", some(has), some(had), address)
+
+    def services(self) -> None:
+        old = {(row["ip"], int(row["port"]), row["protocol"]): row for row in self.before.services}
+        new = {(row["ip"], int(row["port"]), row["protocol"]): row for row in self.now.services}
+        since = {(key[1], key[3], key[2]): flow.get("first_seen") for key, flow in self.flows.items()}
+        for key in sorted(self.new_services - self.told_services):
+            address, row = key[0], new[key]
+            clients = row.get("clients") or []
+            self.tell("warning" if address in self.plant else "low", "New service",
+                      _service_text(row) + (f", used by {some(clients)}" if clients else ""),
+                      some([_service_text(one) for one in old.values() if one["ip"] == address], 3) or "it had none", "", address, ts=since.get(key))
+        if self.before.schema_version < 3:
+            return
+        for key in sorted(new.keys() & old.keys()):
+            was, is_ = old[key], new[key]
+            if was.get("software") and is_.get("software") and was["software"] != is_["software"]:
+                self.tell("warning" if key[0] in self.plant else "low", "Service with other software", _service_text(is_), _service_text(was), "",
+                          key[0], ts=since.get(key))
+
+    # -- all --
+
+    def remark(self) -> None:
+        before, now = self.before, self.now
+        if before.schema_version < 2:
+            self.notes.append(f"The baseline of pcapper {before.pcapper_version} holds hosts and services only. "
+                              "Write it anew with --baseline to compare the rest.")
+        elif before.schema_version < 3:
+            self.notes.append(f"The baseline is of pcapper {before.pcapper_version}, which called most commands of OT protocols otherwise and knew "
+                              "systems and software by other rules. Of these only who writes over Modbus is compared. "
+                              "Write the baseline anew with --baseline to compare all.")
+        if before.ot_command_mode and now.ot_command_mode and before.ot_command_mode != now.ot_command_mode:
+            self.notes.append("One of the two was read with --baseline-fast: commands are compared for the protocols of that mode only.")
+        if before.schema_version < 2:
+            return
+        shorter = format_duration(min(before.seconds, now.seconds))
+        if min(before.seconds, now.seconds) < MIN_WINDOW:
+            self.notes.append(f"The {'baseline' if before.seconds < now.seconds else 'capture'} spans {shorter} only: "
+                              f"how often something happens is compared from {MIN_WINDOW:.0f} s on.")
+        elif before.seconds < now.seconds / 10:
+            self.notes.append(f"The baseline spans {shorter}, this capture {format_duration(now.seconds)}: some of what is new may just be rare.")
+
+    def run(self) -> None:
+        if self.before.schema_version >= 2:
+            self.commands()
+            self.new_conversations()
+            self.missing_conversations()
+            self.rhythms()
+            self.command_rates()
+            self.layer2()
+            self.addresses()
+            self.values()
+        self.hosts()
+        self.services()
+        self.remark()
 
 
-def _inventory_deviations(delta_parts: dict[str, list], ot_hosts: set[str], deviations: list[dict[str, object]],
-                          first_seen: dict[str, float] | None = None) -> None:
-    first_seen = first_seen or {}
-    for ip in delta_parts["new_hosts"]:
-        if _background_ip(ip):
-            deviations.append(_dev("info", "Background chatter: new host", "", ip, None, "host", ts=first_seen.get(ip), background=True))
-        else:
-            deviations.append(_dev("medium", "New host", "", ip, None, "host", ts=first_seen.get(ip)))
-    for ip in delta_parts["missing_hosts"]:
-        if _background_ip(ip):
-            deviations.append(_dev("info", "Background chatter: host absent", "", ip, None, "host", background=True))
-        else:
-            deviations.append(_dev("info", "Host absent", "", ip, None, "host"))
-    for change in delta_parts["host_changes"]:
-        ip = str(change.get("ip", ""))
-        os_change = change.get("os_change")
-        if isinstance(os_change, dict):
-            deviations.append(_dev("medium", "Host OS changed", f"{os_change.get('from')} -> {os_change.get('to')}", ip, None, "host"))
-    for svc in delta_parts["new_services"]:
-        ip = str(svc.get("ip", ""))
-        sev = "high" if ip in ot_hosts else "medium"
-        name = svc.get("service") or "service"
-        deviations.append(_dev(sev, "New service", f"{ip}:{svc.get('port')}/{str(svc.get('protocol', '')).lower()} {name}", None, ip, "service",
-                               ts=first_seen.get(ip)))
-    for svc in delta_parts["service_changes"]:
-        ip = str(svc.get("ip", ""))
-        was = " ".join(v for v in (svc.get("from_service"), svc.get("from_software")) if v) or "-"
-        now = " ".join(v for v in (svc.get("to_service"), svc.get("to_software")) if v) or "-"
-        deviations.append(_dev("medium", "Service software changed", f"{ip}:{svc.get('port')} {was} -> {now}", None, ip, "service"))
+def _first(rows: Iterable[dict[str, Any]]) -> Optional[float]:
+    return min((float(row["first_seen"]) for row in rows if row.get("first_seen")), default=None)
+
+
+def _short(name: str) -> str:
+    return name.split(".")[0].lower()
+
+
+def _same_system(one: str, other: str) -> bool:
+    """"Windows" may be "Windows 10 or newer", and that "Windows 10 or 11"; of
+    systems of one kin a capture shows now this, now that."""
+    first, second = one.split(), other.split()
+    if first[:1] == second[:1]:
+        return min(len(first), len(second)) < 2 or first[1] == second[1] or first[0] != "Windows"
+    kin = [next((name for name, words in _KIN.items() if any(word in text for word in words)), text) for text in (one, other)]
+    return kin[0] == kin[1]
+
+
+def _mac_text(one: dict[str, Any]) -> str:
+    return one["mac"] + (f" ({one['vendor']})" if one.get("vendor") else "")
+
+
+def _service_text(row: dict[str, Any]) -> str:
+    where = f"{row['port']}/{str(row['protocol']).lower()}"
+    name = str(row.get("service") or "")
+    text = where if not name or name.lower().endswith(f"/{row['port']}") else f"{name} on {where}"
+    return text + (f" ({row['software']})" if row.get("software") else "")
 
 
 def compare_baseline(current: BaselineSnapshot, baseline: BaselineSnapshot) -> BaselineDelta:
-    new_hosts, missing_hosts, host_changes = _compare_hosts(current, baseline)
-    new_services, missing_services, service_changes = _compare_services(current, baseline)
-    (new_ot_commands, missing_ot_commands, ot_command_changes,
-     new_control_targets, missing_control_targets) = _compare_ot_command_totals(current, baseline)
-
-    notes = list(dict.fromkeys(baseline.notes + current.notes))
-    deviations: list[dict[str, object]] = []
-    new_flows: list[dict[str, object]] = []
-    missing_flows: list[dict[str, object]] = []
-    flow_changes: list[dict[str, object]] = []
-    new_l2: list[dict[str, object]] = []
-    missing_l2: list[dict[str, object]] = []
-    mac_changes: list[dict[str, object]] = []
-    new_cmds: list[dict[str, object]] = []
-    missing_cmds: list[dict[str, object]] = []
-    cmd_changes: list[dict[str, object]] = []
-    register_changes: list[dict[str, object]] = []
-
-    profiled = baseline.has_profile and current.has_profile
-    if profiled:
-        new_flows, missing_flows, flow_changes = _compare_flows(current, baseline, deviations)
-        new_l2, missing_l2 = _compare_l2(current, baseline, deviations)
-        mac_changes = _compare_macs(current, baseline, deviations)
-        new_cmds, missing_cmds, cmd_changes = _compare_pair_commands(current, baseline, deviations)
-        register_changes = _compare_registers(current, baseline, deviations)
-        if baseline.ot_command_mode and current.ot_command_mode and baseline.ot_command_mode != current.ot_command_mode:
-            notes.append(
-                f"OT commands were scanned in {baseline.ot_command_mode} mode for the baseline and {current.ot_command_mode} "
-                "mode now; fast mode sees fewer protocols, so command differences may be the mode, not the network."
-            )
-        for snap, label in ((baseline, "baseline"), (current, "current")):
-            if 0 < snap.duration_seconds < MIN_RATE_WINDOW_SECONDS:
-                notes.append(
-                    f"The {label} capture spans {snap.duration_seconds:.0f} s; rates and command volumes are compared "
-                    f"only when both span at least {MIN_RATE_WINDOW_SECONDS:.0f} s."
-                )
-    else:
-        notes.append(
-            "The baseline predates the communication profile (schema 1): conversations, polling cadence, per-pair "
-            "commands and MAC bindings are not compared. Re-create it with --baseline to compare them."
-        )
-
-    _inventory_deviations(
-        {"new_hosts": new_hosts, "missing_hosts": missing_hosts, "host_changes": host_changes,
-         "new_services": new_services, "service_changes": service_changes},
-        _ot_hosts(baseline, current),
-        deviations,
-        _host_first_seen(current),
-    )
-    if not profiled:
-        for cmd in new_ot_commands:
-            deviations.append(_dev("high", "New OT write/control command", cmd, None, None, "command"))
-        for target in new_control_targets:
-            deviations.append(_dev("high", "New OT control target", target, None, None, "command"))
-
+    comparison = _Comparison(baseline, current)
+    comparison.run()
+    about = [{"sources": list(one.sources), "pcapper_version": one.pcapper_version, "created_at": one.created_at, **one.capture}
+             for one in (baseline, current)]
     return BaselineDelta(
-        baseline_version=baseline.pcapper_version,
-        current_version=current.pcapper_version,
-        new_hosts=new_hosts,
-        missing_hosts=missing_hosts,
-        host_changes=host_changes,
-        new_services=new_services,
-        missing_services=missing_services,
-        service_changes=service_changes,
-        new_ot_commands=new_ot_commands,
-        missing_ot_commands=missing_ot_commands,
-        ot_command_changes=ot_command_changes,
-        new_control_targets=new_control_targets,
-        missing_control_targets=missing_control_targets,
-        notes=notes,
-        baseline_sources=list(baseline.sources),
-        current_sources=list(current.sources),
-        baseline_capture=dict(baseline.capture),
-        current_capture=dict(current.capture),
-        new_flows=new_flows,
-        missing_flows=missing_flows,
-        flow_changes=flow_changes,
-        new_l2_flows=new_l2,
-        missing_l2_flows=missing_l2,
-        new_pair_commands=new_cmds,
-        missing_pair_commands=missing_cmds,
-        pair_command_changes=cmd_changes,
-        mac_changes=mac_changes,
-        register_changes=register_changes,
-        deviations=deviations,
-        incidents=correlate_incidents(deviations, set(new_hosts), _ot_clients(baseline)),
-    )
-
-
-# --- Correlation ------------------------------------------------------------
-
-
-_CONTROL = {"New OT communication pair", "New OT protocol between known hosts", "New writer to OT device",
-            "New OT write/control command", "OT write/control rate changed", "OT traffic flood"}
-_WRITES = {"New writer to OT device", "New OT write/control command", "OT write/control rate changed"}
-
-
-def _incident(title: str, actor: object, targets: list, members: list[int], deviations: list[dict[str, object]]) -> dict[str, object]:
-    items = [deviations[i] for i in sorted(members)]
-    worst = max(items, key=lambda d: _SEV.get(str(d.get("severity")), 0))
-    stamps = [float(d["ts"]) for d in items if d.get("ts")]
-    ends = stamps + [float(d["last_seen"]) for d in items if d.get("last_seen")]
-    attacks: list[str] = []
-    for d in items:
-        for technique in str(d.get("attack", "") or "").split("; "):
-            if technique and technique not in attacks:
-                attacks.append(technique)
-    attacks.sort(key=lambda t: (_ATTACK_ORDER.index(t[:5]) if t[:5] in _ATTACK_ORDER else len(_ATTACK_ORDER), t))
-    protocols = sorted({str(d.get("protocol")) for d in items if d.get("protocol")})
-    return {
-        "severity": worst.get("severity"),
-        "title": title,
-        "actor": actor,
-        "targets": [t for t in targets if t],
-        "first_seen": min(stamps) if stamps else None,
-        "last_seen": max(ends) if ends else None,
-        "attack": "; ".join(attacks),
-        "members": sorted(members),
-        "protocols": protocols,
-        "pivots": _pivots(actor, [t for t in targets if t], items, protocols),
-    }
-
-
-_SEV = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
-# How an incident lists its techniques: who acted, what they sent, how they
-# got there, what it did to the process.
-_ATTACK_ORDER = ["T0848", "T0855", "T0836", "T0830", "T0856", "T0886", "T0806", "T0814", "T0831", "T0832"]
-
-
-def _pivots(actor: object, targets: list, items: list[dict[str, object]], protocols: list[str]) -> list[list[str]]:
-    """pcapper flags for the next look at an incident: the protocols it
-    involves, the actor's dossier and timeline, ARP for identity changes."""
-    pivots: list[list[str]] = []
-    flags = sorted({PROTOCOL_FLAGS[p] for p in protocols if p in PROTOCOL_FLAGS})
-    kinds = {d.get("kind") for d in items}
-    if "register" in kinds and "--modbus" in flags:
-        flags.append("--control-loop")
-    if "identity" in kinds:
-        flags.insert(0, "--arp")
-    if flags:
-        pivots.append(flags)
-    for host in [actor, *targets][:2]:
-        if host and is_unicast_host_ip(str(host)):
-            pivots.append(["--hostdetails", "-ip", str(host)])
-    if actor and is_unicast_host_ip(str(actor)):
-        pivots.append(["--timeline", "-ip", str(actor)])
-    return pivots
-
-
-def correlate_incidents(deviations: list[dict[str, object]], new_hosts: set[str], base_masters: set[str]) -> list[dict[str, object]]:
-    """Group deviations into what happened, by the host that did it.
-
-    Fixed rules, in this order (a deviation joins one incident at most):
-    control activity per source -- a rogue master when the source never
-    acted as an OT client in the baseline -- with the process values that
-    changed on its targets; identity changes, attributed to the IP that sent
-    from the intruding MAC; remote access to an OT host; process values that
-    changed with no new writer to explain them; OT conversations gone silent.
-    """
-    claimed: set[int] = set()
-    incidents: list[dict[str, object]] = []
-
-    def free(i: int) -> bool:
-        return i not in claimed and not deviations[i].get("background")
-
-    # 1. Control activity per source.
-    by_src: dict[str, list[int]] = defaultdict(list)
-    for i, d in enumerate(deviations):
-        if d.get("summary") in _CONTROL and d.get("src") and free(i):
-            by_src[str(d["src"])].append(i)
-    for actor, idx in sorted(by_src.items()):
-        members = set(idx)
-        targets = sorted({str(deviations[i].get("dst")) for i in idx if deviations[i].get("dst")})
-        writes = any(deviations[i].get("summary") in _WRITES for i in idx)
-        for j, d in enumerate(deviations):
-            if j in members or not free(j):
-                continue
-            if d.get("kind") in ("host", "flow", "rate", "cadence") and d.get("src") == actor:
-                members.add(j)
-            elif writes and d.get("kind") == "register" and d.get("dst") in targets:
-                members.add(j)
-        if actor in new_hosts or actor not in base_masters:
-            title = f"Rogue OT master {actor}" + (" writing to " + ", ".join(targets[:3]) if writes and targets else "")
-        elif writes:
-            title = f"New control activity from {actor} to " + ", ".join(targets[:3])
-        else:
-            title = f"New OT access from {actor} to " + ", ".join(targets[:3])
-        claimed |= members
-        incidents.append(_incident(title, actor, targets, sorted(members), deviations))
-
-    # 2. Identity: an IP sending from another device's MAC.
-    for i, d in enumerate(deviations):
-        if d.get("kind") != "identity" or not free(i):
-            continue
-        victim = str(d.get("src", ""))
-        actors = [str(a) for a in d.get("actors") or []]
-        members = {i}
-        for j, other in enumerate(deviations):
-            if free(j) and j != i and other.get("kind") in ("host", "flow") and other.get("src") in actors:
-                members.add(j)
-        title = (f"Adversary-in-the-middle: {actors[0]} impersonating {victim}" if actors
-                 else f"{victim} answered from an unknown MAC")
-        claimed |= members
-        incidents.append(_incident(title, actors[0] if actors else None, [victim], sorted(members), deviations))
-
-    # 3. Remote access to OT hosts, per source.
-    remote: dict[str, list[int]] = defaultdict(list)
-    for i, d in enumerate(deviations):
-        if d.get("summary") == "Remote-access/file-transfer protocol on OT host" and free(i):
-            remote[str(d.get("src", ""))].append(i)
-    for actor, idx in sorted(remote.items()):
-        members = set(idx) | {j for j, d in enumerate(deviations) if free(j) and d.get("kind") == "host" and d.get("src") == actor}
-        targets = sorted({str(deviations[i].get("dst")) for i in idx})
-        claimed |= members
-        incidents.append(_incident(f"Remote access to OT asset {', '.join(targets[:3])} from {actor}", actor, targets,
-                                   sorted(members), deviations))
-
-    # 4. Process values that moved with no new writer behind them.
-    by_server: dict[str, list[int]] = defaultdict(list)
-    for i, d in enumerate(deviations):
-        if d.get("kind") == "register" and d.get("severity") in ("high", "medium") and free(i):
-            by_server[str(d.get("dst", ""))].append(i)
-    for server, idx in sorted(by_server.items()):
-        claimed |= set(idx)
-        incidents.append(_incident(f"Process values changed on {server} (no new writer seen)", None, [server], idx, deviations))
-
-    # 5. OT conversations gone silent, per server.
-    silent: dict[str, list[int]] = defaultdict(list)
-    for i, d in enumerate(deviations):
-        if str(d.get("summary", "")).endswith("communication absent") and d.get("severity") == "medium" and free(i):
-            silent[str(d.get("dst", ""))].append(i)
-    for server, idx in sorted(silent.items()):
-        claimed |= set(idx)
-        incidents.append(_incident(f"OT communication lost with {server}", None, [server], idx, deviations))
-
-    # Worst first; among equals, the best corroborated (most high-severity
-    # deviations behind it), then the earliest.
-    def _rank(inc: dict[str, object]) -> tuple:
-        highs = sum(1 for i in inc["members"] if deviations[i].get("severity") in ("high", "critical"))  # type: ignore[union-attr]
-        return (-_SEV.get(str(inc["severity"]), 0), -highs, inc["first_seen"] or float("inf"), inc["title"])
-
-    incidents.sort(key=_rank)
-    return incidents
-
-
-# --- Loading ----------------------------------------------------------------
-
-
-def load_baseline(path: Path) -> BaselineSnapshot:
-    """Load a saved snapshot; every failure surfaces as ValueError with the path.
-
-    A baseline is analyst-authored JSON, so a hand edit that leaves a count as
-    a string or drops a table must produce a message naming the file, not a
-    traceback out of ``int()`` three calls deep.
-    """
-    raw = safe_read_text(path, error_list=None, context="baseline read")
-    if not raw:
-        raise ValueError(f"Baseline file is empty or unreadable: {path}")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Baseline file is not valid JSON: {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Baseline file root is not an object: {path}")
-    try:
-        return _baseline_from_dict(data)
-    except (TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"Baseline file has an unexpected shape: {path}: {exc}") from exc
-
-
-def _dict_list(value: object, name: str) -> list[dict[str, object]]:
-    items = list(value or [])
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError(f"{name} entries must be objects")
-    return items
-
-
-def _baseline_from_dict(data: dict) -> BaselineSnapshot:
-    schema = int(data.get("schema_version") or 1)
-    ip_macs_raw = data.get("ip_macs") or {}
-    if not isinstance(ip_macs_raw, dict):
-        raise ValueError("ip_macs must be an object")
-    return BaselineSnapshot(
-        created_at=str(data.get("created_at") or ""),
-        pcapper_version=str(data.get("pcapper_version") or ""),
-        sources=[str(item) for item in (data.get("sources") or [])],
-        hosts=_dict_list(data.get("hosts"), "hosts"),
-        services=_dict_list(data.get("services"), "services"),
-        ot_commands={str(k): int(v) for k, v in (data.get("ot_commands") or {}).items()},
-        control_targets={
-            str(proto): {str(target): int(count) for target, count in (targets or {}).items()}
-            for proto, targets in (data.get("control_targets") or {}).items()
-        },
-        notes=list(data.get("notes") or []),
-        schema_version=schema,
-        capture=dict(data.get("capture") or {}),
-        flows=_dict_list(data.get("flows"), "flows"),
-        l2_flows=_dict_list(data.get("l2_flows"), "l2_flows"),
-        ip_macs={str(ip): _dict_list(entries, "ip_macs") for ip, entries in ip_macs_raw.items()},
-        pair_commands=_dict_list(data.get("pair_commands"), "pair_commands"),
-        ot_command_mode=str(data.get("ot_command_mode") or ""),
-        registers=_dict_list(data.get("registers"), "registers"),
+        path=Path(current.sources[0]) if len(current.sources) == 1 else Path(f"ALL_PCAPS_{len(current.sources)}"),
+        baseline=about[0],
+        current=about[1],
+        detections=sorted(comparison.found, key=lambda row: (-severity_rank(row["severity"]), row.get("ts") or float("inf"))),
+        notes=list(dict.fromkeys(comparison.notes + baseline.notes + current.notes)),
     )

@@ -1,98 +1,64 @@
-"""Phone-over-IP analysis: signalling, media, provisioning and NAT traversal.
+"""Phone calls over IP: who called whom and how it ended, which phone is
+registered as which extension, the sound that went with it, and who tries his
+way in.
 
-``--voip`` is the whole call path, not one protocol:
+SIP is read as the dialogs it is, on any port, over UDP and TCP; Skinny, IAX2,
+H.323, MGCP and MEGACO as far as they name phones, numbers and digits
+(:mod:`pcapper.voip_signaling`); the sound and STUN by
+:mod:`pcapper.voip_media`. With ``output_dir`` (--voip-out) G.711 sound is
+written as WAV.
 
-===================  ======================================================
-Signalling           SIP (any port, UDP/TCP/TLS), SIP over WebSocket,
-                     Cisco SCCP/Skinny, MGCP, MEGACO/H.248, IAX2,
-                     H.323 (H.225 call signalling, H.225 RAS, H.245)
-Session description  SDP — addresses, ports, codecs, direction, SRTP keys
-Media                RTP, RTCP, SRTP, T.38 fax over UDPTL
-NAT traversal        STUN / TURN / ICE
-Provisioning         TFTP and HTTP phone configuration fetches
-Numbering            ENUM (``e164.arpa`` NAPTR lookups)
-===================  ======================================================
-
-The point of covering all of it is that an investigation rarely gets to pick
-the protocol. A Cisco shop signals with Skinny, an Asterisk trunk uses IAX2, a
-video bridge still speaks H.323, and the gateway that actually placed the call
-is driven by MGCP. Reading only SIP on such a network returns "no VoIP traffic"
-on a capture that is nothing but VoIP traffic.
-
-What the module goes out of its way to recover, because it is what an
-investigation actually needs:
-
-**Who called whom, and what happened.** Dialogs with participants, dialled
-number, disposition and duration — from whichever protocol carried them.
-
-**Credentials.** SIP Digest responses (emitted as ``hashcat -m 11400`` lines),
-IAX2 MD5 challenge/response pairs and plaintext IAX2 passwords, TURN long-term
-credentials, and the phone configuration files fetched over TFTP that contain
-the SIP secret in the clear.
-
-**Keypad digits.** RFC 4733 telephone-events in RTP, SIP INFO
-``application/dtmf-relay``, Skinny ``KeypadButton``, and MGCP observed events.
-Those digits are routinely IVR PINs, calling-card numbers and card data.
-
-**Media keys.** ``a=crypto ... inline:`` in SDP puts the SRTP master key in the
-signalling; if the signalling was not itself encrypted, every "encrypted" call
-in the capture is decryptable by whoever captured it.
-
-**The audio itself.** With ``--voip-out``, G.711 streams are decoded to WAV.
-
-Not to be confused with :mod:`pcapper.srtp`, which is GE SRTP — an industrial
-PLC protocol on ports 18245/18246, unrelated to Secure RTP.
-"""
+Not to be confused with :mod:`pcapper.srtp`, a protocol of GE's controllers."""
 
 from __future__ import annotations
 
-import os
 import re
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, Iterator, Optional
 
+from .headed_messages import HeadedMessage, HeadedMessages, read_message
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .tcp_order import SEQ, Directions
 from .utils import (
-    extract_packet_endpoints,
+    env_int,
+    is_outside,
     is_public_ip,
     memoize_analysis,
-    packet_length,
+    plural,
     restrict_dir_permissions,
     restrict_permissions,
     safe_float,
+    some,
+    tcp_ack_of,
+    text_of,
+    transport_of,
 )
 from .voip_media import (
-    RTP_STATIC_PAYLOAD_TYPES,
-    STUN_PORTS,
+    CODECS,
     RtpState,
     decode_dtmf_event,
     is_rtcp,
     is_rtp_candidate,
     is_stun,
-    is_udptl_t38,
     parse_rtcp,
     parse_rtp,
     parse_stun,
-    parse_t38,
     update_rtp_state,
     write_wav,
 )
 from .voip_signaling import (
     H225_PORT,
     H225_RAS_PORTS,
+    IAX2_PORT,
     MEGACO_PORTS,
     MGCP_PORTS,
     SCCP_PORTS,
     TFTP_PORT,
     classify_provisioning,
-    looks_like_iax2,
-    looks_like_mgcp,
     looks_like_sccp,
-    looks_like_tpkt,
-    looks_like_unistim,
     parse_iax2,
     parse_megaco,
     parse_mgcp,
@@ -102,113 +68,42 @@ from .voip_signaling import (
     parse_tftp_request,
 )
 
-try:  # pragma: no cover - exercised only when scapy is absent
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Raw = None  # type: ignore
+MAX_CALLS = env_int("PCAPPER_VOIP_MAX_CALLS", 5000, minimum=1)
+MAX_CREDENTIALS = env_int("PCAPPER_VOIP_MAX_CREDENTIALS", 2000, minimum=1)
+MAX_RTP_STREAMS = env_int("PCAPPER_VOIP_MAX_RTP_STREAMS", 5000, minimum=1)
+# 8 kHz, 16 bit, mono are 16 kB a second: about 17 minutes in all.
+MAX_AUDIO_BYTES = env_int("PCAPPER_VOIP_MAX_AUDIO_BYTES", 16 << 20, minimum=0)
+_FEWEST_PACKETS = 4  # of a stream of sound
+_MOST_DIGITS = 256  # keys that one side presses in a call
+_MOST_ASKED = 50_000  # requests that wait for their answer
+_MOST_TEXTS = 1_000
 
-
-# --- limits -----------------------------------------------------------------
-# Bounded so a large or hostile capture cannot exhaust memory. A capture that
-# hits a cap is still analysed; the excess is counted and reported, not stored.
-MAX_CALLS = int(os.getenv("PCAPPER_VOIP_MAX_CALLS", "5000"))
-MAX_CREDENTIALS = int(os.getenv("PCAPPER_VOIP_MAX_CREDENTIALS", "2000"))
-MAX_RTP_STREAMS = int(os.getenv("PCAPPER_VOIP_MAX_RTP_STREAMS", "5000"))
-MAX_DTMF_STREAMS = int(os.getenv("PCAPPER_VOIP_MAX_DTMF_STREAMS", "5000"))
-MAX_DTMF_DIGITS = int(os.getenv("PCAPPER_VOIP_MAX_DTMF_DIGITS", "256"))
-MAX_MESSAGE_BODY = int(os.getenv("PCAPPER_VOIP_MAX_BODY", "512"))
-# 8 kHz 16-bit mono: 16 kB per second, so 16 MB is roughly 17 minutes total.
-MAX_AUDIO_BYTES = int(os.getenv("PCAPPER_VOIP_MAX_AUDIO_BYTES", str(16 * 1024 * 1024)))
-MIN_RTP_PACKETS = int(os.getenv("PCAPPER_VOIP_MIN_RTP_PACKETS", "4"))
-
-
-# --- protocol constants -----------------------------------------------------
-SIP_PORTS = {5060, 5061}
-# Ports that commonly carry SIP but are not the registered pair. Traffic here is
-# analysed and reported as non-standard, which is itself worth knowing.
-SIP_ALT_PORTS = {5062, 5064, 5065, 5066, 5070, 5080, 5081, 5090, 5160, 5161}
-
-SIP_METHODS = frozenset(
-    {
-        "INVITE", "ACK", "BYE", "CANCEL", "OPTIONS", "REGISTER", "PRACK",
-        "SUBSCRIBE", "NOTIFY", "PUBLISH", "INFO", "REFER", "MESSAGE", "UPDATE",
-    }
-)
-
-SIP_SCANNER_PATTERNS = [
-    (re.compile(r"friendly-scanner", re.I), "SIPVicious (svmap/svwar/svcrack)"),
-    (re.compile(r"sipvicious", re.I), "SIPVicious"),
-    (re.compile(r"sipcli", re.I), "sipcli"),
-    (re.compile(r"sundayddr", re.I), "sundayddr scanner"),
-    (re.compile(r"VaxSIPUserAgent", re.I), "VaxSIPUserAgent (scanner / toll fraud)"),
-    (re.compile(r"sipsak", re.I), "sipsak"),
-    (re.compile(r"\bsmap\b", re.I), "smap SIP scanner"),
-    (re.compile(r"SIPp\b", re.I), "SIPp (load/stress generator)"),
-    (re.compile(r"\bnmap\b|Nmap NSE", re.I), "Nmap"),
-    (re.compile(r"sip-?scan", re.I), "sip-scan"),
-    (re.compile(r"pplsip|iWar|Sivus", re.I), "SIP war-dialer"),
-    (re.compile(r"sipptk|SIPVicious|svcrack", re.I), "SIP toolkit"),
-]
-
-# One-letter compact header forms (RFC 3261 s7.3.3). Real phones use these; a
-# parser that only knows the long spellings silently loses the Call-ID, and
-# every dialog with it.
-COMPACT_HEADERS = {
-    "i": "call-id", "f": "from", "t": "to", "v": "via", "m": "contact",
-    "c": "content-type", "l": "content-length", "s": "subject",
-    "k": "supported", "e": "content-encoding", "o": "event", "r": "refer-to",
-    "b": "referred-by", "u": "allow-events", "x": "session-expires",
-    "a": "accept-contact", "j": "reject-contact", "d": "request-disposition",
-    "y": "identity", "n": "identity-info",
-}
-
-_START_LINE_RE = re.compile(
-    r"^(?:(?P<method>[A-Z]+)\s+(?P<uri>\S+)\s+SIP/2\.0"
-    r"|SIP/2\.0\s+(?P<code>\d{3})\s*(?P<reason>.*))$"
-)
-_URI_RE = re.compile(r"<([^<>]+)>|(sips?:[^\s;,>]+)", re.I)
+SIP_PORT = 5060
+METHODS = ("INVITE", "ACK", "BYE", "CANCEL", "OPTIONS", "REGISTER", "PRACK", "SUBSCRIBE", "NOTIFY", "PUBLISH", "INFO", "REFER", "MESSAGE", "UPDATE")
+_SIP_RE = re.compile(rb"SIP/2\.0 \d{3}\b|(?:%s) [^\s]{1,4000} SIP/2\.0\r?(?:\n|$)" % b"|".join(name.encode() for name in METHODS))
+_SIP_OPENS = frozenset(b"SIABCORPNUM")  # the first letters of those
+_URI_RE = re.compile(r"\b(?:sips?|tel):(?:([^@;<>\s]{1,300})@)?(\[[0-9A-Fa-f:.]+\]|[^;:<>\s?]{0,255})", re.IGNORECASE)
 _AUTH_PARAM_RE = re.compile(r'(?<!\w)(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
-_SIP_USER_RE = re.compile(r"sips?:([^@;>\s]+)(?:@([^;>\s,]+))?", re.I)
-_INTERNATIONAL_RE = re.compile(r"^\+?(?:00)?([1-9]\d{7,})$")
-_DTMF_RELAY_RE = re.compile(r"Signal\s*=\s*([0-9*#A-D])", re.I)
-_ENUM_RE = re.compile(r"(?<!\d\.)(?:\d\.){4,}e164\.arpa", re.I)
+_RELAYED_DIGIT_RE = re.compile(r"Signal\s*=\s*([0-9*#A-D])", re.IGNORECASE)
+_ABROAD_RE = re.compile(r"(?:\+|0{2}|011|9(?:00|011))[1-9]\d{8,}$")  # an international number, a 9 for the outside line before it
+_MADE_UP_RE = re.compile(r"[0-9a-fA-F{}-]{8,}(?:@.*)?")  # a name that a program draws by lot for each call
+# Programs that say of themselves that they search or attack.
+_SCANNERS = tuple((re.compile(pattern, re.IGNORECASE), name) for pattern, name in (
+    (r"friendly-scanner|sipvicious|svmap|svwar|svcrack", "SIPVicious"), (r"\bsipcli\b", "sipcli"), (r"sundayddr", "sundayddr"),
+    (r"VaxSIPUserAgent", "VaxSIPUserAgent"), (r"\bsipsak\b", "sipsak"), (r"\bsmap\b", "smap"), (r"\bNmap\b", "Nmap"), (r"sip-?scan", "sip-scan"),
+    (r"\bpplsip\b|\biWar\b|\bsivus\b", "a war dialer"), (r"\bsipptk\b", "sipptk"),
+))
 
-# Premium-rate and high-cost destination prefixes that dominate real toll-fraud
-# cases. Reported as a shape to check, never asserted as fraud.
-PREMIUM_PREFIXES = (
-    "900", "976", "1900", "1976",
-    "88", "881", "882", "883",
-    "239", "247", "248", "252", "255", "257", "261", "265", "268", "269",
-    "290", "291", "297", "298", "299",
-    "371", "372", "373", "374", "375", "376", "377", "378", "379",
-    "381", "382", "383", "385", "386", "387", "389",
-    "670", "672", "673", "674", "675", "676", "677", "678", "679",
-    "680", "681", "682", "683", "685", "686", "687", "688", "689",
-    "690", "691", "692",
-)
-
-CLEARTEXT_SECRET_RE = re.compile(
-    r"(?:password|passwd|pwd|secret|token|apikey|api_key)\s*[:=]\s*(\S+)", re.I
-)
-FLAGGISH_RE = re.compile(r"\b(?:flag|ctf|key|pcapper)\{[^}]{1,120}\}", re.I)
+NO_ANSWER, _ASKED = "no answer captured", "logon asked for"
+_NO_SUCH = frozenset({404, 410, 484, 604})
+_THERE = frozenset({408, 480, 486, 487, 600, 603})  # not taken, but there is such a number
+_TRIED, _SPRAYED, _GUESSED = 10, 5, 10  # extensions in vain; accounts, tries at one account
+_FLOOD, _FLOOD_SECONDS = 100, 10.0  # calls to one number
+_PATIENT = 5.0  # seconds between two logons of a program that is in no hurry
 
 
-# --- data model -------------------------------------------------------------
-@dataclass(frozen=True)
+@dataclass
 class VoipCredential:
-    """Recovered authentication material, from whichever protocol carried it.
-
-    ``crackable`` holds a ready tool line where one exists — a ``hashcat``
-    ``-m 11400`` candidate for SIP Digest, or the challenge/response pair for
-    IAX2. pcapper deliberately does not redact what it recovers.
-    """
-
     ts: Optional[float]
     protocol: str
     src_ip: str
@@ -216,27 +111,14 @@ class VoipCredential:
     context: str
     username: str
     realm: str
-    secret: str
-    crackable: str
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "ts": self.ts,
-            "protocol": self.protocol,
-            "src_ip": self.src_ip,
-            "dst_ip": self.dst_ip,
-            "context": self.context,
-            "username": self.username,
-            "realm": self.realm,
-            "secret": self.secret,
-            "crackable": self.crackable,
-        }
+    # For --creds alone, neither printed nor exported.
+    secret: str = field(repr=False, metadata={"export": False})
+    crackable: str = field(repr=False, metadata={"export": False})
+    outcome: str = ""  # "ok", "failed", or not known
 
 
-@dataclass(frozen=True)
+@dataclass
 class SdpMedia:
-    """One ``m=`` line and the attributes attached to it."""
-
     call_id: str
     owner_ip: str
     media_type: str
@@ -246,2345 +128,900 @@ class SdpMedia:
     codecs: tuple[str, ...]
     direction: str
     crypto_suites: tuple[str, ...]
-    cleartext_keys: tuple[str, ...]
+    cleartext_keys: tuple[str, ...] = field(repr=False, metadata={"export": False})
     dtls_fingerprint: str
+    payload_types: tuple[int, ...] = ()
 
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "call_id": self.call_id,
-            "owner_ip": self.owner_ip,
-            "media_type": self.media_type,
-            "transport": self.transport,
-            "address": self.address,
-            "port": self.port,
-            "codecs": list(self.codecs),
-            "direction": self.direction,
-            "crypto_suites": list(self.crypto_suites),
-            "cleartext_keys": list(self.cleartext_keys),
-            "dtls_fingerprint": self.dtls_fingerprint,
-        }
+    @property
+    def encrypted(self) -> bool:
+        """A profile that asks for SRTP. An a=crypto line under plain RTP/AVP
+        is an offer that the other side may leave."""
+        return "SAVP" in self.transport.upper() or bool(self.dtls_fingerprint)
 
 
-@dataclass(frozen=True)
+@dataclass
 class VoipCall:
-    """A call, from whichever signalling protocol described it."""
-
     protocol: str
     call_id: str
-    from_uri: str
-    to_uri: str
+    caller: str  # addresses
+    callee: str
     from_user: str
     to_user: str
-    methods: tuple[str, ...]
-    caller_ip: str
-    callee_ip: str
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    status_codes: tuple[int, ...]
-    final_status: Optional[int]
-    disposition: str
-    user_agents: tuple[str, ...]
-    authenticated: bool
-    challenged: bool
-    dtmf: str
-    media: tuple[SdpMedia, ...]
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "protocol": self.protocol,
-            "call_id": self.call_id,
-            "from_uri": self.from_uri,
-            "to_uri": self.to_uri,
-            "from_user": self.from_user,
-            "to_user": self.to_user,
-            "methods": list(self.methods),
-            "caller_ip": self.caller_ip,
-            "callee_ip": self.callee_ip,
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-            "status_codes": list(self.status_codes),
-            "final_status": self.final_status,
-            "disposition": self.disposition,
-            "user_agents": list(self.user_agents),
-            "authenticated": self.authenticated,
-            "challenged": self.challenged,
-            "dtmf": self.dtmf,
-            "media": [m.to_dict() for m in self.media],
-        }
+    result: str = NO_ANSWER
+    logon: str = ""  # accepted, refused, asked for; empty: none was asked for
+    talk_seconds: Optional[float] = None
+    program: str = ""
+    digits: str = ""
+    packet: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class VoipRegistration:
-    """An address-of-record or device and the contacts that bound to it."""
-
     protocol: str
-    aor: str
-    contacts: tuple[str, ...]
-    source_ips: tuple[str, ...]
-    user_agents: tuple[str, ...]
-    attempts: int
-    successes: int
-    challenges: int
-    failures: int
-    expires: Optional[int]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "protocol": self.protocol,
-            "aor": self.aor,
-            "contacts": list(self.contacts),
-            "source_ips": list(self.source_ips),
-            "user_agents": list(self.user_agents),
-            "attempts": self.attempts,
-            "successes": self.successes,
-            "challenges": self.challenges,
-            "failures": self.failures,
-            "expires": self.expires,
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-        }
+    account: str
+    client: str
+    server: str
+    program: str = ""
+    accepted_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
-class RtpStreamSummary:
-    """One media stream, identified by its 5-tuple and SSRC."""
-
+@dataclass
+class RtpStream:
     src_ip: str
     src_port: int
     dst_ip: str
     dst_port: int
     ssrc: int
-    payload_type: int
     codec: str
-    packets: int
-    bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    expected_packets: int
-    lost_packets: int
-    out_of_order: int
-    duplicates: int
+    packet_count: int
+    lost_count: int
     jitter_ms: float
-    signaled: bool
+    call_id: str  # the call that announced it; empty: none in the capture
     encrypted: bool
-    dtmf_digits: str
-    audio_path: str
-
-    @property
-    def loss_percent(self) -> float:
-        if self.expected_packets <= 0:
-            return 0.0
-        return round(100.0 * self.lost_packets / self.expected_packets, 2)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "src_ip": self.src_ip,
-            "src_port": self.src_port,
-            "dst_ip": self.dst_ip,
-            "dst_port": self.dst_port,
-            "ssrc": f"0x{self.ssrc:08x}",
-            "payload_type": self.payload_type,
-            "codec": self.codec,
-            "packets": self.packets,
-            "bytes": self.bytes,
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-            "expected_packets": self.expected_packets,
-            "lost_packets": self.lost_packets,
-            "loss_percent": self.loss_percent,
-            "out_of_order": self.out_of_order,
-            "duplicates": self.duplicates,
-            "jitter_ms": self.jitter_ms,
-            "signaled": self.signaled,
-            "encrypted": self.encrypted,
-            "dtmf_digits": self.dtmf_digits,
-            "audio_path": self.audio_path,
-        }
-
-
-@dataclass(frozen=True)
-class VoipMessage:
-    """An in-band message body: SIP MESSAGE/INFO, or a Skinny display string."""
-
-    ts: Optional[float]
-    protocol: str
-    src_ip: str
-    dst_ip: str
-    kind: str
-    content_type: str
-    from_uri: str
-    to_uri: str
-    body: str
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "ts": self.ts,
-            "protocol": self.protocol,
-            "src_ip": self.src_ip,
-            "dst_ip": self.dst_ip,
-            "kind": self.kind,
-            "content_type": self.content_type,
-            "from_uri": self.from_uri,
-            "to_uri": self.to_uri,
-            "body": self.body,
-        }
-
-
-@dataclass(frozen=True)
-class DtmfSequence:
-    """Keypad digits recovered from one source, however they were carried."""
-
-    protocol: str
-    source: str
-    destination: str
-    stream: str
     digits: str
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "protocol": self.protocol,
-            "source": self.source,
-            "destination": self.destination,
-            "stream": self.stream,
-            "digits": self.digits,
-        }
+    audio_path: str = ""
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
-class ProvisioningFetch:
-    """A phone downloading its configuration — often with the SIP password in it."""
+@dataclass
+class VoipHost:
+    """A phone or a server, by what it says of itself."""
 
-    ts: Optional[float]
-    transport: str
-    client_ip: str
-    server_ip: str
-    filename: str
-    classification: str
+    address: str
+    protocols: Counter[str] = field(default_factory=Counter)
+    programs: Counter[str] = field(default_factory=Counter)
+    names: Counter[str] = field(default_factory=Counter)  # extensions, devices, endpoints
+    message_count: int = 0
 
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "ts": self.ts,
-            "transport": self.transport,
-            "client_ip": self.client_ip,
-            "server_ip": self.server_ip,
-            "filename": self.filename,
-            "classification": self.classification,
-        }
+
+@dataclass
+class VoipDigits:
+    """Keys pressed during a call."""
+
+    carrier: str
+    src: str
+    dst: str
+    digits: str
+    ts: Optional[float] = None
+
+
+@dataclass
+class VoipText:
+    src: str
+    dst: str
+    from_user: str
+    to_user: str
+    text: str
+    ts: Optional[float] = None
+
+
+@dataclass
+class PhoneConfig:
+    client: str
+    server: str
+    protocol: str
+    name: str
+    kind: str
+    packet: int
+    ts: Optional[float] = None
 
 
 @dataclass
 class VoipSummary:
     path: Path
-    total_packets: int = 0
-    signaling_packets: int = 0
-    signaling_bytes: int = 0
-    rtp_packets: int = 0
-    rtp_bytes: int = 0
-    rtcp_packets: int = 0
-    stun_packets: int = 0
-    t38_packets: int = 0
-    protocols: Counter[str] = field(default_factory=Counter)
-    request_counts: Counter[str] = field(default_factory=Counter)
-    response_counts: Counter[int] = field(default_factory=Counter)
-    transport_counts: Counter[str] = field(default_factory=Counter)
-    server_ports: Counter[int] = field(default_factory=Counter)
-    client_counts: Counter[str] = field(default_factory=Counter)
-    server_counts: Counter[str] = field(default_factory=Counter)
-    user_agents: Counter[str] = field(default_factory=Counter)
-    servers: Counter[str] = field(default_factory=Counter)
-    from_users: Counter[str] = field(default_factory=Counter)
-    to_users: Counter[str] = field(default_factory=Counter)
-    realms: Counter[str] = field(default_factory=Counter)
-    codecs: Counter[str] = field(default_factory=Counter)
-    rtcp_cnames: Counter[str] = field(default_factory=Counter)
-    devices: Counter[str] = field(default_factory=Counter)
-    enum_lookups: Counter[str] = field(default_factory=Counter)
-    stun_mapped_addresses: Counter[str] = field(default_factory=Counter)
+    protocols: Counter[str] = field(default_factory=Counter)  # messages of each
     calls: list[VoipCall] = field(default_factory=list)
     registrations: list[VoipRegistration] = field(default_factory=list)
-    credentials: list[VoipCredential] = field(default_factory=list)
-    rtp_streams: list[RtpStreamSummary] = field(default_factory=list)
+    streams: list[RtpStream] = field(default_factory=list)
     media: list[SdpMedia] = field(default_factory=list)
-    messages: list[VoipMessage] = field(default_factory=list)
-    dtmf: list[DtmfSequence] = field(default_factory=list)
-    provisioning: list[ProvisioningFetch] = field(default_factory=list)
+    hosts: list[VoipHost] = field(default_factory=list)
+    digits: list[VoipDigits] = field(default_factory=list)
+    texts: list[VoipText] = field(default_factory=list)
+    phone_configs: list[PhoneConfig] = field(default_factory=list)
+    public_addresses: Counter[tuple[str, str]] = field(default_factory=Counter)  # (host, what a STUN server saw it as)
+    credentials: list[VoipCredential] = field(default_factory=list)
     extracted_audio: list[str] = field(default_factory=list)
     detections: list[dict[str, object]] = field(default_factory=list)
-    anomalies: list[dict[str, object]] = field(default_factory=list)
-    deterministic_checks: dict[str, list[str]] = field(default_factory=dict)
-    threat_hypotheses: list[dict[str, object]] = field(default_factory=list)
-    benign_context: list[str] = field(default_factory=list)
-    artifacts: list[str] = field(default_factory=list)
-    analysis_notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-    duration_seconds: Optional[float] = None
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "total_packets": self.total_packets,
-            "signaling_packets": self.signaling_packets,
-            "signaling_bytes": self.signaling_bytes,
-            "rtp_packets": self.rtp_packets,
-            "rtp_bytes": self.rtp_bytes,
-            "rtcp_packets": self.rtcp_packets,
-            "stun_packets": self.stun_packets,
-            "t38_packets": self.t38_packets,
-            "protocols": dict(self.protocols),
-            "request_counts": dict(self.request_counts),
-            "response_counts": {str(k): v for k, v in self.response_counts.items()},
-            "transport_counts": dict(self.transport_counts),
-            "server_ports": {str(k): v for k, v in self.server_ports.items()},
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "user_agents": dict(self.user_agents),
-            "servers": dict(self.servers),
-            "from_users": dict(self.from_users),
-            "to_users": dict(self.to_users),
-            "realms": dict(self.realms),
-            "codecs": dict(self.codecs),
-            "rtcp_cnames": dict(self.rtcp_cnames),
-            "devices": dict(self.devices),
-            "enum_lookups": dict(self.enum_lookups),
-            "stun_mapped_addresses": dict(self.stun_mapped_addresses),
-            "calls": [c.to_dict() for c in self.calls],
-            "registrations": [r.to_dict() for r in self.registrations],
-            "credentials": [c.to_dict() for c in self.credentials],
-            "rtp_streams": [s.to_dict() for s in self.rtp_streams],
-            "media": [m.to_dict() for m in self.media],
-            "messages": [m.to_dict() for m in self.messages],
-            "dtmf": [d.to_dict() for d in self.dtmf],
-            "provisioning": [p.to_dict() for p in self.provisioning],
-            "extracted_audio": list(self.extracted_audio),
-            "detections": list(self.detections),
-            "anomalies": list(self.anomalies),
-            "deterministic_checks": {
-                k: list(v) for k, v in self.deterministic_checks.items()
-            },
-            "threat_hypotheses": list(self.threat_hypotheses),
-            "benign_context": list(self.benign_context),
-            "artifacts": list(self.artifacts),
-            "analysis_notes": list(self.analysis_notes),
-            "errors": list(self.errors),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-        }
 
 
-def _transport_payload(pkt: object, layer: object) -> bytes:
-    """Return every byte above the transport header, exactly as captured.
-
-    Reading ``pkt[Raw].load`` is wrong here and quietly loses data. Scapy ships
-    dissectors for several of the ports this module cares about — SIP on 5060,
-    Skinny on 2000, MGCP on 2427/2727 — so on those ports it parses the payload
-    into a typed layer and ``Raw`` holds only whatever it could not account for.
-    In practice that meant the Skinny 12-byte header and the MGCP request line
-    disappeared before the parser ever saw them.
-
-    ``layer.payload.original`` is the byte string the layer was dissected from,
-    which is the capture's own bytes regardless of how far scapy got.
-    """
-    try:
-        inner = layer.payload  # type: ignore[attr-defined]
-    except Exception:
-        return b""
-    original = getattr(inner, "original", None)
-    if original:
-        return bytes(original)
-    try:
-        data = bytes(inner)
-        if data:
-            return data
-    except Exception:
-        pass
-    try:
-        if Raw is not None and pkt.haslayer(Raw):  # type: ignore[attr-defined]
-            return bytes(pkt[Raw].load)  # type: ignore[index]
-    except Exception:
-        pass
-    return b""
+# --- SIP -------------------------------------------------------------------------
 
 
-def _lite_view(record: LitePacket) -> object:
-    """``(is_udp, sport, dport, payload)`` the loop reads from a lite record
-    whose only TCP/UDP layer carries a ``Raw`` payload or nothing, from its
-    bytes, ``payload`` as :func:`_transport_payload` gives it: what the Raw
-    layer was dissected from (padding-stripped) or, behind an empty TCP
-    segment, the ``Padding`` layer scapy hangs there -- the Ethernet padding,
-    scanned like any payload. None when the record has no TCP or UDP layer;
-    UNSUPPORTED when only scapy can tell."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return None
-    if l4 is UNSUPPORTED or l4[5] < 0:
-        return UNSUPPORTED
-    data = record.original
-    if l4[6] > l4[5]:
-        payload = data[l4[5] : l4[6]]
-    elif l4[0]:
-        payload = data[l4[6] :]  # the IP padding: one Padding layer, or none
-    elif len(data) > l4[6]:
-        # An empty datagram with bytes behind it: its UDP and IP lengths may
-        # split them into two Padding layers, only the first of which counts.
-        return UNSUPPORTED
-    else:
-        payload = b""
-    return (not l4[0], l4[1], l4[2], payload)
-
-
-# --- SIP parsing ------------------------------------------------------------
-def _looks_like_sip(text: str) -> bool:
-    """True when the payload starts with a SIP request or status line.
-
-    Recognising SIP by its start line rather than by port is what lets the
-    analyzer see a PBX moved off 5060 — both a common hardening step and a
-    common way for a rogue service to stay out of a port-based inventory.
-    """
-    if not text:
-        return False
-    head = text[:16].lstrip()
-    if head.startswith("SIP/2.0"):
-        return True
-    token = head.split(" ", 1)[0]
-    return token in SIP_METHODS and "SIP/2.0" in text[:512]
-
-
-def _split_sip_messages(text: str) -> list[str]:
-    """Split a payload into individual SIP messages.
-
-    Best effort by design. Over UDP a datagram holds exactly one message; over
-    TCP a segment may hold several, or half of one. Framing strictly by
-    ``Content-Length`` would need cross-segment reassembly, which this analyzer
-    does not do, so splitting on the next start line recovers the common case
-    and loses only bodies that straddle a segment boundary.
-    """
-    if not text:
-        return []
-    starts = [
-        m.start()
-        for m in re.finditer(r"(?m)^(?:[A-Z]+ \S+ SIP/2\.0|SIP/2\.0 \d{3})", text)
-    ]
-    if not starts:
-        return []
-    starts.append(len(text))
-    return [text[starts[i] : starts[i + 1]] for i in range(len(starts) - 1)]
-
-
-def _parse_headers(raw: str) -> tuple[dict[str, list[str]], str]:
-    """Return ``(headers, body)``.
-
-    Header names are lower-cased, compact one-letter forms expanded, and folded
-    continuation lines unfolded, so a caller can ask for ``call-id`` without
-    caring which of the four spellings the endpoint used.
-    """
-    split = re.split(r"\r?\n\r?\n", raw, maxsplit=1)
-    head = split[0]
-    body = split[1] if len(split) > 1 else ""
-
-    unfolded: list[str] = []
-    for line in head.splitlines():
-        if line[:1] in (" ", "\t") and unfolded:
-            unfolded[-1] += " " + line.strip()
-        else:
-            unfolded.append(line)
-
-    headers: dict[str, list[str]] = defaultdict(list)
-    for line in unfolded[1:]:
-        if ":" not in line:
-            continue
-        name, _, value = line.partition(":")
-        key = name.strip().lower()
-        headers[COMPACT_HEADERS.get(key, key)].append(value.strip())
-    return headers, body
-
-
-def _first(headers: dict[str, list[str]], name: str) -> str:
-    values = headers.get(name)
-    return values[0] if values else ""
-
-
-def _extract_uri(value: str) -> str:
-    if not value:
-        return ""
-    match = _URI_RE.search(value)
-    if match:
-        return (match.group(1) or match.group(2) or "").strip()
-    return value.split(";", 1)[0].strip()
-
-
-def _uri_user(uri: str) -> tuple[str, str]:
-    """Split a SIP URI into ``(user, host)``."""
-    match = _SIP_USER_RE.search(uri or "")
-    if not match:
+def party(value: str) -> tuple[str, str]:
+    """(user, host) of a SIP or telephone address."""
+    found = _URI_RE.search(value or "")
+    if not found:
         return "", ""
-    return match.group(1) or "", match.group(2) or ""
+    user, host = found[1] or "", found[2]
+    return (user.partition(":")[0], host) if user or not value.lower().lstrip("<").startswith("tel:") else (host, "")
 
 
-def _parse_auth(value: str) -> dict[str, str]:
-    if not value:
-        return {}
-    params: dict[str, str] = {}
-    for match in _AUTH_PARAM_RE.finditer(value):
-        key = match.group(1).lower()
-        params[key] = match.group(2) if match.group(2) is not None else match.group(3)
-    return params
+def _named(value: str) -> str:
+    """Whom an address names: the user, or the host where it has none."""
+    user, host = party(value)
+    return (user or host)[:200]
 
 
-def hashcat_sip_digest(
-    params: dict[str, str], method: str, src_ip: str, dst_ip: str
-) -> str:
-    """Build a hashcat ``-m 11400`` line from a SIP Digest ``Authorization``.
+def auth_parameters(value: str) -> dict[str, str]:
+    return {name.lower(): quoted if quoted else bare for name, quoted, bare in _AUTH_PARAM_RE.findall(value)}
 
-    Field order is the mode's own: ``$sip$*server*client*user*realm*method*
-    uri_prefix*uri_resource*uri_suffix*nonce*cnonce*nonce_count*qop*directive*
-    response``.
-    """
-    uri = params.get("uri", "")
-    prefix, _, rest = uri.partition(":")
+
+def hashcat_sip_digest(params: dict[str, str], method: str, src_ip: str, dst_ip: str) -> str:
+    """The line that hashcat -m 11400 takes: ``$sip$*server*client*user*realm*
+    method*uri_prefix*uri_resource*uri_suffix*nonce*cnonce*nonce_count*qop*
+    directive*response``."""
+    prefix, _, rest = params.get("uri", "").partition(":")
     resource, _, suffix = rest.partition(";")
     if not rest:
-        prefix, resource, suffix = "sip", uri, ""
-    return "*".join(
-        [
-            "$sip$",
-            dst_ip,
-            src_ip,
-            params.get("username", ""),
-            params.get("realm", ""),
-            method,
-            prefix,
-            resource,
-            suffix,
-            params.get("nonce", ""),
-            params.get("cnonce", ""),
-            params.get("nc", ""),
-            params.get("qop", ""),
-            params.get("algorithm", "MD5"),
-            params.get("response", ""),
-        ]
-    )
+        prefix, resource, suffix = "sip", params.get("uri", ""), ""
+    return "*".join([
+        "$sip$", dst_ip, src_ip, params.get("username", ""), params.get("realm", ""), method, prefix, resource, suffix, params.get("nonce", ""),
+        params.get("cnonce", ""), params.get("nc", ""), params.get("qop", ""), params.get("algorithm", "MD5"), params.get("response", "")])
 
 
 def parse_sdp(body: str, call_id: str, owner_ip: str) -> list[SdpMedia]:
-    """Parse an SDP body into one :class:`SdpMedia` per ``m=`` line."""
-    if not body or "m=" not in body:
-        return []
-    session_address = ""
-    media: list[SdpMedia] = []
-    current: Optional[dict] = None
-    rtpmap: dict[int, str] = {}
-
-    def _flush() -> None:
-        if current is None:
-            return
-        codecs = tuple(
-            rtpmap.get(pt, RTP_STATIC_PAYLOAD_TYPES.get(pt, f"PT{pt}"))
-            for pt in current["payload_types"]
-        )
-        media.append(
-            SdpMedia(
-                call_id=call_id,
-                owner_ip=owner_ip,
-                media_type=str(current["media_type"]),
-                transport=str(current["transport"]),
-                address=str(current["address"] or session_address),
-                port=int(current["port"]),
-                codecs=codecs,
-                direction=str(current["direction"]),
-                crypto_suites=tuple(current["crypto"]),
-                cleartext_keys=tuple(current["keys"]),
-                dtls_fingerprint=str(current["fingerprint"]),
-            )
-        )
-
+    """One :class:`SdpMedia` for each ``m=`` line of a session description."""
+    common, names, found = "", {}, []
+    current: Optional[SdpMedia] = None
     for line in body.splitlines():
-        line = line.strip()
-        if len(line) < 2 or line[1] != "=":
+        kind, equals, value = line.strip().partition("=")
+        if not equals or len(kind) != 1:
             continue
-        kind, value = line[0], line[2:]
-        if kind == "c":
-            parts = value.split()
-            address = parts[2] if len(parts) >= 3 else ""
+        words = value.split()
+        if kind == "c" and len(words) >= 3:
             if current is None:
-                session_address = address
+                common = words[2]
             else:
-                current["address"] = address
-        elif kind == "m":
-            _flush()
-            parts = value.split()
-            payload_types: list[int] = []
-            for token in parts[3:]:
-                try:
-                    payload_types.append(int(token))
-                except ValueError:
-                    continue
-            current = {
-                "media_type": parts[0] if parts else "?",
-                "transport": parts[2] if len(parts) > 2 else "",
-                "port": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0,
-                "address": "",
-                "payload_types": payload_types,
-                "direction": "sendrecv",
-                "crypto": [],
-                "keys": [],
-                "fingerprint": "",
-            }
+                current.address = words[2]
+        elif kind == "m" and len(words) >= 3:
+            current = SdpMedia(call_id, owner_ip, words[0], words[2], common, int(words[1]) if words[1].isdigit() else 0, (), "sendrecv", (), (), "",
+                               tuple(int(word) for word in words[3:] if word.isdigit()))
+            found.append(current)
         elif kind == "a":
-            attr, _, rest = value.partition(":")
-            attr = attr.lower()
-            if attr == "rtpmap":
-                pt_str, _, name = rest.partition(" ")
-                try:
-                    rtpmap[int(pt_str)] = name.strip()
-                except ValueError:
-                    pass
-            elif attr in {"sendrecv", "sendonly", "recvonly", "inactive"}:
-                if current is not None:
-                    current["direction"] = attr
-            elif attr == "crypto" and current is not None:
-                fields = rest.split()
-                if len(fields) >= 2:
-                    current["crypto"].append(fields[1])
-                for token in fields[2:]:
-                    if token.lower().startswith("inline:"):
-                        current["keys"].append(token[7:])
-            elif attr == "fingerprint" and current is not None:
-                current["fingerprint"] = rest.strip()
-    _flush()
-    return media
-
-
-# --- mutable per-run state --------------------------------------------------
-@dataclass
-class _CallState:
-    call_id: str
-    protocol: str = "SIP"
-    from_uri: str = ""
-    to_uri: str = ""
-    methods: list = field(default_factory=list)
-    caller_ip: str = ""
-    callee_ip: str = ""
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    status_codes: list = field(default_factory=list)
-    user_agents: list = field(default_factory=list)
-    challenged: bool = False
-    authenticated: bool = False
-    media: list = field(default_factory=list)
-    dtmf: list = field(default_factory=list)
-    answered_ts: Optional[float] = None
-    ended_ts: Optional[float] = None
+            name, _, rest = value.partition(":")
+            name, words = name.lower(), rest.split()
+            if name == "rtpmap" and len(words) >= 2 and words[0].isdigit():
+                names[(id(current), int(words[0]))] = words[1]
+            elif current is None:
+                continue
+            elif name in ("sendrecv", "sendonly", "recvonly", "inactive"):
+                current.direction = name
+            elif name == "crypto" and len(words) >= 2:
+                current.crypto_suites += (words[1],)
+                current.cleartext_keys += tuple(word[7:] for word in words[2:] if word.lower().startswith("inline:"))
+            elif name == "fingerprint":
+                current.dtls_fingerprint = rest.strip()
+    for media in found:
+        media.codecs = tuple(names.get((id(media), kind), CODECS.get(kind, f"type {kind}")) for kind in media.payload_types)
+    return found
 
 
 @dataclass
-class _RegistrationState:
-    aor: str
-    protocol: str = "SIP"
-    contacts: set = field(default_factory=set)
-    source_ips: set = field(default_factory=set)
-    user_agents: set = field(default_factory=set)
-    attempts: int = 0
-    successes: int = 0
-    challenges: int = 0
-    failures: int = 0
-    expires: Optional[int] = None
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
+class _Asked:
+    """A request, by which its answer is judged."""
+
+    method: str
+    client: str
+    server: str
+    user: str  # asked for
+    account: str  # of the logon it carries
+    nonce: str
+    credential: Optional[VoipCredential] = None
+    done: bool = False  # it has its final answer
 
 
-# --- per-protocol handlers --------------------------------------------------
-def _handle_sip(
-    *,
-    text: str,
-    transport: str,
-    sport: int,
-    dport: int,
-    src_ip: str,
-    dst_ip: str,
-    ts: Optional[float],
-    counters: dict,
-    totals: dict,
-    calls_get,
-    registrations: dict,
-    credential,
-    media_list: list,
-    messages: list,
-    signaled_endpoints: set,
-    t38_ports: set,
-    dtmf_payload_types: set,
-    auth_failures: Counter,
-    probe_targets: dict,
-    invite_times: dict,
-    cleartext_secrets: list,
-    flag_strings: list,
-    dtmf,
-) -> None:
-    """Parse every SIP message in one payload and fold it into the run state."""
-    known_ports = SIP_PORTS | SIP_ALT_PORTS
-    for raw in _split_sip_messages(text):
-        lines = raw.splitlines()
-        if not lines:
-            continue
-        match = _START_LINE_RE.match(lines[0].strip())
-        if not match:
-            continue
-        headers, body = _parse_headers(raw)
+@dataclass
+class _Pair:
+    """What one client asked of one server."""
 
-        counters["protocols"]["SIP"] += 1
-        totals["signaling_packets"] += 1
-        totals["signaling_bytes"] += len(raw)
-        counters["transport_counts"][transport] += 1
-        # Prefer whichever side is a recognised SIP port; fall back to the
-        # lower port, which is the conventional server side. Choosing sport
-        # whenever dport was unrecognised labelled every reply to an ephemeral
-        # port as a non-standard SIP port.
-        if dport in SIP_PORTS:
-            server_port = dport
-        elif sport in SIP_PORTS:
-            server_port = sport
-        elif dport in known_ports:
-            server_port = dport
-        elif sport in known_ports:
-            server_port = sport
-        else:
-            server_port = min(sport, dport)
-        counters["server_ports"][server_port] += 1
-
-        method = (match.group("method") or "").upper()
-        code = int(match.group("code")) if match.group("code") else None
-        request_uri = match.group("uri") or ""
-
-        call_id = _first(headers, "call-id") or "(no Call-ID)"
-        from_uri = _extract_uri(_first(headers, "from"))
-        to_uri = _extract_uri(_first(headers, "to"))
-        from_user, _ = _uri_user(from_uri)
-        to_user, _ = _uri_user(to_uri)
-        agent = _first(headers, "user-agent")
-        server_hdr = _first(headers, "server")
-
-        if method:
-            counters["request_counts"][method] += 1
-            counters["client_counts"][src_ip] += 1
-            counters["server_counts"][dst_ip] += 1
-            if from_user:
-                counters["from_users"][from_user[:80]] += 1
-            if to_user:
-                counters["to_users"][to_user[:80]] += 1
-            target = to_uri or request_uri
-            if target:
-                probe_targets[src_ip].add(target[:120])
-            if method == "INVITE" and ts is not None:
-                invite_times[src_ip].append(ts)
-        elif code is not None:
-            counters["response_counts"][code] += 1
-        if agent:
-            counters["user_agents"][agent[:120]] += 1
-        if server_hdr:
-            counters["servers"][server_hdr[:120]] += 1
-
-        state = calls_get(call_id, "SIP")
-        if state is not None:
-            if state.first_seen is None:
-                state.first_seen = ts
-            state.last_seen = ts
-            if from_uri and not state.from_uri:
-                state.from_uri = from_uri
-            if to_uri and not state.to_uri:
-                state.to_uri = to_uri
-            if method:
-                if method not in state.methods:
-                    state.methods.append(method)
-                if not state.caller_ip:
-                    state.caller_ip = src_ip
-                    state.callee_ip = dst_ip
-                if method == "BYE" and state.ended_ts is None:
-                    state.ended_ts = ts
-            if code is not None:
-                state.status_codes.append(code)
-                if code in (401, 407):
-                    state.challenged = True
-                if code == 200 and "INVITE" in state.methods and state.answered_ts is None:
-                    state.answered_ts = ts
-            for value in (agent, server_hdr):
-                if value and value[:120] not in state.user_agents:
-                    state.user_agents.append(value[:120])
-
-        # Digest authentication.
-        for header_name in ("authorization", "proxy-authorization"):
-            for value in headers.get(header_name, []):
-                params = _parse_auth(value)
-                if not params.get("response"):
-                    continue
-                if params.get("realm"):
-                    counters["realms"][params["realm"][:80]] += 1
-                if state is not None:
-                    state.authenticated = True
-                credential(
-                    ts=ts,
-                    protocol="SIP",
-                    src_ip=src_ip,
-                    dst_ip=dst_ip,
-                    context=f"{method or 'REGISTER'} Digest",
-                    username=params.get("username", ""),
-                    realm=params.get("realm", ""),
-                    secret=params.get("response", ""),
-                    crackable=hashcat_sip_digest(
-                        params, method or "REGISTER", src_ip, dst_ip
-                    ),
-                )
-        for header_name in ("www-authenticate", "proxy-authenticate"):
-            for value in headers.get(header_name, []):
-                realm = _parse_auth(value).get("realm")
-                if realm:
-                    counters["realms"][realm[:80]] += 1
-
-        # REGISTER bindings.
-        if method == "REGISTER":
-            aor = to_uri or from_uri or "(unknown)"
-            reg = registrations.get(aor)
-            if reg is None:
-                reg = _RegistrationState(aor=aor, protocol="SIP")
-                registrations[aor] = reg
-            reg.attempts += 1
-            reg.source_ips.add(src_ip)
-            if agent:
-                reg.user_agents.add(agent[:120])
-            contact = _extract_uri(_first(headers, "contact"))
-            if contact:
-                reg.contacts.add(contact[:160])
-            expires = _first(headers, "expires")
-            if expires.isdigit():
-                reg.expires = int(expires)
-            if reg.first_seen is None:
-                reg.first_seen = ts
-            reg.last_seen = ts
-        if code is not None and state is not None and "REGISTER" in state.methods:
-            aor = state.to_uri or state.from_uri or "(unknown)"
-            reg = registrations.get(aor)
-            if reg is not None:
-                if code == 200:
-                    reg.successes += 1
-                elif code in (401, 407):
-                    reg.challenges += 1
-                elif code >= 400:
-                    reg.failures += 1
-                    auth_failures[state.caller_ip or dst_ip] += 1
-        if code is not None and code in (401, 403, 407) and state is not None:
-            if "INVITE" in state.methods and code == 403:
-                auth_failures[state.caller_ip or dst_ip] += 1
-
-        content_type = _first(headers, "content-type").lower()
-        if body and "application/sdp" in content_type:
-            for pt_str, name in re.findall(r"a=rtpmap:(\d+)\s+([^\s/]+)", body, re.I):
-                if name.lower() == "telephone-event":
-                    try:
-                        dtmf_payload_types.add(int(pt_str))
-                    except ValueError:
-                        pass
-            for entry in parse_sdp(body, call_id, src_ip):
-                media_list.append(entry)
-                if state is not None:
-                    state.media.append(entry)
-                if entry.address and entry.port:
-                    signaled_endpoints.add((entry.address, entry.port))
-                    if entry.media_type == "image" or "t38" in " ".join(
-                        entry.codecs
-                    ).lower():
-                        t38_ports.add(entry.port)
-                for codec in entry.codecs:
-                    counters["codecs"][codec] += 1
-        elif body and "dtmf-relay" in content_type:
-            # SIP INFO DTMF: the digit travels in the signalling, not the media.
-            digits = "".join(_DTMF_RELAY_RE.findall(body))
-            if digits:
-                dtmf("SIP INFO", src_ip, dst_ip, call_id[:40], digits)
-                if state is not None and len(state.dtmf) < MAX_DTMF_DIGITS:
-                    state.dtmf.append(digits[:MAX_DTMF_DIGITS])
-        elif body and method in {"MESSAGE", "INFO", "NOTIFY"}:
-            trimmed = body.strip()[:MAX_MESSAGE_BODY]
-            if trimmed:
-                messages.append(
-                    VoipMessage(
-                        ts=ts,
-                        protocol="SIP",
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                        kind=method,
-                        content_type=content_type or "(none)",
-                        from_uri=from_uri,
-                        to_uri=to_uri,
-                        body=trimmed,
-                    )
-                )
-
-        for secret in CLEARTEXT_SECRET_RE.finditer(raw[:4096]):
-            entry_text = f"{src_ip} -> {dst_ip}: {secret.group(0)[:120]}"
-            if entry_text not in cleartext_secrets:
-                cleartext_secrets.append(entry_text)
-        for flag in FLAGGISH_RE.finditer(raw[:4096]):
-            entry_text = flag.group(0)[:160]
-            if entry_text not in flag_strings:
-                flag_strings.append(entry_text)
+    methods: Counter[str] = field(default_factory=Counter)
+    users: dict[str, str] = field(default_factory=dict)  # asked for -> "yes", "no such", "refused", "asks", ""
+    # The numbers that the server gave out for logons, and whose logon with it
+    # was accepted: that it is refused later says that the number is used up.
+    nonces: dict[str, set[str]] = field(default_factory=dict)
+    refused: Counter[str] = field(default_factory=Counter)  # logons by account
+    refused_times: list[float] = field(default_factory=list)
+    accepted: dict[str, bool] = field(default_factory=dict)  # account -> after refused ones
+    tools: Counter[str] = field(default_factory=Counter)
+    invited: dict[str, list[float]] = field(default_factory=dict)  # number -> when
+    answered: int = 0
+    first: Optional[float] = None
+    packet: int = 0
 
 
-def _handle_sccp(
-    parsed_messages: list,
-    ts: Optional[float],
-    src_ip: str,
-    dst_ip: str,
-    counters: dict,
-    registrations: dict,
-    dtmf,
-    messages: list,
-) -> None:
-    """Fold Cisco Skinny messages into the run state.
+class _Reader:
+    def __init__(self, keep_audio: bool) -> None:
+        self.keep_audio = keep_audio
+        self.protocols: Counter[str] = Counter()
+        self.calls: dict[str, VoipCall] = {}
+        self.talk: dict[str, list[Optional[float]]] = {}  # call -> [answered, over]
+        self.registrations: dict[tuple, VoipRegistration] = {}
+        self.phones: dict[tuple[str, str], VoipRegistration] = {}  # of H.323, whose renewals don't name the phone
+        self.pairs: dict[tuple[str, str], _Pair] = {}
+        self.asked: OrderedDict[tuple[str, str, str], _Asked] = OrderedDict()
+        self.media: dict[tuple, SdpMedia] = {}
+        self.endpoints: dict[tuple[str, int], SdpMedia] = {}
+        self.rtp: dict[tuple, RtpState] = {}
+        self.told: dict[tuple, tuple[dict[int, str], Optional[SdpMedia]]] = {}  # stream -> its codecs by number, its session
+        self.audio_bytes = 0
+        self.hosts: dict[str, VoipHost] = {}
+        self.digits: dict[tuple[str, str, str, str], VoipDigits] = {}
+        self.texts: list[VoipText] = []
+        self.configs: list[PhoneConfig] = []
+        self.mapped: Counter[tuple[str, str]] = Counter()
+        self.credentials: list[VoipCredential] = []
+        self.challenges: dict[tuple[str, str], str] = {}  # of IAX2
+        self.spoken: set[tuple[str, str]] = set()  # pairs of hosts that proved to speak IAX2 or RAS
+        self.left_out: Counter[str] = Counter()
+        self.first: Optional[float] = None
+        self.last: Optional[float] = None
+        self._streams = Directions(lambda: HeadedMessages(_SIP_RE.match))
+        self.tcp: set[tuple] = set()  # connections that carry SIP
+        self.ports: set[tuple[int, int]] = set()
 
-    ``KeypadButton`` is the reason this decoder exists: on a Cisco network the
-    dialled digits never appear in SIP, because there is no SIP. They arrive one
-    button press at a time from the handset.
-    """
-    digits: list[str] = []
-    for message in parsed_messages:
-        counters["request_counts"][f"SCCP {message['name']}"] += 1
-        if message.get("device"):
-            counters["devices"][f"Skinny device: {message['device']}"] += 1
-            aor = message["device"]
-            reg = registrations.get(aor)
-            if reg is None:
-                reg = _RegistrationState(aor=aor, protocol="SCCP")
-                registrations[aor] = reg
-            reg.attempts += 1
-            reg.source_ips.add(src_ip)
-            if message.get("device_ip"):
-                reg.contacts.add(str(message["device_ip"]))
-            if reg.first_seen is None:
-                reg.first_seen = ts
-            reg.last_seen = ts
-        if message["name"] == "RegisterAck":
-            for reg in registrations.values():
-                if reg.protocol == "SCCP" and reg.last_seen == ts:
-                    reg.successes += 1
-        if message["name"] == "RegisterReject":
-            for reg in registrations.values():
-                if reg.protocol == "SCCP":
-                    reg.failures += 1
-        if message.get("digit"):
-            digits.append(str(message["digit"]))
-        if message.get("called"):
-            counters["to_users"][str(message["called"])[:40]] += 1
-        if message.get("calling"):
-            counters["from_users"][str(message["calling"])[:40]] += 1
-        if message.get("text"):
-            messages.append(
-                VoipMessage(
-                    ts=ts,
-                    protocol="SCCP",
-                    src_ip=src_ip,
-                    dst_ip=dst_ip,
-                    kind=message["name"],
-                    content_type="text/plain",
-                    from_uri="",
-                    to_uri="",
-                    body=str(message["text"])[:MAX_MESSAGE_BODY],
-                )
-            )
-    if digits:
-        dtmf("SCCP", src_ip, dst_ip, "keypad", "".join(digits))
+    # -- common
+    def seen(self, protocol: str, ts: Optional[float]) -> None:
+        self.protocols[protocol] += 1
+        if ts is not None:
+            self.first = ts if self.first is None else min(self.first, ts)
+            self.last = ts if self.last is None else max(self.last, ts)
 
+    def host(self, address: str, protocol: str, program: str = "", name: str = "") -> None:
+        row = self.hosts.setdefault(address, VoipHost(address))
+        row.message_count += 1
+        row.protocols[protocol] += 1
+        if program:
+            row.programs[program[:120]] += 1
+        if name:
+            row.names[name[:80]] += 1
 
-def _handle_iax2(
-    frame: dict,
-    ts: Optional[float],
-    src_ip: str,
-    dst_ip: str,
-    counters: dict,
-    calls: dict,
-    registrations: dict,
-    iax_challenges: dict,
-    credential,
-    calls_get,
-) -> None:
-    """Fold an IAX2 control frame into the run state.
+    def press(self, carrier: str, src: str, dst: str, stream: str, digits: str, ts: Optional[float]) -> None:
+        row = self.digits.setdefault((carrier, src, dst, stream), VoipDigits(carrier, src, dst, "", ts))
+        row.digits = (row.digits + digits)[:_MOST_DIGITS]
 
-    IAX2 authentication is worth recovering in full: ``AUTHREQ`` carries the
-    challenge, ``AUTHREP`` the MD5 of challenge+secret, and the pair is an
-    offline cracking candidate. Plaintext ``PASSWORD`` information elements
-    still occur in the wild and are captured verbatim.
-    """
-    name = frame.get("name", "")
-    ies = frame.get("ies", {})
-    counters["request_counts"][f"IAX2 {name}"] += 1
-    counters["protocols"]["IAX2"] += 0  # already counted by the caller
+    def credential(self, **fields: Any) -> Optional[VoipCredential]:
+        if len(self.credentials) >= MAX_CREDENTIALS:
+            self.left_out["credentials"] += 1
+            return None
+        self.credentials.append(VoipCredential(**fields))
+        return self.credentials[-1]
 
-    username = str(ies.get("USERNAME", ""))
-    if username:
-        counters["from_users"][username[:80]] += 1
-    called = str(ies.get("CALLED_NUMBER", ""))
-    if called:
-        counters["to_users"][called[:40]] += 1
-    calling = str(ies.get("CALLING_NUMBER", ""))
-    if calling:
-        counters["from_users"][calling[:40]] += 1
-
-    call_key = f"IAX2:{src_ip}:{frame.get('source_call')}"
-    if name in ("NEW", "REGREQ"):
-        state = calls_get(call_key, "IAX2")
-        if state is not None:
-            if state.first_seen is None:
-                state.first_seen = ts
-            state.last_seen = ts
-            state.from_uri = calling or username
-            state.to_uri = called
-            state.caller_ip = src_ip
-            state.callee_ip = dst_ip
-            if name not in state.methods:
-                state.methods.append(name)
-
-    if name == "AUTHREQ":
-        challenge = str(ies.get("CHALLENGE", ""))
-        if challenge:
-            iax_challenges[(dst_ip, src_ip)] = challenge
-    elif name in ("AUTHREP", "REGREQ"):
-        md5 = str(ies.get("MD5_RESULT", ""))
-        challenge = iax_challenges.get((src_ip, dst_ip), "")
-        if md5:
-            credential(
-                ts=ts,
-                protocol="IAX2",
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                context=name,
-                username=username,
-                realm="",
-                secret=md5,
-                crackable=(
-                    f"IAX2 MD5 challenge-response user={username} "
-                    f"challenge={challenge or '(not captured)'} md5={md5} "
-                    "-- md5(challenge + secret)"
-                ),
-            )
-    if ies.get("PASSWORD"):
-        credential(
-            ts=ts,
-            protocol="IAX2",
-            src_ip=src_ip,
-            dst_ip=dst_ip,
-            context=f"{name} plaintext",
-            username=username,
-            realm="",
-            secret=str(ies["PASSWORD"]),
-            crackable=f"IAX2 PLAINTEXT password user={username} pass={ies['PASSWORD']}",
-        )
-    if ies.get("DEVICETYPE"):
-        counters["devices"][f"IAX2 device: {str(ies['DEVICETYPE'])[:60]}"] += 1
-
-
-# --- analysis ---------------------------------------------------------------
-@memoize_analysis
-def analyze_voip(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-    target_ip: str | None = None,
-    output_dir: Path | None = None,
-) -> VoipSummary:
-    """Analyse every phone-over-IP protocol in a capture.
-
-    ``output_dir`` enables audio extraction: G.711 streams are decoded to WAV
-    there. Nothing is written without it.
-    """
-    if UDP is None:
-        return VoipSummary(
-            path=path,
-            errors=["Scapy unavailable (UDP layer missing); cannot analyze VoIP."],
-        )
-
-    keep_audio = output_dir is not None
-    counters: dict[str, Counter] = {
-        name: Counter()
-        for name in (
-            "protocols", "request_counts", "response_counts", "transport_counts",
-            "server_ports", "client_counts", "server_counts", "user_agents",
-            "servers", "from_users", "to_users", "realms", "codecs",
-            "rtcp_cnames", "devices", "enum_lookups", "stun_mapped_addresses",
-        )
-    }
-    totals = {
-        "total_packets": 0, "signaling_packets": 0, "signaling_bytes": 0,
-        "rtcp_packets": 0, "stun_packets": 0, "t38_packets": 0,
-    }
-    errors: list[str] = []
-    notes: list[str] = []
-
-    calls: dict[str, _CallState] = {}
-    registrations: dict[str, _RegistrationState] = {}
-    credentials: list[VoipCredential] = []
-    media_list: list[SdpMedia] = []
-    messages: list[VoipMessage] = []
-    provisioning: list[ProvisioningFetch] = []
-    rtp_states: dict[tuple, RtpState] = {}
-    signaled_endpoints: set[tuple[str, int]] = set()
-    t38_ports: set[int] = set()
-    dtmf_payload_types: set[int] = set()
-    other_dtmf: list[DtmfSequence] = []
-    other_dtmf_indexes: dict[tuple[str, str, str, str], int] = {}
-
-    auth_failures: Counter[str] = Counter()
-    probe_targets: dict[str, set[str]] = defaultdict(set)
-    invite_times: dict[str, list[float]] = defaultdict(list)
-    iax_challenges: dict[tuple[str, str], str] = {}
-    cleartext_secrets: list[str] = []
-    flag_strings: list[str] = []
-    dropped = Counter()
-    retained_audio_bytes = 0
-
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    def _touch(value: Optional[float]) -> None:
-        nonlocal first_seen, last_seen
-        if value is None:
-            return
-        if first_seen is None or value < first_seen:
-            first_seen = value
-        if last_seen is None or value > last_seen:
-            last_seen = value
-
-    def _call(call_id: str, protocol: str) -> Optional[_CallState]:
-        state = calls.get(call_id)
-        if state is None:
-            if len(calls) >= MAX_CALLS:
-                dropped["calls"] += 1
+    def call(self, key: str, new: VoipCall) -> Optional[VoipCall]:
+        known = self.calls.get(key)
+        if known is None:
+            if len(self.calls) >= MAX_CALLS:
+                self.left_out["calls"] += 1
                 return None
-            state = _CallState(call_id=call_id, protocol=protocol)
-            calls[call_id] = state
-        return state
+            known = self.calls[key] = new
+        return known
 
-    def _credential(**kwargs) -> None:
-        if len(credentials) >= MAX_CREDENTIALS:
-            dropped["credentials"] += 1
-            return
-        credentials.append(VoipCredential(**kwargs))
+    @staticmethod
+    def when(row: Any, ts: Optional[float]) -> None:
+        if ts is not None:
+            row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+            row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
 
-    def _dtmf(protocol: str, source: str, destination: str, stream_id: str, digits: str) -> None:
-        if not digits:
+    # -- SIP over TCP
+    def segment(self, found: tuple, ack: int, packet: int, ts: Optional[float]) -> None:
+        _tcp, src, dst, sport, dport, seq, flags, payload, lost = found
+        key, back = (src, sport, dst, dport), (dst, dport, src, sport)
+        if flags & 0x02 and key in self.tcp and self._streams.opens(key, seq):
+            self._read(self._streams.restart(key))
+        if ack and back in self._streams.waiting:
+            self._read(self._streams.acknowledged(back, ack))
+        if not payload and not lost:
             return
-        key = (protocol, source, destination, stream_id)
-        index = other_dtmf_indexes.get(key)
-        if index is not None:
-            entry = other_dtmf[index]
-            other_dtmf[index] = DtmfSequence(
-                protocol=protocol,
-                source=source,
-                destination=destination,
-                stream=stream_id,
-                digits=(entry.digits + digits)[:MAX_DTMF_DIGITS],
-            )
-            return
-        if len(other_dtmf) >= MAX_DTMF_STREAMS:
-            dropped["dtmf"] += 1
-            return
-        other_dtmf_indexes[key] = len(other_dtmf)
-        other_dtmf.append(
-            DtmfSequence(
-                protocol=protocol,
-                source=source,
-                destination=destination,
-                stream=stream_id,
-                digits=digits[:MAX_DTMF_DIGITS],
-            )
-        )
+        if key not in self.tcp:
+            self.tcp |= {key, back}
+            self.ports |= {(sport, dport), (dport, sport)}
+        self._read(self._streams.feed(key, (seq + (flags >> 1 & 1)) % SEQ, payload, lost, (src, dst, packet, ts)))
 
-    try:
-        # Read from disk, records come lite: media and every empty segment are
-        # read from their bytes; only what scapy dissects further (or what the
-        # lite parser cannot read) is dissected.
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            totals["total_packets"] += 1
-            ts = safe_float(getattr(pkt, "time", None))
-            _touch(ts)
+    def _read(self, messages: Iterable[HeadedMessage]) -> None:
+        for message in messages:
+            self.sip(message, *message.origin)
 
-            view = None
-            if type(pkt) is LitePacket:
-                view = _lite_view(pkt)
-                if view is None:
-                    continue  # no TCP or UDP layer
-                if view is UNSUPPORTED:
-                    view = None
-                    pkt = pkt.materialize()
-            if view is not None:
-                is_udp, sport, dport, payload = view
-                is_tcp = not is_udp
+    def finish(self) -> None:
+        self._read(self._streams.finish())
+
+    # -- SIP
+    def sip(self, message: HeadedMessage, src: str, dst: str, packet: int, ts: Optional[float]) -> None:
+        first = message.first_line.split(None, 2)
+        call_id = message.get("call-id", "i")[:200]
+        turn, _, about = message.get("cseq").partition(" ")
+        about = about.strip().upper()
+        caller, called = _named(message.get("from", "f")), _named(message.get("to", "t"))
+        self.seen("SIP", ts)
+        if message.first_line.startswith("SIP/2.0"):
+            code = int(first[1]) if len(first) > 1 and first[1].isdigit() else 0
+            self.host(src, "SIP", message.get("server") or message.get("user-agent"))
+            self._answer(message, src, dst, call_id, turn, about, code, ts)
+        else:
+            method = first[0]
+            program = message.get("user-agent")
+            self.host(src, "SIP", program, caller)
+            self._request(message, src, dst, method, call_id, turn, caller, called or _named(first[1]), program, packet, ts)
+        kind = message.get("content-type", "c").lower()
+        if message.body and "application/sdp" in kind:
+            self._describe(text_of(message.body), call_id, src)
+
+    def _describe(self, body: str, call_id: str, owner: str) -> None:
+        for media in parse_sdp(body, call_id, owner):
+            known = self.media.setdefault((call_id, media.address, media.port, media.media_type), media)
+            known.cleartext_keys = tuple(dict.fromkeys(known.cleartext_keys + media.cleartext_keys))
+            if media.address and media.port:
+                self.endpoints[(media.address, media.port)] = media
+
+    def _request(self, message: HeadedMessage, src: str, dst: str, method: str, call_id: str, turn: str, caller: str, called: str, program: str,
+                 packet: int, ts: Optional[float]) -> None:
+        pair = self.pairs.setdefault((src, dst), _Pair(first=ts, packet=packet))
+        pair.methods[method] += 1
+        tool = next((name for pattern, name in _SCANNERS if pattern.search(program)), "")
+        if tool:
+            pair.tools[tool] += 1
+        call = self.calls.get(call_id)
+        if method == "INVITE":
+            fresh = call is None
+            call = self.call(call_id, VoipCall("SIP", call_id, src, dst, caller, called, program=program[:120], packet=packet))
+            if fresh and ts is not None:
+                pair.invited.setdefault(called, []).append(ts)
+        elif method == "BYE" and call is not None:
+            self.talk.setdefault(call_id, [None, None])[1] = ts
+        elif method == "INFO" and "dtmf-relay" in message.get("content-type", "c").lower():
+            self.press("SIP INFO", src, dst, call_id, "".join(_RELAYED_DIGIT_RE.findall(text_of(message.body))), ts)
+        elif method == "MESSAGE" and message.body and len(self.texts) < _MOST_TEXTS and message.get("content-type", "c").lower().startswith("text/"):
+            self.texts.append(VoipText(src, dst, caller, called, text_of(message.body)[:500], ts))
+        if call is not None:
+            self.when(call, ts)
+        key = (src, call_id, f"{turn} {method}")
+        # An ACK repeats the logon of its INVITE, and nobody asks for one at a
+        # CANCEL (RFC 3261 22.1). A request that is known was sent again.
+        if method in ("ACK", "CANCEL") or key in self.asked:
+            return
+        if method == "INVITE" and call is not None and call.result in (_ASKED, "logon refused"):
+            call.result = NO_ANSWER  # asked again
+        account, nonce, credential = "", "", None
+        for header in message.all("authorization", "proxy-authorization"):
+            given = auth_parameters(header)
+            if given.get("response"):
+                account, nonce = given.get("username", ""), given.get("nonce", "")
+                credential = self.credential(
+                    ts=ts, protocol="SIP", src_ip=src, dst_ip=dst, context=f"{method} Digest", username=account, realm=given.get("realm", ""),
+                    secret=given["response"], crackable=hashcat_sip_digest(given, method, src, dst))
+        if method in ("REGISTER", "INVITE", "OPTIONS", "SUBSCRIBE") and called:
+            pair.users.setdefault(called, "")
+        self.asked[key] = _Asked(method, src, dst, called, account, nonce, credential)
+        if len(self.asked) > _MOST_ASKED:
+            self.asked.popitem(last=False)
+        if method == "REGISTER":
+            row = self._registration("SIP", called or caller, src, dst, program)
+            row.unanswered_count += 1
+            self.when(row, ts)
+
+    def _registration(self, protocol: str, account: str, client: str, server: str, program: str = "") -> VoipRegistration:
+        row = self.registrations.setdefault((protocol, account, client, server), VoipRegistration(protocol, account, client, server))
+        row.program = row.program or program[:120]
+        return row
+
+    def _answer(self, message: HeadedMessage, src: str, dst: str, call_id: str, turn: str, about: str, code: int, ts: Optional[float]) -> None:
+        asked = self.asked.get((dst, call_id, f"{turn} {about}"))
+        call = self.calls.get(call_id) if about == "INVITE" else None
+        if call is not None:
+            self.when(call, ts)
+            if 180 <= code < 200 and call.result == NO_ANSWER:
+                call.result = "rang, end not captured"
+        if code < 200 or asked is None or asked.done:
+            return
+        asked.done = True
+        pair = self.pairs[(asked.client, asked.server)]
+        pair.answered += 1
+        wants_logon = code in (401, 407)
+        if wants_logon:
+            for value in message.all("www-authenticate", "proxy-authenticate"):
+                if number := auth_parameters(value).get("nonce"):
+                    pair.nonces.setdefault(number, set())
+        # A number that was good once and is no more says nothing of the
+        # password, nor does one that the capture has not seen given out.
+        refused = bool(asked.account) and (wants_logon and asked.nonce in pair.nonces and asked.account not in pair.nonces[asked.nonce]
+                                           or code == 403)
+        if asked.credential is not None:
+            asked.credential.outcome = "ok" if code < 300 else "failed" if refused else ""
+        if refused:
+            pair.refused[asked.account] += 1
+            pair.refused_times += [ts] if ts is not None else []
+        elif asked.account and code < 300:
+            pair.nonces.setdefault(asked.nonce, set()).add(asked.account)
+            pair.accepted.setdefault(asked.account, bool(pair.refused[asked.account]))
+        if asked.user in pair.users:
+            pair.users[asked.user] = (
+                "yes" if code < 300 or code in _THERE else "no such" if code in _NO_SUCH else "refused" if refused or code == 403
+                else "asks" if wants_logon else pair.users[asked.user])
+        if asked.method == "REGISTER":
+            row = self._registration("SIP", asked.user, asked.client, asked.server)
+            row.unanswered_count = max(0, row.unanswered_count - 1)
+            row.accepted_count += code < 300
+            row.refused_count += refused or code >= 300 and not wants_logon
+        elif asked.method == "INVITE" and call is not None:
+            if wants_logon:
+                call.logon = "refused" if refused else call.logon or "asked for"
+                call.result = "logon refused" if refused else _ASKED
             else:
-                is_udp = UDP is not None and pkt.haslayer(UDP)
-                is_tcp = TCP is not None and pkt.haslayer(TCP)
-                if not is_udp and not is_tcp:
-                    continue
+                call.logon = "accepted" if asked.account and code != 403 else call.logon
+                call.result = _RESULTS.get(code) or ("answered" if code < 300 else f"passed on ({code})" if code < 400 else f"failed ({code})")
+            if code < 300:
+                self.talk.setdefault(call_id, [None, None])[0] = ts
 
-                layer = pkt[UDP] if is_udp else pkt[TCP]
-                sport = int(getattr(layer, "sport", 0) or 0)
-                dport = int(getattr(layer, "dport", 0) or 0)
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-            if target_ip and target_ip not in (src_ip, dst_ip):
-                continue
+    # -- the other protocols
+    def iax2(self, payload: bytes, src: str, dst: str, packet: int, ts: Optional[float]) -> bool:
+        frame = parse_iax2(payload)
+        ends = (min(src, dst), max(src, dst))
+        if frame is None or frame["kind"] == "mini" and ends not in self.spoken:
+            return False
+        self.seen("IAX2", ts)
+        if frame["kind"] == "mini":
+            return True
+        self.spoken.add(ends)
+        name, about = frame["name"], frame["ies"]
+        user = str(about.get("USERNAME", ""))
+        self.host(src, "IAX2", str(about.get("DEVICETYPE", "")), user or str(about.get("CALLING_NUMBER", "")))
+        if name == "NEW":
+            self.when(self.call(f"IAX2 {src} {frame['source_call']}", VoipCall(
+                "IAX2", f"{frame['source_call']}", src, dst, str(about.get("CALLING_NUMBER", "")) or user, str(about.get("CALLED_NUMBER", "")),
+                packet=packet)), ts)
+        # The other side names the caller's number as the one it speaks to.
+        for call in (self.calls.get(f"IAX2 {src} {frame['source_call']}"), self.calls.get(f"IAX2 {dst} {frame['dest_call']}")):
+            if call is not None:
+                self.when(call, ts)
+                call.result = {"ACCEPT": "taken", "REJECT": "refused", "ANSWER": "answered"}.get(name, call.result)
+                call.logon = {"AUTHREQ": "asked for", "ACCEPT": "accepted" if call.logon else ""}.get(name, call.logon)
+        if name == "AUTHREQ" and about.get("CHALLENGE"):
+            self.challenges[(dst, src)] = str(about["CHALLENGE"])
+        if name in ("AUTHREP", "REGREQ") and about.get("MD5_RESULT"):
+            challenge = self.challenges.get((src, dst), "")
+            self.credential(ts=ts, protocol="IAX2", src_ip=src, dst_ip=dst, context=name, username=user, realm="", secret=str(about["MD5_RESULT"]),
+                            crackable=f"IAX2 MD5 of challenge and password: user={user} challenge={challenge or '(not captured)'} "
+                            f"md5={about['MD5_RESULT']}")
+        if about.get("PASSWORD"):
+            self.credential(ts=ts, protocol="IAX2", src_ip=src, dst_ip=dst, context=f"{name} plaintext", username=user, realm="",
+                            secret=str(about["PASSWORD"]), crackable="")
+        if name in ("REGREQ", "REGACK", "REGREJ"):
+            client, server = (src, dst) if name == "REGREQ" else (dst, src)
+            account = user or next((row.account for row in self.registrations.values()
+                                    if (row.protocol, row.client, row.server) == ("IAX2", client, server)), "")
+            row = self._registration("IAX2", account, client, server)
+            row.accepted_count += name == "REGACK"
+            row.refused_count += name == "REGREJ"
+            self.when(row, ts)
+        return True
 
-            if view is None:
-                payload = _transport_payload(pkt, layer)
-            if not payload:
-                continue
+    def skinny(self, payload: bytes, src: str, dst: str, ts: Optional[float]) -> None:
+        digits = ""
+        for message in parse_sccp(payload):
+            self.seen("Skinny", ts)
+            self.host(src, "Skinny", "", str(message.get("device", "")))
+            if message.get("device"):
+                self.when(self._registration("Skinny", str(message["device"]), src, dst), ts)
+            if message["name"] in ("RegisterAck", "RegisterReject"):
+                for row in self.registrations.values():
+                    if (row.protocol, row.client, row.server) == ("Skinny", dst, src):
+                        row.accepted_count += message["name"] == "RegisterAck"
+                        row.refused_count += message["name"] == "RegisterReject"
+                        self.when(row, ts)
+            digits += str(message.get("digit", ""))
+        if digits:
+            self.press("Skinny", src, dst, "", digits, ts)
 
-            ports = {sport, dport}
-            frame_bytes = packet_length(pkt)
+    def h323(self, payload: bytes, key: tuple, src: str, dst: str, to_server: bool, packet: int, ts: Optional[float]) -> None:
+        message = parse_q931(payload)
+        if message is None:
+            return
+        self.seen("H.323", ts)
+        about = (message["display"], message["calling"], *message["names"][:1]) if to_server else (message["display"],)
+        self.host(src, "H.323", "", next(filter(None, about), ""))
+        name = f"H.323 {key if to_server else (key[2], key[3], key[0], key[1])}"
+        if message["message"] == "SETUP":
+            names = message["names"] + ["", ""]
+            self.call(name, VoipCall("H.323", "", src, dst, message["calling"] or message["display"] or names[0], message["called"] or names[1],
+                                     packet=packet))
+        call = self.calls.get(name)
+        if call is not None:
+            self.when(call, ts)
+            if message["message"] == "CONNECT":
+                call.result, self.talk[name] = "answered", [ts, None]
+            elif message["message"] == "ALERTING" and call.result == NO_ANSWER:
+                call.result = "rang, end not captured"
+            elif message["message"] == "RELEASE COMPLETE":
+                call.result = call.result if call.result == "answered" else "ended without an answer"
+                self.talk.setdefault(name, [None, None])[1] = ts
 
-            # --- UDP media and NAT traversal --------------------------------
-            if is_udp:
-                if is_stun(payload) and (ports & STUN_PORTS or not ports & SIP_PORTS):
-                    parsed = parse_stun(payload)
-                    if parsed.get("method"):
-                        totals["stun_packets"] += 1
-                        counters["protocols"]["STUN/TURN"] += 1
-                        attrs = parsed.get("attributes", {})
-                        for key in (
-                            "XOR-MAPPED-ADDRESS",
-                            "XOR-RELAYED-ADDRESS",
-                        ):
-                            if attrs.get(key):
-                                counters["stun_mapped_addresses"][
-                                    f"{key}={attrs[key]}"
-                                ] += 1
-                        if attrs.get("USERNAME") and attrs.get("MESSAGE-INTEGRITY"):
-                            _credential(
-                                ts=ts,
-                                protocol="TURN",
-                                src_ip=src_ip,
-                                dst_ip=dst_ip,
-                                context=f"{parsed['method']} {parsed['class']}",
-                                username=attrs.get("USERNAME", ""),
-                                realm=attrs.get("REALM", ""),
-                                secret=attrs.get("MESSAGE-INTEGRITY", ""),
-                                crackable=(
-                                    f"TURN long-term credential "
-                                    f"user={attrs.get('USERNAME', '')} "
-                                    f"realm={attrs.get('REALM', '')} "
-                                    f"nonce={attrs.get('NONCE', '')} "
-                                    f"hmac-sha1={attrs.get('MESSAGE-INTEGRITY', '')}"
-                                ),
-                            )
-                        continue
+    def _gatekeeper(self, told: dict, src: str, dst: str, ts: Optional[float]) -> None:
+        name, asks = next(iter(told["names"]), ""), told["message"].endswith("Request")
+        self.host(src, "H.323", told["product"] if asks else "", name if asks else "")
+        if not told["message"].startswith("registration"):
+            return
+        client, server = (src, dst) if asks else (dst, src)
+        row = self.phones.get((client, server))
+        if row is None or name and row.account and name != row.account:
+            row = self.phones[(client, server)] = self._registration("H.323", name, client, server)
+        if asks:
+            row.account, row.program = row.account or name, row.program or told["product"]
+        row.accepted_count += told["message"] == "registrationConfirm"
+        row.refused_count += told["message"] == "registrationReject"
+        self.when(row, ts)
 
-                if is_rtcp(payload):
-                    totals["rtcp_packets"] += 1
-                    counters["protocols"]["RTCP"] += 1
-                    report = parse_rtcp(payload)
-                    for item, text in report.get("sdes", []):
-                        if item == "CNAME" and text:
-                            counters["rtcp_cnames"][text[:120]] += 1
-                        elif text and item in ("NAME", "EMAIL", "PHONE", "TOOL"):
-                            counters["devices"][f"{item}: {text[:100]}"] += 1
-                    continue
+    def gateway(self, text: str, src: str, dst: str, ports: set[int], ts: Optional[float]) -> bool:
+        """MGCP and MEGACO, which steer gateways."""
+        if ports & MGCP_PORTS and (told := parse_mgcp(text)):
+            self.seen("MGCP", ts)
+            self.host(src, "MGCP", "", told["endpoint"] if told["verb"] in ("NTFY", "RSIP") else "")
+            if told["digits"]:
+                self.press("MGCP", src, dst, told["endpoint"], told["digits"], ts)
+            return True
+        if ports & MEGACO_PORTS and (told := parse_megaco(text)):
+            self.seen("MEGACO/H.248", ts)
+            self.host(src, "MEGACO/H.248")
+            if told["digits"]:
+                self.press("MEGACO", src, dst, told["context"], told["digits"], ts)
+            return True
+        return False
 
-                if (sport in t38_ports or dport in t38_ports) and is_udptl_t38(payload):
-                    totals["t38_packets"] += 1
-                    counters["protocols"]["T.38 fax"] += 1
-                    parse_t38(payload)
-                    continue
+    # -- what goes over UDP besides signalling
+    def datagram(self, found: tuple, packet: int, ts: Optional[float]) -> None:
+        _tcp, src, dst, sport, dport, _seq, _flags, payload, _lost = found
+        ports = {sport, dport}
+        if _SIP_RE.match(payload):
+            self.sip(read_message(payload), src, dst, packet, ts)
+        elif is_stun(payload):
+            self._stun(parse_stun(payload), src, dst, ts)
+        elif IAX2_PORT in ports and self.iax2(payload, src, dst, packet, ts) or ports & (MGCP_PORTS | MEGACO_PORTS) and self.gateway(
+                text_of(payload[:4096]), src, dst, ports, ts):
+            return
+        elif ports & H225_RAS_PORTS:
+            ends = (min(src, dst), max(src, dst))
+            if told := parse_ras(payload, known=ends in self.spoken):
+                self.spoken.add(ends)
+                self.seen("H.323", ts)
+                self._gatekeeper(told, src, dst, ts)
+        elif dport == TFTP_PORT and (asked := parse_tftp_request(payload)) and (kind := classify_provisioning(asked["filename"])):
+            self.seen("Phone set-up", ts)
+            self.configs.append(PhoneConfig(src, dst, "TFTP", asked["filename"], kind, packet, ts))
+        elif is_rtcp(payload):
+            self.seen("RTCP", ts)
+            for item, text in parse_rtcp(payload)["sdes"]:
+                if text and item in ("CNAME", "NAME", "EMAIL", "PHONE", "TOOL") and not _MADE_UP_RE.fullmatch(text):
+                    self.host(src, "RTCP", text if item == "TOOL" else "", "" if item == "TOOL" else text)
+        elif is_rtp_candidate(payload, sport, dport):
+            self._sound(payload, src, sport, dst, dport, ts)
 
-                # TFTP phone provisioning.
-                if dport == TFTP_PORT:
-                    request = parse_tftp_request(payload)
-                    if request:
-                        counters["protocols"]["TFTP provisioning"] += 1
-                        provisioning.append(
-                            ProvisioningFetch(
-                                ts=ts,
-                                transport="TFTP",
-                                client_ip=src_ip,
-                                server_ip=dst_ip,
-                                filename=request["filename"],
-                                classification=classify_provisioning(
-                                    request["filename"]
-                                ),
-                            )
-                        )
-                        continue
+    def _stun(self, told: dict, src: str, dst: str, ts: Optional[float]) -> None:
+        self.seen("STUN", ts)
+        about = told["attributes"]
+        for name in ("XOR-MAPPED-ADDRESS", "XOR-RELAYED-ADDRESS"):
+            if about.get(name) and told["class"] == "success":
+                self.mapped[(dst, about[name].rpartition(":")[0] + (" (relayed)" if "RELAYED" in name else ""))] += 1
+        if about.get("USERNAME") and about.get("REALM") and about.get("MESSAGE-INTEGRITY"):  # a logon at a TURN server
+            self.credential(ts=ts, protocol="TURN", src_ip=src, dst_ip=dst, context=f"{told['method']} {told['class']}", username=about["USERNAME"],
+                            realm=about["REALM"], secret=about["MESSAGE-INTEGRITY"],
+                            crackable=f"TURN HMAC-SHA1: user={about['USERNAME']} realm={about['REALM']} nonce={about.get('NONCE', '')} "
+                            f"hmac={about['MESSAGE-INTEGRITY']}")
 
-                # IAX2.
-                if looks_like_iax2(payload, sport, dport):
-                    frame = parse_iax2(payload)
-                    if frame:
-                        counters["protocols"]["IAX2"] += 1
-                        if frame.get("kind") == "full":
-                            _handle_iax2(
-                                frame, ts, src_ip, dst_ip, counters, calls,
-                                registrations, iax_challenges, _credential, _call,
-                            )
-                        continue
-
-                if looks_like_unistim(payload, sport, dport):
-                    counters["protocols"]["UNISTIM"] += 1
-                    continue
-
-                if is_rtp_candidate(payload, sport, dport):
-                    parsed = parse_rtp(payload)
-                    if parsed is not None:
-                        key = (src_ip, sport, dst_ip, dport, parsed["ssrc"])
-                        state = rtp_states.get(key)
-                        if state is None:
-                            if len(rtp_states) >= MAX_RTP_STREAMS:
-                                dropped["rtp"] += 1
-                                continue
-                            state = RtpState(
-                                src_ip=src_ip,
-                                src_port=sport,
-                                dst_ip=dst_ip,
-                                dst_port=dport,
-                                ssrc=int(parsed["ssrc"]),
-                                payload_type=int(parsed["payload_type"]),
-                            )
-                            rtp_states[key] = state
-                        audio_budget = max(
-                            0, MAX_AUDIO_BYTES - retained_audio_bytes
-                        )
-                        previous_audio_size = len(state.audio)
-                        update_rtp_state(
-                            state,
-                            parsed,
-                            ts,
-                            frame_bytes,
-                            keep_audio=keep_audio,
-                            max_audio_bytes=len(state.audio) + audio_budget,
-                        )
-                        if keep_audio:
-                            audio_bytes_delta = len(state.audio) - previous_audio_size
-                            # update_rtp_state only appends; the global budget
-                            # prevents every tracked stream retaining 16 MiB.
-                            retained_audio_bytes += audio_bytes_delta
-                            expected_audio_bytes = (
-                                len(parsed["payload"]) * 2
-                                if int(parsed["payload_type"]) in (0, 8)
-                                else 0
-                            )
-                            if audio_bytes_delta < expected_audio_bytes:
-                                dropped["audio"] = 1
-                        pt = int(parsed["payload_type"])
-                        if pt in dtmf_payload_types or pt == 101:
-                            event = decode_dtmf_event(parsed["payload"])
-                            if event is not None:
-                                digit, _duration, _end = event
-                                if parsed["marker"] or state.last_dtmf_event != digit:
-                                    if len(state.dtmf) < MAX_DTMF_DIGITS:
-                                        state.dtmf.append(digit)
-                                    state.last_dtmf_event = digit
-                        continue
-
-            # --- text signalling (UDP or TCP) --------------------------------
-            text = payload.decode("utf-8", errors="replace")
-
-            if _looks_like_sip(text):
-                transport = "UDP" if is_udp else "TCP"
-                if 5061 in ports:
-                    transport = "TLS-port"
-                _handle_sip(
-                    text=text,
-                    transport=transport,
-                    sport=sport,
-                    dport=dport,
-                    src_ip=src_ip,
-                    dst_ip=dst_ip,
-                    ts=ts,
-                    counters=counters,
-                    totals=totals,
-                    calls_get=_call,
-                    registrations=registrations,
-                    credential=_credential,
-                    media_list=media_list,
-                    messages=messages,
-                    signaled_endpoints=signaled_endpoints,
-                    t38_ports=t38_ports,
-                    dtmf_payload_types=dtmf_payload_types,
-                    auth_failures=auth_failures,
-                    probe_targets=probe_targets,
-                    invite_times=invite_times,
-                    cleartext_secrets=cleartext_secrets,
-                    flag_strings=flag_strings,
-                    dtmf=_dtmf,
-                )
-                continue
-
-            if is_udp and (ports & MGCP_PORTS or looks_like_mgcp(text)) and ports & MGCP_PORTS:
-                parsed = parse_mgcp(text)
-                if parsed:
-                    counters["protocols"]["MGCP"] += 1
-                    totals["signaling_packets"] += 1
-                    totals["signaling_bytes"] += len(payload)
-                    if parsed["verb"]:
-                        counters["request_counts"][f"MGCP {parsed['verb']}"] += 1
-                    elif parsed["code"]:
-                        counters["response_counts"][int(parsed["code"])] += 1
-                    if parsed["endpoint"]:
-                        counters["devices"][f"MGCP endpoint: {parsed['endpoint'][:80]}"] += 1
-                    if parsed["digits"]:
-                        _dtmf(
-                            "MGCP",
-                            f"{src_ip}",
-                            f"{dst_ip}",
-                            parsed["endpoint"][:60] or "-",
-                            parsed["digits"],
-                        )
-                    continue
-
-            if ports & MEGACO_PORTS:
-                parsed = parse_megaco(text)
-                counters["protocols"]["MEGACO/H.248"] += 1
-                totals["signaling_packets"] += 1
-                totals["signaling_bytes"] += len(payload)
-                if parsed:
-                    for command in parsed["commands"]:
-                        counters["request_counts"][f"MEGACO {command}"] += 1
-                    if parsed["digits"]:
-                        _dtmf("MEGACO", src_ip, dst_ip, parsed["context"] or "-", parsed["digits"])
-                continue
-
-            if is_tcp and (ports & SCCP_PORTS) and looks_like_sccp(payload):
-                counters["protocols"]["SCCP/Skinny"] += 1
-                totals["signaling_packets"] += 1
-                totals["signaling_bytes"] += len(payload)
-                _handle_sccp(
-                    parse_sccp(payload), ts, src_ip, dst_ip, counters,
-                    registrations, _dtmf, messages,
-                )
-                continue
-
-            if is_tcp and H225_PORT in ports:
-                if looks_like_tpkt(payload):
-                    parsed = parse_q931(payload)
-                    if parsed:
-                        counters["protocols"]["H.323 (H.225)"] += 1
-                        totals["signaling_packets"] += 1
-                        totals["signaling_bytes"] += len(payload)
-                        counters["request_counts"][f"H.225 {parsed['message']}"] += 1
-                        for alias in parsed["aliases"]:
-                            counters["devices"][f"H.323 alias: {alias[:60]}"] += 1
-                        for number in parsed["numbers"]:
-                            counters["to_users"][number[:40]] += 1
-                        continue
-
-            if is_udp and ports & H225_RAS_PORTS:
-                parsed = parse_ras(payload)
-                if parsed:
-                    counters["protocols"]["H.323 (RAS)"] += 1
-                    totals["signaling_packets"] += 1
-                    totals["signaling_bytes"] += len(payload)
-                    counters["request_counts"][f"RAS {parsed['message']}"] += 1
-                    for alias in parsed["aliases"]:
-                        counters["devices"][f"H.323 alias: {alias[:60]}"] += 1
-                    continue
-
-            # ENUM lookups ride DNS but are pure telephony numbering.
-            if is_udp and 53 in ports:
-                for match in _ENUM_RE.finditer(text):
-                    counters["enum_lookups"][match.group(0)[:120]] += 1
-                    counters["protocols"]["ENUM"] += 1
-                continue
-
-            # HTTP provisioning fetches.
-            if is_tcp and text[:4] in ("GET ", "POST", "PUT ", "HEAD"):
-                line = text.split("\r\n", 1)[0][:300]
-                classification = classify_provisioning(line)
-                if classification:
-                    counters["protocols"]["HTTP provisioning"] += 1
-                    provisioning.append(
-                        ProvisioningFetch(
-                            ts=ts,
-                            transport="HTTP",
-                            client_ip=src_ip,
-                            server_ip=dst_ip,
-                            filename=line,
-                            classification=classification,
-                        )
-                    )
-
-    except Exception as exc:  # pragma: no cover - reader failure path
-        errors.append(f"{type(exc).__name__}: {exc}")
-
-    for key, label_text, cap, env in (
-        ("calls", "call", MAX_CALLS, "PCAPPER_VOIP_MAX_CALLS"),
-        ("credentials", "credential", MAX_CREDENTIALS, "PCAPPER_VOIP_MAX_CREDENTIALS"),
-        ("rtp", "RTP stream", MAX_RTP_STREAMS, "PCAPPER_VOIP_MAX_RTP_STREAMS"),
-        ("dtmf", "DTMF stream", MAX_DTMF_STREAMS, "PCAPPER_VOIP_MAX_DTMF_STREAMS"),
-    ):
-        if dropped[key]:
-            notes.append(
-                f"{label_text} tracking capped at {cap}; {dropped[key]} further "
-                f"{label_text}(s) not recorded (raise {env})."
-            )
-    if dropped["audio"]:
-        notes.append(
-            f"Audio extraction capped at {MAX_AUDIO_BYTES} bytes total "
-            "(raise PCAPPER_VOIP_MAX_AUDIO_BYTES)."
-        )
-
-    return _finalize(
-        path=path,
-        totals=totals,
-        counters=counters,
-        calls=calls,
-        registrations=registrations,
-        credentials=credentials,
-        media_list=media_list,
-        messages=messages,
-        provisioning=provisioning,
-        rtp_states=rtp_states,
-        signaled_endpoints=signaled_endpoints,
-        other_dtmf=other_dtmf,
-        auth_failures=auth_failures,
-        probe_targets=probe_targets,
-        invite_times=invite_times,
-        cleartext_secrets=cleartext_secrets,
-        flag_strings=flag_strings,
-        output_dir=output_dir,
-        notes=notes,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-    )
+    def _sound(self, payload: bytes, src: str, sport: int, dst: str, dport: int, ts: Optional[float]) -> None:
+        packet = parse_rtp(payload)
+        if packet is None:
+            return
+        key = (src, sport, dst, dport, packet["ssrc"])
+        state = self.rtp.get(key)
+        if state is None:
+            if len(self.rtp) >= MAX_RTP_STREAMS:
+                self.left_out["streams"] += 1
+                return
+            # Each side says which numbers it wants to get which codec under. A
+            # port that serves one call after another belongs to the latest one.
+            there, here = self.endpoints.get((dst, dport)), self.endpoints.get((src, sport))
+            if there and here and there.call_id != here.call_id:
+                there = None
+            names = {number: codec for media in (here, there) if media for number, codec in zip(media.payload_types, media.codecs)}
+            self.told[key] = (names, there or here)
+            rate = (names.get(packet["payload_type"]) or CODECS.get(packet["payload_type"], "")).split("/")
+            state = self.rtp[key] = RtpState(*key, payload_type=packet["payload_type"],  # type: ignore[misc]
+                                             clock_rate=int(rate[1]) if len(rate) > 1 and rate[1].isdigit() and int(rate[1]) else 8000)
+        held = len(state.audio)
+        update_rtp_state(state, packet, ts, keep_audio=self.keep_audio, max_audio_bytes=held + max(0, MAX_AUDIO_BYTES - self.audio_bytes))
+        self.audio_bytes += len(state.audio) - held
+        if self.keep_audio and packet["payload_type"] in (0, 8) and self.audio_bytes >= MAX_AUDIO_BYTES:
+            self.left_out["sound"] += 1
+        means = self.told[key][0].get(packet["payload_type"], "telephone-event" if packet["payload_type"] >= 96 else "")
+        if len(packet["payload"]) == 4 and means.startswith("telephone-event"):
+            event = decode_dtmf_event(packet["payload"])
+            # One key is sent in many packets, all with the time it was pressed.
+            if event is not None and state.last_dtmf_event != (event[0], packet["timestamp"]):
+                state.last_dtmf_event = (event[0], packet["timestamp"])
+                if len(state.dtmf) < _MOST_DIGITS:
+                    state.dtmf.append(event[0])
 
 
-# --- verdict ----------------------------------------------------------------
-def _disposition(state: _CallState) -> str:
-    """Human-readable outcome for a dialog, from its methods and final status."""
-    codes = state.status_codes
-    final = codes[-1] if codes else None
-    if state.protocol == "IAX2":
-        return "IAX2 " + (state.methods[0].lower() if state.methods else "frame")
-    if "REGISTER" in state.methods:
-        if 200 in codes:
-            return "registered"
-        if any(c in (401, 407) for c in codes):
-            return "auth challenged"
-        if final and final >= 400:
-            return f"register failed ({final})"
-        return "register attempt"
-    if "INVITE" not in state.methods:
-        return state.methods[0].lower() if state.methods else "response only"
-    if 200 in codes:
-        return "answered" if state.ended_ts else "answered (no BYE seen)"
-    if final == 486:
-        return "busy"
-    if final == 487:
-        return "cancelled"
-    if final == 480:
-        return "unavailable"
-    if final in (401, 407):
-        return "auth challenged"
-    if final in (403, 404):
-        return f"rejected ({final})"
-    if final and final >= 400:
-        return f"failed ({final})"
-    if 180 in codes or 183 in codes:
-        return "ringing (no answer seen)"
-    return "setup incomplete"
+_RESULTS = {
+    403: "refused (403)", 404: "no such number", 408: "not answered", 410: "no such number", 480: "not available", 484: "number not complete",
+    486: "busy", 487: "cancelled", 488: "no codec in common", 600: "busy", 603: "declined", 604: "no such number",
+}
 
 
-def classify_destination(number: str) -> str:
-    """Classify a dialled number as international or premium-rate.
-
-    Deliberately narrow, and deliberately descriptive rather than accusatory:
-    plenty of legitimate dialling is international, so this reports the shape
-    and leaves the judgement to the analyst.
-    """
-    digits = re.sub(r"[^\d+]", "", number or "")
-    if not digits or len(digits) < 8:
-        return ""
-    stripped = digits.lstrip("+").lstrip("0")
-    for prefix in PREMIUM_PREFIXES:
-        if stripped.startswith(prefix):
-            return f"premium/high-cost prefix +{prefix}"
-    if _INTERNATIONAL_RE.match(digits):
-        return "international-format destination"
-    return ""
+# --- what speaks against somebody ----------------------------------------------------
 
 
-def _safe_stream_name(stream) -> str:
-    raw = (
-        f"{stream.src_ip}_{stream.src_port}-{stream.dst_ip}_{stream.dst_port}"
-        f"_{stream.ssrc:08x}"
-    )
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)
+_STATES = {"yes": "there", "asks": "asks for a logon", "no such": "no such number", "refused": "refused", "": NO_ANSWER}
 
 
-def _finalize(
-    *,
-    path: Path,
-    totals: dict,
-    counters: dict,
-    calls: dict,
-    registrations: dict,
-    credentials: list,
-    media_list: list,
-    messages: list,
-    provisioning: list,
-    rtp_states: dict,
-    signaled_endpoints: set,
-    other_dtmf: list,
-    auth_failures: Counter,
-    probe_targets: dict,
-    invite_times: dict,
-    cleartext_secrets: list,
-    flag_strings: list,
-    output_dir: Optional[Path],
-    notes: list,
-    errors: list,
-    first_seen: Optional[float],
-    last_seen: Optional[float],
-) -> VoipSummary:
-    """Turn the collected state into a summary, with detections attached."""
-    detections: list[dict[str, object]] = []
-    checks: dict[str, list[str]] = defaultdict(list)
-    hypotheses: list[dict[str, object]] = []
-    benign: list[str] = []
-    artifacts: list[str] = []
-    extracted_audio: list[str] = []
+def _pair_findings(read: _Reader, told_of: set[tuple[object, object]]) -> Iterator[dict[str, object]]:
+    for (client, server), pair in read.pairs.items():
+        ends = {"src": client, "dst": server, "ts": pair.first, "packet": pair.packet}
+        with_tool = f", by {next(iter(pair.tools))}" if pair.tools else ""
+        told = (client, server) in told_of
+        asked = [user for user in pair.users if user not in pair.refused]  # those are told as guessed passwords
+        states = Counter(pair.users[user] for user in asked)
+        vain = len(asked) - states["yes"]
+        if vain >= _TRIED and vain >= 3 * states["yes"]:
+            known = [user for user in asked if pair.users[user] in ("yes", "asks")]
+            split = bool(known) and states["no such"] >= _TRIED  # the answers tell them apart
+            unknown = states["no such"] + states["refused"]
+            yield {
+                "severity": "high" if split else "warning", "summary": "SIP extensions guessed", "attack": "T1087",
+                "details": "; ".join(filter(None, (
+                    f"{plural(len(asked), 'extension')} asked for{with_tool}: {some(asked, 3)}",
+                    f"{unknown:,} not there or refused" if unknown else "" if pair.answered else "no answer captured",
+                    f"found {some(known, 4)}" if split else ""))),
+                **ends, "evidence": [f"{user}: {_STATES[pair.users[user]]}" for user in asked[:200]]}
+            told = True
+        tries, accounts = sum(pair.refused.values()), len(pair.refused)
+        if accounts >= _SPRAYED or pair.refused and max(pair.refused.values()) >= _GUESSED:
+            won = [account for account, after in pair.accepted.items() if after]
+            spray = accounts >= _SPRAYED and max(pair.refused.values()) < _GUESSED
+            # A phone with a wrong password goes on trying, too: a minute apart.
+            span = max(pair.refused_times, default=0.0) - min(pair.refused_times, default=0.0)
+            slow = not won and not spray and span > _PATIENT * tries
+            yield {
+                "severity": "critical" if won else "warning" if slow else "high",
+                "summary": f"SIP password {'spraying' if spray else 'guessing'}" + (", one accepted" if won else ""),
+                "attack": "T1110.003" if spray else "T1110.001",
+                "details": f"{plural(tries, 'logon')} refused for {some(pair.refused, 3)}{with_tool}"
+                + (f"; accepted as {some(won, 3)}" if won else "")
+                + (f" in {span / 60:.0f} min: perhaps a phone with a wrong password" if slow else ""), **ends,
+                "evidence": [f"{account}: {n:,} refused" for account, n in pair.refused.most_common(100)]}
+            told = True
+        for number, times in pair.invited.items():
+            times.sort()
+            worst = max((late - early for early, late in ((at, _behind(times, at)) for at in range(len(times)))), default=0)
+            if worst >= _FLOOD and client != server:  # a host that calls itself is tested
+                yield {
+                    "severity": "high", "summary": "Flood of calls to one number", "attack": "T1499.002",
+                    "details": f"{plural(len(times), 'call')} to {number or 'a number'}{with_tool}, up to {worst:,} within {_FLOOD_SECONDS:.0f} s",
+                    **ends}
+                told = True
+        if pair.tools and not told:
+            yield {
+                "severity": "warning" if pair.answered else "low", "summary": "SIP scanner at work",
+                "details": f"{next(iter(pair.tools))} by its own name: {plural(sum(pair.methods.values()), 'request')} "
+                f"({', '.join(pair.methods)}), {pair.answered:,} answered" if pair.answered
+                else f"{next(iter(pair.tools))} by its own name, no answer captured",
+                **ends, **({"attack": "T1595.002" if is_public_ip(client) else "T1046"} if pair.answered else {})}
+        elif pair.answered and not told and is_outside(client, server) and (server, client) not in read.pairs:
+            yield {
+                "severity": "low", "summary": "SIP server answers the internet",
+                "details": f"{plural(pair.answered, 'answer')} to {', '.join(f'{name} ({n})' for name, n in pair.methods.most_common(4))} "
+                "from a public address", **ends}
 
-    # A stream counts as encrypted only when a *secure profile* was
-    # negotiated (RTP/SAVP, RTP/SAVPF) or DTLS-SRTP was set up. An a=crypto
-    # attribute on a plain RTP/AVP profile is best-effort SRTP, which commonly
-    # falls back to cleartext media -- flagging that as encrypted would both
-    # mislabel the stream and suppress audio extraction from a plaintext call.
-    encrypted_ports = {
-        entry.port
-        for entry in media_list
-        if "SAVP" in entry.transport.upper() or entry.dtls_fingerprint
-    }
 
-    # --- RTP streams ---------------------------------------------------------
-    streams: list[RtpStreamSummary] = []
-    rtp_packets = 0
-    rtp_bytes = 0
-    dtmf_entries: list[DtmfSequence] = list(other_dtmf)
+def _behind(times: list[float], at: int) -> int:
+    """The place behind the last of the times within a flood's length of one."""
+    stop = at
+    while stop < len(times) and times[stop] - times[at] <= _FLOOD_SECONDS:
+        stop += 1
+    return stop
 
+
+def _call_findings(read: _Reader) -> Iterator[dict[str, object]]:
+    """Calls that a stranger outside placed through a server inside. The
+    server's own provider also calls without a logon: it is known by what the
+    server asked of it."""
+    groups: dict[tuple[str, str, bool], list[VoipCall]] = {}
+    for call in read.calls.values():
+        asked_back = (call.callee, call.caller) in read.pairs
+        if call.protocol == "SIP" and is_outside(call.caller, call.callee) and call.logon != "accepted" and not asked_back:
+            groups.setdefault((call.caller, call.callee, call.result == "answered"), []).append(call)
+    for (caller, callee, answered), calls in groups.items():
+        abroad = [call.to_user for call in calls if _ABROAD_RE.match(call.to_user)]
+        if not answered and len(calls) < 3 and not abroad:
+            continue
+        numbers = list(dict.fromkeys(call.to_user for call in calls))
+        ended = ", ".join(f"{name} ({n})" for name, n in Counter(call.result for call in calls).most_common(3))
+        yield {
+            "severity": ("high" if abroad else "warning") if answered else "low",
+            "summary": "Calls from the internet without a logon"
+            + ("" if answered else ", refused" if any(call.result != NO_ANSWER for call in calls) else ""),
+            "details": f"{plural(len(calls), 'call')} to {some(numbers, 3)}: {ended}"
+            + (", numbers abroad that cost the owner" if abroad and answered else ""),
+            "src": caller, "dst": callee, "ts": min((c.first_seen for c in calls if c.first_seen is not None), default=None),
+            "packet": calls[0].packet,
+            **({"attack": "T1496"} if answered else {}),
+            "evidence": [f"packet {c.packet:,}: {c.from_user or '-'} -> {c.to_user or '-'}, {c.result}" for c in calls[:200]]}
+
+
+def _weakness_findings(read: _Reader) -> Iterator[dict[str, object]]:
+    by_pair: dict[tuple[str, str, str], list[PhoneConfig]] = {}
+    for config in read.configs:
+        by_pair.setdefault((config.client, config.server, config.protocol), []).append(config)
+    for (client, server, protocol), configs in by_pair.items():
+        yield {
+            "severity": "low", "summary": "Phone settings fetched in clear", "src": client, "dst": server, "ts": configs[0].ts,
+            "packet": configs[0].packet,
+            "details": f"{some(dict.fromkeys(c.name for c in configs), 2)} over {protocol}: such files hold the SIP password"}
+    pressed: dict[tuple[str, str], list[VoipDigits]] = {}
+    for row in read.digits.values():
+        if len(row.digits) >= 4:
+            pressed.setdefault((row.src, row.dst), []).append(row)
+    for (src, dst), rows in pressed.items():
+        yield {
+            "severity": "low", "summary": "Keys pressed in a call sent in clear", "src": src, "dst": dst, "ts": rows[0].ts,
+            "details": f"{plural(sum(len(row.digits) for row in rows), 'key')} by {rows[0].carrier}: people type PINs and card numbers so"}
+
+
+# --- the analysis -----------------------------------------------------------------------
+
+
+def _is_sound(state: RtpState) -> bool:
+    """Whether a stream counts its packets, as sound does: other datagrams
+    begin with the same two bits and hold a fixed or any word there."""
+    sent = state.packets - state.duplicates
+    return sent >= _FEWEST_PACKETS and state.packets <= 4 * sent and state.restarts * 10 <= sent and state.lost <= 3 * sent + 100
+
+
+def _streams(read: _Reader, output_dir: Optional[Path], errors: list[str]) -> tuple[list[RtpStream], list[str]]:
+    streams, written = [], []
     if output_dir is not None:
         try:
             restrict_dir_permissions(output_dir)
-        except Exception as exc:
-            errors.append(f"Cannot create VoIP output directory: {exc}")
+        except OSError as exc:
+            errors.append(f"The folder for the sound could not be made: {exc}")
             output_dir = None
-
-    for state in rtp_states.values():
-        if state.packets < MIN_RTP_PACKETS:
+    for state in read.rtp.values():
+        if not _is_sound(state):
             continue
-        rtp_packets += state.packets
-        rtp_bytes += state.bytes
-        expected = 0
-        lost = 0
-        if state.first_seq is not None:
-            expected = state.cycles * 65536 + state.highest_seq - state.first_seq + 1
-            lost = max(0, expected - state.packets)
-        duration = None
-        if state.first_seen is not None and state.last_seen is not None:
-            duration = max(0.0, state.last_seen - state.first_seen)
-        signaled = (state.dst_ip, state.dst_port) in signaled_endpoints or (
-            state.src_ip,
-            state.src_port,
-        ) in signaled_endpoints
+        names, media = read.told[(state.src_ip, state.src_port, state.dst_ip, state.dst_port, state.ssrc)]
+        read.protocols["RTP"] += state.packets
+        for ts in (state.first_seen, state.last_seen):
+            if ts is not None:
+                read.first, read.last = min(read.first or ts, ts), max(read.last or ts, ts)
+        kinds = [kind for kind, _n in state.payload_types.most_common() if kind not in (13, 19)
+                 and not names.get(kind, "").startswith("telephone-event")] or [
+            state.payload_type]  # 13 and 19 are silence
         digits = "".join(state.dtmf)
-        codec = RTP_STATIC_PAYLOAD_TYPES.get(
-            state.payload_type,
-            "telephone-event"
-            if state.payload_type == 101
-            else f"PT{state.payload_type}",
-        )
-        encrypted = state.dst_port in encrypted_ports or state.src_port in encrypted_ports
-
-        summary_stream = RtpStreamSummary(
-            src_ip=state.src_ip,
-            src_port=state.src_port,
-            dst_ip=state.dst_ip,
-            dst_port=state.dst_port,
-            ssrc=state.ssrc,
-            payload_type=state.payload_type,
-            codec=codec,
-            packets=state.packets,
-            bytes=state.bytes,
-            first_seen=state.first_seen,
-            last_seen=state.last_seen,
-            duration_seconds=duration,
-            expected_packets=expected,
-            lost_packets=lost,
-            out_of_order=state.out_of_order,
-            duplicates=state.duplicates,
-            jitter_ms=round(state.jitter / 8.0, 2),
-            signaled=signaled,
-            encrypted=encrypted,
-            dtmf_digits=digits,
-            audio_path="",
-        )
-
-        # Audio extraction. Only G.711 is decodable here, and only when the
-        # media was not SRTP -- decoding ciphertext produces convincing noise,
-        # which is worse than producing nothing.
-        if output_dir is not None and state.audio and not encrypted:
+        stream = RtpStream(
+            state.src_ip, state.src_port, state.dst_ip, state.dst_port, state.ssrc, names.get(kinds[0]) or CODECS.get(kinds[0], f"type {kinds[0]}"),
+            state.packets, state.lost,
+            round(1000 * state.jitter / state.clock_rate, 1), media.call_id if media else "", bool(media and media.encrypted), digits, "",
+            state.first_seen, state.last_seen)
+        if output_dir is not None and state.audio and not stream.encrypted:  # sound of a cipher is noise
+            target = output_dir / (re.sub(r"[^\w.-]+", "_",
+                                          f"rtp_{stream.src_ip}_{stream.src_port}-{stream.dst_ip}_{stream.dst_port}_{stream.ssrc:08x}") + ".wav")
             try:
-                target = output_dir / f"rtp_{_safe_stream_name(summary_stream)}.wav"
                 write_wav(target, bytes(state.audio))
                 restrict_permissions(target)
-                extracted_audio.append(str(target))
-                summary_stream = RtpStreamSummary(
-                    **{
-                        **summary_stream.__dict__,
-                        "audio_path": str(target),
-                    }
-                )
-            except Exception as exc:
-                errors.append(f"Audio extraction failed: {exc}")
-
-        streams.append(summary_stream)
+                stream.audio_path = str(target)
+                written.append(str(target))
+            except OSError as exc:
+                errors.append(f"{target.name} could not be written: {exc}")
         if digits:
-            dtmf_entries.append(
-                DtmfSequence(
-                    protocol="RTP (RFC 4733)",
-                    source=f"{state.src_ip}:{state.src_port}",
-                    destination=f"{state.dst_ip}:{state.dst_port}",
-                    stream=f"0x{state.ssrc:08x}",
-                    digits=digits,
-                )
-            )
-
-    # Total orders throughout: a report has to be reproducible run to run.
-    streams.sort(
-        key=lambda s: (-s.packets, s.src_ip, s.src_port, s.dst_ip, s.dst_port, s.ssrc)
-    )
-    dtmf_entries.sort(key=lambda d: (d.protocol, d.source, d.destination, d.stream))
-    extracted_audio.sort()
-
-    # --- calls ---------------------------------------------------------------
-    call_list: list[VoipCall] = []
-    for state in calls.values():
-        duration = None
-        if state.answered_ts is not None and state.ended_ts is not None:
-            duration = max(0.0, state.ended_ts - state.answered_ts)
-        elif state.first_seen is not None and state.last_seen is not None:
-            duration = max(0.0, state.last_seen - state.first_seen)
-        from_user, _ = _uri_user(state.from_uri)
-        to_user, _ = _uri_user(state.to_uri)
-        call_list.append(
-            VoipCall(
-                protocol=state.protocol,
-                call_id=state.call_id,
-                from_uri=state.from_uri,
-                to_uri=state.to_uri,
-                from_user=from_user or state.from_uri,
-                to_user=to_user or state.to_uri,
-                methods=tuple(state.methods),
-                caller_ip=state.caller_ip,
-                callee_ip=state.callee_ip,
-                first_seen=state.first_seen,
-                last_seen=state.last_seen,
-                duration_seconds=duration,
-                status_codes=tuple(sorted(set(state.status_codes))),
-                final_status=state.status_codes[-1] if state.status_codes else None,
-                disposition=_disposition(state),
-                user_agents=tuple(state.user_agents),
-                authenticated=state.authenticated,
-                challenged=state.challenged,
-                dtmf="".join(state.dtmf),
-                media=tuple(state.media),
-            )
-        )
-    call_list.sort(
-        key=lambda c: (c.first_seen if c.first_seen is not None else 0.0, c.call_id)
-    )
-
-    registration_list = [
-        VoipRegistration(
-            protocol=reg.protocol,
-            aor=reg.aor,
-            contacts=tuple(sorted(reg.contacts)),
-            source_ips=tuple(sorted(reg.source_ips)),
-            user_agents=tuple(sorted(reg.user_agents)),
-            attempts=reg.attempts,
-            successes=reg.successes,
-            challenges=reg.challenges,
-            failures=reg.failures,
-            expires=reg.expires,
-            first_seen=reg.first_seen,
-            last_seen=reg.last_seen,
-        )
-        for reg in registrations.values()
-    ]
-    registration_list.sort(key=lambda r: (-r.attempts, r.protocol, r.aor))
-    provisioning.sort(key=lambda p: (p.transport, p.client_ip, p.filename))
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    def _add(severity: str, title: str, details: str, check: str = "") -> None:
-        detections.append({"severity": severity, "summary": title, "details": details})
-        if check:
-            checks[check].append(f"{title}: {details}")
-
-    # 1. Tooling that announces itself.
-    for agent, count in sorted(counters["user_agents"].items()):
-        for pattern, name in SIP_SCANNER_PATTERNS:
-            if pattern.search(agent):
-                _add(
-                    "high",
-                    "VoIP scanning/attack tool User-Agent observed",
-                    f"{name} — User-Agent {agent!r} in {count} message(s). SIP "
-                    "enumeration and toll-fraud tooling (ATT&CK T1046 Network "
-                    "Service Discovery, T1595 Active Scanning).",
-                    "voip_scanning_or_enumeration",
-                )
-                break
-
-    # 2. Enumeration by behaviour.
-    for src, targets in sorted(probe_targets.items()):
-        if len(targets) >= 20:
-            _add(
-                "high",
-                "SIP extension enumeration",
-                f"{src} addressed {len(targets)} distinct SIP URIs — an extension "
-                "or user sweep (ATT&CK T1046, T1589.002).",
-                "voip_scanning_or_enumeration",
-            )
-    rejected = counters["response_counts"].get(404, 0) + counters["response_counts"].get(403, 0)
-    accepted = counters["response_counts"].get(200, 0)
-    if rejected >= 20 and rejected > accepted:
-        _add(
-            "warning",
-            "High SIP rejection rate",
-            f"{rejected} 403/404 responses against {accepted} 200 OK — the shape of "
-            "an extension sweep rather than normal calling (ATT&CK T1046).",
-            "voip_scanning_or_enumeration",
-        )
-
-    # 3. Authentication attacks.
-    for src, count in sorted(auth_failures.items()):
-        if count >= 10:
-            _add(
-                "high",
-                "VoIP authentication brute force / password spray",
-                f"{count} failed authentications involving {src} "
-                "(ATT&CK T1110 Brute Force).",
-                "voip_authentication_attacks",
-            )
-    failing_accounts = [r for r in registration_list if r.failures]
-    if len(failing_accounts) >= 10:
-        _add(
-            "high",
-            "Registration failures across many accounts",
-            f"{len(failing_accounts)} distinct accounts saw failed registrations — "
-            "password spraying rather than one locked-out user (ATT&CK T1110.003).",
-            "voip_authentication_attacks",
-        )
-
-    # 4. Recovered credentials.
-    if credentials:
-        by_protocol = Counter(c.protocol for c in credentials)
-        users = sorted({c.username for c in credentials if c.username})
-        _add(
-            "high",
-            "VoIP credentials recovered (offline-crackable)",
-            f"{len(credentials)} credential(s) across "
-            f"{', '.join(f'{k} x{v}' for k, v in sorted(by_protocol.items()))} for "
-            f"{len(users)} account(s): {', '.join(users[:8])}"
-            f"{'…' if len(users) > 8 else ''}. SIP Digest lines are hashcat -m 11400 "
-            "candidates; IAX2 pairs are md5(challenge+secret) "
-            "(ATT&CK T1040 Network Sniffing, T1110.002 Password Cracking).",
-            "voip_credential_exposure",
-        )
-        artifacts.extend(c.crackable for c in credentials[:50] if c.crackable)
-    if cleartext_secrets:
-        _add(
-            "high",
-            "Cleartext secret in VoIP signalling",
-            f"{len(cleartext_secrets)} occurrence(s), e.g. {cleartext_secrets[0]} "
-            "(ATT&CK T1040 Network Sniffing).",
-            "voip_credential_exposure",
-        )
-        artifacts.extend(cleartext_secrets[:20])
-
-    # 5. Provisioning fetches — the richest credential source in a VoIP capture.
-    config_fetches = [p for p in provisioning if p.classification]
-    if config_fetches:
-        _add(
-            "high",
-            "Phone configuration downloaded over a cleartext channel",
-            f"{len(config_fetches)} fetch(es), e.g. {config_fetches[0].client_ip} -> "
-            f"{config_fetches[0].server_ip} {config_fetches[0].filename!r} "
-            f"({config_fetches[0].classification}). Phone config files carry the SIP "
-            "account password in the clear, and TFTP has no authentication at all — "
-            "anyone on the segment can fetch any handset's config "
-            "(ATT&CK T1552.001 Credentials In Files, T1040 Network Sniffing).",
-            "voip_provisioning_exposure",
-        )
-        for entry in config_fetches[:20]:
-            artifacts.append(
-                f"provisioning {entry.transport} {entry.client_ip} -> "
-                f"{entry.server_ip}: {entry.filename}"
-            )
-    elif provisioning:
-        _add(
-            "info",
-            "TFTP/HTTP fetch on a VoIP segment",
-            f"{len(provisioning)} request(s) not matching a known phone config "
-            "pattern; review in case they are provisioning under a custom name.",
-            "voip_provisioning_exposure",
-        )
-
-    # 6. Media keys in the clear.
-    keyed = [m for m in media_list if m.cleartext_keys]
-    if keyed:
-        _add(
-            "high",
-            "SRTP master key transmitted in cleartext SDP",
-            f"{len(keyed)} media description(s) carry a=crypto inline: keying "
-            "material (SDES, RFC 4568) over unencrypted signalling. Whoever "
-            "captured this traffic can decrypt the associated media "
-            "(ATT&CK T1040 Network Sniffing, T1557 Adversary-in-the-Middle).",
-            "voip_media_key_exposure",
-        )
-        for entry in keyed[:20]:
-            artifacts.append(
-                f"SRTP key {entry.media_type} {entry.address}:{entry.port} "
-                f"{entry.crypto_suites[0] if entry.crypto_suites else '?'} "
-                f"inline:{entry.cleartext_keys[0]}"
-            )
-
-    # 7. Calls that were never challenged.
-    unauthenticated = [
-        c for c in call_list
-        if "INVITE" in c.methods and 200 in c.status_codes and not c.challenged
-    ]
-    if unauthenticated:
-        _add(
-            "warning",
-            "Call set up without authentication",
-            f"{len(unauthenticated)} INVITE dialog(s) reached 200 OK with no 401/407 "
-            "challenge. An open relay accepts calls from anyone who can reach it, "
-            "which is the standard toll-fraud entry point.",
-            "voip_toll_fraud_indicators",
-        )
-
-    # 8. Expensive destinations.
-    fraud_targets: list[str] = []
-    for call in call_list:
-        if "INVITE" not in call.methods and call.protocol != "IAX2":
-            continue
-        reason = classify_destination(call.to_user)
-        if reason:
-            fraud_targets.append(
-                f"{call.from_user or call.caller_ip} -> {call.to_user} ({reason})"
-            )
-    if fraud_targets:
-        _add(
-            "high" if len(fraud_targets) >= 5 else "warning",
-            "Calls to international / premium-rate destinations",
-            f"{len(fraud_targets)} call(s), e.g. {fraud_targets[0]}. Confirm against "
-            "the expected dialling profile; this is the payload of PBX toll fraud "
-            "(ATT&CK T1657 Financial Theft).",
-            "voip_toll_fraud_indicators",
-        )
-
-    # 9. Transport hygiene.
-    odd_ports = sorted(p for p in counters["server_ports"] if p not in SIP_PORTS)
-    if odd_ports:
-        _add(
-            "info",
-            "SIP on non-standard ports",
-            f"{', '.join(str(p) for p in odd_ports[:12])} — expected 5060/5061. "
-            "Legitimate as hardening, and also how a rogue service stays out of a "
-            "port-based inventory.",
-            "voip_transport_or_dos_abuse",
-        )
-    if counters["protocols"].get("SIP") and not counters["transport_counts"].get("TLS-port"):
-        _add(
-            "warning",
-            "SIP signalling is unencrypted",
-            "All SIP was observed in cleartext (no 5061/TLS). Credentials, dialled "
-            "numbers and any SDES media keys are readable by anyone on the path "
-            "(ATT&CK T1040 Network Sniffing).",
-            "voip_transport_or_dos_abuse",
-        )
-
-    # 10. Internet exposure.
-    public_peers = sorted(
-        {
-            ip
-            for ip in list(counters["client_counts"]) + list(counters["server_counts"])
-            if is_public_ip(ip)
-        }
-    )
-    if public_peers:
-        _add(
-            "warning",
-            "VoIP signalling to/from public addresses",
-            f"{len(public_peers)} public peer(s): {', '.join(public_peers[:6])}. An "
-            "internet-reachable PBX is scanned continuously; confirm it is meant to "
-            "be exposed (ATT&CK T1590).",
-            "voip_internet_exposure",
-        )
-    public_media = sorted({f"{s.dst_ip}:{s.dst_port}" for s in streams if is_public_ip(s.dst_ip)})
-    if public_media:
-        _add(
-            "warning",
-            "RTP media to public addresses",
-            f"{len(public_media)} destination(s): {', '.join(public_media[:6])}. "
-            "Confirm against the expected carrier/SBC "
-            "(ATT&CK T1048 Exfiltration Over Alternative Protocol).",
-            "voip_internet_exposure",
-        )
-
-    # 11. One account, several places.
-    for reg in registration_list:
-        if len(reg.source_ips) > 1 and reg.successes:
-            _add(
-                "high",
-                "Account registered from multiple addresses",
-                f"{reg.aor} bound from {', '.join(reg.source_ips[:6])} with "
-                f"{len(reg.contacts)} contact(s). Registration hijacking redirects a "
-                "victim's calls to the attacker (ATT&CK T1556, T1098).",
-                "voip_registration_hijack",
-            )
-
-    # 12. Media nobody signalled.
-    unsignaled = [s for s in streams if not s.signaled]
-    if unsignaled and media_list:
-        _add(
-            "warning",
-            "RTP stream with no matching SDP offer",
-            f"{len(unsignaled)} of {len(streams)} stream(s) were never announced in "
-            "SDP seen in this capture. Either the signalling is missing, or UDP is "
-            "being used as a covert channel behind RTP framing "
-            "(ATT&CK T1048, T1095 Non-Application Layer Protocol).",
-            "voip_unsignaled_or_hijacked_media",
-        )
-    elif unsignaled and not media_list:
-        _add(
-            "info",
-            "RTP media present with no signalling in capture",
-            f"{len(unsignaled)} stream(s) recovered heuristically; the call setup is "
-            "outside this capture. Media analysis below still applies.",
-            "voip_unsignaled_or_hijacked_media",
-        )
-
-    # 13. Two SSRCs on one path.
-    path_ssrcs: dict[tuple, set] = defaultdict(set)
-    for s in streams:
-        path_ssrcs[(s.src_ip, s.src_port, s.dst_ip, s.dst_port)].add(s.ssrc)
-    for key, ssrcs in sorted(path_ssrcs.items()):
-        if len(ssrcs) > 1:
-            _add(
-                "warning",
-                "Multiple RTP SSRCs on one media path",
-                f"{key[0]}:{key[1]} -> {key[2]}:{key[3]} carried {len(ssrcs)} "
-                "synchronisation sources. Normal on a re-INVITE or codec change, and "
-                "also what RTP injection or a hijacked stream looks like "
-                "(ATT&CK T1557 Adversary-in-the-Middle).",
-                "voip_unsignaled_or_hijacked_media",
-            )
-
-    # 14. Keypad digits.
-    if dtmf_entries:
-        total_digits = sum(len(d.digits) for d in dtmf_entries)
-        carriers = sorted({d.protocol for d in dtmf_entries})
-        _add(
-            "warning",
-            "DTMF keypad digits recovered",
-            f"{total_digits} digit(s) across {len(dtmf_entries)} stream(s) via "
-            f"{', '.join(carriers)}, e.g. {dtmf_entries[0].digits!r}. These are "
-            "unencrypted here; IVR PINs, calling-card numbers, account numbers and "
-            "card data travel this way (ATT&CK T1040 Network Sniffing).",
-            "voip_dtmf_or_sensitive_digits",
-        )
-        for entry in dtmf_entries[:20]:
-            artifacts.append(
-                f"DTMF [{entry.protocol}] {entry.source} -> {entry.destination} "
-                f"{entry.stream}: {entry.digits}"
-            )
-
-    # 15. Signalling volume.
-    for src, times in sorted(invite_times.items()):
-        if len(times) < 20:
-            continue
-        window = max(times) - min(times)
-        if window <= 0:
-            continue
-        rate = len(times) / window
-        if rate >= 10:
-            _add(
-                "warning",
-                "High-rate INVITE flood",
-                f"{src} sent {len(times)} INVITEs at {rate:.1f}/s — SIP flood or "
-                "stress tooling (ATT&CK T1499 Endpoint Denial of Service).",
-                "voip_transport_or_dos_abuse",
-            )
-
-    # 16. Fax.
-    if totals["t38_packets"]:
-        _add(
-            "info",
-            "T.38 fax over IP observed",
-            f"{totals['t38_packets']} UDPTL packet(s). Fax pages carry contracts, "
-            "invoices and medical records; the transfer is unencrypted.",
-            "voip_dtmf_or_sensitive_digits",
-        )
-
-    # 17. Recovered audio.
-    if extracted_audio:
-        _add(
-            "info",
-            "Call audio extracted",
-            f"{len(extracted_audio)} G.711 stream(s) decoded to WAV. Recorded "
-            "conversation is evidence — handle the output directory accordingly.",
-            "",
-        )
-        artifacts.extend(extracted_audio[:20])
-    elif streams and output_dir is not None:
-        undecodable = sorted({s.codec for s in streams if s.payload_type not in (0, 8)})
-        if undecodable:
-            notes.append(
-                "No audio extracted: the streams use "
-                f"{', '.join(undecodable[:6])}, and only G.711 (PCMU/PCMA) is "
-                "decodable without a licensed codec."
-            )
-
-    # 18. CTF / hunting string finds.
-    if flag_strings:
-        _add(
-            "info",
-            "Flag-formatted string in VoIP traffic",
-            f"{len(flag_strings)} match(es): {', '.join(flag_strings[:3])}",
-            "voip_dtmf_or_sensitive_digits",
-        )
-        artifacts.extend(flag_strings[:20])
-    if messages:
-        _add(
-            "info",
-            "In-band message bodies recovered",
-            f"{len(messages)} SIP MESSAGE/INFO or Skinny display string(s). SIP "
-            "instant messaging is cleartext and has been used for C2 "
-            "(ATT&CK T1071 Application Layer Protocol).",
-            "",
-        )
-    if counters["enum_lookups"]:
-        _add(
-            "info",
-            "ENUM (e164.arpa) lookups observed",
-            f"{len(counters['enum_lookups'])} distinct number(s) resolved through "
-            "DNS. ENUM leaks the dialled number to the DNS path in cleartext.",
-            "voip_dtmf_or_sensitive_digits",
-        )
-
-    # --- false-positive context ---------------------------------------------
-    if not any(
-        pattern.search(agent)
-        for agent in counters["user_agents"]
-        for pattern, _ in SIP_SCANNER_PATTERNS
-    ):
-        benign.append("No self-identifying VoIP scanner User-Agent observed")
-    if not auth_failures:
-        benign.append("No failed VoIP authentications observed")
-    if not keyed:
-        benign.append("No cleartext SRTP keying material in SDP")
-    if not fraud_targets:
-        benign.append("No international/premium-rate destinations dialled")
-    if streams and not unsignaled:
-        benign.append("Every RTP stream matches an SDP offer seen in the capture")
-    if not config_fetches:
-        benign.append("No phone configuration files fetched in the clear")
-
-    # --- hypotheses ----------------------------------------------------------
-    if credentials or auth_failures:
-        hypotheses.append(
-            {
-                "hypothesis": "VoIP account takeover",
-                "rationale": (
-                    f"{len(credentials)} recoverable credential(s) and "
-                    f"{sum(auth_failures.values())} authentication failure(s)."
-                ),
-                "next_step": (
-                    "Crack the recovered material offline (hashcat -m 11400 for SIP "
-                    "Digest) to confirm weak secrets, then check the PBX CDR for "
-                    "calls placed by those accounts."
-                ),
-            }
-        )
-    if fraud_targets or unauthenticated:
-        hypotheses.append(
-            {
-                "hypothesis": "PBX toll fraud",
-                "rationale": (
-                    f"{len(unauthenticated)} unauthenticated call setup(s) and "
-                    f"{len(fraud_targets)} international/premium destination(s)."
-                ),
-                "next_step": (
-                    "Compare against billing records and the site's normal dialling "
-                    "profile, especially outside business hours."
-                ),
-            }
-        )
-    if unsignaled and media_list:
-        hypotheses.append(
-            {
-                "hypothesis": "Covert channel behind RTP framing",
-                "rationale": f"{len(unsignaled)} RTP stream(s) with no SDP offer.",
-                "next_step": (
-                    "Check payload entropy and packet timing against a real codec: "
-                    "genuine G.711 is fixed-size and isochronous."
-                ),
-            }
-        )
-    if config_fetches:
-        hypotheses.append(
-            {
-                "hypothesis": "Credential harvest via phone provisioning",
-                "rationale": f"{len(config_fetches)} config fetch(es) in the clear.",
-                "next_step": (
-                    "Retrieve the same files from the provisioning server and check "
-                    "whether they contain SIP secrets; TFTP requires no credentials."
-                ),
-            }
-        )
-
-    return VoipSummary(
-        path=path,
-        total_packets=totals["total_packets"],
-        signaling_packets=totals["signaling_packets"],
-        signaling_bytes=totals["signaling_bytes"],
-        rtp_packets=rtp_packets,
-        rtp_bytes=rtp_bytes,
-        rtcp_packets=totals["rtcp_packets"],
-        stun_packets=totals["stun_packets"],
-        t38_packets=totals["t38_packets"],
-        protocols=counters["protocols"],
-        request_counts=counters["request_counts"],
-        response_counts=counters["response_counts"],
-        transport_counts=counters["transport_counts"],
-        server_ports=counters["server_ports"],
-        client_counts=counters["client_counts"],
-        server_counts=counters["server_counts"],
-        user_agents=counters["user_agents"],
-        servers=counters["servers"],
-        from_users=counters["from_users"],
-        to_users=counters["to_users"],
-        realms=counters["realms"],
-        codecs=counters["codecs"],
-        rtcp_cnames=counters["rtcp_cnames"],
-        devices=counters["devices"],
-        enum_lookups=counters["enum_lookups"],
-        stun_mapped_addresses=counters["stun_mapped_addresses"],
-        calls=call_list,
-        registrations=registration_list,
-        credentials=credentials,
-        rtp_streams=streams,
-        media=media_list,
-        messages=messages,
-        dtmf=dtmf_entries,
-        provisioning=provisioning,
-        extracted_audio=extracted_audio,
-        detections=detections,
-        anomalies=[],
-        deterministic_checks=dict(checks),
-        threat_hypotheses=hypotheses,
-        benign_context=benign,
-        artifacts=artifacts,
-        analysis_notes=notes,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-    )
+            pressed = VoipDigits("RTP", state.src_ip, state.dst_ip, digits, state.first_seen)
+            read.digits[("RTP", state.src_ip, state.dst_ip, f"{state.ssrc:08x}")] = pressed
+        streams.append(stream)
+    return sorted(streams, key=lambda row: (row.first_seen or 0.0, row.src_ip, row.src_port, row.ssrc)), sorted(written)
 
 
-def merge_voip_summaries(summaries) -> VoipSummary:
-    """Combine per-capture summaries for a multi-PCAP rollup."""
-    items = [s for s in summaries if s is not None]
-    if not items:
-        return VoipSummary(path=Path("ALL_PCAPS"))
+_LIMITS = (
+    ("calls", "call", MAX_CALLS, "PCAPPER_VOIP_MAX_CALLS"), ("credentials", "logon", MAX_CREDENTIALS, "PCAPPER_VOIP_MAX_CREDENTIALS"),
+    ("streams", "packet of sound", MAX_RTP_STREAMS, "PCAPPER_VOIP_MAX_RTP_STREAMS"),
+)
 
-    merged = VoipSummary(path=Path("ALL_PCAPS"))
-    seen: set[tuple[str, str, str]] = set()
-    for item in items:
-        for name in (
-            "total_packets", "signaling_packets", "signaling_bytes", "rtp_packets",
-            "rtp_bytes", "rtcp_packets", "stun_packets", "t38_packets",
-        ):
-            setattr(merged, name, getattr(merged, name) + getattr(item, name))
-        for name in (
-            "protocols", "request_counts", "response_counts", "transport_counts",
-            "server_ports", "client_counts", "server_counts", "user_agents",
-            "servers", "from_users", "to_users", "realms", "codecs",
-            "rtcp_cnames", "devices", "enum_lookups", "stun_mapped_addresses",
-        ):
-            getattr(merged, name).update(getattr(item, name))
-        for name in ("extracted_audio", "errors"):  # files written per capture; errors deduped below
-            getattr(merged, name).extend(getattr(item, name))
-        for key, values in (item.deterministic_checks or {}).items():
-            merged.deterministic_checks.setdefault(key, []).extend(values)
-        for detection in item.detections:
-            # Each capture's own wording: detections are derived from state the
-            # summary does not keep, so they cannot be recomputed; keeping only
-            # the first capture's showed "1 credential" or "14" by input order.
-            key = (
-                str(detection.get("severity", "")),
-                str(detection.get("summary", "")),
-                str(detection.get("details", "")),
-            )
-            if key in seen:
+
+@memoize_analysis
+def analyze_voip(
+    path: Path, show_status: bool = True, packets: Optional[list[Any]] = None, meta: Optional[PcapMeta] = None, target_ip: Optional[str] = None,
+    output_dir: Optional[Path] = None,
+) -> VoipSummary:
+    """The calls of a capture; ``output_dir`` is where their sound is written."""
+    summary, read = VoipSummary(path), _Reader(output_dir is not None)
+    try:
+        for position, pkt in enumerate(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True), 1):
+            if type(pkt) is LitePacket:
+                l4 = pkt.lite_ports()
+                if l4 is None or l4 is not UNSUPPORTED and not _wanted(pkt.original, l4, read.ports):
+                    continue
+            found = transport_of(pkt)
+            if found is None or target_ip and target_ip not in found[1:3]:
                 continue
-            seen.add(key)
-            merged.detections.append(detection)
-        if item.first_seen is not None:
-            merged.first_seen = (
-                item.first_seen
-                if merged.first_seen is None
-                else min(merged.first_seen, item.first_seen)
-            )
-        if item.last_seen is not None:
-            merged.last_seen = (
-                item.last_seen
-                if merged.last_seen is None
-                else max(merged.last_seen, item.last_seen)
-            )
+            ts, packet = safe_float(getattr(pkt, "time", None)), frame_number(pkt, position)
+            if not found[0]:
+                if found[7]:
+                    read.datagram(found, packet, ts)
+                continue
+            _tcp, src, dst, sport, dport, _seq, _flags, payload, _lost = found
+            begins = payload[:1] and payload[0] in _SIP_OPENS and _SIP_RE.match(payload)
+            if begins or (src, sport, dst, dport) in read.tcp or SIP_PORT in (sport, dport):
+                read.segment(found, tcp_ack_of(pkt) or 0, packet, ts)
+            elif payload and {sport, dport} & SCCP_PORTS and looks_like_sccp(payload):
+                read.skinny(payload, src, dst, ts)
+            elif payload and H225_PORT in (sport, dport) and payload[:2] == b"\x03\x00":
+                read.h323(payload, (src, sport, dst, dport), src, dst, dport == H225_PORT, packet, ts)
+            elif payload[:5] == b"GET /" and (kind := classify_provisioning(name := text_of(payload.split(b" ", 2)[1][:300]))):
+                read.seen("Phone set-up", ts)
+                read.configs.append(PhoneConfig(src, dst, "HTTP", name, kind, packet, ts))
+    except Exception as exc:  # noqa: BLE001 - what was read so far is still reported
+        summary.errors.append(f"The capture could not be read to its end: {type(exc).__name__}: {exc}")
+    read.finish()
+    summary.streams, summary.extracted_audio = _streams(read, output_dir, summary.errors)
+    for key, call in read.calls.items():
+        answered, over = read.talk.get(key, (None, None))
+        if answered is not None and over is not None and call.result == "answered":
+            call.talk_seconds = round(max(0.0, over - answered), 3)
+        call.digits = "".join(row.digits for (_carrier, _src, _dst, about), row in read.digits.items() if about == key) or "".join(
+            stream.digits for stream in summary.streams if stream.digits and stream.call_id == key)
+    for name, noun, most, variable in _LIMITS:
+        if read.left_out[name]:
+            summary.errors.append(f"{plural(read.left_out[name], noun)} beyond the first {most:,} {name} not read ({variable}).")
+    if read.left_out["sound"]:
+        summary.errors.append(f"The sound is cut at {plural(MAX_AUDIO_BYTES, 'byte')} in all (PCAPPER_VOIP_MAX_AUDIO_BYTES).")
+    summary.protocols, summary.credentials, summary.texts, summary.phone_configs = read.protocols, read.credentials, read.texts, read.configs
+    summary.public_addresses, summary.media = read.mapped, list(read.media.values())
+    summary.calls = sorted(read.calls.values(), key=lambda row: (row.first_seen or 0.0, row.packet, row.call_id))
+    summary.registrations = sorted(read.registrations.values(), key=lambda row: (row.first_seen or 0.0, row.account, row.client, row.server))
+    summary.hosts = sorted(read.hosts.values(), key=lambda row: (-row.message_count, row.address))
+    summary.digits = sorted((row for row in read.digits.values() if row.digits), key=lambda row: (row.ts or 0.0, row.src, row.dst))
+    summary.first_seen, summary.last_seen = read.first, read.last
+    calls = list(_call_findings(read))
+    summary.detections = [*_pair_findings(read, {(item["src"], item["dst"]) for item in calls}), *calls, *_weakness_findings(read)]
+    return summary
 
-    # A call, stream or credential several captures share is listed once; a
-    # "nothing seen" note holds only if it held for every capture, while an
-    # explanation of what a capture holds is kept from that capture.
-    from .rollup import merge_benign_claims, merge_records
 
-    for name in (
-        "calls", "registrations", "credentials", "rtp_streams", "media", "messages", "dtmf",
-        "provisioning", "artifacts", "analysis_notes", "threat_hypotheses", "anomalies",
-    ):
-        setattr(merged, name, merge_records([list(getattr(item, name) or []) for item in items]))
-    merged.benign_context[:] = merge_benign_claims([list(item.benign_context or []) for item in items])
+_TCP_PORTS = SCCP_PORTS | {H225_PORT, SIP_PORT}
 
-    merged.calls.sort(
-        key=lambda c: (c.first_seen if c.first_seen is not None else 0.0, c.call_id)
-    )
-    merged.registrations.sort(key=lambda r: (-r.attempts, r.protocol, r.aor))
-    merged.rtp_streams.sort(
-        key=lambda s: (-s.packets, s.src_ip, s.src_port, s.dst_ip, s.dst_port, s.ssrc)
-    )
-    merged.dtmf.sort(key=lambda d: (d.protocol, d.source, d.destination, d.stream))
-    merged.errors[:] = list(dict.fromkeys(e for e in merged.errors if e))
-    merged.analysis_notes[:] = sorted(set(merged.analysis_notes))
-    if merged.first_seen is not None and merged.last_seen is not None:
-        merged.duration_seconds = max(0.0, merged.last_seen - merged.first_seen)
-    return merged
+
+def _wanted(data: bytes, l4: tuple, sip_ports: set[tuple[int, int]]) -> bool:
+    """Whether a packet can matter here, by its first bytes and its ports."""
+    is_tcp, sport, dport, at = l4[0], l4[1], l4[2], l4[7]
+    if at >= len(data):
+        return bool(is_tcp) and (sport, dport) in sip_ports
+    if not is_tcp or (sport, dport) in sip_ports or sport in _TCP_PORTS or dport in _TCP_PORTS:
+        return True
+    if data.startswith(b"GET /", at):  # a phone may fetch its settings
+        return any(kind in data[at : at + 300] for kind in (b".cnf", b".cfg", b".xml"))
+    return data[at] in _SIP_OPENS and _SIP_RE.match(data, at) is not None
+

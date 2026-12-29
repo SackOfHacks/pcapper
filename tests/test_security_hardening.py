@@ -17,7 +17,7 @@ from collections import Counter
 from scapy.all import Ether, IP, TCP, Raw, wrpcap  # type: ignore
 
 from pcapper import cli
-from pcapper.coloring import ANSI_BLACK, PALETTE, danger, suspicious_bg
+from pcapper.coloring import ANSI_BLACK, PALETTE, orange
 from pcapper.files import _safe_decompress
 from pcapper.goose import analyze_goose
 from pcapper.utils import redact_sensitive_text, terminal_safe, to_serializable
@@ -45,10 +45,9 @@ def test_oversized_goose_integers_do_not_crash(tmp_path) -> None:
 
 
 def test_terminal_safe_keeps_colours_and_escapes_controls() -> None:
-    high = danger("HIGH", enabled=True)
-    badge = suspicious_bg("WARN", enabled=True)  # black text on a yellow badge
-    safe = terminal_safe(f"{high} {badge} var=\x1b]0;PWNED\x07 end\x1b[2J")
-    assert safe.startswith(f"{high} {badge} var=")
+    high = orange("HIGH", enabled=True)
+    safe = terminal_safe(f"{high} var=\x1b]0;PWNED\x07 end\x1b[2J")
+    assert safe.startswith(f"{high} var=")
     assert "\x1b]" not in safe and "\x07" not in safe and "\x1b[2J" not in safe
 
 

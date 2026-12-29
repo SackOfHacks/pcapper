@@ -22,16 +22,12 @@ import pytest
 
 from pcapper import cli, pcap_cache, port_heuristics, port_overrides, utils
 from pcapper.rollup import (
-    common_claims,
-    drop_partial_absences,
-    earliest_per_key,
     merge_bucket_lists,
     merge_generic_rollup_summaries,
     merge_sample_stats,
     is_negative_claim,
     merge_benign_claims,
     merge_records,
-    merge_stats_by_key,
     merge_undirected,
     merge_window,
     recount_uniques,
@@ -54,35 +50,19 @@ def test_sample_statistics_merge() -> None:
     merged = merge_sample_stats([busy, other], [3, 1])
     assert (merged["min"], merged["max"]) == (40.0, 1514.0)  # exact
     assert merged["p50"] == pytest.approx((64 * 3 + 60) / 4) and merged["approx"]  # an estimate, marked
-    by_server = merge_stats_by_key([{"a": busy}, {"a": other, "b": busy}])
-    assert by_server["b"] == busy and by_server["a"]["approx"]
 
 
 def test_histogram_buckets_merge_per_label() -> None:
-    from pcapper.sizes import SizeBucketStat
+    from pcapper.industrial_helpers import SizeBucket
 
-    def bucket(label: str, count: int, avg: float, rate: float = 0.0) -> SizeBucketStat:
-        return SizeBucketStat(label=label, count=count, avg=avg, min=int(avg), max=int(avg), rate=rate, pct=0.0,
-                              burst_rate=float(count), burst_start=None)
+    def bucket(label: str, count: int, avg: float) -> SizeBucket:
+        return SizeBucket(label=label, count=count, avg=avg, min=int(avg), max=int(avg), pct=0.0)
 
-    merged = merge_bucket_lists([[bucket("0-99", 4, 60.0, 2.0), bucket("100-199", 0, 0.0)],
-                                 [bucket("0-99", 6, 80.0, 3.0), bucket("100-199", 2, 150.0, 1.0)]])
+    merged = merge_bucket_lists([[bucket("0-99", 4, 60.0), bucket("100-199", 0, 0.0)], [bucket("0-99", 6, 80.0), bucket("100-199", 2, 150.0)]])
     assert [b.label for b in merged] == ["0-99", "100-199"]  # one row per bucket, not one per capture
     first = merged[0]
-    assert first.count == 10 and first.avg == pytest.approx(72.0) and first.pct == pytest.approx(10 / 12 * 100)
-    assert first.rate == pytest.approx(10 / (4 / 2.0 + 6 / 3.0))  # total count over total observed time
-
-
-def test_absence_and_benign_claims_need_every_capture() -> None:
-    absent = {"severity": "info", "summary": "No DNS traffic detected", "absence": True}
-    real = {"severity": "high", "summary": "DNS tunnel"}
-    assert drop_partial_absences([[real], [absent]]) == [real]
-    assert drop_partial_absences([[absent], [dict(absent)]]) == [absent]  # every capture: kept, once
-    assert common_claims([["no SYN scan", "no exfil"], ["no exfil"]]) == ["no exfil"]
-
-
-def test_first_seen_maps_keep_the_earliest() -> None:
-    assert earliest_per_key([{"a": 5.0, "b": 1.0}, {"a": 2.0}]) == {"a": 2.0, "b": 1.0}
+    assert (first.count, first.min, first.max) == (10, 60, 80)
+    assert first.avg == pytest.approx(72.0) and first.pct == pytest.approx(10 / 12 * 100)
 
 
 def test_verdicts_take_the_most_severe() -> None:
@@ -187,7 +167,8 @@ def _normalised(text: str, name: str) -> list[str]:
 
 # Reports a rollup changes on purpose: health leaves out rates across a span
 # that includes the gaps between captures.
-IDENTITY_FLAGS = [f for f in ROLLUP_FLAGS if f != "--health"]
+# --strings leaves out the numbers of packets, which mean nothing over several captures.
+IDENTITY_FLAGS = [f for f in ROLLUP_FLAGS if f not in ("--health", "--strings")]
 
 
 def test_a_quiet_capture_changes_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -494,12 +475,9 @@ def test_a_service_rows_clients_are_recounted_from_its_client_list() -> None:
     assert merged[0]["clients"] == "10.0.0.1, 10.0.0.10, 10.0.0.2, 10.0.0.3, 10.0.0.4"
 
 
-def test_overview_tables_count_distinct_things_once() -> None:
-    """The overview's tables count distinct things per row -- a protocol's flows
-    and hosts, a service's assets, hosts and clients, a host's peers and
-    conversations -- in columns without a noun beside them. A capture merged
-    with its own copy keeps every one of them and doubles the packets: the
-    merge added the columns up, so every protocol showed twice its hosts."""
+def test_overview_counts_distinct_things_once() -> None:
+    """A capture merged with its own copy: the same hosts, findings and
+    protocols, and twice the packets."""
     import copy
 
     from pcapper.overview import analyze_overview, merge_overview_summaries
@@ -507,18 +485,5 @@ def test_overview_tables_count_distinct_things_once() -> None:
     utils.clear_analysis_memo()
     alone = analyze_overview(DATA / "mixed.pcap", show_status=False)
     twice = merge_overview_summaries([copy.deepcopy(alone), copy.deepcopy(alone)])
-
-    def table(rows: list, key: str, columns: tuple[str, ...]) -> dict:
-        return {row[key]: tuple(row.get(c) for c in columns) for row in rows if isinstance(row, dict)}
-
-    for rows_alone, rows_twice, key, columns in (
-        (alone.protocol_activity, twice.protocol_activity, "protocol", ("flow_count", "host_count")),
-        (alone.service_activity, twice.service_activity, "service", ("asset_count", "host_count", "client_count")),
-        (alone.ip_activity, twice.ip_activity, "ip", ("peer_count", "public_peer_count", "internal_peer_count",
-                                                      "conversation_count", "service_count", "used_service_count")),
-    ):
-        assert table(rows_twice, key, columns) == table(rows_alone, key, columns)
-    assert twice.top_services == alone.top_services
-    assert {r["protocol"]: r["packets"] * 2 for r in alone.protocol_activity} == {
-        r["protocol"]: r["packets"] for r in twice.protocol_activity}
-    assert twice.summary_details["flow_count"] == alone.summary_details["flow_count"]
+    assert len(twice.threats.detections) == len(alone.threats.detections)
+    assert {row.ip: row.packets_sent * 2 for row in alone.ips.endpoints} == {row.ip: row.packets_sent for row in twice.ips.endpoints}

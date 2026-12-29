@@ -1,136 +1,101 @@
-"""Rendered output for NFS: what each client did to which file, as which
-uid, and whether the server allowed it, the findings first. A client's
-AUTH_SYS machine name is its hostname, not a user. Procedures, status
-codes, sessions and the paths seen are -v detail."""
+"""Rendered output for NFS: what was planted, refused or given away, then who
+mounted what, and what was done to which file with the server's answer."""
 
 from __future__ import annotations
 
-import posixpath
 from collections import Counter
 
-from ..nfs import NfsFileOp, NfsSummary
+from ..nfs import NfsClient, NfsFileOp, NfsSummary, RpcService
 from . import _style as st
-from ._common import _conv_value
-from ._kv import counter_line, findings_for, sessions
-
-_REFUSED = {"ACCES", "PERM", "RPC_AUTH_ERROR", "ROFS"}
+from ._kv import counter_line, findings_for
 
 
-def _uid(uid: object) -> str:
-    if uid is None:
-        return "-"
-    return st.caution("root") if uid == 0 else str(uid)
+def _user(user: object) -> str:
+    return "-" if user is None else st.caution("0 (root)") if user == 0 else str(user)
 
 
-def _file(op: NfsFileOp) -> str:
-    """The file, where a rename or link went (in the default view relative to
-    the old name, so a cut column still shows the new extension), and what a
-    call set or moved."""
-    text = op.name
-    if op.target:
-        target = op.target
-        if op.action != "SYMLINK" and not st.verbose() and posixpath.dirname(target) == posixpath.dirname(op.name):
-            target = posixpath.basename(target)
-        text = f"{text} -> {target}"
-    extra = [op.detail] if op.detail else []
-    if op.action in ("READ", "WRITE"):
-        extra.append(st.size(op.bytes) + (f" in {op.calls} calls" if op.calls > 1 else ""))
-    return text + (f" ({'; '.join(extra)})" if extra else "")
+def _outcome(text: str) -> str:
+    return st.dim(text) if text.startswith("no answer") else st.caution(text) if text.startswith("refused") else text
 
 
-def _result(text: str) -> str:
-    if not text:
-        return st.dim("no reply")
-    return st.caution(text) if text in _REFUSED else text
+def _file(row: NfsFileOp) -> str:
+    """The file, where a rename or a link leads, and what was set or moved."""
+    moved = st.size(row.bytes) + (f" in {st.plural(row.call_count, 'call')}" if row.call_count > 1 else "") if row.action in ("read", "write") else ""
+    said = st.join([row.detail, moved], sep=", ")
+    return row.name + (f" -> {row.target}" if row.target else "") + (f" ({said})" if said else "")
+
+
+def _port(row: RpcService) -> str:
+    return str(row.port) if row.port else "none" if row.answer_count else st.dim("no answer captured")
+
+
+def _users(row: NfsClient) -> str:
+    return st.listing(["0 (root)" if user == 0 else str(user) for user in sorted(row.users)], 4) or "-"
 
 
 def render_nfs_summary(summary: NfsSummary) -> str:
     rep = st.Report("NFS", summary.path)
-    findings = findings_for(summary, ot=False)
-    if not summary.nfs_packets and not st.material(findings):
+    findings = findings_for(summary)
+    if not summary.message_count:
         return rep.absent("NFS traffic", summary.errors)
-    severity, text = st.verdict(findings, high="NFS activity to investigate", medium="NFS activity to review")
-    first = min((s.first_seen for s in summary.servers if s.first_seen), default=None)
-    last = max((s.last_seen for s in summary.servers if s.last_seen), default=None)
+    severity, text = st.verdict(findings, high="files on an export attacked", medium="NFS activity to review")
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.nfs_packets)} NFS packets",
-        st.plural(sum(summary.requests.values()), "call"),
-        ", ".join(f"{k} ({v})" for k, v in summary.versions.most_common()) if summary.versions else "",
-        st.ts_range(first, last) if first else "",
+        st.plural(summary.call_count, "call"), st.duration(summary.duration_seconds) if summary.duration_seconds else "",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    rep.scope(f"{st.plural(len(summary.clients), 'client')} -> {st.plural(len(summary.servers), 'server')}")
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    done = Counter(row.action for row in summary.files if row.outcome == "done")
+    clients, servers = {row.client for row in summary.clients}, {row.server for row in summary.clients}
+    rep.scope(st.join([
+        f"{st.plural(len(clients), 'client')} -> {st.plural(len(servers), 'server')}" if clients else "no NFS, only the port mapper",
+        st.top(summary.versions, None),
+        f"{st.plural(summary.unanswered_count, 'call')} without a captured answer" if summary.unanswered_count else "",
+    ]))
+    moved = [f"{label} {st.plural(done[action], 'file')}, {st.size(sum(row.bytes for row in summary.files if row.action == action))}"
+             for action, label in (("read", "read"), ("write", "wrote")) if done[action]]
+    others = (("create", "created"), ("delete", "deleted"), ("rename", "renamed"))
+    rep.scope(st.join(moved + [f"{st.count(done[action])} {label}" for action, label in others if done[action]]))
+    rep.errors(summary.errors)
     rep.findings(findings)
 
-    ops = sorted(summary.files, key=lambda o: (o.ts or 0.0))
-    # A clock time when every operation falls on one date (the headline
-    # gives it), and the file column gets what the others leave of the line.
-    one_day = len({st.ts(o.ts)[:10] for o in ops if o.ts}) <= 1
-
-    def _when(ts: object) -> str:
-        text = st.ts(ts)
-        return text[11:].rstrip("Z") if one_day and len(text) > 11 else text
-
-    rows = [[_when(o.ts), o.client_ip, _uid(o.uid), o.action, _file(o), _result(o.result)] for o in ops]
-    shown = rows[: st.DEFAULT_ROWS] if not st.verbose() else rows
-    header = ["Time", "Client", "UID", "Action", "File", "Result"]
-    others = sum(min(22, max([len(h)] + [st.visible_len(r[i]) for r in shown])) for i, h in enumerate(header) if i != 4)
-    rep.section("File activity", st.table(
-        header, rows, widths=(None, 22, None, None, max(30, st.LINE_WIDTH - others - 2 - 2 * 5), None),
-        noun="file operation",
-    ))
-    changes = Counter(o.action for o in ops if o.action not in ("READ", "WRITE"))
-    moved = {a: [o for o in ops if o.action == a] for a in ("READ", "WRITE")}
-    rep.section("Activity", st.kv([
-        ("Changes", ", ".join(f"{a} {n}" for a, n in changes.most_common())),
-        *[(label, f"{st.plural(len(rows), 'file')}, {st.size(sum(o.bytes for o in rows))}")
-          for label, rows in (("Reads", moved["READ"]), ("Writes", moved["WRITE"])) if rows],
-        ("Refused", ", ".join(f"{k} ({v})" for k, v in summary.status_codes.most_common() if k in _REFUSED)),
-    ]))
-
-    calls: Counter[str] = Counter()
-    clients_of: dict[str, set] = {}
-    for conv in summary.conversations:
-        calls[conv.client_ip] += int(conv.requests or 0)
-        calls[conv.server_ip] += int(conv.requests or 0)
-        clients_of.setdefault(conv.server_ip, set()).add(conv.client_ip)
     rep.section("Clients", st.table(
-        ["Client", "Host (AUTH_SYS)", "UIDs", "Versions", "Calls"],
-        [[c.ip, st.cut(", ".join(sorted(c.usernames)), 30) or "-",
-          st.cut(", ".join("0 (root)" if u == 0 else str(u) for u in sorted(c.uids)), 30) or "-",
-          ", ".join(sorted(c.versions)) or "-", st.count(calls[c.ip])]
-         for c in sorted(summary.clients, key=lambda c: -calls[c.ip])],
-        align="llllr", noun="client",
+        ["Client", "Calls itself", "Users it claims", "Server", "Version", "Calls", "Refused", "First", "Last"],
+        [[row.client, st.several(row.machines, 2) or "-", _users(row), row.server, st.several(row.versions, 3), st.count(row.call_count),
+          st.count(row.refused_count) if row.refused_count else "-", st.ts(row.first_seen), st.ts(row.last_seen)] for row in summary.clients],
+        align="lllllrrll", noun="client", spare=("Refused",), below={"Last": ()},
     ))
-    rep.section("Servers", st.table(
-        ["Server", "Versions", "Clients", "Calls", "Window"],
-        [[s.ip, ", ".join(sorted(s.versions)) or "-", st.count(len(clients_of.get(s.ip, ()))),
-          st.count(calls[s.ip]), st.ts_range(s.first_seen, s.last_seen)]
-         for s in sorted(summary.servers, key=lambda s: -calls[s.ip])],
-        align="llrrl", noun="server",
+    rep.section("Exports", st.table(
+        ["Server", "Path", "Open to"],
+        [[row.server, row.path, st.caution(row.open_to) if row.open_to == "everybody" else row.open_to]
+         for row in sorted(summary.exports, key=lambda row: (row.server, row.path))], noun="export",
     ))
+    rep.section("Mounts", st.table(
+        ["Time", "Packet", "Client", "Calls itself", "What", "Server", "Path", "Outcome"],
+        [[st.ts(row.ts), st.count(row.packet), row.client, row.machine or "-", row.what, row.server, row.path, _outcome(row.outcome)]
+         for row in summary.mounts],
+        align="lrllllll", noun="mount", spare=("Calls itself",),
+    ))
+    files = [_file(row) for row in summary.files]
+    rep.section("Files", st.table(
+        ["Time", "Packet", "Client", "User", "Action", "File", "Owner", "Outcome"],
+        [[st.ts(row.ts), st.count(row.packet), row.client, _user(row.user), row.action, file, row.owner or "-", _outcome(row.outcome)]
+         for row, file in zip(summary.files, files)],
+        align="lrllllll", noun="file operation", spare=("Owner",), keep=("File",), below={"File": files},
+    ))
+    rep.section("Services asked of port mappers", st.table(
+        ["Client", "Server", "Service", "Over", "Port", "Asked", "First"],
+        [[row.client, row.server, row.service, row.protocol or "-", _port(row), st.count(row.asked_count) if row.asked_count else "listed",
+          st.ts(row.first_seen)]
+         for row in sorted(summary.services, key=lambda row: (not row.port, row.client, row.server, row.service))],
+        align="lllllrl", noun="service",
+    ))
+    rep.section("Procedures and answers", st.kv([
+        counter_line("Procedures", summary.procedures, None), counter_line("Answers", summary.outcomes, None)]), detail=True)
 
-    all_cmds = sorted(set(summary.requests) | set(summary.responses))
-    rep.section("Procedures", st.table(
-        ["Procedure", "Requests", "Responses"],
-        [[c, st.count(summary.requests.get(c, 0)), st.count(summary.responses.get(c, 0))] for c in all_cmds],
-        align="lrr", max_rows=None,
-    ) + st.kv([counter_line("Status codes", summary.status_codes, None)]), detail=True)
-    rep.section("Sessions", sessions(summary.conversations, max_rows=None, extra_cols=[
-        ("Requests", lambda c: _conv_value(c, "requests") or 0), ("Responses", lambda c: _conv_value(c, "responses") or 0)]),
-        detail=True)
-    rep.section("Paths", st.bullets(summary.artifacts or [], max_items=None), detail=True)
-    rep.section("Capture", st.kv([("Total packets", st.count(summary.total_packets)),
-                                  ("GIDs", "; ".join(f"{c.ip}: {', '.join(str(g) for g in sorted(c.gids))}"
-                                                     for c in summary.clients if getattr(c, "gids", None)))]), detail=True)
-
-    if not st.material(findings):
-        busiest = next(iter(sorted(summary.clients, key=lambda c: -calls[c.ip])), None)
-        if busiest is not None:
-            rep.chain(
-                (f"--hostdetails -ip {busiest.ip}", "the client behind the file activity"),
-                (f"--timeline -ip {busiest.ip}", "what it did around it"),
-                ("--files", "the files moved, beside the other protocols'"),
-            )
+    host = st.focus_host(findings)
+    searched = any(finding.title == "RPC service looked for on many hosts" for finding in findings)
+    rep.chain(
+        (f"--timeline -ip {host}", "what it did before and after") if host and st.material(findings) else None,
+        ("--files", "the files beside those of the other protocols") if summary.files else None,
+        ("--scan", "whether the same client asked for other ports, too") if searched else None,
+    )
     return rep.render()

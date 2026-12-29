@@ -1,213 +1,182 @@
+"""--goose: who publishes what, how the states change, and messages that the
+publisher didn't send."""
+
 from __future__ import annotations
 
-import struct
-from pathlib import Path
+import pytest
+from ot_talk import CLIENT, CLIENT_MAC, GOOSE_GROUP, OTHER_MAC, T0, ber, ether, goose, rgoose, save, told, udp
 
-from scapy.layers.l2 import Dot1Q, Ether
-from scapy.packet import Raw
+from pcapper import goose as module
+from pcapper.goose import analyze_goose, parse_rgoose
+from pcapper.reporting.goose import render_goose_summary
+from pcapper.rollup import merge_generic_rollup_summaries
+from pcapper.threats import analyze_threats
 
-from pcapper.goose import (
-    _decode_all_data,
-    _decode_bit_string,
-    _parse_goose_payload,
-    analyze_goose,
-)
-from test_review_batches import T0, _write
+ON, OFF = ber(0x83, b"\1"), ber(0x83, b"\0")
+FORGED = ("HIGH", "GOOSE messages forged", CLIENT_MAC, GOOSE_GROUP)
 
 
-def _tlv(tag: int, value: bytes) -> bytes:
-    length = len(value)
-    if length < 0x80:
-        return bytes((tag, length)) + value
-    encoded_length = length.to_bytes((length.bit_length() + 7) // 8, "big")
-    return bytes((tag, 0x80 | len(encoded_length))) + encoded_length + value
+def _said(*messages: bytes, **how) -> list:
+    return ether(0x88B8, [("*", message) for message in messages], **{"group": GOOSE_GROUP, **how})
 
 
-def _goose_payload(
-    *,
-    all_data: bytes = b"",
-    st_num: int = 1,
-    sq_num: int = 0,
-    appid: int = 1,
-    simulation: bool = False,
-) -> bytes:
-    fields = b"".join(
-        (
-            _tlv(0x80, b"IED1/LLN0$GO$gcb1"),
-            _tlv(0x81, (1000).to_bytes(2, "big")),
-            _tlv(0x82, b"IED1/LLN0$dataset1"),
-            _tlv(0x83, b"IED1-goose"),
-            _tlv(0x85, st_num.to_bytes(4, "big")),
-            _tlv(0x86, sq_num.to_bytes(4, "big")),
-            _tlv(0x87, b"\x01" if simulation else b"\x00"),
-            _tlv(0x88, b"\x01"),
-            _tlv(0x89, b"\x00"),
-            _tlv(0x8A, b"\x01"),
-            _tlv(0xAB, all_data),
-        )
-    )
-    pdu = _tlv(0x61, fields)
-    return appid.to_bytes(2, "big") + (8 + len(pdu)).to_bytes(2, "big") + b"\x00" * 4 + pdu
+def _read(folder, *conversations: list, name: str = "talk.pcap"):
+    return analyze_goose(save(folder, *conversations, name=name), show_status=False)
 
 
-def _goose_packet(
-    payload: bytes,
-    *,
-    tagged: bool = False,
-    src_mac: str = "02:00:00:00:00:10",
-):
-    ethernet = Ether(src=src_mac, dst="01:0c:cd:01:00:01")
-    if tagged:
-        return ethernet / Dot1Q(vlan=100, type=0x88B8) / Raw(load=payload)
-    return Ether(src=ethernet.src, dst=ethernet.dst, type=0x88B8) / Raw(
-        load=payload
-    )
+def test_states_and_what_changed(tmp_path) -> None:
+    analysis = _read(tmp_path, _said(goose(1, 7, OFF, ber(0x85, b"\5")), goose(1, 8, OFF, ber(0x85, b"\5")), goose(2, 0, ON, ber(0x85, b"\7")),
+                                     goose(2, 1, ON, ber(0x85, b"\7")), goose(2, 4, ON, ber(0x85, b"\7")), vlan=True))
+    (row,) = analysis.publishers
+    assert (row.control_block, row.publisher, row.group, row.app_id, row.frames, row.missing_count) == ("IED1/LLN0$GO$gcb1", CLIENT_MAC, GOOSE_GROUP,
+        "0x0001", 5, 2)
+    assert (row.min_state, row.max_state, row.change_count, row.values) == (1, 2, 1, ["on", "7"])
+    assert [(change.state, change.what, change.packet) for change in analysis.changes] == [("2", "entry 1: off -> on, entry 2: 5 -> 7", 3)]
+    assert not analysis.anomalies and not analysis.errors
 
 
-def test_all_data_uses_iec61850_tags_without_overwriting_goid() -> None:
-    data = _tlv(0x83, b"\x01") + _tlv(0x85, b"\xff")
-    info = _parse_goose_payload(_goose_payload(all_data=data))
-
-    assert info["goID"] == "IED1-goose"
-    assert info["allData_values"] == [("boolean", "true"), ("integer", "-1")]
-
-
-def test_goose_decoder_handles_constructed_arrays_and_structures() -> None:
-    data = _tlv(0xA2, _tlv(0x83, b"\x00") + _tlv(0x86, b"\x05"))
-
-    assert _decode_all_data(data) == [("boolean", "false"), ("unsigned", "5")]
-
-
-def test_goose_decoder_handles_mms_float_and_visible_string() -> None:
-    single = b"\x08" + struct.pack(">f", 1.5)
-    double = b"\x0b" + struct.pack(">d", -2.25)
-    values = _decode_all_data(
-        _tlv(0x87, single)
-        + _tlv(0x87, double)
-        + _tlv(0x8A, b"breaker-open")
-    )
-
-    assert values == [
-        ("float", "1.5"),
-        ("float", "-2.25"),
-        ("visible-string", "breaker-open"),
-    ]
-    assert _decode_bit_string(b"\x08\xff") == ""
+@pytest.mark.parametrize("strange, title, text", [
+    ([goose(2, 0, ON)], "forged", "1 message in state 2 (entry 1: off -> on), while the publisher went on with state 1"),
+    ([goose(2, 0, ON), goose(2, 1, ON)], "forged", "2 messages in state 2"),
+    ([goose(9_999, 6, OFF)], "forged", "1 message in state 9,999 (the same values)"),
+    ([goose(1, 0)], "replayed", "1 message in state 1"),
+])
+def test_messages_that_the_publisher_did_not_send(tmp_path, strange, title, text) -> None:
+    """The publisher goes on with its own numbers, so the others aren't its."""
+    analysis = _read(tmp_path, _said(goose(1, 0), goose(1, 1), goose(1, 2), *strange, goose(1, 3), goose(1, 4)))
+    (finding,) = analysis.anomalies
+    assert (finding.severity, finding.title, finding.src, finding.dst, finding.attack) == ("HIGH", f"GOOSE messages {title}", CLIENT_MAC, GOOSE_GROUP,
+        "T1692.002")
+    assert text in finding.description and finding.ts == T0 + 3 and finding.evidence[0].startswith("packet 4: state ")
+    assert not analysis.changes and analysis.publishers[0].max_state == 1
 
 
-def test_vlan_tagged_goose_is_analyzed(tmp_path: Path) -> None:
-    packet = _goose_packet(_goose_payload(), tagged=True)
-    packet.time = T0
-    pcap = _write(tmp_path, "goose_vlan.pcap", [packet])
-
-    result = analyze_goose(pcap, show_status=False)
-
-    assert result.goose_packets == 1
-    assert result.gocb_refs["IED1/LLN0$GO$gcb1"] == 1
+def test_forged_messages_in_between_all_the_time(tmp_path) -> None:
+    said = [message for number in range(5) for message in (goose(1, number), goose(5, number, ON))]
+    (finding,) = _read(tmp_path, _said(*said, goose(1, 5))).anomalies
+    assert finding.description.startswith("IED1/LLN0$GO$gcb1: 5 messages in state 5 (entry 1: off -> on)")
 
 
-def test_declared_goose_length_excludes_ethernet_padding(tmp_path: Path) -> None:
-    data = _tlv(0x83, b"\x01")
-    payload = _goose_payload(all_data=data)
-    packet = _goose_packet(payload + b"\xff" * 20)
-    packet.time = T0
-    pcap = _write(tmp_path, "goose_padding.pcap", [packet])
-
-    result = analyze_goose(pcap, show_status=False)
-
-    assert result.all_data_lengths == {3: 1}
-    assert result.data_value_samples["boolean=true"] == 1
+def test_a_number_used_twice_and_a_value_taken_back(tmp_path) -> None:
+    twice = _read(tmp_path, _said(goose(1, 0), goose(1, 1), goose(1, 1, ON), goose(1, 2), goose(1, 3)))
+    assert told(twice) == [FORGED] and "used twice" in twice.anomalies[0].description
+    back = _read(tmp_path, _said(goose(1, 0), goose(1, 1), goose(1, 2, ON), goose(1, 3), goose(1, 4)), name="back.pcap")
+    assert told(back) == [FORGED] and "taken back" in back.anomalies[0].description
 
 
-def test_truncated_goose_pdu_is_reported_and_not_parsed(tmp_path: Path) -> None:
-    payload = _goose_payload()
-    packet = _goose_packet(payload[:-2])
-    packet.time = T0
-    pcap = _write(tmp_path, "goose_truncated.pcap", [packet])
-
-    result = analyze_goose(pcap, show_status=False)
-
-    assert result.goose_packets == 1
-    assert not result.gocb_refs
-    assert any("declared length" in error for error in result.errors)
+def test_values_without_a_new_state(tmp_path) -> None:
+    stays = _read(tmp_path, _said(goose(1, 0), goose(1, 1), goose(1, 2, ON), goose(1, 3, ON), goose(1, 4, ON)))
+    assert told(stays) == [("MEDIUM", "GOOSE values changed without a new state", CLIENT_MAC, GOOSE_GROUP)]
+    early = _read(tmp_path, _said(goose(1, 0), goose(1, 1, ON), goose(2, 0, ON), goose(2, 1, ON)), name="early.pcap")
+    assert not early.anomalies  # one message before its state: untidy, no more
+    measured = _read(tmp_path, _said(*[goose(1, number, ber(0x85, bytes((number,)))) for number in range(9)]), name="measured.pcap")
+    assert not measured.anomalies
 
 
-def test_state_counter_reset_after_tal_expiry_is_not_flagged(tmp_path: Path) -> None:
-    packets = [
-        _goose_packet(_goose_payload(st_num=7, sq_num=5)),
-        _goose_packet(_goose_payload(st_num=1, sq_num=0)),
-    ]
-    packets[0].time = T0
-    packets[1].time = T0 + 2
-    pcap = _write(tmp_path, "goose_reboot.pcap", packets)
-
-    result = analyze_goose(pcap, show_status=False)
-
-    assert not any(
-        detection["summary"] in {"GOOSE State Number Decrease", "GOOSE Sequence Reset"}
-        for detection in result.detections
-    )
+def test_a_second_sender_and_a_flood(tmp_path) -> None:
+    analysis = _read(tmp_path, _said(*[goose(1, number) for number in range(6)]), _said(goose(3, 0, ON), client=OTHER_MAC, at=T0 + 2.5))
+    assert told(analysis) == [("HIGH", "Second sender of a GOOSE control block", OTHER_MAC, GOOSE_GROUP)]
+    assert "the publisher" not in analysis.anomalies[0].description and CLIENT_MAC in analysis.anomalies[0].description
+    flood = _read(tmp_path, _said(goose(1, 0), goose(1, 1), at=T0), _said(*[goose(0, number) for number in range(1_200)], at=T0 + 0.5, every=0.001),
+                  _said(goose(1, 2), at=T0 + 1.1), name="flood.pcap")
+    (finding,) = flood.anomalies
+    assert (finding.title, finding.attack) == ("GOOSE flood",
+                                               "T0814") and "1,200 messages within 1.2 s, while the publisher went on with state 1" in finding.description
 
 
-def test_same_gocbref_on_distinct_appids_is_not_false_spoofing(tmp_path: Path) -> None:
-    packets = [
-        _goose_packet(_goose_payload(appid=1), src_mac="02:00:00:00:00:10"),
-        _goose_packet(_goose_payload(appid=2), src_mac="02:00:00:00:00:20"),
-    ]
-    for index, packet in enumerate(packets):
-        packet.time = T0 + index * 0.1
-    pcap = _write(tmp_path, "goose_distinct_appid.pcap", packets)
-
-    result = analyze_goose(pcap, show_status=False)
-
-    assert not any(
-        detection["summary"] == "GOOSE Publisher Spoofing"
-        for detection in result.detections
-    )
+def test_other_blocks_are_other_publishers_business(tmp_path) -> None:
+    """Another APPID or control block has numbers of its own."""
+    analysis = _read(tmp_path, _said(goose(5, 0), goose(5, 1)), _said(goose(1, 0, app_id=2), goose(1, 0, block="IED1/LLN0$GO$gcb2"), client=OTHER_MAC,
+        at=T0 + 0.5))
+    assert len(analysis.publishers) == 3 and not analysis.anomalies
 
 
-def test_detection_storage_is_bounded_and_reported(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr("pcapper.goose.MAX_GOOSE_DETECTIONS", 1)
-    packet = _goose_packet(_goose_payload(simulation=True))
-    packet.time = T0
-    pcap = _write(tmp_path, "goose_detection_limit.pcap", [packet])
-
-    result = analyze_goose(pcap, show_status=False)
-
-    assert len(result.detections) == 1
-    assert result.detections[0]["summary"] == "GOOSE Simulation/Test Bit Set"
-    assert any("detection record limit" in error for error in result.errors)
-
-
-def _stream(tmp_path: Path, name: str, frames: list[tuple[int, int, bool]]):
-    """(stNum, sqNum, boolean value) frames from one publisher, 10 ms apart,
-    padded with steady frames so a change is rare for the stream."""
-    steady = [(1, i, False) for i in range(40)]
-    pkts = []
-    for i, (st, sq, value) in enumerate(steady + frames):
-        pkt = _goose_packet(_goose_payload(all_data=_tlv(0x83, b"\x01" if value else b"\x00"), st_num=st, sq_num=sq))
-        pkt.time = T0 + i / 100
-        pkts.append(pkt)
-    return analyze_goose(_write(tmp_path, name, pkts), show_status=False)
+def test_a_restart_a_new_configuration_and_a_test(tmp_path) -> None:
+    restart = _read(tmp_path, _said(goose(7, 41), goose(7, 42), goose(1, 0), goose(1, 1), goose(1, 2)))
+    (finding,) = restart.anomalies
+    assert (finding.severity, finding.title, finding.src, finding.dst, finding.attack) == ("MEDIUM", "GOOSE publisher restarted", "", CLIENT_MAC, "")
+    assert finding.description == "IED1/LLN0$GO$gcb1: state 1, number 0 after state 7, number 42"
+    changed = _read(tmp_path, _said(goose(1, 0), goose(1, 1), goose(2, 0, revision=2), goose(2, 1, revision=2)), name="changed.pcap")
+    assert told(changed) == [("MEDIUM", "GOOSE configuration changed", "", CLIENT_MAC)]
+    tested = _read(tmp_path, _said(goose(1, 0), goose(1, 1)), _said(goose(1, 0, ON, simulated=True), client=OTHER_MAC, at=T0 + 0.5),
+                   name="tested.pcap")
+    assert told(tested) == [("MEDIUM", "Simulated GOOSE messages", OTHER_MAC, GOOSE_GROUP)]
+    unready = _read(tmp_path, _said(goose(1, 0, uncommissioned=True)), name="unready.pcap")
+    assert told(unready) == [("LOW", "GOOSE control block not commissioned", "", CLIENT_MAC)]
 
 
-def _grades(result) -> dict[str, str]:
-    return {str(d["summary"]): str(d["severity"]) for d in result.detections if d["severity"] != "info"}
+def test_what_is_no_attack(tmp_path) -> None:
+    messages = [goose(1, number) for number in range(4)]
+    copies = _said(*[message for message in messages for _ in range(2)], every=0.01)  # captured on two ports
+    assert not _read(tmp_path, copies).anomalies
+    silent = _read(tmp_path, _said(goose(1, 0), goose(1, 1)), _said(goose(700, 12), goose(700, 13), at=T0 + 3_600), name="silent.pcap")
+    assert not silent.anomalies and silent.changes[0].state == "700"  # nobody looked for an hour
 
 
-def test_value_sent_one_frame_before_the_stnum_increment_is_sequencing(tmp_path: Path) -> None:
-    # The Sample_File_GOOSE pattern: new value under stNum 1, then stNum 2 carries it.
-    grades = _grades(_stream(tmp_path, "early.pcap", [(1, 40, True), (2, 0, True), (2, 1, True)]))
-    assert grades == {"GOOSE publisher sends values before raising stNum": "low"}
+def test_messages_cut_short_or_damaged(tmp_path) -> None:
+    whole = goose(1, 0)
+    huge = goose(1, 0).replace(b"\x85\x04" + bytes(3) + b"\1", b"\x85\x04\xff\xff\xff\xff")
+    analysis = _read(tmp_path, _said(whole[:40], b"\0\1\0\x04", bytes(46), huge))
+    assert analysis.goose_packets == 4 and "3 GOOSE messages not read" in analysis.errors[0]
+    assert analysis.publishers[0].max_state == 0xFFFFFFFF
 
 
-def test_value_that_reverts_inside_the_state_is_manipulation(tmp_path: Path) -> None:
-    grades = _grades(_stream(tmp_path, "reverted.pcap", [(1, 40, True), (1, 41, False), (1, 42, False)]))
-    assert grades.get("GOOSE data manipulation (value changed without stNum increment)") == "high"
+def _routed(*datagrams: bytes, port: int = 102, **how) -> list:
+    return udp(port, [("c", datagram) for datagram in datagrams], device="232.0.2.3", **how)
 
 
-def test_value_that_stays_without_an_increment_is_medium(tmp_path: Path) -> None:
-    grades = _grades(_stream(tmp_path, "kept.pcap", [(1, 40, True), (1, 41, True), (1, 42, True)]))
-    assert grades.get("GOOSE value changed without stNum increment") == "warning"
+def _pdu(*args, **how) -> bytes:
+    return goose(*args, **how)[8:]
+
+
+def test_the_routed_form(tmp_path) -> None:
+    session = parse_rgoose(rgoose(98, _pdu(11, 98)))
+    assert session is not None and (session.session_id, session.spdu_number, session.key_id, len(session.signature)) == (0xA1, 98, 7, 16)
+    assert parse_rgoose(b"\x01\x40\xa1" + bytes(40)) is None
+    analysis = _read(tmp_path, _routed(*[rgoose(number, _pdu(11, number), own_length=number % 2 == 0) for number in range(5)]))
+    assert (analysis.goose_packets, analysis.publishers[0].marks, analysis.publishers[0].publisher) == (5, "routed", CLIENT)
+    (row,) = analysis.routed
+    assert (row.group, row.port, row.messages, row.signed_count, row.key_ids) == ("232.0.2.3", "UDP 102", 5, 5, ["7"]) and not analysis.anomalies
+
+
+def test_a_frame_inside_and_encrypted_ones(tmp_path) -> None:
+    frame = bytes(6) + bytes.fromhex(OTHER_MAC.replace(":", "")) + b"\x81\0\0\1\x88\xb8" + goose(1, 0)
+    analysis = _read(tmp_path, _routed(rgoose(1, frame, kind=0x83), rgoose(2, b"\x60\0", kind=0x82)), name="tunnel.pcap")
+    assert [row.publisher for row in analysis.publishers] == [f"{CLIENT} ({OTHER_MAC})"] and analysis.routed[0].sv_count == 1
+    sealed = bytearray(rgoose(3, _pdu(1, 0), vector=b"\1" * 12))
+    sealed[43] ^= 0x55  # the first tag: encrypted, it is none
+    assert _read(tmp_path, _routed(bytes(sealed)), name="sealed.pcap").routed[0].encrypted_count == 1
+
+
+def test_routed_messages_again_out_of_order_and_unsigned(tmp_path) -> None:
+    order = _read(tmp_path, _routed(*[rgoose(number, _pdu(16, number)) for number in (150, 152, 151, 153)]))
+    assert not order.anomalies
+    again = _read(tmp_path, _routed(rgoose(150, _pdu(16, 150)), rgoose(151, _pdu(17, 0, ON)), rgoose(150, _pdu(16, 150))), name="again.pcap")
+    assert told(again) == [("HIGH", "R-GOOSE messages replayed", CLIENT, "232.0.2.3")]
+    unsigned = _read(tmp_path, _routed(rgoose(1, _pdu(1, 0), signed=False), rgoose(2, _pdu(1, 1))), name="unsigned.pcap")
+    assert told(unsigned) == [("LOW", "R-GOOSE without a signature", CLIENT, "232.0.2.3")] and "1 of 2 messages" in unsigned.anomalies[0].description
+
+
+def test_routed_to_a_public_address_and_another_port(tmp_path) -> None:
+    analysis = _read(tmp_path, udp(8694, [("c", rgoose(1, _pdu(1, 0)))], device="93.184.216.34"))
+    assert [row[:2] for row in told(analysis)] == [("HIGH", "R-GOOSE exposure to a public IP"), ("MEDIUM", "R-GOOSE on an unusual port")]
+
+
+def test_more_changes_than_are_kept(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(module, "_MOST_CHANGES", 2)
+    analysis = _read(tmp_path, _said(*[goose(state, 0, (OFF, ON)[state % 2]) for state in range(1, 6)]))
+    assert len(analysis.changes) == 2 and "PCAPPER_MAX_GOOSE_CHANGES" in analysis.errors[0]
+
+
+def test_the_report_alone_and_merged(tmp_path) -> None:
+    said = [goose(1, 0), goose(1, 1), goose(9_999, 0, ON), goose(1, 2)]
+    path = save(tmp_path, _said(*said), name="first.pcap")
+    first, second = analyze_goose(path, show_status=False), _read(tmp_path, _said(goose(1, 3), goose(2, 0, ON), at=T0 + 10), name="second.pcap")
+    text = render_goose_summary(first)
+    for piece in ("GOOSE messages forged", "T1692.002", "1 publisher -> 1 group", "IED1/LLN0$GO$gcb1"):
+        assert piece in text
+    merged = merge_generic_rollup_summaries([first, second])
+    assert [(row.frames, row.min_state, row.max_state) for row in merged.publishers] == [(6, 1, 2)] and len(merged.changes) == 1
+    assert "6 GOOSE messages" in render_goose_summary(merged)
+    rows = [row for row in analyze_threats(path, show_status=False).detections if row["source"] == "GOOSE"]
+    assert [(row["severity"], row["src"]) for row in rows] == [("high", CLIENT_MAC)]

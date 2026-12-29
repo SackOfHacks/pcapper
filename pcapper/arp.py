@@ -1,22 +1,38 @@
+"""ARP: who has which address, who looks for whom, and who lies about it.
+
+ARP carries no proof of anything, but a host that poisons its neighbours
+contradicts itself. It tells A that it is B and tells B that it is A. Or it
+says that it is the router and asks where the router is, since it has to pass
+the traffic on. And it says so unasked, over and over, because the real owner
+answers too. A server with several addresses, a router that answers for others
+(proxy ARP) or a virtual machine behind its host's network card does none of
+this.
+
+The gateway is no guess either: its MAC carries the packets of hosts that are
+not on this network.
+"""
+
 from __future__ import annotations
 
-
-import math
+import ipaddress
 import re
-from collections import Counter, defaultdict, deque
+import socket
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, NamedTuple, Optional
 
+from .ipmac import mac_manufacturer
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import iter_packets
+from .pcap_cache import frame_number, iter_packets
 from .textscan import SuffixedRun
-from .utils import is_private_ip as _is_private_ipv4, memoize_analysis, safe_float
+from .utils import arp_ends, format_duration, gateway_macs, memoize_analysis, plural, safe_float
 
 try:
-    from scapy.layers.l2 import ARP  # type: ignore
+    from scapy.layers.inet import IP  # type: ignore
+    from scapy.layers.l2 import ARP, Dot1Q, Ether  # type: ignore
 except Exception:
-    ARP = None  # type: ignore
+    ARP = Dot1Q = Ether = IP = None  # type: ignore
 
 
 _FILENAME_RE = SuffixedRun(
@@ -26,24 +42,35 @@ _FILENAME_RE = SuffixedRun(
 )
 _PRINTABLE_RUN_RE = re.compile(r"[ -~]{6,}")
 
-_VIRTUAL_MAC_PREFIXES = (
-    "00:00:5e:00:01",  # VRRP
-    "00:00:5e:00:02",  # CARP
-    "00:00:0c:07:ac",  # HSRP
-)
-_OPCODE_NAMES = {
-    1: "Request",
-    2: "Reply",
-    3: "RARP Request",
-    4: "RARP Reply",
-    8: "InARP Request",
-    9: "InARP Reply",
+_OPERATIONS = {
+    1: "Request", 2: "Reply", 3: "RARP request", 4: "RARP reply", 5: "DRARP request", 6: "DRARP reply",
+    7: "DRARP error", 8: "InARP request", 9: "InARP reply",
 }
+_NOBODY = "0.0.0.0"
 _ZERO_MAC = "00:00:00:00:00:00"
-_BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
-# Outstanding requests remembered per (requester, target) for reply-latency
-# measurement; a sweep that never gets answers must not grow without bound.
-_MAX_PENDING_REQUESTS_PER_PAIR = 64
+_EVERYONE = "ff:ff:ff:ff:ff:ff"
+_VIRTUAL_MACS = (
+    "00:00:5e:00:01", "00:00:5e:00:02",  # VRRP and CARP
+    "00:00:0c:07:ac", "00:00:0c:9f:f", "00:05:73:a0:0",  # HSRP: v1, v2, v2 for IPv6
+    "00:07:b4",  # GLBP
+)
+
+_ANSWER_WITHIN = 5.0  # seconds after which a reply no longer answers the request
+_INSISTS = 3  # unasked claims of an address that belongs to another
+_KEEPS_TELLING = 5  # unasked replies of one host to another before their rhythm says something
+_TELLS_EVERY = 30.0  # seconds: poisoning tools repeat themselves every 1 to 10
+_SWEEP = 16  # addresses that did not answer
+_SWEEP_FAST = 32  # of them, first asked for within a minute, in any order
+_SWEEP_RUN = 64  # consecutive addresses, however slowly
+_STORM = 300  # ARP packets within one second
+_ASKS_AGAIN = 10.0  # seconds: who got an answer keeps it for longer
+_NEIGHBOURS = 8  # how far apart the MACs of one device's network cards are
+_VMWARE = ("00:0c:29", "00:50:56")  # numbers a machine's cards in steps of ten
+
+# Limits: a table that is full takes no new entry (and says so).
+_MAX_ROWS = 100_000
+_MAX_TIMES = 5_000
+_MAX_CARRIED = 200_000
 
 
 @dataclass
@@ -59,95 +86,139 @@ class ArpConversation:
 
 
 @dataclass
-class ArpSession:
-    client_ip: str
-    server_ip: str
-    requests: int = 0
-    replies: int = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-
-@dataclass
-class ArpArtifact:
-    kind: str
-    detail: str
-    src: str
-    dst: str
-    ts: float
-
-
-@dataclass
-class ArpAnomaly:
-    severity: str
-    title: str
-    description: str
-    src: str
-    dst: str
-    ts: float
-
-
-@dataclass
 class ArpSummary:
     path: Path
-    duration: float = 0.0
-    # When the traffic starts and ends: -summarize spans them (a duration
-    # alone could only be added up, as if the captures never overlapped).
-    first_seen: float | None = None
-    last_seen: float | None = None
     total_packets: int = 0
     arp_packets: int = 0
     arp_requests: int = 0
     arp_replies: int = 0
-    gratuitous_arp: int = 0
-    arp_probes: int = 0
-    unsolicited_replies: int = 0
+    unsolicited_replies: int = 0  # nobody had asked for them
+    gratuitous_arp: int = 0  # a host announces its own address
+    arp_probes: int = 0  # a host asks whether an address is free (RFC 5227)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration: float = 0.0
+    peak_pps: int = 0  # packets in the busiest second
+    gateway_ip: str = ""
+    gateway_mac: str = ""
+    operations: Counter[str] = field(default_factory=Counter)
     src_ips: Counter[str] = field(default_factory=Counter)
     dst_ips: Counter[str] = field(default_factory=Counter)
     src_macs: Counter[str] = field(default_factory=Counter)
-    dst_macs: Counter[str] = field(default_factory=Counter)
-    opcode_counts: Counter[str] = field(default_factory=Counter)
-    response_codes: Counter[str] = field(default_factory=Counter)
-    request_summary: Counter[str] = field(default_factory=Counter)
-    server_details: Counter[str] = field(default_factory=Counter)
-    client_details: Counter[str] = field(default_factory=Counter)
-    client_versions: Counter[str] = field(default_factory=Counter)
-    server_versions: Counter[str] = field(default_factory=Counter)
-    plaintext_observed: Counter[str] = field(default_factory=Counter)
-    files_discovered: list[str] = field(default_factory=list)
+    hosts: list[dict[str, object]] = field(default_factory=list)  # one row for each address and its MAC
+    contested: list[dict[str, object]] = field(default_factory=list)  # addresses that several MACs claim
+    sweeps: list[dict[str, object]] = field(default_factory=list)
+    silent: list[dict[str, object]] = field(default_factory=list)  # asked for, never answered
     conversations: list[ArpConversation] = field(default_factory=list)
-    sessions: list[ArpSession] = field(default_factory=list)
-    artifacts: list[ArpArtifact] = field(default_factory=list)
-    timeline: list[ArpArtifact] = field(default_factory=list)
-    anomalies: list[ArpAnomaly] = field(default_factory=list)
-    threats: Counter[str] = field(default_factory=Counter)
-    benign_indicators: Counter[str] = field(default_factory=Counter)
-    risk_factors: Counter[str] = field(default_factory=Counter)
-    gateway_ip: str = ""
-    gateway_mac_candidates: Counter[str] = field(default_factory=Counter)
-    victim_conflicts: dict[str, Counter[str]] = field(default_factory=dict)
-    proxy_arp_candidates: list[dict[str, object]] = field(default_factory=list)
-    pps_by_source: dict[str, float] = field(default_factory=dict)
     reply_latency_summary: dict[str, float] = field(default_factory=dict)
-    deterministic_checks: dict[str, list[str]] = field(default_factory=dict)
-    rate_peaks: dict[str, float] = field(default_factory=dict)
-    anomalies_dropped: int = 0
+    plaintext_observed: Counter[str] = field(default_factory=Counter)  # in the padding
+    files_discovered: list[str] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
-def _opcode_name(op: int) -> str:
-    return _OPCODE_NAMES.get(op, f"Opcode {op}")
+class _Frame(NamedTuple):
+    op: int
+    src_ip: str
+    src_mac: str
+    dst_ip: str
+    dst_mac: str
+    ts: Optional[float]
+    packet: int
 
 
-def _version_label(hwtype: int, ptype: int) -> str:
-    if hwtype == 1 and ptype == 0x0800:
-        return "Ethernet/IPv4"
-    if hwtype == 1 and ptype == 0x86DD:
-        return "Ethernet/IPv6"
-    return f"hw={hwtype},ptype=0x{ptype:04x}"
+@dataclass
+class _Claim:
+    """"This address is at this MAC", as that MAC says it."""
+
+    ip: str
+    mac: str
+    requests: int = 0  # as the sender of a request
+    replies: int = 0
+    announced: int = 0
+    unasked: int = 0
+    first: Optional[float] = None
+    last: Optional[float] = None
+    told: dict[str, list[float]] = field(default_factory=dict)  # who was told unasked, and when
+    packets: list[int] = field(default_factory=list)  # the first unasked replies
+
+    @property
+    def total(self) -> int:
+        return self.requests + self.replies + self.announced
+
+    @property
+    def insists(self) -> bool:
+        """Whether it is mostly said unasked. An address of its own is what a
+        host asks as, and what it answers for when somebody asks."""
+        return self.unasked > 0 and self.unasked >= self.requests and 2 * self.unasked >= self.replies
 
 
-def _extract_trailer_strings(arp_layer: object) -> list[str]:
+def _is_virtual(mac: str) -> bool:
+    return mac.startswith(_VIRTUAL_MACS)
+
+
+def _one_device(one: str, other: str) -> bool:
+    """Whether two MACs are numbered like the network cards of one device."""
+    try:
+        apart = abs(int(one.replace(":", ""), 16) - int(other.replace(":", ""), 16))
+    except ValueError:
+        return False
+    return apart <= _NEIGHBOURS or (one.startswith(_VMWARE) and apart <= 90 and apart % 10 == 0)
+
+
+def _named(mac: str) -> str:
+    vendor = (mac_manufacturer(mac) or "").split(",")[0].strip("- ")
+    return f"{mac} ({vendor})" if vendor else mac
+
+
+def _order(address: str) -> int:
+    try:
+        return int(ipaddress.IPv4Address(address))
+    except ValueError:
+        return -1
+
+
+def _listed(addresses: Iterable[str], most: int = 3) -> str:
+    rows = sorted(set(addresses), key=_order)
+    return ", ".join(rows[:most]) + (f" and {len(rows) - most:,} more" if len(rows) > most else "")
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2.0
+
+
+def _longest_run(addresses: Iterable[str]) -> int:
+    numbers = sorted(_order(address) for address in addresses)
+    best = run = 1
+    for one, other in zip(numbers, numbers[1:]):
+        run = run + 1 if other == one + 1 else 1
+        best = max(best, run)
+    return best
+
+
+def _range(addresses: Iterable[str]) -> str:
+    """``10.0.0.1 – 10.0.0.254``: where most of the addresses lie."""
+    networks: dict[str, list[str]] = defaultdict(list)
+    for address in addresses:
+        networks[address.rpartition(".")[0]].append(address)
+    main = sorted(max(networks.values(), key=len), key=_order)
+    others = sum(map(len, networks.values())) - len(main)
+    return f"{main[0]} – {main[-1]}" + (f" and {others:,} elsewhere" if others else "")
+
+
+def _most_within(times: list[float], seconds: float) -> int:
+    ordered = sorted(times)
+    best = start = 0
+    for end, ts in enumerate(ordered):
+        while ts - ordered[start] > seconds:
+            start += 1
+        best = max(best, end - start + 1)
+    return best
+
+
+def _trailer_strings(trailer: bytes) -> list[str]:
     """Printable runs in the bytes that follow the 28-byte ARP body.
 
     A minimum-size Ethernet frame pads an ARP with 18 bytes; scapy exposes
@@ -155,22 +226,23 @@ def _extract_trailer_strings(arp_layer: object) -> list[str]:
     printable here is either driver buffer leakage (Etherleak,
     CVE-2003-0001) or data deliberately hidden in a frame no IDS parses.
     """
-    trailer = getattr(arp_layer, "payload", None)
-    if trailer is None:
+    if not trailer.strip(b"\x00"):
         return []
-    try:
-        trailer_bytes = bytes(trailer)
-    except Exception:
-        return []
-    if not trailer_bytes or not trailer_bytes.strip(b"\x00"):
-        return []
-    text = trailer_bytes.decode("latin-1", errors="ignore")
-    tokens = []
-    for token in _PRINTABLE_RUN_RE.findall(text):
-        cleaned = " ".join(token.split())
-        if cleaned:
-            tokens.append(cleaned[:96])
-    return tokens
+    runs = (" ".join(run.split()) for run in _PRINTABLE_RUN_RE.findall(trailer.decode("latin-1")))
+    return [run[:96] for run in runs if run]
+
+
+def _lite_arp(record: LitePacket) -> Optional[tuple[int, str, str, str, str, bytes]]:
+    """(operation, sender's address and MAC, target's address and MAC, what
+    follows the message) of an ordinary ARP frame, read from its bytes."""
+    l3 = record.headers()[1]
+    if l3 is None or l3 is UNSUPPORTED or l3[0] != 1:
+        return None
+    data, at = record.original, l3[1]  # where the sender's address starts
+    if data[at - 14:at - 12] != b"\x00\x01" or len(data) < at + 14:
+        return None
+    return (int.from_bytes(data[at - 8:at - 6], "big"), socket.inet_ntoa(data[at:at + 4]), data[at - 6:at].hex(":"),
+            socket.inet_ntoa(data[at + 10:at + 14]), data[at + 4:at + 10].hex(":"), data[at + 14:])
 
 
 def _lite_no_arp(record: LitePacket) -> bool:
@@ -188,39 +260,420 @@ def _lite_no_arp(record: LitePacket) -> bool:
     return l3[0] == 4 or record.original[l3[1] - 2] != 58  # IPv6 next header
 
 
-def _extract_filenames(strings: list[str]) -> set[str]:
-    found: set[str] = set()
-    for item in strings:
-        found.update(_FILENAME_RE.findall(item))
+def _carrier(pkt: object) -> Optional[bytes]:
+    """The MAC and IPv4 addresses of a packet, as one key: receiver's and
+    sender's MAC, source and destination address."""
+    if type(pkt) is LitePacket:
+        l3 = pkt.headers()[1]
+        if l3 is None or l3[0] != 4 or pkt.linktype != 1:
+            return None
+        data, at = pkt.original, l3[1]
+        return data[:12] + data[at:at + 8]
+    if not isinstance(pkt, Ether):
+        return None
+    layer = pkt.payload
+    while isinstance(layer, Dot1Q):
+        layer = layer.payload
+    if not isinstance(layer, IP):
+        return None
+    try:
+        macs = bytes.fromhex(f"{pkt.dst}{pkt.src}".replace(":", ""))
+        return macs + socket.inet_aton(str(layer.src)) + socket.inet_aton(str(layer.dst))
+    except (OSError, ValueError):
+        return None
+
+
+class _Reader:
+    """What the frames say, before anybody judges it."""
+
+    def __init__(self) -> None:
+        self.claims: dict[tuple[str, str], _Claim] = {}
+        self.asked: dict[tuple[str, str], float] = {}  # (who asks, for whom) -> when last
+        self.asks: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)  # (address, MAC) -> target -> when first
+        self.asking: Counter[tuple[str, str]] = Counter()  # (address, MAC) -> requests
+        self.answered: dict[str, set[str]] = defaultdict(set)  # who asked -> who replied
+        self.requests: dict[str, Counter[str]] = defaultdict(Counter)  # target -> who asks for it
+        self.request_window: dict[str, list[float]] = {}
+        self.conversations: dict[tuple[str, str, str, str, str], ArpConversation] = {}
+        self.per_second: Counter[tuple[int, str]] = Counter()
+        self.carried: dict[bytes, int] = {}
+        self.latencies: list[float] = []
+        self.waiting: dict[tuple[str, str], float] = {}
+        self.lengths: dict[tuple[str, str], dict[str, object]] = {}
+        self.strings: Counter[str] = Counter()
+        self.leaks: dict[tuple[str, str], list[object]] = {}  # (address, MAC) -> [frames with text, when first, its text]
+        self.files: set[str] = set()
+        self.full = False
+
+    def carry(self, key: Optional[bytes]) -> None:
+        if key is not None and (key in self.carried or len(self.carried) < _MAX_CARRIED):
+            self.carried[key] = self.carried.get(key, 0) + 1
+
+    def _claim(self, frame: _Frame) -> Optional[_Claim]:
+        if frame.src_ip == _NOBODY or frame.src_mac == _ZERO_MAC:
+            return None
+        key = (frame.src_ip, frame.src_mac)
+        claim = self.claims.get(key)
+        if claim is None:
+            if len(self.claims) >= _MAX_ROWS:
+                self.full = True
+                return None
+            claim = self.claims[key] = _Claim(*key)
+        if frame.ts is not None:
+            claim.first = frame.ts if claim.first is None else min(claim.first, frame.ts)
+            claim.last = frame.ts if claim.last is None else max(claim.last, frame.ts)
+        return claim
+
+    def feed(self, frame: _Frame, summary: ArpSummary) -> None:
+        op, src_ip, src_mac, dst_ip, dst_mac, ts, _packet = frame
+        summary.arp_packets += 1
+        name = _OPERATIONS.get(op, f"Operation {op}")
+        summary.operations[name] += 1
+        summary.src_ips[src_ip] += 1
+        summary.dst_ips[dst_ip] += 1
+        summary.src_macs[src_mac] += 1
+        if ts is not None:
+            summary.first_seen = ts if summary.first_seen is None else min(summary.first_seen, ts)
+            summary.last_seen = ts if summary.last_seen is None else max(summary.last_seen, ts)
+            self.per_second[(int(ts), src_mac)] += 1
+        key = (src_ip, dst_ip, src_mac, dst_mac, name)
+        row = self.conversations.get(key)
+        if row is None:
+            if len(self.conversations) < _MAX_ROWS:
+                row = self.conversations[key] = ArpConversation(src_ip, dst_ip, src_mac, dst_mac, name)
+            else:
+                self.full = True
+        if row is not None:
+            row.packets += 1
+            if ts is not None:
+                row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+                row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
+        if op == 1:
+            self._request(frame, summary)
+        elif op == 2:
+            self._reply(frame, summary)
+
+    def _request(self, frame: _Frame, summary: ArpSummary) -> None:
+        summary.arp_requests += 1
+        claim = self._claim(frame)
+        asker, target, ts = (frame.src_ip, frame.src_mac), frame.dst_ip, frame.ts
+        if frame.src_ip == target:
+            summary.gratuitous_arp += 1
+            if claim is not None:
+                claim.announced += 1
+            return
+        if frame.src_ip == _NOBODY:
+            summary.arp_probes += 1
+        elif claim is not None:
+            claim.requests += 1
+        if target == _NOBODY:
+            return
+        if ts is not None:
+            self.asked[(frame.src_ip, target)] = ts
+            self.waiting.setdefault((frame.src_ip, target), ts)
+            window = self.request_window.setdefault(target, [ts, ts])
+            window[0], window[1] = min(window[0], ts), max(window[1], ts)
+        self.requests[target][frame.src_ip] += 1
+        self.asking[asker] += 1
+        targets = self.asks[asker]
+        if target not in targets:
+            if len(targets) < _MAX_ROWS:
+                targets[target] = ts or 0.0
+            else:
+                self.full = True
+
+    def _reply(self, frame: _Frame, summary: ArpSummary) -> None:
+        summary.arp_replies += 1
+        claim = self._claim(frame)
+        if frame.src_ip == frame.dst_ip:
+            summary.gratuitous_arp += 1
+            if claim is not None:
+                claim.announced += 1
+            return
+        if claim is not None:
+            claim.replies += 1
+        self.answered[frame.dst_ip].add(frame.src_ip)
+        pair, ts = (frame.dst_ip, frame.src_ip), frame.ts
+        asked = self.asked.get(pair)
+        if asked is not None and (ts is None or 0 <= ts - asked <= _ANSWER_WITHIN):
+            since = self.waiting.pop(pair, None)
+            if since is not None and ts is not None and len(self.latencies) < _MAX_ROWS:
+                self.latencies.append(ts - asked)
+            return
+        summary.unsolicited_replies += 1
+        if claim is None:
+            return
+        claim.unasked += 1
+        if len(claim.packets) < 6:
+            claim.packets.append(frame.packet)
+        if frame.dst_ip in claim.told or len(claim.told) < 1_024:
+            times = claim.told.setdefault(frame.dst_ip, [])
+            if ts is not None and len(times) < _MAX_TIMES:
+                times.append(ts)
+
+    # -- the judgement ----------------------------------------------------------
+
+    def own_address(self, mac: str) -> str:
+        """The address a MAC asks as: a request has to name who gets the answer."""
+        asks = [(claim.requests, claim.ip) for claim in self.claims.values() if claim.mac == mac and claim.requests]
+        return max(asks)[1] if asks else ""
+
+    def carried_to(self, mac: str, addresses: Iterable[str]) -> int:
+        """IPv4 packets for these addresses that were handed to this MAC."""
+        if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+            return 0
+        receiver, wanted = bytes.fromhex(mac.replace(":", "")), {socket.inet_aton(ip) for ip in addresses}
+        return sum(n for key, n in self.carried.items() if key[:6] == receiver and key[16:20] in wanted)
+
+    def poisoners(self) -> dict[str, dict[str, object]]:
+        """MACs that contradict themselves, each with the addresses it only
+        pretends to have."""
+        by_mac: dict[str, list[_Claim]] = defaultdict(list)
+        by_ip: dict[str, list[_Claim]] = defaultdict(list)
+        for claim in self.claims.values():
+            by_mac[claim.mac].append(claim)
+            by_ip[claim.ip].append(claim)
+        found: dict[str, dict[str, object]] = {}
+        for mac, claims in by_mac.items():
+            if _is_virtual(mac) or not any(claim.insists for claim in claims):
+                continue
+            own = self.own_address(mac)
+            told = {(claim.ip, host) for claim in claims if claim.insists for host in claim.told}
+            sought = {target for (ip, asker), targets in self.asks.items() if asker == mac and ip != _NOBODY for target in targets
+                      if target != ip}
+            both = {ip for ip, host in told if (host, ip) in told}
+            itself = {claim.ip for claim in claims if claim.insists and claim.ip in sought and claim.ip != own}
+            owners = {}
+            for claim in claims:
+                rivals = [other.mac for other in by_ip[claim.ip] if other.mac != mac
+                          and not _is_virtual(other.mac) and not _one_device(other.mac, mac)]
+                if rivals:
+                    owners[claim.ip] = rivals
+            taken = {claim.ip for claim in claims if claim.ip in owners and claim.insists and claim.unasked >= _INSISTS
+                     and claim.ip != own and (own or len(claims) > 1)}
+            lies = both | itself | taken
+            if lies:
+                found[mac] = {"own": own if own not in lies else "", "lies": lies, "both": both, "sought": lies & sought,
+                              "owners": {ip: owners[ip] for ip in lies if ip in owners},
+                              "claims": [claim for claim in claims if claim.ip in lies]}
+        return found
+
+
+def _rhythm(claims: list[_Claim]) -> tuple[int, float, float, float]:
+    """(times told, seconds between two, first, last) of the unasked claims."""
+    series = [sorted(times) for claim in claims for times in claim.told.values()]
+    gaps = [later - earlier for times in series for earlier, later in zip(times, times[1:])]
+    every = [ts for times in series for ts in times]
+    if not every:
+        return sum(claim.unasked for claim in claims), 0.0, 0.0, 0.0
+    return sum(claim.unasked for claim in claims), _median(gaps) if gaps else 0.0, min(every), max(every)
+
+
+def _spoken(times: int, every: float, first: float, last: float) -> str:
+    text = "once" if times == 1 else f"{times:,} times"
+    if last > first:
+        text += f" in {format_duration(last - first)}"
+    return text + (f", every {format_duration(every)}" if every >= 0.05 and times > 3 else "")
+
+
+def _poisoning(read: _Reader, mac: str, facts: dict) -> dict[str, object]:
+    claims: list[_Claim] = facts["claims"]
+    told: Counter[str] = Counter()
+    for claim in claims:
+        for host, times in claim.told.items():
+            told[host] += len(times) or 1
+    if facts["both"]:
+        ends = sorted(facts["both"], key=_order)
+        one = ends[0]
+        other = next(ip for ip in ends if ip != one and any(claim.ip == ip and one in claim.told for claim in claims))
+        lie = f"tells {one} that it is {other}, and {other} that it is {one}"
+        if len(ends) > 2:
+            lie += f" (and {len(ends) - 2:,} more)"
+    else:
+        lie = f"tells {_listed(told, 1) if len(told) == 1 else plural(len(told), 'host')} that it is {_listed(facts['lies'])}"
+    times, every, first, last = _rhythm(claims)
+    details = f"{lie}, unasked, {_spoken(times, every, first, last)}"
+    if facts["sought"]:
+        details += f"; it asks for {_listed(facts['sought'])} itself"
+    diverted = read.carried_to(mac, facts["lies"])
+    if diverted:
+        details += f"; {plural(diverted, 'packet')} for {'them' if len(facts['lies']) > 1 else 'it'} went to this host"
+    details += f"; MAC {_named(mac)}"
+    evidence = [f"{ip} is {', '.join(map(_named, macs))}" for ip, macs in sorted(facts["owners"].items(), key=lambda kv: _order(kv[0]))]
+    packets = sorted({packet for claim in claims for packet in claim.packets})[:8]
+    evidence.append(f"unasked replies in packets {', '.join(f'{packet:,}' for packet in packets)}")
+    return {
+        "severity": "high", "summary": "ARP poisoning", "details": details, "src": facts["own"] or mac,
+        "top_destinations": told.most_common(10), "ts": first or None, "evidence": evidence, "attack": "T1557.002",
+    }
+
+
+def _contested(read: _Reader, liars: dict[str, dict]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Addresses that several MACs claim: the rows, and what they mean when
+    nobody is proven to lie."""
+    rows: list[dict[str, object]] = []
+    found: list[dict[str, object]] = []
+    by_ip: dict[str, list[_Claim]] = defaultdict(list)
+    for claim in read.claims.values():
+        by_ip[claim.ip].append(claim)
+    for ip, claims in sorted(by_ip.items(), key=lambda kv: _order(kv[0])):
+        if len(claims) < 2:
+            continue
+        claims.sort(key=lambda claim: claim.first or 0.0)
+        for claim in claims:
+            rows.append({
+                "ip": ip, "mac": claim.mac, "poisons": claim.mac in liars and ip in liars[claim.mac]["lies"],
+                "requests": claim.requests, "replies": claim.replies, "unasked": claim.unasked, "announced": claim.announced,
+                "first_seen": claim.first, "last_seen": claim.last,
+            })
+        macs = [claim.mac for claim in claims]
+        if any(claim.mac in liars and ip in liars[claim.mac]["lies"] for claim in claims) or any(map(_is_virtual, macs)):
+            continue
+        if all(_one_device(macs[0], mac) for mac in macs[1:]):
+            found.append({
+                "severity": "info", "summary": "Device answers on several network cards", "src": ip, "ts": claims[1].first,
+                "details": f"claimed by {' and '.join(macs)}, numbered like the network cards of one device",
+            })
+            continue
+        again = any(earlier.last is not None and later.first is not None and later.first < earlier.last
+                    for earlier, later in zip(claims, claims[1:]))
+        if again:
+            details = "claimed by " + " and ".join(f"{_named(claim.mac)} {plural(claim.total, 'time')}" for claim in claims[:4])
+            found.append({
+                "severity": "medium", "summary": "One address used by several devices", "src": ip, "ts": claims[1].first,
+                "details": f"{details}, in turns: an address given out twice, or a host that takes another's place",
+            })
+        else:
+            found.append({
+                "severity": "low", "summary": "Address moved to another device", "src": ip, "ts": claims[1].first,
+                "details": f"{', then '.join(_named(claim.mac) for claim in claims[:4])}: a new lease, new hardware, or a host that "
+                           "takes another's place",
+            })
+    return rows, found
+
+
+def _keeps_telling(read: _Reader, liars: dict[str, dict]) -> list[dict[str, object]]:
+    """Replies that nobody asked for, on a schedule. No operating system sends
+    them, but without the other side in the capture the lie isn't proven."""
+    found = []
+    for claim in read.claims.values():
+        if claim.mac in liars or claim.unasked < _KEEPS_TELLING or not claim.insists or claim.ip == read.own_address(claim.mac):
+            continue
+        times, every, first, last = _rhythm([claim])
+        if not 0 < every <= _TELLS_EVERY or times / max(1, len(claim.told)) < _KEEPS_TELLING:
+            continue
+        found.append({
+            "severity": "medium", "summary": "ARP replies nobody asked for", "src": claim.ip,
+            "top_destinations": [(host, len(ts)) for host, ts in sorted(claim.told.items(), key=lambda kv: -len(kv[1]))[:10]],
+            "details": f"tells {_listed(claim.told, 1) if len(claim.told) == 1 else plural(len(claim.told), 'host')} "
+                       f"that it is {claim.ip}, {_spoken(times, every, first, last)}: poisoning tools do this, or the capture lacks the "
+                       f"requests; MAC {_named(claim.mac)}",
+            "ts": first or None, "attack": "T1557.002",
+            "evidence": [f"packets {', '.join(f'{packet:,}' for packet in claim.packets)}"],
+        })
     return found
 
 
-def _median(values: list[float]) -> float:
-    if not values:
-        return 0.0
-    svals = sorted(values)
-    mid = len(svals) // 2
-    if len(svals) % 2 == 0:
-        return (svals[mid - 1] + svals[mid]) / 2.0
-    return svals[mid]
+def _sweeps(read: _Reader, gateway: str) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    rows, found = [], []
+    for (ip, mac), targets in read.asks.items():
+        answered = set(targets) & read.answered.get(ip, set())
+        quiet = [ts for target, ts in targets.items() if target not in answered]
+        if len(quiet) < _SWEEP:
+            continue
+        run, fast = _longest_run(targets), _most_within(quiet, 60.0)
+        if not (run >= _SWEEP_RUN or fast >= _SWEEP_FAST or (run >= _SWEEP and fast >= _SWEEP)):
+            continue
+        first, last, span = min(targets.values()), max(targets.values()), _range(targets)
+        order = sorted(targets, key=_order)
+        rows.append({
+            "src": ip, "mac": mac, "targets": len(targets), "answered": len(answered), "requests": read.asking[(ip, mac)],
+            "range": span, "first_host": order[0], "last_host": order[-1], "first_seen": first or None, "last_seen": last or None,
+        })
+        who = ip if ip != _NOBODY else mac
+        found.append({
+            "severity": "medium", "summary": "ARP sweep", "src": who, "ts": first or None, "attack": "T1018",
+            "details": ("the gateway " if ip == gateway else "") + f"asked for {len(targets):,} addresses ({span})"
+                       + (f" in {format_duration(last - first)}" if last > first else "")
+                       + (f"; {len(answered):,} answered: {_listed(answered, 6)}" if answered else "; no answer seen")
+                       + ("; a gateway also asks for hosts that somebody beyond it looks for" if ip == gateway else "")
+                       + f"; MAC {_named(mac)}",
+        })
+    rows.sort(key=lambda row: row["first_seen"] or 0.0)
+    return rows, found
 
 
-def _mad(values: list[float], center: float) -> float:
-    if not values:
-        return 0.0
-    return _median([abs(v - center) for v in values])
+def _storm(read: _Reader, sweepers: set[str]) -> Optional[dict[str, object]]:
+    seconds: Counter[int] = Counter()
+    for (second, _mac), n in read.per_second.items():
+        seconds[second] += n
+    if not seconds:
+        return None
+    second, peak = seconds.most_common(1)[0]
+    if peak < _STORM:
+        return None
+    senders = Counter({mac: n for (at, mac), n in read.per_second.items() if at == second})
+    loudest, share = senders.most_common(1)[0]
+    if loudest in sweepers:
+        return None  # its sweep is told of already
+    busy = sum(1 for n in seconds.values() if n >= _STORM)
+    return {
+        "severity": "medium", "summary": "ARP storm", "src": read.own_address(loudest) or loudest, "ts": float(second),
+        "details": f"{peak:,} ARP packets in one second, {share:,} of them from {_named(loudest)}; "
+                   f"{plural(busy, 'second')} with {_STORM} or more: a network loop, a broken device or a flood",
+    }
 
 
-def _percentile(values: list[float], fraction: float) -> float:
-    """Nearest-rank percentile (``fraction`` in 0..1) of a non-empty list."""
-    ordered = sorted(values)
-    index = math.ceil(len(ordered) * fraction) - 1
-    return ordered[max(0, min(len(ordered) - 1, index))]
+def _gateway(read: _Reader, liars: dict[str, dict]) -> tuple[str, str]:
+    """The address and MAC of the router: its MAC rides on the packets of
+    hosts that are not on this network. A poisoner's does too, so its false
+    claims are left to the owner."""
+    pairs: dict[str, set[str]] = defaultdict(set)
+    for key in read.carried:
+        for mac, address in ((key[6:12], key[12:16]), (key[:6], key[16:20])):
+            pairs[socket.inet_ntoa(address)].add(mac.hex(":"))
+    routers = gateway_macs(pairs)
+    best: tuple[int, str, str] = (0, "", "")
+    for claim in read.claims.values():
+        if claim.mac not in routers:
+            continue
+        lie = claim.mac in liars and claim.ip in liars[claim.mac]["lies"]
+        if claim.mac in liars and not lie:
+            continue  # a poisoner's own address
+        best = max(best, (0 if lie else claim.total, claim.ip, claim.mac))
+    return best[1], best[2]
 
 
-def _is_virtual_mac(mac: str) -> bool:
-    lower = (mac or "").lower()
-    return any(lower.startswith(prefix) for prefix in _VIRTUAL_MAC_PREFIXES)
+def _hosts(read: _Reader, liars: dict[str, dict]) -> list[dict[str, object]]:
+    rows = []
+    for claim in read.claims.values():
+        if claim.mac in liars and claim.ip in liars[claim.mac]["lies"]:
+            continue
+        rows.append({
+            "ip": claim.ip, "mac": claim.mac, "requests": claim.requests, "replies": claim.replies, "announced": claim.announced,
+            "asked_by": sorted((ip for ip in read.requests.get(claim.ip, ()) if ip != _NOBODY), key=_order),
+            "first_seen": claim.first, "last_seen": claim.last,
+        })
+    return sorted(rows, key=lambda row: (-int(row["requests"]) - int(row["replies"]), _order(str(row["ip"]))))  # type: ignore[call-overload]
+
+
+def _silent(read: _Reader, sweeps: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Addresses that hosts ask for and nobody has. The answers may just not be
+    in the capture, so it takes a host that gets others there, or one that
+    asks again and again."""
+    sweepers = {str(row["src"]) for row in sweeps}
+    alive = {claim.ip for claim in read.claims.values()}
+    rows = []
+    for target, askers in read.requests.items():
+        if target in alive:
+            continue
+        window = read.request_window.get(target, [0.0, 0.0])
+        seen = {ip: n for ip, n in askers.items() if ip != _NOBODY and ip not in sweepers
+                and (read.answered.get(ip) or (n >= _KEEPS_TELLING and window[1] - window[0] <= _ASKS_AGAIN * (n - 1)))}
+        if seen:
+            rows.append({"ip": target, "asked_by": sorted(seen, key=_order), "requests": sum(seen.values()),
+                         "first_seen": window[0] or None, "last_seen": window[1] or None})
+    return sorted(rows, key=lambda row: (-int(row["requests"]), _order(str(row["ip"]))))  # type: ignore[call-overload]
 
 
 @memoize_analysis
@@ -234,946 +687,136 @@ def analyze_arp(
         return ArpSummary(path=path, errors=["Scapy unavailable (ARP layer missing)"])
 
     summary = ArpSummary(path=path)
-    start_ts: Optional[float] = None
-    end_ts: Optional[float] = None
+    read = _Reader()
+    skipped = 0
+    first_skip = ""
 
-    ip_to_macs: dict[str, set[str]] = defaultdict(set)
-    mac_to_ips: dict[str, set[str]] = defaultdict(set)
-    request_targets: dict[str, set[str]] = defaultdict(set)
-    request_times: dict[tuple[str, str], deque[float]] = defaultdict(
-        lambda: deque(maxlen=_MAX_PENDING_REQUESTS_PER_PAIR)
-    )
-    reply_latencies_by_responder: dict[str, list[float]] = defaultdict(list)
-    unsolicited_by_src_ip: Counter[str] = Counter()
-    unsolicited_by_src_mac: Counter[str] = Counter()
-    unsolicited_to_broadcast_by_src_mac: Counter[str] = Counter()
-    probes_by_src_mac: Counter[str] = Counter()
-    probe_targets_by_src_mac: dict[str, set[str]] = defaultdict(set)
-    ip_mac_reply_timeline: dict[str, list[tuple[float, str]]] = defaultdict(list)
-    reply_dst_targets_by_mac: dict[str, set[str]] = defaultdict(set)
-    reply_dst_targets_by_ip: dict[str, set[str]] = defaultdict(set)
-    replies_by_ip_mac: dict[str, Counter[str]] = defaultdict(Counter)
-    arp_packets_by_second: Counter[int] = Counter()
-    conversations: dict[tuple[str, str, str, str, str], ArpConversation] = {}
-    sessions: dict[tuple[str, str], ArpSession] = {}
-    src_first_seen: dict[str, float] = {}
-    mac_first_seen: dict[str, float] = {}
-    files: set[str] = set()
-    plain: Counter[str] = Counter()
-    deterministic_checks: dict[str, list[str]] = {
-        "gateway_integrity": [],
-        "duplicate_ip_ownership": [],
-        "poisoning_pair_pattern": [],
-        "unsolicited_reply_abuse": [],
-        "arp_recon_sweep": [],
-        "arp_storm_flood": [],
-        "proxy_arp_misuse": [],
-        "recon_to_poison_progression": [],
-        "rapid_gateway_mac_flip": [],
-        "probe_spray": [],
-        "broadcast_unsolicited_reply": [],
-        "timing_automation_signal": [],
-        "likely_benign_failover": [],
-    }
-
-    skipped_packets = 0
-    first_skip_error: str | None = None
-
-    def _process(pkt: object) -> None:
-        nonlocal start_ts, end_ts
-        arp_layer = pkt.getlayer(ARP)  # type: ignore[attr-defined]
-        if arp_layer is None:
+    def _process(pkt: object, number: int) -> None:
+        layer = pkt.getlayer(ARP)  # type: ignore[attr-defined]
+        if layer is None:
             return
+        ends = arp_ends(layer)
+        frame = _Frame(int(getattr(layer, "op", 0) or 0), ends[0] or _NOBODY, (ends[1] or _ZERO_MAC).lower(), ends[2] or _NOBODY,
+                       (ends[3] or _ZERO_MAC).lower(), safe_float(getattr(pkt, "time", None)), frame_number(pkt, number))
+        sizes = (int(getattr(layer, "hwlen", 6) or 0), int(getattr(layer, "plen", 4) or 0))
+        ethernet = int(getattr(layer, "hwtype", 0) or 0) == 1 and int(getattr(layer, "ptype", 0) or 0) == 0x0800
+        if ethernet and sizes != (6, 4):
+            row = read.lengths.setdefault((frame.src_ip, frame.dst_ip), {"frames": 0, "sizes": sizes, "ts": frame.ts, "packet": frame.packet})
+            row["frames"] = int(row["frames"]) + 1  # type: ignore[call-overload]
+        _take(frame, bytes(getattr(layer, "payload", b"") or b""))
 
-        summary.arp_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is not None:
-            if start_ts is None or ts < start_ts:
-                start_ts = ts
-            if end_ts is None or ts > end_ts:
-                end_ts = ts
-            arp_packets_by_second[int(ts)] += 1
-
-        op = int(getattr(arp_layer, "op", 0) or 0)
-        opcode_name = _opcode_name(op)
-        src_ip = str(getattr(arp_layer, "psrc", "0.0.0.0") or "0.0.0.0")
-        dst_ip = str(getattr(arp_layer, "pdst", "0.0.0.0") or "0.0.0.0")
-        src_mac = str(getattr(arp_layer, "hwsrc", _ZERO_MAC) or _ZERO_MAC)
-        dst_mac = str(getattr(arp_layer, "hwdst", _ZERO_MAC) or _ZERO_MAC)
-        hwtype = int(getattr(arp_layer, "hwtype", 0) or 0)
-        ptype = int(getattr(arp_layer, "ptype", 0) or 0)
-        version = _version_label(hwtype, ptype)
-
-
-        summary.src_ips[src_ip] += 1
-        summary.dst_ips[dst_ip] += 1
-        summary.src_macs[src_mac] += 1
-        summary.dst_macs[dst_mac] += 1
-        summary.opcode_counts[opcode_name] += 1
-        if ts is not None:
-            if src_ip not in src_first_seen:
-                src_first_seen[src_ip] = ts
-            if src_mac not in mac_first_seen:
-                mac_first_seen[src_mac] = ts
-
-        key = (src_ip, dst_ip, src_mac, dst_mac, opcode_name)
-        convo = conversations.get(key)
-        if convo is None:
-            convo = ArpConversation(
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                src_mac=src_mac,
-                dst_mac=dst_mac,
-                opcode=opcode_name,
-            )
-            conversations[key] = convo
-        convo.packets += 1
-        if ts is not None:
-            if convo.first_seen is None or ts < convo.first_seen:
-                convo.first_seen = ts
-            if convo.last_seen is None or ts > convo.last_seen:
-                convo.last_seen = ts
-
-        # An ARP probe (RFC 5227) is sent from 0.0.0.0 before the sender owns
-        # an address: it claims nothing, so two devices probing are not an
-        # IP/MAC conflict.
-        if src_ip != "0.0.0.0":
-            ip_to_macs[src_ip].add(src_mac)
-            mac_to_ips[src_mac].add(src_ip)
-        if op == 2:
-            replies_by_ip_mac[src_ip][src_mac] += 1
-            reply_dst_targets_by_mac[src_mac].add(dst_ip)
-            reply_dst_targets_by_ip[src_ip].add(dst_ip)
-
-        if op == 1:
-            summary.arp_requests += 1
-            summary.request_summary["Request"] += 1
-            summary.client_details[src_ip] += 1
-            summary.client_versions[version] += 1
-            if dst_ip != "0.0.0.0":
-                request_targets[src_ip].add(dst_ip)
-                if ts is not None:
-                    request_times[(src_ip, dst_ip)].append(ts)
-            if src_ip == dst_ip:
-                summary.gratuitous_arp += 1
-                summary.request_summary["Gratuitous Request"] += 1
-            if src_ip == "0.0.0.0":
-                summary.arp_probes += 1
-                summary.request_summary["Probe"] += 1
-                probes_by_src_mac[src_mac] += 1
-                if dst_ip != "0.0.0.0":
-                    probe_targets_by_src_mac[src_mac].add(dst_ip)
-        elif op == 2:
-            summary.arp_replies += 1
-            summary.response_codes["Reply"] += 1
-            summary.server_details[src_ip] += 1
-            summary.server_versions[version] += 1
-            if src_ip == dst_ip:
-                summary.gratuitous_arp += 1
-                summary.response_codes["Gratuitous Reply"] += 1
-            pending = request_times.get((dst_ip, src_ip))
-            if pending:
-                req_ts = pending.popleft()
-                if ts is not None and ts >= req_ts:
-                    reply_latencies_by_responder[src_ip].append(ts - req_ts)
-            else:
-                summary.unsolicited_replies += 1
-                unsolicited_by_src_ip[src_ip] += 1
-                unsolicited_by_src_mac[src_mac] += 1
-                summary.response_codes["Unsolicited Reply"] += 1
-                if dst_mac.lower() == _BROADCAST_MAC:
-                    unsolicited_to_broadcast_by_src_mac[src_mac] += 1
-            if ts is not None:
-                # Only MAC *changes* matter to the gateway-flip check, so
-                # store the run-length sequence instead of every reply.
-                timeline = ip_mac_reply_timeline[src_ip]
-                if not timeline or timeline[-1][1] != src_mac:
-                    timeline.append((ts, src_mac))
-        else:
-            summary.response_codes[opcode_name] += 1
-
-        if op == 1:
-            session_key = (src_ip, dst_ip)
-        elif op == 2:
-            session_key = (dst_ip, src_ip)
-        else:
-            session_key = (dst_ip, src_ip)
-        session = sessions.get(session_key)
-        if session is None:
-            session = ArpSession(client_ip=session_key[0], server_ip=session_key[1])
-            sessions[session_key] = session
-        if op == 1:
-            session.requests += 1
-        elif op == 2:
-            session.replies += 1
-        if ts is not None:
-            if session.first_seen is None or ts < session.first_seen:
-                session.first_seen = ts
-            if session.last_seen is None or ts > session.last_seen:
-                session.last_seen = ts
-
-        strings = _extract_trailer_strings(arp_layer)
-        for token in strings:
-            plain[token] += 1
-        files.update(_extract_filenames(strings))
+    def _take(frame: _Frame, trailer: bytes) -> None:
+        read.feed(frame, summary)
+        texts = _trailer_strings(trailer)
+        if texts:
+            leak = read.leaks.setdefault((frame.src_ip, frame.src_mac), [0, frame.ts, texts[0]])
+            leak[0] = int(leak[0]) + 1  # type: ignore[call-overload]
+        for text in texts:
+            read.strings[text] += 1
+            read.files.update(_FILENAME_RE.findall(text))
 
     try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
+        for number, pkt in enumerate(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True), 1):
             summary.total_packets += 1
-            if type(pkt) is LitePacket:
-                # Only ARP frames are read: a record whose headers show no
-                # ARP layer is never dissected.
-                if _lite_no_arp(pkt):
-                    continue
-                pkt = pkt.materialize()
             try:
-                _process(pkt)
+                if type(pkt) is LitePacket:
+                    plain = _lite_arp(pkt)
+                    if plain is not None:
+                        _take(_Frame(*plain[:5], safe_float(pkt.time), frame_number(pkt, number)), plain[5])
+                        continue
+                    if _lite_no_arp(pkt):
+                        read.carry(_carrier(pkt))
+                        continue
+                    pkt = pkt.materialize()
+                read.carry(_carrier(pkt))
+                _process(pkt, number)
             except Exception as exc:  # noqa: BLE001 — one malformed frame must not end the pass
-                skipped_packets += 1
-                if first_skip_error is None:
-                    first_skip_error = f"{type(exc).__name__}: {exc}"
+                skipped += 1
+                first_skip = first_skip or f"{type(exc).__name__}: {exc}"
     except Exception as exc:
         summary.errors.append(f"Error reading pcap: {type(exc).__name__}: {exc}")
-    if skipped_packets:
-        summary.errors.append(
-            f"{skipped_packets} ARP frame(s) skipped after a parse error "
-            f"(first: {first_skip_error}); counts are lower bounds."
-        )
+    if skipped:
+        summary.errors.append(f"{plural(skipped, 'ARP frame')} skipped after a parse error (first: {first_skip}); counts are lower bounds.")
+    if read.full:
+        summary.errors.append(f"More than {_MAX_ROWS:,} addresses or pairs: the rest is counted but not listed.")
 
-    if start_ts is not None and end_ts is not None:
-        summary.duration = max(0.0, end_ts - start_ts)
-        summary.first_seen, summary.last_seen = start_ts, end_ts
-
-    summary.plaintext_observed = Counter({k: v for k, v in plain.most_common(25)})
-    summary.files_discovered = sorted(files)[:50]
-    summary.conversations = sorted(
-        conversations.values(), key=lambda item: item.packets, reverse=True
-    )
-    summary.sessions = sorted(
-        sessions.values(),
-        key=lambda item: (item.requests + item.replies),
-        reverse=True,
-    )
-
-    if summary.duration > 0:
-        summary.pps_by_source = {
-            src: (count / summary.duration)
-            for src, count in summary.client_details.items()
-            if count > 0
-        }
-
-    latency_values = [
-        v for values in reply_latencies_by_responder.values() for v in values if v >= 0
-    ]
-    if latency_values:
-        summary.reply_latency_summary = {
-            "median_s": _median(latency_values),
-            "p95_s": _percentile(latency_values, 0.95),
-            "samples": float(len(latency_values)),
-        }
-    if arp_packets_by_second:
-        peak_second, peak_count = arp_packets_by_second.most_common(1)[0]
-        avg_rate = (
-            (summary.arp_packets / summary.duration)
-            if summary.duration > 0
-            else float(peak_count)
-        )
-        summary.rate_peaks = {
-            "peak_pps": float(peak_count),
-            "avg_pps": float(avg_rate),
-            "peak_second": float(peak_second),
-        }
-
-    if summary.server_details:
-        gateway_scores: Counter[str] = Counter()
-        for ip_value, count in summary.server_details.items():
-            if ip_value == "0.0.0.0":
-                continue
-            weight = int(count)
-            if _is_private_ipv4(ip_value):
-                weight += 5
-            weight += min(20, len(reply_dst_targets_by_ip.get(ip_value, set())))
-            gateway_scores[ip_value] += weight
-        gateway_guess = ""
-        if gateway_scores:
-            gateway_guess, _score = gateway_scores.most_common(1)[0]
-        if gateway_guess and gateway_guess != "0.0.0.0":
-            summary.gateway_ip = gateway_guess
-            summary.gateway_mac_candidates = Counter(
-                replies_by_ip_mac.get(gateway_guess, Counter())
-            )
-
-    max_anomalies = 200
-
-    def _add_anomaly(item: ArpAnomaly) -> None:
-        if len(summary.anomalies) >= max_anomalies:
-            summary.anomalies_dropped += 1
-            return
-        summary.anomalies.append(item)
-
-    target_counts = [len(v) for v in request_targets.values() if v]
-    target_center = _median([float(v) for v in target_counts]) if target_counts else 0.0
-    target_spread = (
-        _mad([float(v) for v in target_counts], target_center) if target_counts else 0.0
-    )
-    if target_spread <= 0.0:
-        target_spread = max(2.0, target_center * 0.25)
-    sweep_threshold = max(16, int(math.ceil(target_center + (4.0 * target_spread))))
-    # Keep sweep threshold bounded so single-source scans remain detectable.
-    sweep_threshold = min(sweep_threshold, 128)
-    unsolicited_threshold = max(10, int(summary.arp_packets * 0.05))
-    gratuitous_threshold = max(10, int(summary.arp_replies * 0.15))
-    arp_ratio = (
-        (summary.arp_packets / summary.total_packets) if summary.total_packets else 0.0
-    )
-
-    for ip_value, macs in ip_to_macs.items():
-        if len(macs) > 1:
-            summary.threats["ARP Spoofing"] += 1
-            if _is_virtual_mac(next(iter(macs), "")):
-                summary.benign_indicators["Virtual IP failover MAC pattern"] += 1
-                deterministic_checks["likely_benign_failover"].append(
-                    f"{ip_value} multi-mac includes virtual MAC prefix ({', '.join(sorted(macs)[:4])})"
-                )
-            summary.risk_factors["IP claimed by multiple MAC addresses"] += 1
-            summary.victim_conflicts[ip_value] = Counter(
-                replies_by_ip_mac.get(ip_value, Counter())
-            )
-            deterministic_checks["duplicate_ip_ownership"].append(
-                f"{ip_value} claimed by {len(macs)} MACs ({', '.join(sorted(macs)[:4])})"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="HIGH",
-                    title="ARP IP/MAC Conflict",
-                    description=f"IP {ip_value} observed with multiple MACs: {', '.join(sorted(macs))}",
-                    src=ip_value,
-                    dst="-",
-                    ts=src_first_seen.get(ip_value, start_ts or 0.0),
-                )
-            )
-
-    gateway = summary.gateway_ip
-    for mac_value, ips in mac_to_ips.items():
-        claimed = {ip for ip in ips if ip and ip != "0.0.0.0"}
-        if gateway and gateway in claimed and len(claimed) >= 2 and not _is_virtual_mac(mac_value):
-            # The gateway's address and a host's on one MAC: a poisoner
-            # answering for the gateway with its own card (T1557.002).
-            others = sorted(claimed - {gateway})
-            summary.threats["ARP Spoofing"] += 1
-            summary.risk_factors["Gateway IP claimed by a host's MAC"] += 1
-            deterministic_checks["gateway_integrity"].append(
-                f"{mac_value} claims the gateway {gateway} and {', '.join(others[:4])}"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="HIGH",
-                    title="Gateway claimed by a host's MAC (ARP poisoning)",
-                    description=(
-                        f"MAC {mac_value} claims the gateway {gateway} and also {', '.join(others[:4])}: "
-                        "a host answering for the gateway, the man-in-the-middle position (T1557.002). "
-                        "Proxy ARP on the gateway itself looks alike -- check which device owns the MAC."
-                    ),
-                    src=mac_value,
-                    dst=gateway,
-                    ts=mac_first_seen.get(mac_value, start_ts or 0.0),
-                )
-            )
-            continue
-        if len(ips) >= 8:
-            summary.threats["Address Impersonation"] += 1
-            summary.risk_factors["Single MAC claims many IPs"] += 1
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="MEDIUM",
-                    title="MAC Claims Many IPs",
-                    description=f"MAC {mac_value} claimed {len(ips)} unique IPs.",
-                    src=mac_value,
-                    dst="-",
-                    ts=mac_first_seen.get(mac_value, start_ts or 0.0),
-                )
-            )
-
-    # Segment-hub awareness: a default gateway, domain controller, or DNS/DHCP
-    # server ARP-resolves every host it serves, so it always looks like a wide
-    # "ARP sweep." The tell is role — a hub is itself ARP-resolved by (almost)
-    # the whole segment, whereas a -sn/-PR recon scanner is not resolved by
-    # anyone. Invert request_targets to count how many distinct hosts resolve
-    # each IP, and don't call a hub's routine cache-maintenance ARP a sweep.
-    resolvers_by_ip: dict[str, set[str]] = defaultdict(set)
-    for _requester, _tgts in request_targets.items():
-        for _tgt in _tgts:
-            resolvers_by_ip[_tgt].add(_requester)
-    distinct_arp_requesters = len(request_targets)
-
-    def _is_segment_hub(ip_value: str) -> bool:
-        resolved_by = len(resolvers_by_ip.get(ip_value, ()))
-        return (
-            distinct_arp_requesters >= 4
-            and resolved_by >= 6
-            and resolved_by >= 0.4 * distinct_arp_requesters
-        )
-
-    for src_ip, targets in request_targets.items():
-        if len(targets) >= sweep_threshold:
-            if _is_segment_hub(src_ip):
-                # Gateway/DC/DNS hub resolving the segment — routine ARP cache
-                # maintenance, not reconnaissance. A fast (rate-outlier) ARP
-                # storm from any host, hub or not, is still caught by the pps
-                # and burst checks below.
-                summary.benign_indicators[
-                    "Segment hub ARP resolution (gateway/DC/DNS)"
-                ] += 1
-                deterministic_checks["likely_benign_failover"].append(
-                    f"{src_ip} resolves {len(targets)} hosts but is itself ARP-resolved "
-                    f"by {len(resolvers_by_ip.get(src_ip, ()))}/{distinct_arp_requesters} "
-                    "segment hosts (gateway/DC/DNS hub, not recon)"
-                )
-                continue
-            summary.threats["ARP Sweep"] += 1
-            summary.risk_factors["Broad ARP target sweep"] += 1
-            deterministic_checks["arp_recon_sweep"].append(
-                f"{src_ip} requested {len(targets)} distinct ARP targets"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="MEDIUM",
-                    title="ARP Sweep Activity",
-                    description=f"Source {src_ip} requested {len(targets)} distinct ARP targets.",
-                    src=src_ip,
-                    dst="-",
-                    ts=src_first_seen.get(src_ip, start_ts or 0.0),
-                )
-            )
-
-    if summary.unsolicited_replies >= unsolicited_threshold:
-        summary.threats["Poisoning Indicators"] += 1
-        summary.risk_factors["High unsolicited ARP reply volume"] += 1
-        deterministic_checks["unsolicited_reply_abuse"].append(
-            f"unsolicited ARP replies={summary.unsolicited_replies} threshold={unsolicited_threshold}"
-        )
-        _add_anomaly(
-            ArpAnomaly(
-                severity="HIGH",
-                title="High Unsolicited ARP Replies",
-                description=f"Observed {summary.unsolicited_replies} unsolicited ARP replies.",
-                src="-",
-                dst="-",
-                ts=start_ts or 0.0,
-            )
-        )
-
-    # A high ARP *ratio* is not a flood — on a quiet or OT/DCS segment ARP
-    # legitimately dominates a low-volume capture (few IP flows). A flood/storm
-    # is a *rate* phenomenon, so require the ARP rate to actually be elevated,
-    # not just its share of a slow capture.
-    _avg_arp_pps = float(summary.rate_peaks.get("avg_pps", 0.0) or 0.0)
-    _peak_arp_pps = float(summary.rate_peaks.get("peak_pps", 0.0) or 0.0)
-    if (
-        summary.total_packets
-        and summary.arp_packets >= 150
-        and arp_ratio >= 0.35
-        and (_avg_arp_pps >= 5.0 or _peak_arp_pps >= 50.0)
-    ):
-        summary.threats["Layer2 Flooding"] += 1
-        summary.risk_factors["High ARP traffic ratio"] += 1
-        deterministic_checks["arp_storm_flood"].append(
-            f"arp traffic ratio={arp_ratio:.1%} avg={_avg_arp_pps:.1f}pps peak={_peak_arp_pps:.0f}pps"
-        )
-        # A storm is a rate -- Wireshark's is 30 requests in 100 ms; a sweep's
-        # share of a quiet capture is the sweep's finding again.
-        storm = _peak_arp_pps >= 300.0
-        _add_anomaly(
-            ArpAnomaly(
-                severity="MEDIUM" if storm else "INFO",
-                title="ARP storm" if storm else "High ARP Traffic Share",
-                description=(
-                    f"ARP traffic ratio is {arp_ratio:.1%} of capture "
-                    f"at {_avg_arp_pps:.1f}pps avg ({_peak_arp_pps:.0f}pps peak)"
-                    + ("." if storm else ": a sweep's or a quiet capture's share, not a storm.")
-                ),
-                src="-",
-                dst="-",
-                ts=start_ts or 0.0,
-            )
-        )
-
-    if summary.gratuitous_arp >= gratuitous_threshold:
-        summary.threats["Failover/Poisoning Signal"] += 1
-        summary.risk_factors["Excess gratuitous ARP"] += 1
-        deterministic_checks["gateway_integrity"].append(
-            f"gratuitous ARP frames elevated ({summary.gratuitous_arp}) threshold={gratuitous_threshold}"
-        )
-        _add_anomaly(
-            ArpAnomaly(
-                severity="MEDIUM",
-                title="Excess Gratuitous ARP",
-                description=f"Observed {summary.gratuitous_arp} gratuitous ARP frames.",
-                src="-",
-                dst="-",
-                ts=start_ts or 0.0,
-            )
-        )
-
-    if summary.gateway_ip and len(summary.gateway_mac_candidates) > 1:
-        top = ", ".join(
-            f"{mac}({count})"
-            for mac, count in summary.gateway_mac_candidates.most_common(4)
-        )
-        severity = (
-            "MEDIUM"
-            if any(_is_virtual_mac(mac) for mac in summary.gateway_mac_candidates)
-            else "HIGH"
-        )
-        if severity == "MEDIUM":
-            summary.benign_indicators[
-                "Gateway MAC changed with virtual MAC prefix"
-            ] += 1
-            deterministic_checks["likely_benign_failover"].append(
-                f"gateway {summary.gateway_ip} MAC change includes virtual prefix ({top})"
-            )
-        summary.threats["Gateway ARP Integrity Risk"] += 1
-        summary.risk_factors["Gateway IP mapped to multiple MACs"] += 1
-        deterministic_checks["gateway_integrity"].append(
-            f"gateway {summary.gateway_ip} mapped to multiple MACs ({top})"
-        )
-        _add_anomaly(
-            ArpAnomaly(
-                severity=severity,
-                title="Gateway ARP MAC Flip",
-                description=f"Gateway {summary.gateway_ip} observed with multiple MACs: {top}",
-                src=summary.gateway_ip,
-                dst="-",
-                ts=src_first_seen.get(summary.gateway_ip, start_ts or 0.0),
-            )
-        )
-
-    suspect_pairs: list[tuple[str, list[str], int]] = []
-    gateway_set = {summary.gateway_ip} if summary.gateway_ip else set()
-    high_value_ips = set(gateway_set)
-    for ip_value, count in summary.server_details.most_common(6):
-        if count >= 5 and ip_value != "0.0.0.0":
-            high_value_ips.add(ip_value)
-    for mac_value, ips in mac_to_ips.items():
-        overlap = sorted(set(ips) & high_value_ips)
-        if len(overlap) >= 2 and unsolicited_by_src_mac.get(mac_value, 0) >= 5:
-            suspect_pairs.append(
-                (mac_value, overlap, int(unsolicited_by_src_mac[mac_value]))
-            )
-    if suspect_pairs:
-        suspect_pairs.sort(key=lambda row: row[2], reverse=True)
-        detail = ", ".join(
-            f"{mac} ips={';'.join(ips)} unsolicited={count}"
-            for mac, ips, count in suspect_pairs[:4]
-        )
-        summary.threats["ARP Poisoning Pair Pattern"] += len(suspect_pairs)
-        summary.risk_factors["One MAC claims multiple high-value IPs"] += 1
-        deterministic_checks["poisoning_pair_pattern"].append(detail)
-        _add_anomaly(
-            ArpAnomaly(
-                severity="HIGH",
-                title="Poisoning Pair Pattern",
-                description=detail,
-                src="-",
-                dst="-",
-                ts=start_ts or 0.0,
-            )
-        )
-
-    if summary.pps_by_source:
-        pps_values = list(summary.pps_by_source.values())
-        center = _median(pps_values)
-        spread = _mad(pps_values, center)
-        if spread <= 0:
-            spread = max(0.1, center * 0.25)
-        outliers = [
-            (src, pps)
-            for src, pps in summary.pps_by_source.items()
-            if pps > center + (4.0 * spread) and pps >= 10.0
-        ]
-        if outliers:
-            outliers.sort(key=lambda row: row[1], reverse=True)
-            text = ", ".join(f"{src}={pps:.1f}pps" for src, pps in outliers[:6])
-            summary.threats["ARP Flood Source"] += len(outliers)
-            summary.risk_factors["Source ARP pps outlier"] += 1
-            deterministic_checks["arp_storm_flood"].append(
-                f"pps outlier vs median {center:.2f}pps: {text}"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="HIGH",
-                    title="ARP Broadcast/Request Storm",
-                    description=f"Per-source ARP rates outlier (median={center:.2f}pps): {text}",
-                    src="-",
-                    dst="-",
-                    ts=start_ts or 0.0,
-                )
-            )
-
-    for responder_ip, latencies in reply_latencies_by_responder.items():
-        if len(latencies) < 10:
-            continue
-        med = _median(latencies)
-        if med < 0.001 and summary.unsolicited_replies >= max(
-            5, unsolicited_threshold // 2
-        ):
-            summary.threats["Automated ARP Response Pattern"] += 1
-            summary.risk_factors[
-                "Near-zero ARP reply latency with unsolicited replies"
-            ] += 1
-            deterministic_checks["timing_automation_signal"].append(
-                f"{responder_ip} median_reply_ms={med * 1000.0:.2f} samples={len(latencies)}"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="MEDIUM",
-                    title="ARP Reply Timing Anomaly",
-                    description=f"Responder {responder_ip} median ARP reply latency is {med * 1000:.2f} ms over {len(latencies)} samples.",
-                    src=responder_ip,
-                    dst="-",
-                    ts=src_first_seen.get(responder_ip, start_ts or 0.0),
-                )
-            )
-            break
-
-    for mac_value, dst_set in reply_dst_targets_by_mac.items():
-        claimed_ips = mac_to_ips.get(mac_value, set())
-        if len(dst_set) >= 8 and len(claimed_ips) >= 3:
-            candidate = {
-                "mac": mac_value,
-                "dst_targets": len(dst_set),
-                "claimed_ips": len(claimed_ips),
-            }
-            summary.proxy_arp_candidates.append(candidate)
-    if summary.proxy_arp_candidates:
-        summary.proxy_arp_candidates = sorted(
-            summary.proxy_arp_candidates,
-            key=lambda item: (
-                int(item.get("dst_targets", 0)),
-                int(item.get("claimed_ips", 0)),
-            ),
-            reverse=True,
-        )
-        top = summary.proxy_arp_candidates[0]
-        summary.threats["Proxy ARP-like Behavior"] += len(summary.proxy_arp_candidates)
-        summary.risk_factors["Responder MAC handles many destination ARP targets"] += 1
-        deterministic_checks["proxy_arp_misuse"].append(
-            f"{top.get('mac')} targets={top.get('dst_targets')} claimed_ips={top.get('claimed_ips')}"
-        )
-        _add_anomaly(
-            ArpAnomaly(
-                severity="MEDIUM",
-                title="Proxy ARP-like Responder",
-                description=(
-                    f"MAC {top.get('mac')} replied across many targets "
-                    f"(targets={top.get('dst_targets')}, claimed_ips={top.get('claimed_ips')})."
-                ),
-                src=str(top.get("mac", "-")),
-                dst="-",
-                ts=mac_first_seen.get(str(top.get("mac", "")), start_ts or 0.0),
-            )
-        )
-
-    for src_ip, targets in request_targets.items():
-        if (
-            len(targets) >= sweep_threshold
-            and unsolicited_by_src_ip.get(src_ip, 0) >= 5
-        ):
-            summary.threats["Recon + Poisoning Sequence"] += 1
-            summary.risk_factors["ARP sweep followed by unsolicited replies"] += 1
-            deterministic_checks["recon_to_poison_progression"].append(
-                f"{src_ip} sweep_targets={len(targets)} unsolicited={unsolicited_by_src_ip.get(src_ip, 0)}"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="HIGH",
-                    title="Recon-to-Poisoning Progression",
-                    description=(
-                        f"Source {src_ip} swept {len(targets)} targets and later emitted "
-                        f"{unsolicited_by_src_ip.get(src_ip, 0)} unsolicited replies."
-                    ),
-                    src=src_ip,
-                    dst="-",
-                    ts=src_first_seen.get(src_ip, start_ts or 0.0),
-                )
-            )
-
-    for mac, count in probes_by_src_mac.items():
-        target_count = len(probe_targets_by_src_mac.get(mac, set()))
-        if count >= 20 and target_count >= 16:
-            summary.threats["Probe Spray Activity"] += 1
-            summary.risk_factors["High-volume ARP probe spray"] += 1
-            deterministic_checks["probe_spray"].append(
-                f"{mac} probes={count} unique_probe_targets={target_count}"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="MEDIUM",
-                    title="ARP Probe Spray",
-                    description=f"MAC {mac} sent {count} ARP probes across {target_count} targets.",
-                    src=mac,
-                    dst="-",
-                    ts=mac_first_seen.get(mac, start_ts or 0.0),
-                )
-            )
-
-    for mac, count in unsolicited_to_broadcast_by_src_mac.items():
-        if count >= 5:
-            summary.threats["Broadcast ARP Reply Abuse"] += 1
-            summary.risk_factors["Unsolicited broadcast ARP replies"] += 1
-            deterministic_checks["broadcast_unsolicited_reply"].append(
-                f"{mac} unsolicited_replies_to_broadcast={count}"
-            )
-            _add_anomaly(
-                ArpAnomaly(
-                    severity="HIGH",
-                    title="Broadcast Unsolicited ARP Replies",
-                    description=f"MAC {mac} sent {count} unsolicited replies to broadcast destination.",
-                    src=mac,
-                    dst="ff:ff:ff:ff:ff:ff",
-                    ts=mac_first_seen.get(mac, start_ts or 0.0),
-                )
-            )
-
-    if summary.gateway_ip:
-        gateway_events = sorted(
-            ip_mac_reply_timeline.get(summary.gateway_ip, []), key=lambda item: item[0]
-        )
-        if len(gateway_events) >= 4:
-            last_mac = ""
-            flips = 0
-            window_starts: list[float] = []
-            for event_ts, event_mac in gateway_events:
-                if event_mac != last_mac and last_mac:
-                    flips += 1
-                    window_starts.append(event_ts)
-                last_mac = event_mac
-            if flips >= 3:
-                spread = (
-                    (window_starts[-1] - window_starts[0])
-                    if len(window_starts) >= 2
-                    else summary.duration
-                )
-                if spread <= 300:
-                    summary.threats["Rapid Gateway MAC Flip"] += 1
-                    summary.risk_factors[
-                        "Gateway MAC changed repeatedly in short window"
-                    ] += 1
-                    deterministic_checks["rapid_gateway_mac_flip"].append(
-                        f"gateway={summary.gateway_ip} flips={flips} window_s={spread:.1f}"
-                    )
-                    _add_anomaly(
-                        ArpAnomaly(
-                            severity="HIGH",
-                            title="Rapid Gateway MAC Flips",
-                            description=(
-                                f"Gateway {summary.gateway_ip} changed responding MAC {flips} times "
-                                f"within {spread:.1f}s."
-                            ),
-                            src=summary.gateway_ip,
-                            dst="-",
-                            ts=src_first_seen.get(summary.gateway_ip, start_ts or 0.0),
-                        )
-                    )
-
-    peak_pps = float(summary.rate_peaks.get("peak_pps", 0.0) or 0.0)
-    avg_pps = float(summary.rate_peaks.get("avg_pps", 0.0) or 0.0)
-    if peak_pps >= 120.0 and peak_pps >= max(4.0 * max(avg_pps, 1.0), 120.0):
-        summary.threats["ARP Burst Storm"] += 1
-        summary.risk_factors["Extreme per-second ARP burst"] += 1
-        deterministic_checks["arp_storm_flood"].append(
-            f"peak_pps={peak_pps:.1f} avg_pps={avg_pps:.1f}"
-        )
-        _add_anomaly(
-            ArpAnomaly(
-                severity="HIGH",
-                title="Extreme ARP Burst",
-                description=f"Peak ARP rate {peak_pps:.1f}pps (avg {avg_pps:.1f}pps).",
-                src="-",
-                dst="-",
-                ts=float(
-                    summary.rate_peaks.get("peak_second", start_ts or 0.0)
-                    or (start_ts or 0.0)
-                ),
-            )
-        )
-
-    external_arp_claims = [
-        ip_value
-        for ip_value in summary.src_ips
-        if ip_value not in {"0.0.0.0", "255.255.255.255"}
-        and not _is_private_ipv4(ip_value)
-    ]
-    if external_arp_claims:
-        summary.benign_indicators[
-            "Non-private ARP source claims (possible SPAN/misconfig/noise)"
-        ] += len(external_arp_claims)
-        deterministic_checks["likely_benign_failover"].append(
-            f"non-private ARP source IPs seen ({len(external_arp_claims)}): {', '.join(sorted(external_arp_claims)[:5])}"
-        )
-
-    summary.deterministic_checks = {
-        key: list(dict.fromkeys(values))
-        for key, values in deterministic_checks.items()
-        if values
-    }
-
-    for item in summary.anomalies[:120]:
-        summary.timeline.append(
-            ArpArtifact(
-                kind="timeline",
-                detail=f"[{item.severity}] {item.title}: {item.description}",
-                src=item.src,
-                dst=item.dst,
-                ts=item.ts,
-            )
-        )
-
-    for threat_name, count in summary.threats.items():
-        summary.artifacts.append(
-            ArpArtifact(
-                kind="threat",
-                detail=f"{threat_name}: {count}",
-                src="-",
-                dst="-",
-                ts=end_ts or start_ts or 0.0,
-            )
-        )
-
-    if summary.files_discovered:
-        for name in summary.files_discovered[:10]:
-            summary.artifacts.append(
-                ArpArtifact(
-                    kind="file",
-                    detail=name,
-                    src="-",
-                    dst="-",
-                    ts=end_ts or start_ts or 0.0,
-                )
-            )
-
+    if summary.first_seen is not None and summary.last_seen is not None:
+        summary.duration = summary.last_seen - summary.first_seen
+    _judge(read, summary)
     return summary
 
 
+def _judge(read: _Reader, summary: ArpSummary) -> None:
+    liars = read.poisoners()
+    summary.gateway_ip, summary.gateway_mac = _gateway(read, liars)
+    detections = [_poisoning(read, mac, facts) for mac, facts in liars.items()]
+    detections += _keeps_telling(read, liars)
+    summary.contested, told = _contested(read, liars)
+    detections += told
+    summary.sweeps, told = _sweeps(read, summary.gateway_ip)
+    detections += told
+    storm = _storm(read, {str(row["mac"]) for row in summary.sweeps})
+    if storm:
+        detections.append(storm)
+    for (src, dst), row in read.lengths.items():
+        sizes: tuple[int, int] = row["sizes"]  # type: ignore[assignment]
+        detections.append({
+            "severity": "medium", "summary": "ARP address length mismatch", "src": src, "dst": dst, "ts": row["ts"],
+            "details": f"{plural(row['frames'], 'frame')} for IPv4 over Ethernet with address lengths {sizes[0]}/{sizes[1]} instead of 6/4 "
+                       f"(first: packet {row['packet']:,}): crafted, or a reply that leaks the sender's memory after its address.",
+        })
+    for (ip, mac), (frames, ts, text) in read.leaks.items():
+        detections.append({
+            "severity": "low", "summary": "Text in the padding of ARP frames", "src": ip if ip != _NOBODY else mac, "ts": ts,
+            "details": f'{frames:,} of {summary.src_macs[mac]:,} frames of {_named(mac)}, such as "{text}": what an earlier packet left '
+                       "in the network driver (Etherleak, CVE-2003-0001), or a hidden message",
+        })
+    rank = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    summary.detections = sorted(detections, key=lambda item: (rank[str(item["severity"])], item.get("ts") or 0.0))
+    summary.hosts = _hosts(read, liars)
+    summary.silent = _silent(read, summary.sweeps)
+    summary.conversations = sorted(read.conversations.values(), key=lambda row: (-row.packets, row.first_seen or 0.0))
+    seconds: Counter[int] = Counter()
+    for (second, _mac), n in read.per_second.items():
+        seconds[second] += n
+    summary.peak_pps = max(seconds.values(), default=0)
+    if read.latencies:
+        ordered = sorted(read.latencies)
+        summary.reply_latency_summary = {
+            "median_s": _median(ordered), "p95_s": ordered[max(0, -(-len(ordered) * 95 // 100) - 1)], "samples": float(len(ordered)),
+        }
+    summary.plaintext_observed = Counter(dict(read.strings.most_common(25)))
+    summary.files_discovered = sorted(read.files)[:50]
+
+
 def merge_arp_summaries(summaries: Iterable[ArpSummary]) -> ArpSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return ArpSummary(path=Path("ALL_PCAPS"))
+    """Several captures as one report. Each was judged by itself: a MAC that
+    has another address in another capture is no liar."""
+    from .rollup import merge_records, rollup_path
 
-    merged = ArpSummary(path=Path("ALL_PCAPS"))
-    deterministic_checks: dict[str, list[str]] = defaultdict(list)
-    seen_check_values: dict[str, set[str]] = defaultdict(set)
-    gateway_macs: dict[str, Counter[str]] = {}
-
-    for item in summary_list:
-        merged.duration += float(item.duration or 0.0)
-        merged.total_packets += int(item.total_packets or 0)
-        merged.arp_packets += int(item.arp_packets or 0)
-        merged.arp_requests += int(item.arp_requests or 0)
-        merged.arp_replies += int(item.arp_replies or 0)
-        merged.gratuitous_arp += int(item.gratuitous_arp or 0)
-        merged.arp_probes += int(item.arp_probes or 0)
-        merged.unsolicited_replies += int(item.unsolicited_replies or 0)
-        merged.anomalies_dropped += int(getattr(item, "anomalies_dropped", 0) or 0)
-
-        merged.src_ips.update(item.src_ips)
-        merged.dst_ips.update(item.dst_ips)
-        merged.src_macs.update(item.src_macs)
-        merged.dst_macs.update(item.dst_macs)
-        merged.opcode_counts.update(item.opcode_counts)
-        merged.response_codes.update(item.response_codes)
-        merged.request_summary.update(item.request_summary)
-        merged.server_details.update(item.server_details)
-        merged.client_details.update(item.client_details)
-        merged.client_versions.update(item.client_versions)
-        merged.server_versions.update(item.server_versions)
-        merged.plaintext_observed.update(item.plaintext_observed)
-        merged.threats.update(item.threats)
-        merged.benign_indicators.update(item.benign_indicators)
-        merged.risk_factors.update(item.risk_factors)
-
-        for key, value in (item.victim_conflicts or {}).items():
-            merged.victim_conflicts.setdefault(key, Counter()).update(value)
-
-        merged.proxy_arp_candidates.extend(item.proxy_arp_candidates)
-        merged.files_discovered.extend(item.files_discovered)
-        merged.errors.extend(item.errors)
-
-        for src, pps in (item.pps_by_source or {}).items():
-            merged.pps_by_source[src] = max(
-                float(merged.pps_by_source.get(src, 0.0)), float(pps)
-            )
-        for key, value in (item.rate_peaks or {}).items():
-            merged.rate_peaks[key] = max(
-                float(merged.rate_peaks.get(key, 0.0)), float(value)
-            )
-
-        if item.reply_latency_summary:
-            existing_samples = float(
-                merged.reply_latency_summary.get("samples", 0.0) or 0.0
-            )
-            new_samples = float(item.reply_latency_summary.get("samples", 0.0) or 0.0)
-            if new_samples > existing_samples:
-                merged.reply_latency_summary = dict(item.reply_latency_summary)
-
-        if item.gateway_ip and item.gateway_ip != "0.0.0.0":
-            gateway_macs.setdefault(item.gateway_ip, Counter()).update(item.gateway_mac_candidates)
-
-        for check_key, values in (item.deterministic_checks or {}).items():
-            for value in values or []:
-                text = str(value).strip()
-                if not text or text in seen_check_values[check_key]:
-                    continue
-                seen_check_values[check_key].add(text)
-                deterministic_checks[check_key].append(text)
-
-    # A row or string seen in several captures is listed once, its counts added.
-    from .rollup import merge_records
-
-    merged.conversations = merge_records([list(item.conversations or []) for item in summary_list])
-    merged.sessions = merge_records([list(item.sessions or []) for item in summary_list])
-    merged.artifacts = merge_records([list(item.artifacts or []) for item in summary_list])
-    merged.timeline = merge_records([list(item.timeline or []) for item in summary_list])
-    merged.anomalies = merge_records([list(item.anomalies or []) for item in summary_list])
-
-    merged.conversations = sorted(
-        merged.conversations, key=lambda row: row.packets, reverse=True
-    )[:500]
-    merged.sessions = sorted(
-        merged.sessions, key=lambda row: (row.requests + row.replies), reverse=True
-    )[:500]
-    merged.anomalies = sorted(
-        merged.anomalies,
-        key=lambda row: (
-            {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}.get(row.severity, 9),
-            row.ts,
-        ),
-    )[:500]
-    merged.timeline = sorted(merged.timeline, key=lambda row: row.ts)[:500]
-    merged.artifacts = merged.artifacts[:500]
-    merged.proxy_arp_candidates = sorted(
-        merged.proxy_arp_candidates,
-        key=lambda row: (
-            int(row.get("dst_targets", 0)),
-            int(row.get("claimed_ips", 0)),
-        ),
-        reverse=True,
-    )[:200]
-    merged.files_discovered = sorted(set(merged.files_discovered))[:200]
-    merged.deterministic_checks = {
-        key: values[:120] for key, values in deterministic_checks.items()
-    }
-    # Captures from several segments have several gateways. The rollup names
-    # the one with the most ARP evidence (ties: the lowest address), with its
-    # own MACs only: pooling another gateway's MACs would read as the gateway
-    # mapping changing -- a poisoning signal that never happened.
-    if gateway_macs:
-        merged.gateway_ip = min(gateway_macs, key=lambda ip: (-sum(gateway_macs[ip].values()), ip))
-        merged.gateway_mac_candidates = Counter(gateway_macs[merged.gateway_ip])
-
-    from .rollup import merge_window
-
-    merge_window(merged, summary_list)
+    rows = list(summaries)
+    merged = ArpSummary(path=rollup_path(len(rows)))
+    gateways: Counter[tuple[str, str]] = Counter()
+    for item in rows:
+        for name in ("total_packets", "arp_packets", "arp_requests", "arp_replies", "unsolicited_replies", "gratuitous_arp", "arp_probes"):
+            setattr(merged, name, getattr(merged, name) + getattr(item, name))
+        for name in ("operations", "src_ips", "dst_ips", "src_macs", "plaintext_observed"):
+            getattr(merged, name).update(getattr(item, name))
+        merged.peak_pps = max(merged.peak_pps, item.peak_pps)
+        merged.files_discovered = sorted({*merged.files_discovered, *item.files_discovered})
+        merged.errors += [error for error in item.errors if error not in merged.errors]
+        if item.gateway_ip:
+            gateways[(item.gateway_ip, item.gateway_mac)] += item.src_ips.get(item.gateway_ip, 0) + 1
+        if item.reply_latency_summary.get("samples", 0) > merged.reply_latency_summary.get("samples", 0):
+            merged.reply_latency_summary = dict(item.reply_latency_summary)
+    for name in ("hosts", "contested", "sweeps", "silent", "conversations", "detections"):
+        setattr(merged, name, merge_records([list(getattr(item, name)) for item in rows]))
+    merged.conversations.sort(key=lambda row: (-row.packets, row.first_seen or 0.0))
+    starts = [item.first_seen for item in rows if item.first_seen is not None]
+    ends = [item.last_seen for item in rows if item.last_seen is not None]
+    if starts and ends:
+        merged.first_seen, merged.last_seen = min(starts), max(ends)
+        merged.duration = merged.last_seen - merged.first_seen
+    if gateways:
+        merged.gateway_ip, merged.gateway_mac = min(gateways, key=lambda pair: (-gateways[pair], _order(pair[0])))
     return merged

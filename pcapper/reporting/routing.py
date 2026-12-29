@@ -1,88 +1,95 @@
-"""Rendered output for routing protocols (OSPF, BGP, IS-IS, EIGRP, RIP,
-PIM, VRRP/HSRP): route-injection and authentication findings first, then
-who speaks which protocol (routers, ASNs, sessions) and what they announce;
-per-protocol counters are -v detail."""
+"""Rendered output for routing: what does not fit, then the routers with their
+roles, the shared gateways, what changed, and the networks announced."""
 
 from __future__ import annotations
 
-from ..routing import RoutingSummary
+from ..routing import BgpSession, Router, RoutingSummary
 from . import _style as st
-from ._common import _redact_in_text
 from ._kv import counter_line, findings_for
 
 
-def render_routing_summary(summary: RoutingSummary, limit: int = 200, verbose: bool = False) -> str:
-    rep = st.Report("Routing", summary.path)
-    findings = findings_for(summary, ot=False)
-    if not summary.routing_packets and not st.material(findings):
-        return rep.absent("routing protocol traffic", summary.errors)
-    severity, text = st.verdict(findings, high="routing manipulation risk (unauthenticated peers, injection): investigate",
-                                medium="routing activity to review")
-    rep.headline(severity, text, st.join([
-        f"{st.count(summary.routing_packets)} routing packets",
-        st.top(summary.protocol_counts, 6),
-        st.duration(summary.duration_seconds) if summary.duration_seconds else "",
-    ]))
-    rep.scope(st.join([st.plural(len(summary.endpoint_counts), "speaker"), st.plural(len(summary.sessions), "session")]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.findings(findings)
-    rep.section("Routers", st.kv([
-        counter_line("Router IDs", summary.router_id_counts, 8),
-        counter_line("ASNs", summary.asn_counts, 8),
-        counter_line("IS-IS hosts", summary.isis_hostname_counts, 8),
-        counter_line("VRRP VRIDs", getattr(summary, "vrid_counts", None), 6),
-        counter_line("HSRP groups", getattr(summary, "hsrp_group_counts", None), 6),
-        counter_line("Authentication", summary.auth_counts, 6),
-    ]))
-    rep.section("Announcements", st.kv([
-        counter_line("BGP announced", summary.bgp_prefix_counts, 8),
-        counter_line("BGP withdrawn", summary.bgp_withdraw_counts, 8),
-        counter_line("BGP next hops", summary.bgp_next_hop_counts, 6),
-        counter_line("BGP AS paths", summary.bgp_as_path_counts, 4),
-        counter_line("OSPF advertising routers", summary.lsa_adv_router_counts, 6),
-        counter_line("IS-IS reachability", summary.isis_reachability_counts, 6),
-        counter_line("PIM groups", summary.pim_group_counts, 6),
-    ]))
-    sessions = sorted(summary.sessions, key=lambda s: s.packets, reverse=True)
-    rep.section("Sessions", st.table(
-        ["Protocol", "Source", "Destination", "Packets", "First", "Last", "Details"],
-        [[s.protocol, f"{s.src_ip}:{s.src_port}" if s.src_port else s.src_ip, f"{s.dst_ip}:{s.dst_port}" if s.dst_port else s.dst_ip,
-          st.count(s.packets), st.ts(s.first_seen), st.ts(s.last_seen), _redact_in_text(str(s.details or "-"))] for s in sessions],
-        align="lllrlll", widths=(None, None, None, None, None, None, 50), max_rows=12, noun="session",
-    ))
-    rep.section("Insights", st.bullets([_redact_in_text(str(i)) for i in summary.insights or []], max_items=8, noun="insight"))
+def _protection(text: str) -> str:
+    return st.caution(text) if text.startswith("none") else text or "-"
 
-    rep.section("Protocol detail", st.kv([
-        counter_line("Messages", summary.message_counts, None),
-        counter_line("OSPF LSA types", summary.lsa_type_counts, None),
-        counter_line("OSPF LSA IDs", summary.lsa_id_counts, None),
-        ("OSPF MaxAge / high-seq LSAs", f"{getattr(summary, 'lsa_maxage_count', 0)} / {getattr(summary, 'lsa_seq_high_count', 0)}"),
-        counter_line("BGP path attributes", summary.bgp_path_attr_counts, None),
-        counter_line("IS-IS system IDs", summary.isis_system_id_counts, None),
-        counter_line("IS-IS areas", summary.isis_area_counts, None),
-        counter_line("IS-IS neighbors", summary.isis_neighbor_counts, None),
-        counter_line("IS-IS TLVs", summary.isis_tlv_counts, None),
-        counter_line("IS-IS LSP IDs", summary.isis_lsp_id_counts, None),
-        ("IS-IS high-seq LSPs", str(getattr(summary, "isis_lsp_seq_high_count", 0) or "")),
-        counter_line("PIM messages", summary.pim_type_counts, None),
-        counter_line("PIM sources", summary.pim_source_counts, None),
-        counter_line("PIM hello options", summary.pim_options_counts, None),
-        counter_line("PIM DR priorities", summary.pim_dr_priority_counts, None),
-        counter_line("Endpoints", summary.endpoint_counts, None),
-    ]), detail=True)
-    artifacts: dict[tuple[str, str, str, str], int] = {}  # each distinct artifact once, with how often
-    for a in summary.artifacts:
-        key = (str(getattr(a, "kind", "") or ""), _redact_in_text(str(getattr(a, "detail", a))),
-               str(getattr(a, "src", "") or ""), str(getattr(a, "dst", "") or ""))
-        artifacts[key] = artifacts.get(key, 0) + 1
-    rep.section("Artifacts", st.table(
-        ["Kind", "Value", "Seen from", "To", "Times"],
-        [[kind.replace("_", " ") or "-", value, src or "-", dst or "-", n] for (kind, value, src, dst), n in artifacts.items()],
-        align="llllr", max_rows=None,
+
+def _knows(row: Router) -> str:
+    return st.listing(sorted(row.neighbours), 2) or "-"
+
+
+def _systems(row: BgpSession) -> str:
+    return " <-> ".join(row.systems.get(peer, "?") for peer in (row.peer_a, row.peer_b)) if row.systems else "-"
+
+
+def render_routing_summary(summary: RoutingSummary) -> str:
+    rep = st.Report("Routing", summary.path)
+    findings = findings_for(summary)
+    if not summary.message_count:
+        return rep.absent("routing protocol traffic", summary.errors)
+    severity, text = st.verdict(findings, high="traffic can be drawn away by a routing protocol", medium="routing changes to review")
+    rep.headline(severity, text, st.join([
+        st.plural(summary.message_count, "routing message"), st.duration(summary.duration_seconds) if summary.duration_seconds else "",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
+    ]))
+    rep.scope(st.join([
+        st.top(summary.protocols, None),
+        st.plural(len({row.address for row in summary.routers.values()}), "router") if summary.routers else "",
+        st.plural(len({row.network for row in summary.networks.values()}), "network") + " announced" if summary.networks else "",
+    ]))
+    rep.errors(summary.errors)
+    rep.findings(findings)
+
+    routers = sorted(summary.routers.values(), key=lambda row: (row.protocol, row.area, row.address))
+    rep.section("Routers", st.table(
+        ["Protocol", "Router", "Identity", "Name", "Area or AS", "Role", "Priority", "Authentication", "Neighbours", "Messages", "First", "Last"],
+        [[row.protocol, row.address, row.identity or "-", row.name or "-", row.area or "-", ", ".join(row.roles) or "-", row.priority or "-",
+          _protection(row.protection), _knows(row), st.count(sum(row.messages.values())), st.ts(row.first_seen), st.ts(row.last_seen)]
+         for row in routers],
+        align="llllllrllrll", noun="router", spare=("Identity", "Name", "Role", "Priority", "Area or AS", "Neighbours"),
+        below={"Last": (), "First": (), "Neighbours": [_knows(row) if row.neighbours else "" for row in routers],
+               "Role": [", ".join(row.roles) for row in routers]},
+    ))
+    rep.section("Shared gateways", st.table(
+        ["Protocol", "Group", "Address", "Router", "State", "Priority", "Authentication", "Messages", "First", "Last"],
+        [[row.protocol, row.group, row.address or "-", row.router, st.strong(row.state) if row.state == "active" else row.state, row.priority,
+          _protection(row.protection), st.count(row.message_count), st.ts(row.first_seen), st.ts(row.last_seen)]
+         for row in sorted(summary.gateways.values(), key=lambda row: (row.protocol, row.group, row.address, row.state != "active", row.router))],
+        align="lllllrlrll", noun="router", below={"Last": ()},
+    ))
+    rep.section("BGP sessions", st.table(
+        ["Peers", "Systems", "Identities", "State", "Signed", "Messages", "First", "Last"],
+        [[f"{row.peer_a} <-> {row.peer_b}", _systems(row), ", ".join(row.identities.values()) or "-", row.state,
+          "yes" if row.signed else st.caution("no"), st.count(sum(row.messages.values())), st.ts(row.first_seen), st.ts(row.last_seen)]
+         for row in summary.sessions.values()],
+        align="lllllrll", noun="session", spare=("Systems", "Identities"), below={"Last": ()},
+    ))
+    rep.section("Changes", st.table(
+        ["Time", "Packet", "Protocol", "Router", "Neighbour", "What"],
+        [[st.ts(row.ts), st.count(row.packet), row.protocol, row.router, row.other or "-", row.what] for row in summary.changes],
+        align="lrllll", noun="change",
+    ))
+    rep.section("Networks announced", st.table(
+        ["Network", "Protocol", "Router", "Via", "Times", "Withdrawn", "First"],
+        [[row.network, row.protocol, row.router, row.via or "-", st.count(row.announced_count),
+          st.count(row.withdrawn_count) if row.withdrawn_count else "-", st.ts(row.first_seen)]
+         for row in sorted(summary.networks.values(), key=lambda row: (row.protocol, row.network != "0.0.0.0/0", row.first_seen or 0, row.network))],
+        align="llllrrl", noun="network", spare=("Withdrawn", "Via"),
+    ))
+    if summary.groups or summary.queriers:
+        rep.section("Multicast groups", st.table(
+            ["Group", "Members", "Left", "Reports"],
+            [[row.group, st.listing(sorted(row.members), 3) or "-", st.listing(sorted(row.left), 2) or "-", st.count(row.report_count)]
+             for row in sorted(summary.groups.values(), key=lambda row: (-len(row.members), row.group))],
+            align="lllr", noun="group", spare=("Left",),
+        ) + st.kv([counter_line("Asked for by", summary.queriers, 5)]), detail=bool(summary.routers or summary.gateways))
+    rep.section("Messages", st.table(
+        ["Protocol", "Router", "Messages"], [[row.protocol, row.address, st.top(row.messages, None)] for row in routers], noun="router",
     ), detail=True)
-    rep.section("Traffic", st.kv([("Packets", f"{summary.total_packets} total · {summary.routing_packets} routing"),
-                                  ("Window", st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else ""),
-                                  ("Duration", f"{summary.duration_seconds:.1f}s" if summary.duration_seconds is not None else "")]),
-                detail=True)
+
+    host = st.focus_host(findings)
+    rep.chain(
+        (f"--timeline -ip {host}", "what it did before and after") if host and st.material(findings) else None,
+        ("--arp", "who answers for the gateway's address on the wire") if summary.gateways else None,
+        ("--icmp", "redirects, the other way to change a host's route") if summary.routers or summary.gateways else None,
+        ("--creds", "the password that the routers show in clear") if summary.cleartext_auth else None,
+    )
     return rep.render()

@@ -1,11 +1,11 @@
 """Network-access authentication protocols, read for ``--creds``.
 
-RADIUS, TACACS+, BFD, PPP (PAP/CHAP over PPPoE or a PPP link) and EAP (over
+RADIUS, TACACS+, PPP (PAP/CHAP over PPPoE or a PPP link) and EAP (over
 PPP, wired 802.1X or 802.11) carry logins that no other analyzer reads. Each
 reader returns ``--creds`` tuples ``(kind, user, secret, evidence)``:
 
-* a password sent in the clear (PPP PAP, unencrypted TACACS+, BFD simple
-  password) is reported with the password;
+* a password sent in the clear (PPP PAP, unencrypted TACACS+) is reported with
+  the password;
 * a challenge/response or a hidden password (RADIUS User-Password, CHAP,
   EAP-MD5, MS-CHAPv2) is reported by account only, with ``offline-guessable``
   in the evidence -- the exchange exposes the account to guessing, not the
@@ -16,13 +16,15 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .lite import WLAN_LINKTYPES
+from .utils import text_of
+
 Cred = tuple[str, Optional[str], Optional[str], str]
 
 OFFLINE_GUESSABLE = "offline-guessable"
 
 RADIUS_PORTS = {1812, 1645}
 TACACS_PORT = 49
-BFD_PORTS = {3784, 4784}
 
 _PPP_PAP = 0xC023
 _PPP_CHAP = 0xC223
@@ -31,7 +33,6 @@ _ETHERTYPE_PPPOE_SESSION = 0x8864
 _ETHERTYPE_EAPOL = 0x888E
 _ETHERTYPE_VLAN = {0x8100, 0x88A8, 0x9100}
 _SNAP_EAPOL = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"
-_WLAN_LINKTYPES = {105, 119, 127, 163, 192}
 _PPP_LINKTYPES = {9, 50}
 
 _EAP_TYPES = {4: "EAP-MD5", 6: "EAP-GTC", 13: "EAP-TLS", 21: "EAP-TTLS", 25: "PEAP", 26: "EAP-MSCHAPv2", 43: "EAP-FAST"}
@@ -90,7 +91,7 @@ def ppp_credentials(protocol: int, body: bytes, carrier: str) -> list[Cred]:
         pos = 5 + user_len
         if pos < len(body):
             secret = body[pos + 1 : pos + 1 + body[pos]]
-            return [("PPP PAP Password", _text(user), secret.decode("latin-1"), f"PAP Authenticate-Request over {carrier}")]
+            return [("PPP PAP Password", _text(user), text_of(secret), f"PAP Authenticate-Request over {carrier}")]
     elif protocol == _PPP_CHAP and len(body) >= 5 and body[0] == 2:  # Response
         size = body[4]
         name = _text(body[5 + size : int.from_bytes(body[2:4], "big")])
@@ -143,7 +144,7 @@ def frame_credentials(raw: bytes, linktype: int) -> list[Cred]:
         if ethertype == _ETHERTYPE_EAPOL and len(body) >= 4 and body[1] == 0:
             return eap_credentials(body[4:], "802.1X (EAPOL)")
         return []
-    if linktype in _WLAN_LINKTYPES:
+    if linktype in WLAN_LINKTYPES:
         at = raw.find(_SNAP_EAPOL)
         if at >= 0:
             eapol = raw[at + len(_SNAP_EAPOL) :]
@@ -160,7 +161,7 @@ def frame_may_carry_credentials(raw: bytes, linktype: int) -> bool:
     if linktype == 1:
         ethertype, _body = _ethernet_payload(raw)
         return ethertype in (_ETHERTYPE_PPPOE_SESSION, _ETHERTYPE_EAPOL)
-    if linktype in _WLAN_LINKTYPES:
+    if linktype in WLAN_LINKTYPES:
         return _SNAP_EAPOL in raw
     return linktype in _PPP_LINKTYPES
 
@@ -249,7 +250,7 @@ def tacacs_credentials(payload: bytes, client: str, server: str, state: TacacsSt
         pos += user_len + port_len + rem_len
         data = body[pos : pos + data_len]
         if authen_type == 2 and data:  # PAP: the password is the data field
-            return [("TACACS+ PAP Password", user, data.decode("latin-1"), "unencrypted TACACS+ START (PAP)")]
+            return [("TACACS+ PAP Password", user, text_of(data), "unencrypted TACACS+ START (PAP)")]
         if user:
             return [("TACACS+ Login User", user, None, "unencrypted TACACS+ START")]
         return []
@@ -261,22 +262,10 @@ def tacacs_credentials(payload: bytes, client: str, server: str, state: TacacsSt
         value = body[5 : 5 + user_msg_len]
         prompt = state.prompt.get(key)
         if prompt == 5 and value:  # GETPASS
-            return [("TACACS+ Login Password", None, value.decode("latin-1"), "unencrypted TACACS+ CONTINUE (password prompt)")]
+            return [("TACACS+ Login Password", None, text_of(value), "unencrypted TACACS+ CONTINUE (password prompt)")]
         if prompt == 4 and value:  # GETUSER
             return [("TACACS+ Login User", _text(value), None, "unencrypted TACACS+ CONTINUE (username prompt)")]
     return []
-
-
-# --- BFD -----------------------------------------------------------------------
-def bfd_credentials(payload: bytes) -> list[Cred]:
-    """A BFD control packet authenticated with a simple password (type 1)."""
-    if len(payload) < 27 or payload[0] >> 5 != 1 or not payload[1] & 0x04:
-        return []
-    auth = payload[24:]
-    if auth[0] != 1 or auth[1] < 4 or len(auth) < auth[1]:
-        return []
-    password = auth[3 : auth[1]]
-    return [("BFD Simple Password", None, password.decode("latin-1"), f"BFD control packet, key id {auth[2]}")]
 
 
 def credentials(
@@ -298,7 +287,5 @@ def credentials(
         return []
     if dport in RADIUS_PORTS:
         return radius_credentials(payload)
-    if dport in BFD_PORTS or sport in BFD_PORTS:
-        return bfd_credentials(payload)
     return []
 

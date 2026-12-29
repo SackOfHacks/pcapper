@@ -1,296 +1,136 @@
-"""Rendered output for TLS/HTTPS: findings, then the hunting pivots -- the
-servers (IP:port, the names asked for or "no SNI", handshakes, clients, JA4S
-and the certificate presented, ranked by handshakes so a beacon's server
-leads), the client stacks (JA4) and the certificates worth a look
-(self-signed, weak). Versions and weak ciphers are in the headline. Every
-server name, JA3/JA4/JA4S fingerprint, client, destination and certificate,
-the conversations, cipher inventory, HTTP-over-TLS counters and the scored
-assessment are -v; --certificates holds every certificate."""
+"""Rendered output for TLS: findings, then the servers with the names they were
+asked for, the versions they chose and who issued their certificates, then the
+clients' fingerprints. -v adds every name, client and conversation, the ciphers
+and the alerts; --certificates holds the certificates themselves."""
 
 from __future__ import annotations
 
 from collections import Counter
+from typing import Dict, List
 
 from ..tls import TlsSummary
-from ..utils import format_duration, is_public_ip
+from ..tls_names import BROKEN_VERSIONS, OLD_VERSIONS
 from . import _style as st
 from ._common import _redact_in_text
 from ._kv import counter_line, findings_for
 
-_LEGACY = {"SSL2.0", "SSL3.0", "TLS1.0", "TLS1.1", "SSLv2", "SSLv3"}
+
+def _versions(versions: Counter[str]) -> str:
+    text = st.several(versions)
+    return st.caution(text) if (BROKEN_VERSIONS | OLD_VERSIONS) & set(versions) else text
 
 
-def _assessment(summary: TlsSummary) -> tuple[str, str, int, list[str]]:
-    detections = list(getattr(summary, "detections", []) or [])
-    score = 0
-    reasons: list[str] = []
-    crit = sum(1 for d in detections if str(d.get("severity", "")).lower() == "critical")
-    high = sum(1 for d in detections if str(d.get("severity", "")).lower() == "high")
-    warn = sum(1 for d in detections if str(d.get("severity", "")).lower() == "warning")
-    for hit, weight, text in (
-        (crit, min(4, crit * 2), f"critical TLS findings ({crit})"),
-        (high, min(3, high), f"high-severity TLS findings ({high})"),
-        (warn >= 2, 1, f"multiple warning-level TLS findings ({warn})"),
-        (summary.weak_certs, 2, f"weak certificate keys ({summary.weak_certs})"),
-        (summary.expired_certs, 2, f"expired certificates ({summary.expired_certs})"),
-        (summary.self_signed_certs, 1, f"self-signed certificates ({summary.self_signed_certs})"),
-        (summary.weak_ciphers, 1, f"weak cipher suites ({sum(summary.weak_ciphers.values())})"),
-        (summary.sni_missing_no_ech >= 10 and summary.client_hellos, 1,
-         f"SNI missing (no ECH) in {summary.sni_missing_no_ech}/{summary.client_hellos} client hellos"),
-    ):
-        if hit:
-            score += weight
-            reasons.append(text)
-    if score >= 7:
-        return "YES - high-confidence TLS risks or compromise indicators", "High", score, reasons
-    if score >= 4:
-        return "LIKELY - significant TLS issues warranting response", "Medium", score, reasons
-    if score >= 2:
-        return "POSSIBLE - TLS issues; corroboration recommended", "Low", score, reasons
-    return "NO STRONG SIGNAL from the current heuristics", "Low", score, reasons
+def _inside(protocol: str) -> str:
+    """What carries the handshake where it is not TCP itself."""
+    return {"DTLS": "UDP", "OpenVPN": "OpenVPN"}.get(protocol, "-")
 
 
-def _top(counter: object, n: int = 2) -> str:
-    return st.top(counter or Counter(), n)
+def _name(names: Counter[str]) -> str:
+    return _redact_in_text(st.several(names)) if names else st.dim("no name")
 
 
-def render_tls_summary(summary: TlsSummary, limit: int = 12, verbose: bool = False) -> str:
+def _clients(summary: TlsSummary) -> List[List[object]]:
+    rows: Dict[str, Dict[str, Counter[str]]] = {}
+    for one in summary.conversations:
+        row = rows.setdefault(one.client_ip, {key: Counter() for key in ("names", "servers", "ja4", "volume")})
+        row["servers"][one.server_ip] += one.session_count
+        row["ja4"].update(one.ja4)
+        row["volume"].update({"out": one.client_bytes, "in": one.server_bytes, "nameless": 0 if one.sni else one.session_count})
+        if one.sni:
+            row["names"][one.sni] += one.session_count
+    return [[client, st.count(n), st.count(len(row["servers"])), st.count(len(row["names"])), st.count(row["volume"]["nameless"]),
+             st.count(len(row["ja4"])), st.size(row["volume"]["out"]), st.size(row["volume"]["in"]), st.top(row["names"], 3) or "-"]
+            for client, n in summary.client_counts.most_common() for row in (rows[client],)]
+
+
+def render_tls_summary(summary: TlsSummary) -> str:
     rep = st.Report("TLS", summary.path)
-    findings = findings_for(summary, ot=False)
-    if not summary.tls_packets and not summary.client_hellos and not st.material(findings):
+    if not summary.session_count and not summary.others:
         return rep.absent("TLS traffic", summary.errors)
-    severity, text = st.verdict(findings, high="high-severity TLS activity: investigate", medium="TLS activity to review")
-    versions = ", ".join((st.caution(f"{v} ({n})") if v in _LEGACY else f"{v} ({n})") for v, n in summary.versions.most_common())
+    findings = findings_for(summary)
+    severity, text = st.verdict(findings, high="something hides in or behind the encryption", medium="TLS sessions to review",
+                                low="minor TLS faults")
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.tls_packets)} TLS packets",
-        f"{summary.client_hellos} ClientHello / {summary.server_hellos} ServerHello",
-        st.duration(summary.duration_seconds) if summary.duration_seconds else "",
-        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
-    ]))
-    rep.scope(st.join([
+        st.plural(summary.session_count, "session"),
         f"{st.plural(len(summary.client_counts), 'client')} -> {st.plural(len(summary.server_counts), 'server')}",
-        st.plural(len(summary.sni_counts), "server name"), versions,
+        st.plural(len(summary.sni_counts), "server name"), st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    extras = st.join([
-        f"{summary.ech_hellos} ECH" if getattr(summary, "ech_hellos", 0) else "",
-        st.caution(f"{summary.sni_missing_no_ech} without SNI") if getattr(summary, "sni_missing_no_ech", 0) else "",
-        st.caution("weak ciphers " + st.top(summary.weak_ciphers, 3)) if summary.weak_ciphers else "",
-    ])
-    if extras:
-        rep.scope(extras)
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    unanswered = summary.session_count - summary.server_hellos
+    rep.scope(st.join([
+        st.top(summary.versions, 4),
+        f"{st.count(unanswered)} without the server's hello" if unanswered > 0 else "",
+        f"{st.count(summary.resumed_count)} resumed" if summary.resumed_count else "",
+        f"{st.count(summary.nameless_count)} asked for no name" if summary.nameless_count else "",
+        f"{st.count(summary.ech_count)} with Encrypted Client Hello" if summary.ech_count else "",
+    ]))
+    rep.errors(summary.errors)
     rep.findings(findings)
 
-    # ---- the pivots: servers (where C2 hides), client stacks, certificates --
-    sni_clients = getattr(summary, "sni_to_clients", None) or {}
-    sni_servers = getattr(summary, "sni_to_servers", None) or {}
-    sni_ja3 = getattr(summary, "sni_to_ja3", None) or {}
-    endpoint_sni = getattr(summary, "server_endpoint_sni_counts", None) or {}
-    endpoint_ja4s = getattr(summary, "server_endpoint_ja4s_counts", None) or {}
-    server_fails = getattr(summary, "server_handshake_failures", None) or Counter()
-    certs = list(getattr(summary, "cert_artifacts", None) or [])
-    cert_by_server: dict[str, object] = {}
-    for c in certs:  # the first certificate each server presented
-        cert_by_server.setdefault(str(getattr(c, "src_ip", "") or ""), c)
-
-    def _cert_text(c: object) -> str:
-        if c is None:
-            return "-"
-        subject = str(getattr(c, "subject", "") or "")
-        cn = next((part[3:] for part in subject.split(",") if part.strip().startswith("CN=")), "")
-        if subject and subject == str(getattr(c, "issuer", "") or ""):
-            return st.caution(f"self-signed {cn or '(empty subject)'}".strip())
-        return cn or "-"
-
-    endpoint_stats: dict[str, dict] = {}
-    hello_servers = set(getattr(summary, "server_hello_counts", None) or {})
-    for conv in summary.conversations:
-        # A server->client half on the client's ephemeral port, with no
-        # hellos of its own, is not a destination.
-        if (not conv.client_hellos and not conv.server_hellos and int(conv.server_port) >= 1024
-                and conv.server_ip not in hello_servers):
-            continue
-        key = f"{conv.server_ip}:{conv.server_port}"
-        e = endpoint_stats.setdefault(key, {"clients": set(), "hellos": 0, "bytes": 0, "ip": conv.server_ip,
-                                            "first": conv.first_seen, "last": conv.last_seen})
-        e["clients"].add(conv.client_ip)
-        e["hellos"] += int(conv.client_hellos or 0)
-        e["bytes"] += int(conv.bytes or 0)
-        for k, pick in (("first", min), ("last", max)):
-            value = conv.first_seen if k == "first" else conv.last_seen
-            if value is not None:
-                e[k] = value if e[k] is None else pick(e[k], value)
-    def _lead(counter: object) -> str:
-        """The most frequent key, whole (a fingerprint cut short pivots nowhere)."""
-        items = sorted(dict(counter or {}).items(), key=lambda kv: (-int(kv[1] or 0), str(kv[0])))
-        return str(items[0][0]) if items else ""
-
-    def _names(counter: object) -> str:
-        names = dict(counter or {})
-        if not names:
-            return st.caution("no SNI")
-        more = len(names) - 1
-        return st.cut(_lead(names), 30) + (st.dim(f" +{more}") if more else "")
-
-    # Ranked by handshakes, so the server a beacon keeps returning to leads.
+    several = len(summary.client_counts) > 1
     rep.section("Servers", st.ranked(
-        ["Server", "Names", "Hellos", "Clients", "JA4S", "Certificate"],
-        [[k, _names(endpoint_sni.get(k)), st.count(e["hellos"]), st.count(len(e["clients"])),
-          _lead(endpoint_ja4s.get(k)) or "-", _cert_text(cert_by_server.get(e["ip"]))]
-         for k, e in sorted(endpoint_stats.items(), key=lambda kv: (-kv[1]["hellos"], -kv[1]["bytes"], kv[0]))],
-        align="llrrll", widths=(21, None, None, None, None, 20), noun="server",
+        ["Server", "Inside", "Name", "Sessions", "Clients", "Version", "Sent", "Received", "Issued by"],
+        [[f"{row.server_ip}:{row.server_port}", _inside(row.protocol), _name(row.names),
+          st.count(row.session_count), st.count(len(row.clients)) if several else "-", _versions(row.versions), st.size(row.client_bytes),
+          st.size(row.server_bytes), st.caution("itself") if "itself" in row.issuers else _redact_in_text(st.several(row.issuers))]
+         for row in summary.servers],
+        align="lllrrlrrl", widths=(None, None, 34, None, None, None, None, None, 24), noun="server", spare=("Inside", "Clients"),
     ))
-
-    ja4_sni = getattr(summary, "ja4_to_sni", None) or {}
-    ja4_clients: dict[str, Counter] = {}
-    for client, counter in (getattr(summary, "client_ja4_counts", None) or {}).items():
-        for ja4, n in counter.items():
-            ja4_clients.setdefault(ja4, Counter())[client] += n
-    rep.section("Client fingerprints (JA4)", st.ranked(
-        ["JA4", "Hellos", "Clients", "Names", "Top name"],
-        [[h, st.count(n), _top(ja4_clients.get(h), 1), st.count(len(ja4_sni.get(h) or {})), _top(ja4_sni.get(h), 1) or "-"]
-         for h, n in summary.ja4_counts.most_common()],
-        align="lrlrl", widths=(38, None, 24, None, 34), noun="fingerprint",
+    rep.section("Port 443 without TLS", st.table(
+        ["Client", "Server", "Spoke", "Connections", "Sent", "Received", "First"],
+        [[row.client_ip, row.server_ip, row.spoken, st.count(row.connection_count), st.size(row.client_bytes), st.size(row.server_bytes),
+          st.ts(row.first_seen)] for row in summary.others],
+        align="lllrrrl", noun="row",
     ))
-
-    # Certificates worth a look by default; every one is --certificates'.
-    from ..certificates import is_weak_pubkey
-
-    def _notable(c: object) -> bool:
-        subject = str(getattr(c, "subject", "") or "")
-        weak = is_weak_pubkey(str(getattr(c, "pubkey_type", "") or ""), int(getattr(c, "pubkey_size", 0) or 0))
-        return bool(subject and subject == str(getattr(c, "issuer", "") or "")) or weak
-
-    notable = [c for c in certs if _notable(c)]
-    rep.section("Certificates", st.table(
-        ["Subject", "Issuer", "Not after", "Key", "SNI", "Server"],
-        [[_redact_in_text(str(getattr(c, "subject", "-"))), _redact_in_text(str(getattr(c, "issuer", "-"))),
-          str(getattr(c, "not_after", "-") or "-")[:10] if not st.verbose() else getattr(c, "not_after", "-"),
-          f"{getattr(c, 'pubkey_type', '')} {getattr(c, 'pubkey_size', '')}".replace("PublicKey", "").strip() or "-",
-          getattr(c, "sni", "") or "no SNI", getattr(c, "src_ip", "?")] for c in notable],
-        widths=(26, 22, None, None, 22), max_rows=6, noun="certificate",
-    ) + (st.kv([("Posture", st.join([f"{summary.cert_count} certificates", f"{summary.self_signed_certs} self-signed",
-                                     f"{summary.expired_certs} expired", f"{summary.weak_certs} weak key"]))]) if summary.cert_count else []))
-    vt = dict(getattr(summary, "vt_results", None) or {})
-    ranked = sorted(vt.items(), key=lambda kv: (int(kv[1].get("malicious", 0) or 0), int(kv[1].get("suspicious", 0) or 0),
-                                                int(kv[1].get("reputation", 0) or 0)), reverse=True)
-    verbose_view = st.verbose()
+    rep.section("Client fingerprints", st.ranked(
+        ["JA4", "JA3", "Sessions", "Clients", "Name"],
+        [[row.ja4, st.several(row.ja3), st.count(row.session_count), st.several(row.clients) if several else "-", _name(row.names)]
+         for row in summary.fingerprints],
+        align="llrll", widths=(None, None, None, None, 34), noun="fingerprint", spare=("Clients",),
+    ))
+    marked = sorted(((int(str(info.get("malicious") or 0)), int(str(info.get("suspicious") or 0)), name, info)
+                     for name, info in summary.vt_results.items()), key=lambda row: (-row[0], -row[1], row[2]))
     rep.section("VirusTotal", st.table(
-        ["Domain", "Malicious", "Suspicious", "Reputation", "Report"],
-        [[d, st.bad(str(i.get("malicious", 0))) if int(i.get("malicious", 0) or 0) else "0", i.get("suspicious", 0),
-          i.get("reputation", "-"), i.get("report_url", "-")] for d, i in ranked
-         if verbose_view or int(i.get("malicious", 0) or 0) or int(i.get("suspicious", 0) or 0)],
-        align="lrrrl", max_rows=15, noun="domain",
-    ) + st.bullets([str(e) for e in (getattr(summary, "vt_errors", None) or [])], max_items=None))
-
-    # ---- reference (-v): every name, fingerprint, client and certificate ----
-    rep.section("Server names", st.table(
-        ["SNI", "Hellos", "Clients", "Servers", "JA3"],
-        [[_redact_in_text(str(sni)), st.count(n), _top(sni_clients.get(sni)), _top(sni_servers.get(sni)), _top(sni_ja3.get(sni), 1)]
-         for sni, n in summary.sni_counts.most_common()],
-        align="lrlll", max_rows=None, noun="server name",
-    ), detail=True)
-    ja3_sni = getattr(summary, "ja3_to_sni", None) or {}
-    ja3_clients: dict[str, Counter] = {}
-    for client, counter in (getattr(summary, "client_ja3_counts", None) or {}).items():
-        for ja3, n in counter.items():
-            ja3_clients.setdefault(ja3, Counter())[client] += n
-    fp_rows = [["JA3", h, n, _top(ja3_clients.get(h), 3), _top(ja3_sni.get(h), 3)] for h, n in summary.ja3_counts.most_common()]
-    fp_rows += [["JA4", h, n, _top(ja4_clients.get(h), 3), _top(ja4_sni.get(h), 3)] for h, n in summary.ja4_counts.most_common()]
-    ja4s_servers: dict[str, Counter] = {}
-    for server, counter in endpoint_ja4s.items():
-        for ja4s, n in counter.items():
-            ja4s_servers.setdefault(ja4s, Counter())[server] += n
-    fp_rows += [["JA4S", h, n, _top(ja4s_servers.get(h), 3), ""] for h, n in summary.ja4s_counts.most_common()]
-    fp_rows = [[t, h, st.count(n), hosts, names] for t, h, n, hosts, names in sorted(fp_rows, key=lambda r: -int(r[2]))]
-    rep.section("Fingerprints", st.table(["Type", "Fingerprint", "Count", "Hosts", "Server names"], fp_rows,
-                                         align="llrll", max_rows=None, noun="fingerprint"), detail=True)
-    # Per-client handshake profile: volume, name diversity, missing SNI, ECH,
-    # failures -- the shape of a beacon or a scanner differs from a browser.
-    sni_by_client = getattr(summary, "client_sni_counts", None) or {}
-    ja3_by_client = getattr(summary, "client_ja3_counts", None) or {}
-    alpn_by_client = getattr(summary, "client_alpn_counts", None) or {}
-    missing = getattr(summary, "client_missing_sni", None) or Counter()
-    ech = getattr(summary, "client_ech_counts", None) or Counter()
-    fails = getattr(summary, "client_handshake_failures", None) or Counter()
-    hello_counts = getattr(summary, "client_hello_counts", None) or Counter()
-    rep.section("Clients", st.table(
-        ["Client", "Hellos", "Names", "JA3s", "No SNI", "ECH", "Failed", "Top names", "ALPN"],
-        [[c, st.count(n), st.count(len(sni_by_client.get(c, {}) or {})), st.count(len(ja3_by_client.get(c, {}) or {})),
-          st.caution(str(missing.get(c))) if missing.get(c) else "0", ech.get(c, 0),
-          st.caution(str(fails.get(c))) if fails.get(c) else "0", _top(sni_by_client.get(c), 2), _top(alpn_by_client.get(c), 3)]
-         for c, n in hello_counts.most_common()],
-        align="lrrrrrrl", max_rows=None, noun="client",
-    ), detail=True)
-    rep.section("Destinations", st.table(
-        ["Service", "Scope", "Clients", "Hellos", "Bytes", "Names", "JA4S", "Failed", "First", "Last"],
-        [[k, "public" if is_public_ip(e["ip"]) else "private", st.count(len(e["clients"])), st.count(e["hellos"]), st.size(e["bytes"]),
-          _top(endpoint_sni.get(k), 3), _top(endpoint_ja4s.get(k), 2), server_fails.get(e["ip"], 0), st.ts(e["first"]), st.ts(e["last"])]
-         for k, e in sorted(endpoint_stats.items(), key=lambda kv: (-kv[1]["bytes"], kv[0]))],
-        align="llrrrllrll", max_rows=None, noun="destination",
-    ), detail=True)
-    rep.section("All certificates", st.table(
-        ["Subject", "Issuer", "Not after", "Key", "SNI", "Flow", "Serial", "SHA256", "SHA1"],
-        [[_redact_in_text(str(getattr(c, "subject", "-"))), _redact_in_text(str(getattr(c, "issuer", "-"))), getattr(c, "not_after", "-"),
-          f"{getattr(c, 'pubkey_type', '')} {getattr(c, 'pubkey_size', '')}".strip() or "-", getattr(c, "sni", "") or "-",
-          st.flow(getattr(c, "src_ip", "?"), getattr(c, "dst_ip", "?")), getattr(c, "serial", "-"), getattr(c, "sha256", "-"),
-          getattr(c, "sha1", "-")] for c in certs],
-        max_rows=None, noun="certificate",
-    ), detail=True)
+        ["Name", "Malicious", "Suspicious", "Reputation", "Report"],
+        [[name, st.bad(st.count(bad)) if bad else "0", st.count(doubtful), info.get("reputation", "-"), info.get("report_url", "-")]
+         for bad, doubtful, name, info in marked if bad or doubtful or st.verbose()],
+        align="lrrrl", max_rows=15, noun="name",
+    ))
 
     # ---- reference (-v) --------------------------------------------------
-    verdict, confidence, score, reasons = _assessment(summary)
-    rep.section("Assessment", st.kv([("Verdict", verdict), ("Confidence", f"{confidence} (score={score})")])
-                + st.bullets(reasons, max_items=None), detail=True)
-    tls_bytes = sum(max(0, int(c.bytes)) for c in summary.conversations)
-    rep.section("Posture", st.kv([
-        ("Packets", f"{summary.total_packets} total · {summary.tls_packets} TLS"
-                    + (f" ({summary.tls_packets / summary.total_packets:.1%})" if summary.total_packets else "")),
-        ("TLS-like packets", str(summary.tls_like_packets) if getattr(summary, "tls_like_packets", 0) != summary.tls_packets else ""),
-        ("Raw parsed hellos", f"client {getattr(summary, 'raw_client_hellos', 0)} · server {getattr(summary, 'raw_server_hellos', 0)}"),
-        ("Handshake success", f"{summary.server_hellos / max(summary.client_hellos, 1):.1%}" if summary.client_hellos else ""),
-        ("Missing SNI", f"{getattr(summary, 'sni_missing_total', 0)} total · {getattr(summary, 'sni_missing_no_ech', 0)} without ECH"),
-        ("Conversations", f"{len(summary.conversations)} · {st.size(tls_bytes)}"),
-        ("Duration", format_duration(summary.duration_seconds) if summary.duration_seconds is not None else ""),
-        counter_line("Versions", summary.versions, None),
-        counter_line("ALPN", summary.alpn_counts, None),
-        counter_line("Ports", summary.server_ports, None),
-        counter_line("Clients", summary.client_counts, None),
-        counter_line("Servers", summary.server_counts, None),
-        counter_line("Non-standard TLS clients", getattr(summary, "nonstandard_tls_clients", None), None),
-        counter_line("Non-standard TLS servers", getattr(summary, "nonstandard_tls_servers", None), None),
-    ]), detail=True)
-    weak = set(summary.weak_ciphers or {})
-    rep.section("Cipher suites", st.table(
-        ["Cipher", "Count", "Class"], [[c, st.count(n), "weak" if c in weak else "-"] for c, n in summary.cipher_suites.most_common()],
-        align="lrl", max_rows=None,
+    rep.section("Clients", st.table(
+        ["Client", "Sessions", "Servers", "Names", "No name", "Fingerprints", "Sent", "Received", "Top names"], _clients(summary),
+        align="lrrrrrrrl", noun="client",
+    ), detail=True)
+    rep.section("Server names", st.table(
+        ["Name", "Sessions"], [[_redact_in_text(name), st.count(n)] for name, n in summary.sni_counts.most_common()], align="lr", noun="name",
     ), detail=True)
     rep.section("Conversations", st.table(
-        ["Client", "Server", "Packets", "Bytes", "CH/SH", "First", "Last", "SNI", "JA3/JA4", "ALPN", "Versions", "JA4S"],
-        [[c.client_ip, f"{c.server_ip}:{c.server_port}", st.count(c.packets), st.size(c.bytes), f"{c.client_hellos}/{c.server_hellos}",
-          st.ts(c.first_seen), st.ts(c.last_seen), _redact_in_text(str(c.sni or "-")),
-          " / ".join(str(x) for x in (c.ja3, c.ja4) if x) or "-", ", ".join(c.alpn) if isinstance(c.alpn, (list, tuple, set)) else (c.alpn or "-"),
-          ", ".join(c.versions) if isinstance(c.versions, (list, tuple, set)) else (c.versions or "-"), c.ja4s or "-"]
-         for c in sorted(summary.conversations, key=lambda c: c.bytes, reverse=True)],
-        align="llrrllllllll", max_rows=None, noun="conversation",
+        ["Client", "Server", "Inside", "Name", "Sessions", "With data", "Packets", "Sent", "Received", "First", "Last", "Version", "Cipher", "ALPN",
+         "Issued by", "JA4", "JA3", "JA4S"],
+        [[row.client_ip, f"{row.server_ip}:{row.server_port}", _inside(row.protocol), _redact_in_text(row.sni) or "-", st.count(row.session_count), st.count(row.established_count), st.count(row.packets),
+          st.size(row.client_bytes), st.size(row.server_bytes), st.ts(row.first_seen), st.ts(row.last_seen),
+          *(st.top(counter, None) or "-" for counter in (row.versions, row.ciphers, row.alpn, row.issuers, row.ja4, row.ja3, row.ja4s))]
+         for row in summary.conversations],
+        align="llllrrrrr", noun="conversation", spare=("Inside",),
     ), detail=True)
-    rep.section("HTTP over this transport", st.kv([
-        ("Requests / responses", f"{summary.http_requests} / {summary.http_responses}" if summary.http_requests or summary.http_responses else ""),
-        counter_line("Methods", summary.http_methods, None), counter_line("Statuses", summary.http_statuses, None),
-        counter_line("URLs", summary.http_urls, None), counter_line("User agents", summary.http_user_agents, None),
-        counter_line("Files", summary.http_files, None), counter_line("Referrers", summary.http_referrers, None),
-        counter_line("HTTP clients", summary.http_clients, None), counter_line("HTTP servers", summary.http_servers, None),
+    rep.section("Counters", st.kv([
+        ("Packets", f"{st.count(summary.total_packets)} in the capture, {st.count(summary.tls_packets)} of TLS"),
+        ("Hellos", f"{st.count(summary.client_hellos)} by clients, {st.count(summary.server_hellos)} by servers"),
+        ("Sessions", f"{st.count(summary.established_count)} of {st.count(summary.session_count)} with data both ways"),
+        counter_line("Versions", summary.versions, None),
+        counter_line("Ciphers", summary.ciphers, None),
+        counter_line("ALPN", summary.alpn_counts, None),
+        counter_line("Alerts", summary.alert_counts, None),
+        counter_line("JA4S", summary.ja4s_counts, None),
     ]), detail=True)
-    rep.section("Notes", st.bullets([str(n) for n in (summary.analysis_notes or [])], max_items=None), detail=True)
-    rep.section("Artifacts", st.bullets([_redact_in_text(str(a)) for a in (summary.artifacts or [])], max_items=None), detail=True)
 
     host = st.focus_host(findings)
-    periodic = any("periodicity" in f.title.lower() or "beacon" in f.title.lower() for f in findings)
+    material = any(st.sev_rank(f.severity) >= 2 for f in findings)
     rep.chain(
-        ("--certificates", "every certificate, its hashes and the known-bad matches") if summary.cert_count else None,
-        ("--beacon", "the cadence of the repeated handshakes") if periodic else None,
-        (f"--hostdetails -ip {host}", "the client behind the finding") if host else None,
-        ("--quic --encrypted-dns", "the encrypted traffic TLS over TCP does not cover"),
+        (f"--hostdetails -ip {host}", "the client behind the finding") if host and material else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host and material else None,
+        ("--beacon", "how regularly it comes back") if any("check-in" in f.title.lower() for f in findings) else None,
+        ("--certificates", "the certificates, with their hashes") if any(row.issuers for row in summary.servers) else None,
+        ("--quic --encrypted-dns", "encrypted traffic that isn't TLS over TCP"),
     )
     return rep.render()

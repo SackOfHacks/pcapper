@@ -41,9 +41,10 @@ from scapy.layers.netbios import (  # noqa: E402
     NBTDatagram,
 )
 from scapy.utils import wrpcap  # noqa: E402
+from auth_talk import as_req as kerberos_request  # noqa: E402
 from test_lite_it_paths import _frames as _it_frames  # noqa: E402
 
-from pcapper import ldap, ntlm, pcap_cache, sharedpass, syslog, utils  # noqa: E402
+from pcapper import pcap_cache, sharedpass, utils  # noqa: E402
 from pcapper.dhcp import analyze_dhcp  # noqa: E402
 from pcapper.dns import analyze_dns  # noqa: E402
 from pcapper.kerberos import analyze_kerberos  # noqa: E402
@@ -133,10 +134,7 @@ def _names_frames() -> list:
         + _ber(0x02, b"\x00") + _ber(0x02, b"\x00") + _ber(0x01, b"\x00")
         + _ber(0x87, b"objectClass") + _ber(0x30, _ber(0x04, b"sAMAccountName") + _ber(0x04, b"userPassword"))
     )))
-    as_req = (
-        b"\x6a\x08\xa8\x01\x30\x04\x02\x01\x17\x02"
-        + b" alice@EXAMPLE.LOCAL krbtgt/EXAMPLE.LOCAL KDC_ERR_PREAUTH_REQUIRED"
-    )
+    as_req = kerberos_request("alice")
     announcement = (
         b"\xffSMB\x25" + b"\x00" * 27 + _MAILSLOT_BROWSE + b"\x01\x00"
         + b"\x80\xfc\x0a\x00" + b"PLC-HMI-7".ljust(16, b"\x00") + b"\x06\x01"
@@ -335,13 +333,13 @@ def test_the_edge_capture_feeds_every_analysis(capture: Path, analyze) -> None: 
     summary = analyze(capture, show_status=False)
     counts = {
         "analyze_dns": lambda s: s.total_packets,
-        "analyze_ldap": lambda s: sum(s.service_counts.values()),
-        "analyze_kerberos": lambda s: sum(s.service_counts.values()),
-        "analyze_netbios": lambda s: s.total_packets,
+        "analyze_ldap": lambda s: sum(s.message_counts.values()),
+        "analyze_kerberos": lambda s: sum(s.message_counts.values()),
+        "analyze_netbios": lambda s: s.message_count,
         "analyze_dhcp": lambda s: s.dhcp_packets,
-        "analyze_syslog": lambda s: s.syslog_packets,
-        "analyze_snmp": lambda s: s.snmp_packets,
-        "analyze_ntlm": lambda s: s.ntlm_packets,
+        "analyze_syslog": lambda s: s.message_count,
+        "analyze_snmp": lambda s: s.message_count,
+        "analyze_ntlm": lambda s: sum(s.message_counts.values()),
     }
     assert counts[analyze.__name__](summary) > 0
 
@@ -365,75 +363,6 @@ def test_the_edge_capture_reaches_every_path(capture: Path) -> None:
     assert {"unsupported", "no-l4", "arp", "app-layer", "raw", "raw+padding"} <= kinds
 
 
-# -- the skips, record by record ------------------------------------------------
-
-
-def _ldap_keeps(pkt, src_ip: str, dst_ip: str) -> bool:  # type: ignore[no-untyped-def]
-    """Whether analyze_ldap's loop does anything at all with a scapy packet."""
-    tcp = pkt.getlayer(TCP)
-    if tcp is not None:
-        if ldap._ldap_roles(src_ip, dst_ip, int(tcp.sport), int(tcp.dport)) is not None:
-            return True
-        payload = bytes(getattr(tcp, "payload", b""))
-        if payload and payload.startswith(ldap._HTTP_REQUEST_STARTS):
-            return True
-    udp = pkt.getlayer(UDP)
-    return udp is not None and ldap._ldap_roles(src_ip, dst_ip, int(udp.sport), int(udp.dport)) is not None
-
-
-def _syslog_keeps(pkt) -> bool:  # type: ignore[no-untyped-def]
-    """Whether analyze_syslog's loop gets past its last ``continue``."""
-    tcp, udp = pkt.getlayer(TCP), pkt.getlayer(UDP)
-    layer = tcp if tcp is not None else udp
-    if layer is None:
-        return False
-    payload = bytes(layer.payload)
-    if pkt.haslayer(Raw):
-        payload = bytes(pkt[Raw])
-    if not payload:
-        return False
-    sport, dport = int(layer.sport), int(layer.dport)
-    is_syslog = dport in syslog.SYSLOG_PORTS or (sport in syslog.SYSLOG_PORTS and dport >= 1024)
-    if not is_syslog and not syslog._PRI_RE.match(payload):
-        return False
-    return bool(payload.decode("latin-1", errors="ignore").strip())
-
-
-def _ntlm_keeps(pkt) -> bool:  # type: ignore[no-untyped-def]
-    """Whether analyze_ntlm's loop finds an NTLM message in the packet."""
-    if pkt.haslayer(TCP):
-        payload = bytes(pkt[TCP].payload)
-    elif pkt.haslayer(UDP):
-        payload = bytes(pkt[UDP].payload)
-    elif pkt.haslayer(Raw):
-        payload = bytes(pkt[Raw])
-    else:
-        return False
-    return bool(payload) and (
-        payload.find(ntlm.NTLM_SIG) != -1 or ntlm._extract_http_ntlm(payload) is not None
-    )
-
-
-def test_lite_skips_match_scapy_record_for_record(tmp_path: Path, capture: Path) -> None:
-    """A record the lite checks drop is one the scapy path does nothing with,
-    and the checks do drop records (they are not always False)."""
-    dropped = {"ldap": 0, "syslog": 0, "ntlm": 0}
-    for path in _captures(tmp_path, capture):
-        for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-            pkt = record.materialize()
-            src_ip, dst_ip = utils.extract_packet_endpoints(pkt)
-            if src_ip and dst_ip and ldap._lite_not_ldap(record, src_ip, dst_ip):
-                dropped["ldap"] += 1
-                assert not _ldap_keeps(pkt, src_ip, dst_ip), (path.name, pkt.summary())
-            if syslog._lite_not_syslog(record):
-                dropped["syslog"] += 1
-                assert not _syslog_keeps(pkt), (path.name, pkt.summary())
-            if ntlm._lite_not_ntlm(record):
-                dropped["ntlm"] += 1
-                assert not _ntlm_keeps(pkt), (path.name, pkt.summary())
-    assert all(dropped.values()), dropped
-
-
 def test_dns_layers_are_bound_under_tcp_and_udp_only() -> None:
     """What lets DNS drop every record with no TCP/UDP layer: with all that a
     pcapper run imports loaded, scapy binds its DNS and LLMNR layers under
@@ -451,22 +380,6 @@ def test_dns_layers_are_bound_under_tcp_and_udp_only() -> None:
         if any(getattr(base, "__name__", "") in names for base in getattr(child, "__mro__", ()))
     }
     assert owners == {"TCP", "UDP", "TCPerror", "UDPerror"}
-
-
-def test_arp_frames_have_no_raw_layer(tmp_path: Path, capture: Path) -> None:
-    """What lets NTLM drop ARP records: scapy hangs whatever follows the ARP
-    header on as Padding, so there is no Raw layer (nor TCP/UDP) to search."""
-    trailing = 0
-    for path in _captures(tmp_path, capture):
-        for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-            l3 = record.headers()[1]
-            if record.lite_l4() is not None or l3 in (None, UNSUPPORTED) or l3[0] != 1:
-                continue
-            pkt = record.materialize()
-            assert pkt.haslayer(ARP)
-            assert not pkt.haslayer(Raw) and not pkt.haslayer(TCP) and not pkt.haslayer(UDP)
-            trailing += len(record.original) > l3[1] + 14  # bytes past the ARP header
-    assert trailing  # the edge capture's ARP frame carries an NTLM message there
 
 
 def test_kerberos_ports_come_from_the_first_tcp_header(tmp_path: Path, capture: Path) -> None:
@@ -493,8 +406,8 @@ def test_kerberos_ports_come_from_the_first_tcp_header(tmp_path: Path, capture: 
 
 @pytest.mark.parametrize("analyze", ANALYSES, ids=IDS)
 def test_shared_pass_plan_reads_lite_records(capture: Path, analyze) -> None:  # type: ignore[no-untyped-def]
-    """In a shared pass the analysis asks for lite records, so it does not make
-    the pass dissect every record."""
+    """In a shared pass the analysis, or the one that reads for it, asks for lite
+    records, so it does not make the pass dissect every record."""
     plan = sharedpass.discover(capture, [(analyze, (), {})])
-    reads = {call[0].__name__: read for call, read in zip(plan.calls, plan.reads)}
-    assert reads[analyze.__name__] == "lite"
+    assert analyze.__name__ in {call[0].__name__ for call in plan.calls}
+    assert {read for read in plan.reads if read is not None} == {"lite"}

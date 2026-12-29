@@ -1,1047 +1,557 @@
+"""SNMP: the agents and what they say of themselves, who read what from them, what
+was set to which value and with which answer, their traps, the users of version
+3 -- and what of it changes a device or gives it away."""
+
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
-from .device_detection import device_fingerprints_from_text
+from . import snmp_wire as wire
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import iter_packets
-from .utils import (
-    beacon_score,
-    env_int,
-    extract_packet_endpoints,
-    memoize_analysis,
-    packet_length,
-    read_ber_length,
-    safe_float,
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .snmp_names import (
+    SECRET, STANDARD_TRAPS, TRAPS_V1, area_of, named_trap, object_name, object_of, trap_name, value_text, vendor_by_number, vendor_of,
 )
+from .utils import env_int, format_duration, is_outside, is_valid_ip, memoize_analysis, plural, safe_float, some, text_of, transport_of
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-
-
-SNMP_PORTS = {161, 162}
-MAX_SNMP_FLOWS = env_int("PCAPPER_MAX_SNMP_FLOWS", 50000, minimum=1)
-_REQUEST_PDUS = frozenset(
-    {"GetRequest", "GetNextRequest", "GetBulkRequest", "SetRequest", "InformRequest"}
-)
-_RESPONSE_PDUS = frozenset({"GetResponse", "SNMPv2-Trap", "Trap", "Report"})
-_LABELLED_SERVICE_OIDS = frozenset({"hrSWRunName", "hrSWInstalledName", "hrDeviceDescr"})
-# Per-flow request timestamps kept for beacon scoring; a poller hitting an
-# agent every few seconds for a day would otherwise buffer every timestamp.
-_MAX_REQUEST_TIMES = 512
-# Labelled varbinds are stored as artifacts; a full MIB walk emits thousands.
-_MAX_ARTIFACTS = 2000
-
-PDU_TYPE_MAP = {
-    0xA0: "GetRequest",
-    0xA1: "GetNextRequest",
-    0xA2: "GetResponse",
-    0xA3: "SetRequest",
-    0xA4: "Trap",
-    0xA5: "GetBulkRequest",
-    0xA6: "InformRequest",
-    0xA7: "SNMPv2-Trap",
-    0xA8: "Report",
-}
-
-OID_LABELS = {
-    "1.3.6.1.2.1.1.1.0": "sysDescr",
-    "1.3.6.1.2.1.1.2.0": "sysObjectID",
-    "1.3.6.1.2.1.1.3.0": "sysUpTime",
-    "1.3.6.1.2.1.1.4.0": "sysContact",
-    "1.3.6.1.2.1.1.5.0": "sysName",
-    "1.3.6.1.2.1.1.6.0": "sysLocation",
-    "1.3.6.1.2.1.2.2.1.6": "ifPhysAddress",
-    "1.3.6.1.2.1.4.20.1.1": "ipAdEntAddr",
-    "1.3.6.1.2.1.25.3.2.1.3": "hrDeviceDescr",
-    "1.3.6.1.2.1.25.4.2.1.2": "hrSWRunName",
-    "1.3.6.1.2.1.25.6.3.1.2": "hrSWInstalledName",
-}
-
-SUSPICIOUS_PATTERNS = [
-    (
-        re.compile(r"powershell|cmd\.exe|wmic|winrs", re.IGNORECASE),
-        "Command execution tooling",
-    ),
-    (
-        re.compile(r"mimikatz|cobalt|beacon|meterpreter", re.IGNORECASE),
-        "Malware tooling",
-    ),
-    (
-        # `at\s+` matched the English word "at "; restrict to `at \\host`.
-        re.compile(r"rundll32|regsvr32|schtasks|\bat\s+\\\\", re.IGNORECASE),
-        "Execution/persistence tooling",
-    ),
-    (re.compile(r"nmap|masscan|sqlmap", re.IGNORECASE), "Recon tooling"),
-]
+MAX_ROWS = env_int("PCAPPER_MAX_SNMP_ROWS", 20_000, minimum=100)
+_WAITING = 50_000  # requests whose answers have not come
+_AGENT, _RECEIVER = 161, 162
+_WALKED_AREAS, _WALKED_HOSTS = 4, 5  # parts of the tree that make it a dump, hosts that make it a collection
+_GUESSES = 10  # wrong keys, as for the passwords of other protocols
+_SYSTEM = "1.3.6.1.2.1.1."
+_TRAP_OID, _UPTIME, _AUTH_ADDRESS = "1.3.6.1.6.3.1.1.4.1.0", "1.3.6.1.2.1.1.3.0", "1.3.6.1.4.1.9.2.1.5"
+_ACCOUNTS = "1.3.6.1.4.1.77.1.2.25.1.1."
+_REPORTS = {  # what an agent answers to a message of version 3 that it does not take
+    "usmStatsUnsupportedSecLevels": "protection not supported", "usmStatsUnknownUserNames": "unknown user", "usmStatsWrongDigests": "wrong key",
+    "usmStatsDecryptionErrors": "wrong privacy key",
+}  # not here: an unknown engine and a clock out of step, by which every client begins
+_LOWER = {"high": "warning", "warning": "low", "low": "low"}
 
 
-@dataclass(frozen=True)
-class SnmpConversation:
-    client_ip: str
-    server_ip: str
-    protocol: str
-    server_port: int
-    packets: int
-    bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
+@dataclass
+class SnmpAgent:
+    address: str
+    name: str = ""
+    descr: str = ""
+    location: str = ""
+    contact: str = ""
+    vendor: str = ""
+    uptime: str = ""
+    identity: str = ""  # what its version 3 identity holds: a MAC address, an address, a name
+    versions: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
-class SnmpArtifact:
-    kind: str
-    detail: str
-    src: str
-    dst: str
+@dataclass
+class SnmpTalk:
+    """What one manager asked of one agent."""
+
+    manager: str
+    agent: str
+    versions: Counter[str] = field(default_factory=Counter)
+    request_count: int = 0
+    answer_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    sealed_count: int = 0  # requests that only the two can read
+    set_count: int = 0
+    refusals: Counter[str] = field(default_factory=Counter)
+    read: Counter[str] = field(default_factory=Counter)  # part of the tree -> values that came
+    walked: set[str] = field(default_factory=set)  # the parts that were read one value after the other
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
+@dataclass
+class SnmpChange:
+    ts: Optional[float]
+    packet: int
+    manager: str
+    agent: str
+    name: str  # of the object, its number where it has none
+    oid: str
+    value: str
+    before: str = ""  # by an earlier answer in the capture
+    outcome: str = "no answer captured"
+
+
+@dataclass
+class SnmpTrap:
+    sender: str
+    receiver: str
+    name: str
+    oid: str
+    says: str = ""  # the values of the first one
+    device: str = ""  # that it is about, where that is not the sender
+    trap_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class SnmpUser:
+    """A user of version 3, whose name is sent in clear with every message."""
+
+    name: str
+    level: str
+    manager: str
+    agent: str
+    message_count: int = 0
+    refusals: Counter[str] = field(default_factory=Counter)
+    packet_min: int = 0  # of its first message
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class SnmpObject:
+    name: str
+    oid: str
+    area: str
+    value_count: int = 0
+    agents: set[str] = field(default_factory=set)
+    example: str = ""
+
+
+@dataclass
 class SnmpSummary:
     path: Path
-    total_packets: int
-    snmp_packets: int
-    total_bytes: int
-    total_messages: int
-    unique_clients: int
-    unique_servers: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    server_ports: Counter[int]
-    protocol_counts: Counter[str]
-    version_counts: Counter[str]
-    community_counts: Counter[str]
-    pdu_counts: Counter[str]
-    oid_counts: Counter[str]
-    hostnames: Counter[str]
-    ip_addresses: Counter[str]
-    mac_addresses: Counter[str]
-    services: Counter[str]
-    plaintext_strings: Counter[str]
-    conversations: list[SnmpConversation]
-    detections: list[dict[str, object]]
-    anomalies: list[dict[str, object]]
-    artifacts: list[SnmpArtifact]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    # SNMPv3 USM identities (msgUserName) — the device-management accounts. The
-    # username is cleartext even in authPriv mode, so it's a useful identity
-    # artifact. Defaulted for backward-compatible construction.
-    usm_users: Counter[str] = field(default_factory=Counter)
-    # Each SetRequest: ts, manager, agent, community, request_id, varbinds
-    # [(oid, value)], and the agent's answer ("noError", "noAccess" ...).
-    set_records: list[dict[str, object]] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "total_packets": self.total_packets,
-            "snmp_packets": self.snmp_packets,
-            "total_bytes": self.total_bytes,
-            "total_messages": self.total_messages,
-            "unique_clients": self.unique_clients,
-            "unique_servers": self.unique_servers,
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "server_ports": dict(self.server_ports),
-            "protocol_counts": dict(self.protocol_counts),
-            "version_counts": dict(self.version_counts),
-            "community_counts": dict(self.community_counts),
-            "pdu_counts": dict(self.pdu_counts),
-            "oid_counts": dict(self.oid_counts),
-            "hostnames": dict(self.hostnames),
-            "ip_addresses": dict(self.ip_addresses),
-            "mac_addresses": dict(self.mac_addresses),
-            "services": dict(self.services),
-            "plaintext_strings": dict(self.plaintext_strings),
-            "usm_users": dict(self.usm_users),
-            "conversations": [
-                {
-                    "client_ip": conv.client_ip,
-                    "server_ip": conv.server_ip,
-                    "protocol": conv.protocol,
-                    "server_port": conv.server_port,
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                }
-                for conv in self.conversations
-            ],
-            "detections": list(self.detections),
-            "anomalies": list(self.anomalies),
-            "artifacts": [
-                {
-                    "kind": item.kind,
-                    "detail": item.detail,
-                    "src": item.src,
-                    "dst": item.dst,
-                }
-                for item in self.artifacts
-            ],
-            "errors": list(self.errors),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-        }
+    total_packets: int = 0
+    message_count: int = 0
+    request_count: int = 0
+    unanswered_count: int = 0
+    trap_count: int = 0
+    versions: Counter[str] = field(default_factory=Counter)
+    agents: dict[str, SnmpAgent] = field(default_factory=dict)  # by address
+    talks: list[SnmpTalk] = field(default_factory=list)
+    changes: list[SnmpChange] = field(default_factory=list)
+    traps: list[SnmpTrap] = field(default_factory=list)
+    users: list[SnmpUser] = field(default_factory=list)
+    objects: dict[str, SnmpObject] = field(default_factory=dict)  # by number
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-def _read_tlv(
-    payload: bytes, offset: int
-) -> tuple[Optional[int], Optional[bytes], int]:
-    if offset >= len(payload):
-        return None, None, offset
-    tag = payload[offset]
-    length, idx = read_ber_length(payload, offset + 1)
-    if length is None or idx + length > len(payload):
-        return None, None, offset
-    value = payload[idx : idx + length]
-    return tag, value, idx + length
+def _seen(row: Any, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)
 
 
-def _decode_oid(value: bytes) -> Optional[str]:
-    if not value:
-        return None
-    try:
-        subidentifiers: list[int] = []
-        acc = 0
-        for b in value:
-            acc = (acc << 7) | (b & 0x7F)
-            if not (b & 0x80):
-                subidentifiers.append(acc)
-                acc = 0
-        if value[-1] & 0x80 or not subidentifiers:
-            return None
-        first = subidentifiers.pop(0)
-        if first < 40:
-            oid = [0, first]
-        elif first < 80:
-            oid = [1, first - 40]
+def shown(bind: wire.Varbind) -> str:
+    """A value as its object means it; that of a secret is not told."""
+    name = object_of(bind.oid)[0]
+    if name in SECRET:
+        return "(hidden)"
+    if bind.missing or bind.kind == wire.NULL:
+        return bind.missing
+    if bind.kind == wire.TICKS:
+        return format_duration((bind.number or 0) / 100)
+    if bind.number is not None:
+        return value_text(name, bind.number) or (f"{bind.number:,}" if bind.kind != wire.INTEGER else str(bind.number))
+    if bind.kind == wire.ADDRESS and len(bind.value) == 4:
+        return ".".join(map(str, bind.value))
+    if bind.kind == wire.OID:
+        return object_name(wire.oid_text(bind.value))
+    if name.endswith(("PhysAddress", "FdbAddress", "BridgeAddress")) and len(bind.value) == 6:
+        return ":".join(f"{byte:02x}" for byte in bind.value)
+    text = text_of(bind.value).rstrip("\0")
+    if text.replace("\r", "").replace("\n", "").replace("\t", "").isprintable():
+        return " ".join(text.split())[:200]
+    return "0x" + bind.value[:16].hex() + (f"… ({len(bind.value)} bytes)" if len(bind.value) > 16 else "")
+
+
+@dataclass
+class _Origin:
+    packet: int
+    ts: Optional[float]
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.agents: dict[str, SnmpAgent] = {}
+        self.talks: dict[tuple[str, str], SnmpTalk] = {}
+        self.changes: list[SnmpChange] = []
+        self.traps: dict[tuple[str, str, str, str], SnmpTrap] = {}
+        self.users: dict[tuple[str, str, str, str], SnmpUser] = {}
+        self.objects: dict[str, SnmpObject] = {}
+        self.open: dict[tuple, tuple[SnmpTalk, int, list[SnmpChange], str]] = {}
+        self.communities: dict[tuple[str, str, str], list] = {}  # (manager, agent, community) -> [port, its first message, answered]
+        self.values: dict[tuple[str, str], str] = {}  # (agent, object) -> what it last said
+        self.accounts: dict[tuple[str, str], tuple[set[str], _Origin]] = {}
+        self.wrong_community: dict[tuple[str, str], list] = {}  # (agent, who tried) -> [traps, the first]
+        self.outside: dict[tuple[str, str], list] = {}
+        self.versions: Counter[str] = Counter()
+        self.messages = self.asked = self.told = 0
+        self.first: Optional[float] = None
+        self.last: Optional[float] = None
+        self.full = False
+
+    def _row(self, rows: dict, key: Any, kind: type, *start: Any) -> Any:
+        row = rows.get(key)
+        if row is None:
+            row = kind(*start)
+            if len(rows) < MAX_ROWS:
+                rows[key] = row
+            else:
+                self.full = True
+        return row
+
+    def message(self, data: bytes, src: str, dst: str, sport: int, dport: int, origin: _Origin) -> None:
+        said = wire.read(data)
+        if said is None:
+            return
+        self.messages += 1
+        self.versions[wire.VERSIONS[said.version]] += 1
+        if origin.ts is not None:
+            self.first = origin.ts if self.first is None else min(self.first, origin.ts)
+            self.last = origin.ts if self.last is None else max(self.last, origin.ts)
+        from_agent = said.pdu in (wire.RESPONSE, wire.REPORT)
+        if said.pdu in wire.NOTICES or said.pdu == wire.SEALED and dport == _RECEIVER:
+            self._trap(said, src, dst, origin)
+            return
+        if said.pdu == wire.SEALED:
+            from_agent = sport == _AGENT or dport != _AGENT and src in self.agents
+        if said.pdu == wire.RESPONSE and sport == _RECEIVER:
+            return  # it confirms an inform
+        manager, agent = (dst, src) if from_agent else (src, dst)
+        talk = self._row(self.talks, (manager, agent), SnmpTalk, manager, agent)
+        _seen(talk, origin.ts)
+        ends = (manager, dport if from_agent else sport, agent, sport if from_agent else dport, said.number)
+        if from_agent:
+            self._answer(said, talk, ends, origin)
         else:
-            oid = [2, first - 80]
-        oid.extend(subidentifiers)
-        return ".".join(str(x) for x in oid)
-    except Exception:
-        return None
+            self._request(said, talk, ends, origin)
+        if said.version == 3 and said.user:
+            user = self._row(self.users, (said.user, manager, agent, wire.LEVELS.get(said.level, "unknown")), SnmpUser, said.user,
+                             wire.LEVELS.get(said.level, "unknown"), manager, agent)
+            user.message_count += 1
+            user.packet_min = user.packet_min or origin.packet
+            _seen(user, origin.ts)
 
+    def _request(self, said: wire.SnmpMessage, talk: SnmpTalk, ends: tuple, origin: _Origin) -> None:
+        self.asked += 1
+        talk.request_count += 1
+        talk.versions[wire.VERSIONS[said.version]] += 1
+        talk.sealed_count += said.pdu == wire.SEALED
+        changes: list[SnmpChange] = []
+        if said.pdu == wire.SET:
+            talk.set_count += 1
+            for bind in said.varbinds:
+                change = SnmpChange(origin.ts, origin.packet, talk.manager, talk.agent, object_name(bind.oid), bind.oid, shown(bind),
+                                    self.values.get((talk.agent, bind.oid), ""))
+                if len(self.changes) < MAX_ROWS:
+                    self.changes.append(change)
+                else:
+                    self.full = True
+                changes.append(change)
+        if said.version < 3:
+            community = text_of(said.community)
+            key = (talk.manager, talk.agent, community)
+            if key not in self.communities and len(self.communities) < MAX_ROWS:
+                self.communities[key] = [ends[3], origin, False]
+        if len(self.open) >= _WAITING:
+            del self.open[next(iter(self.open))]
+        self.open[ends] = (talk, said.pdu, changes, said.user)
 
-def _decode_value(tag: int, value: bytes) -> str:
-    if tag == 0x02:
-        return str(int.from_bytes(value, "big", signed=True))
-    if tag == 0x04:
-        try:
-            text = value.decode("latin-1", errors="ignore")
-            return text
-        except Exception:
-            return ""
-    if tag == 0x06:
-        return _decode_oid(value) or ""
-    if tag == 0x40 and len(value) == 4:
-        return ".".join(str(b) for b in value)
-    if tag in (0x41, 0x42, 0x43, 0x46):
-        return str(int.from_bytes(value, "big", signed=False))
-    return ""
+    def _answer(self, said: wire.SnmpMessage, talk: SnmpTalk, ends: tuple, origin: _Origin) -> None:
+        asked = self.open.pop(ends, None)
+        if said.pdu == wire.REPORT:
+            self._report(said, talk, asked)
+            return
+        talk.answer_count += 1
+        agent = self._row(self.agents, talk.agent, SnmpAgent, talk.agent)
+        _seen(agent, origin.ts)
+        agent.versions[wire.VERSIONS[said.version]] += 1
+        self._identity(agent, said)
+        if said.version < 3 and (key := (talk.manager, talk.agent, text_of(said.community))) in self.communities:
+            self.communities[key][2] = True
+        if is_outside(talk.manager, talk.agent) and not is_outside(talk.agent, talk.manager):
+            self.outside.setdefault((talk.manager, talk.agent), [0, origin])[0] += 1
+        refusal = wire.ERRORS.get(said.error, f"error {said.error}") if said.error else ""
+        if refusal:
+            talk.refused_count += 1
+            talk.refusals[refusal] += 1
+        for change in asked[2] if asked else ():
+            change.outcome = f"refused: {refusal}" if refusal else "accepted"
+        if refusal:
+            return
+        for bind in said.varbinds:
+            self._value(bind, talk, agent, asked[1] if asked else 0, origin)
 
+    def _value(self, bind: wire.Varbind, talk: SnmpTalk, agent: SnmpAgent, asked: int, origin: _Origin) -> None:
+        if bind.missing or not bind.oid:
+            return
+        area = area_of(bind.oid)
+        text = shown(bind)
+        if asked != wire.SET:
+            talk.read[area] += 1
+        if asked in (wire.GET_NEXT, wire.GET_BULK):
+            talk.walked.add(area)
+        if len(self.values) < 10 * MAX_ROWS:
+            self.values[(agent.address, bind.oid)] = text
+        name, index = object_of(bind.oid)
+        number = bind.oid[: -len(index) - 1] if name and index else bind.oid
+        row = self._row(self.objects, number, SnmpObject, name or object_name(bind.oid), number, area)
+        row.value_count += 1
+        row.agents.add(agent.address)
+        row.example = row.example or text
+        self._system(agent, bind, text)
+        if bind.oid.startswith(_ACCOUNTS):
+            self.accounts.setdefault((talk.manager, talk.agent), (set(), origin))[0].add(text)
 
-def _parse_snmp_message(payload: bytes) -> Optional[dict[str, object]]:
-    tag, value, _ = _read_tlv(payload, 0)
-    if tag != 0x30 or value is None:
-        return None
-    idx = 0
-    ver_tag, ver_val, idx = _read_tlv(value, idx)
-    if ver_tag != 0x02 or ver_val is None:
-        return None
-    version_val = int.from_bytes(ver_val, "big", signed=False)
-    version = {0: "v1", 1: "v2c", 3: "v3"}.get(version_val, f"v{version_val}")
+    def _system(self, agent: SnmpAgent, bind: wire.Varbind, text: str) -> None:
+        if not bind.oid.startswith(_SYSTEM):
+            return
+        name = object_of(bind.oid)[0]
+        if name == "sysObjectID":
+            agent.vendor = vendor_of(wire.oid_text(bind.value)) or agent.vendor
+        elif name == "sysUpTime":
+            agent.uptime = text
+        elif name in ("sysName", "sysDescr", "sysLocation", "sysContact") and text:
+            setattr(agent, name[3:].lower(), text)
 
-    # SNMPv3 has a different layout: after the version INTEGER comes
-    # msgGlobalData (SEQUENCE) then msgSecurityParameters (OCTET STRING wrapping
-    # the USM SEQUENCE), NOT a community OCTET STRING. The old code assumed v1/v2c
-    # layout and returned None for every v3 message, so the entire v3/USM layer
-    # was invisible. Parse it separately so v3 is at least counted, with the USM
-    # username/engineID surfaced for triage.
-    if version_val == 3:
-        username = ""
-        engine_id = ""
-        glob_tag, _glob_val, idx = _read_tlv(value, idx)  # msgGlobalData SEQUENCE
-        sec_tag, sec_val, _ = _read_tlv(value, idx)  # msgSecurityParameters
-        if sec_tag == 0x04 and sec_val:
-            usm_tag, usm_val, _ = _read_tlv(sec_val, 0)
-            if usm_tag == 0x30 and usm_val:
-                u = 0
-                eng_tag, eng_v, u = _read_tlv(usm_val, u)  # engineID
-                if eng_tag == 0x04 and eng_v is not None:
-                    engine_id = eng_v.hex()
-                _b_tag, _b, u = _read_tlv(usm_val, u)  # engineBoots
-                _t_tag, _t, u = _read_tlv(usm_val, u)  # engineTime
-                name_tag, name_v, u = _read_tlv(usm_val, u)  # msgUserName
-                if name_tag == 0x04 and name_v is not None:
-                    username = name_v.decode("latin-1", errors="ignore")
-        return {
-            "version": version,
-            "community": "",
-            "pdu": "v3 (USM)",
-            "varbinds": [],
-            "username": username,
-            "engine_id": engine_id,
-        }
+    def _identity(self, agent: SnmpAgent, said: wire.SnmpMessage) -> None:
+        if said.version == 3 and said.engine and not agent.identity:
+            vendor, agent.identity = wire.of_engine(said.engine)
+            agent.vendor = agent.vendor or vendor_by_number(vendor)
 
-    comm_tag, comm_val, idx = _read_tlv(value, idx)
-    if comm_tag != 0x04 or comm_val is None:
-        return None
-    community = comm_val.decode("latin-1", errors="ignore")
-    if idx >= len(value):
-        return None
-    pdu_tag = value[idx]
-    pdu_name = PDU_TYPE_MAP.get(pdu_tag, f"0x{pdu_tag:02x}")
-    pdu_len, pdu_idx = read_ber_length(value, idx + 1)
-    if pdu_len is None or pdu_idx + pdu_len > len(value):
-        return None
-    pdu_value = value[pdu_idx : pdu_idx + pdu_len]
-    pidx = 0
-    _req_tag, _req_val, pidx = _read_tlv(pdu_value, pidx)
-    _err_tag, _err_val, pidx = _read_tlv(pdu_value, pidx)
-    _err_idx_tag, _err_idx_val, pidx = _read_tlv(pdu_value, pidx)
-    vb_tag, vb_val, _ = _read_tlv(pdu_value, pidx)
-    varbinds: list[tuple[str, str]] = []
-    if vb_tag == 0x30 and vb_val is not None:
-        vb_idx = 0
-        while vb_idx < len(vb_val):
-            previous_idx = vb_idx
-            item_tag, item_val, vb_idx = _read_tlv(vb_val, vb_idx)
-            if vb_idx <= previous_idx:
+    def _report(self, said: wire.SnmpMessage, talk: SnmpTalk, asked: Optional[tuple]) -> None:
+        reason = next((_REPORTS[name] for bind in said.varbinds if (name := object_of(bind.oid)[0]) in _REPORTS), "")
+        if not reason:
+            if asked:
+                talk.answer_count += 1  # the usual way to begin: the client learns the agent's identity and clock
+            return
+        talk.refused_count += 1
+        talk.refusals[reason] += 1
+        name = said.user or (asked[3] if asked else "")
+        for (user, manager, agent, _level), row in self.users.items():
+            if (user, manager, agent) == (name, talk.manager, talk.agent):
+                row.refusals[reason] += 1
                 break
-            if item_tag != 0x30 or item_val is None:
+
+    def _trap(self, said: wire.SnmpMessage, src: str, dst: str, origin: _Origin) -> None:
+        self.told += 1
+        agent = self._row(self.agents, src, SnmpAgent, src)
+        _seen(agent, origin.ts)
+        agent.versions[wire.VERSIONS[said.version]] += 1
+        self._identity(agent, said)
+        values = {bind.oid: shown(bind) for bind in said.varbinds}
+        if said.pdu == wire.TRAP_V1:
+            name, oid = trap_name(said.enterprise, said.generic, said.specific)
+            agent.vendor = agent.vendor or vendor_of(said.enterprise)
+            agent.uptime = format_duration((said.ticks or 0) / 100)
+        elif said.pdu == wire.SEALED:
+            name, oid = "encrypted", ""
+        else:
+            number = next((wire.oid_text(bind.value) for bind in said.varbinds if bind.oid == _TRAP_OID and bind.kind == wire.OID), "")
+            name, oid = named_trap(number) if number else ("without a name", "")
+            agent.uptime = values.get(_UPTIME, agent.uptime)
+        about = said.agent if said.agent not in ("", "0.0.0.0", src) else ""
+        row = self._row(self.traps, (src, dst, oid or name, about), SnmpTrap, src, dst, name, oid)
+        row.device = about
+        told = [f"{object_name(number)} {text}" for number, text in values.items() if number not in (_TRAP_OID, _UPTIME)]
+        row.says = row.says or ", ".join(told)[:300]
+        row.trap_count += 1
+        _seen(row, origin.ts)
+        if oid == f"{STANDARD_TRAPS}{TRAPS_V1.index('authenticationFailure') + 1}":
+            who = next((text for number, text in values.items() if number.startswith(_AUTH_ADDRESS)), "")
+            self.wrong_community.setdefault((about or src, who), [0, origin])[0] += 1
+
+    # --- what of it is a finding
+
+    def finish(self) -> list[dict[str, object]]:
+        for talk, _pdu, _changes, _user in self.open.values():
+            talk.unanswered_count += 1
+        out = [*self._written(), *self._collected(), *self._version_3(), *self._logons()]
+        for (manager, agent), (names, origin) in self.accounts.items():
+            out.append(_finding("warning", "Accounts listed over SNMP", f"{agent} named {plural(len(names), 'account')} of its own",
+                                manager, agent, origin, "T1087.001", sorted(names)[:20]))
+        for (agent, who), (count, origin) in self.wrong_community.items():
+            many = count >= _GUESSES
+            out.append(_finding(
+                "warning" if many else "low", "Agent reports a wrong community",
+                f"{agent} was asked with a community that it does not know, by its {plural(count, 'trap')}" + (f": {who}" if who else ""),
+                who, agent, origin, "T1110.001" if many else ""))
+        for (manager, agent), (count, origin) in self.outside.items():
+            out.append(_finding("warning", "SNMP answers the internet", f"{agent} answered {plural(count, 'request')} of {manager}",
+                                manager, agent, origin))
+        return out
+
+    def _written(self) -> Iterable[dict[str, object]]:
+        copies: dict[tuple, list[SnmpChange]] = defaultdict(list)
+        groups: dict[tuple, list[SnmpChange]] = defaultdict(list)
+        for change in self.changes:
+            name, index = object_of(change.oid)
+            if name.startswith("ccCopy"):
+                copies[(change.manager, change.agent, index)].append(change)  # one row of the table is one order
                 continue
-            item_idx = 0
-            oid_tag, oid_val, item_idx = _read_tlv(item_val, item_idx)
-            if oid_tag != 0x06 or oid_val is None:
+            groups[(*_act(name, change.value), change.manager, change.agent, change.outcome)].append(change)
+        for (_manager, _agent, _index), changes in copies.items():
+            yield _written(*_copy(changes), changes)
+        for (title, severity, attack, _manager, _agent, _outcome), changes in groups.items():
+            parts = [f"{change.name} = {change.value or '(empty)'}" + (f" (was {change.before})" if change.before not in ("", change.value) else "")
+                     for change in sorted(changes, key=_tells_least)]
+            yield _written(title, severity, attack, some(dict.fromkeys(parts), 3), changes)
+
+    def _collected(self) -> Iterable[dict[str, object]]:
+        by_manager: dict[str, list[SnmpTalk]] = defaultdict(list)
+        for talk in self.talks.values():
+            if len(talk.walked) >= _WALKED_AREAS:
+                by_manager[talk.manager].append(talk)
+        for manager, talks in by_manager.items():
+            if len(talks) < _WALKED_HOSTS:
                 continue
-            oid = _decode_oid(oid_val) or ""
-            val_tag, val_val, _ = _read_tlv(item_val, item_idx)
-            if val_tag is None or val_val is None:
-                continue
-            value_text = _decode_value(val_tag, val_val)
-            varbinds.append((oid, value_text))
-    return {
-        "version": version,
-        "community": community,
-        "pdu": pdu_name,
-        "varbinds": varbinds,
-        "request_id": int.from_bytes(_req_val, "big", signed=True) if _req_val else None,
-        "error_status": int.from_bytes(_err_val, "big") if _err_val else 0,
-    }
+            areas: Counter[str] = Counter()
+            for talk in talks:
+                areas.update(talk.read)
+            yield {
+                **_finding("warning", "Whole SNMP tree read from many hosts",
+                           f"{plural(sum(areas.values()), 'value')} of {plural(len(talks), 'host')}, as an inventory or an intruder does: "
+                           f"{some([area for area, _count in areas.most_common(4)], 4)}", manager, "", _Origin(0, talks[0].first_seen), "T1602.001"),
+                "top_destinations": [(talk.agent, sum(talk.read.values())) for talk in talks[:10]],
+            }
+
+    def _version_3(self) -> Iterable[dict[str, object]]:
+        guessed: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+        for user in self.users.values():
+            for reason, count in user.refusals.items():
+                guessed[(user.manager, user.agent)][reason] += count
+            talk = self.talks.get((user.manager, user.agent))
+            if user.level == "no key" and not user.refusals and talk is not None and talk.read:
+                yield _finding("low", "SNMPv3 user without a key", f"{user.name} reads {user.agent} without a key: whoever knows the name can",
+                               user.manager, user.agent, _Origin(user.packet_min, user.first_seen))
+        for (manager, agent), reasons in guessed.items():
+            names = {user.name for user in self.users.values() if (user.manager, user.agent) == (manager, agent) and user.refusals}
+            count = sum(reasons.values())
+            many = reasons["wrong key"] >= _GUESSES or len(names) >= _GUESSES
+            first = min((user for user in self.users.values() if (user.manager, user.agent) == (manager, agent)), key=lambda user: user.packet_min)
+            yield _finding("high" if many else "low", "SNMPv3 logons guessed" if many else "SNMPv3 logon refused",
+                           f"{agent} refused {plural(count, 'message')} for {some(sorted(names), 3)}: {', '.join(reasons)}", manager, agent,
+                           _Origin(first.packet_min, first.first_seen), "T1110.001" if many else "")
+
+    def _logons(self) -> list[dict[str, object]]:
+        """The communities, judged as ``--creds`` does, which tells of them. That
+        many devices share one is what communities are for."""
+        from .cred_sources import SourcedHit
+        from .creds import judged_elsewhere
+
+        found = judged_elsewhere(
+            SourcedHit("SNMP", "SNMP Community String", None, community, "SNMP community", manager, agent, None, port, origin.packet, origin.ts,
+                       "ok" if answered else "") for (manager, agent, community), (port, origin, answered) in self.communities.items())
+        return [row for row in found if str(row["summary"]).startswith("SNMP")]
 
 
-# OIDs an analyst knows by name (RFC 1213 system group; Cisco's config copy).
-SNMP_OID_NAMES = {
-    "1.3.6.1.2.1.1.1.0": "sysDescr", "1.3.6.1.2.1.1.2.0": "sysObjectID", "1.3.6.1.2.1.1.3.0": "sysUpTime",
-    "1.3.6.1.2.1.1.4.0": "sysContact", "1.3.6.1.2.1.1.5.0": "sysName", "1.3.6.1.2.1.1.6.0": "sysLocation",
-    "1.3.6.1.4.1.9.9.96.1.1.1.1": "ccCopyEntry", "1.3.6.1.4.1.9.2.1.55": "writeNet",
-}
-# Writing these makes a Cisco device copy its configuration to a TFTP/FTP
-# server: a configuration dump (T1602.002).
-CONFIG_COPY_OIDS = ("1.3.6.1.4.1.9.9.96.1.1.1.1.", "1.3.6.1.4.1.9.2.1.55.")
+def _finding(severity: str, title: str, details: str, src: str, dst: str, origin: _Origin, attack: str = "",
+             evidence: Iterable[str] = ()) -> dict[str, object]:
+    out: dict[str, object] = {"severity": severity, "summary": title, "details": details, "src": src, "dst": dst, "ts": origin.ts}
+    if origin.packet:
+        out["packet"] = origin.packet
+    if attack:
+        out["attack"] = attack
+    if evidence:
+        out["evidence"] = list(evidence)
+    return out
 
 
-def snmp_oid_label(oid: str) -> str:
-    """``oid`` with the name of the object (or table) it belongs to."""
-    text = str(oid or "")
-    for prefix, name in sorted(SNMP_OID_NAMES.items(), key=lambda kv: -len(kv[0])):
-        if text == prefix or text.startswith(prefix + "."):
-            return f"{name} ({text})" if text != prefix else f"{name}"
-    return text
+def _act(name: str, value: str) -> tuple[str, str, str]:
+    """(title, severity, technique) of a setting that was written."""
+    if name == "writeNet":
+        return "Configuration copied out over SNMP", "high", "T1602.002"
+    if name in ("netConfigSet", "hostConfigSet"):
+        return "Configuration replaced over SNMP", "high", "T1565.001"
+    if name.startswith("nsExtend"):
+        return "Command stored in an agent over SNMP", "high", "T1059"
+    if name.startswith(("usmUser", "vacm", "snmpCommunity", "snmpTargetAddr")):
+        return "Access to an agent changed over SNMP", "high", "T1098"
+    if name in ("upsShutdownAfterDelay", "upsRebootWithDuration"):
+        return "UPS told to switch off over SNMP", "high", "T1529"
+    if (name, value) == ("ifAdminStatus", "down"):
+        return "Interface switched off over SNMP", "warning", "T1489"
+    if (name, value) == ("hrSWRunStatus", "invalid"):
+        return "Program stopped over SNMP", "warning", "T1489"
+    return "Settings changed over SNMP", "warning", "T1565.001"
 
 
-# RFC 3416 error-status values.
-SNMP_ERROR_STATUS = {
-    0: "noError", 1: "tooBig", 2: "noSuchName", 3: "badValue", 4: "readOnly", 5: "genErr", 6: "noAccess",
-    7: "wrongType", 8: "wrongLength", 9: "wrongEncoding", 10: "wrongValue", 11: "noCreation",
-    12: "inconsistentValue", 13: "resourceUnavailable", 14: "commitFailed", 15: "undoFailed",
-    16: "authorizationError", 17: "notWritable", 18: "inconsistentName",
-}
+def _tells_least(change: SnmpChange) -> tuple[bool, bool]:
+    """What to name first of many settings: a known object, then an address."""
+    return not object_of(change.oid)[0], not is_valid_ip(change.value)
 
 
-def _format_mac(value: str) -> Optional[str]:
-    if not value:
-        return None
-    raw = value.encode("latin-1", errors="ignore")
-    if len(raw) == 6:
-        return ":".join(f"{b:02x}" for b in raw)
-    if len(value) == 17 and all(c in "0123456789abcdefABCDEF:.-" for c in value):
-        return value.replace("-", ":").lower()
-    return None
+def _copy(changes: list[SnmpChange]) -> tuple[str, str, str, str]:
+    """(title, severity, technique, details) of an order in Cisco's table for copying configurations."""
+    told = {object_of(change.oid)[0]: change.value for change in changes}
+    source, target = told.get("ccCopySourceFileType", ""), told.get("ccCopyDestFileType", "")
+    server = told.get("ccCopyServerAddress") or told.get("ccCopyServerAddressRev1") or ""
+    name = told.get("ccCopyFileName", "")
+    text = f"{source or 'something'} to {target or 'somewhere'}" + (f", server {server}" if server else "") + (f", {name[:70]}" if name else "")
+    if told.get("ccCopyProtocol"):
+        text += f" by {told['ccCopyProtocol']}"
+    if target.endswith("configuration") and source.startswith("file"):
+        return "Configuration replaced over SNMP", "high", "T1565.001", text
+    if source.endswith("configuration") and target.startswith("file"):
+        return "Configuration copied out over SNMP", "high", "T1602.002", text
+    return "Configuration copy ordered over SNMP", "warning", "T1602.002", text
 
 
-def _snmp_beacon(times: list[float]):
-    """``utils.beacon_score`` with the SNMP view's tighter jitter tolerance."""
-    return beacon_score(
-        times, min_interval=1.0, max_interval=3600.0, rel_jitter=0.15, abs_jitter_floor=0.0
-    )
+def _written(title: str, severity: str, attack: str, text: str, changes: list[SnmpChange]) -> dict[str, object]:
+    first = changes[0]
+    outcomes = Counter(change.outcome for change in changes)
+    outcome = min(outcomes, key=lambda said: (not said.startswith("refused"), said == "accepted"))
+    if outcome != "accepted":
+        severity = _LOWER[severity]
+        title += " refused" if outcome.startswith("refused") else ""
+    each = [f"packet {change.packet:,}: {change.name} = {change.value}: {change.outcome}" for change in changes[:20]]
+    return _finding(severity, title, f"{text}: {outcome}", first.manager, first.agent, _Origin(first.packet, first.ts), attack,
+                    each if len(each) > 1 else ())
 
 
 @memoize_analysis
-def analyze_snmp(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: object | None = None,
-) -> SnmpSummary:
+def analyze_snmp(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> SnmpSummary:
+    """Every SNMP message over UDP, on any port, and over TCP on SNMP's own."""
+    read = _Reader()
+    total = 0
     errors: list[str] = []
-    if UDP is None and TCP is None:
-        errors.append("Scapy IP layers unavailable; install scapy for SNMP analysis.")
-        return SnmpSummary(
-            path=path,
-            total_packets=0,
-            snmp_packets=0,
-            total_bytes=0,
-            total_messages=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            protocol_counts=Counter(),
-            version_counts=Counter(),
-            community_counts=Counter(),
-            pdu_counts=Counter(),
-            oid_counts=Counter(),
-            hostnames=Counter(),
-            ip_addresses=Counter(),
-            mac_addresses=Counter(),
-            services=Counter(),
-            plaintext_strings=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=errors,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = 0
-    snmp_packets = 0
-    total_bytes = 0
-    total_messages = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    version_counts: Counter[str] = Counter()
-    community_counts: Counter[str] = Counter()
-    set_records: list[dict[str, object]] = []
-    pending_sets: dict[tuple, int] = {}  # (manager, agent, request id) -> set_records index
-    pdu_counts: Counter[str] = Counter()
-    oid_counts: Counter[str] = Counter()
-    hostnames: Counter[str] = Counter()
-    ip_addresses: Counter[str] = Counter()
-    mac_addresses: Counter[str] = Counter()
-    services: Counter[str] = Counter()
-    plaintext_strings: Counter[str] = Counter()
-
-    conv_map: dict[tuple[str, str, str, int], dict[str, object]] = {}
-    artifacts: list[SnmpArtifact] = []
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    seen_device_artifacts: set[str] = set()
-
-    community_by_flow: dict[tuple[str, str], set[str]] = defaultdict(set)
-    usm_users: Counter[str] = Counter()
-    dst_by_src: dict[str, set[str]] = defaultdict(set)
-    request_times: dict[tuple[str, str], list[float]] = defaultdict(list)
-    response_bytes: Counter[tuple[str, str]] = Counter()
-    request_bytes: Counter[tuple[str, str]] = Counter()
-    seen_detections: set[tuple[str, str]] = set()
-    skipped_packets = 0
-    first_skip_error: str | None = None
-    skipped_flows = 0
-
-    def _detect(severity: str, summary_text: str, details: str) -> None:
-        # A value repeated in every poll response is one finding, not one per packet.
-        key = (summary_text, details)
-        if key in seen_detections:
-            return
-        seen_detections.add(key)
-        detections.append(
-            {"severity": severity, "summary": summary_text, "details": details, "source": "SNMP"}
-        )
-
-    def _artifact(kind: str, detail: str, src: str, dst: str) -> None:
-        if len(artifacts) < _MAX_ARTIFACTS:
-            artifacts.append(SnmpArtifact(kind=kind, detail=detail, src=src, dst=dst))
-
-    def _device_artifacts(value: str, source: str, src: str, dst: str) -> None:
-        for detail in device_fingerprints_from_text(value, source=source):
-            key = f"device:{detail}"
-            if key in seen_device_artifacts:
+    own = {_AGENT, _RECEIVER}
+    try:
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            total += 1
+            if type(pkt) is LitePacket:
+                l4 = pkt.lite_ports()
+                if l4 is None:
+                    continue
+                if l4 is not UNSUPPORTED and (pkt.original[l4[7] : l4[7] + 1] != b"\x30" or l4[0] and not own & {l4[1], l4[2]}):
+                    continue
+            found = transport_of(pkt)
+            if found is None:
                 continue
-            seen_device_artifacts.add(key)
-            _artifact("device", detail, src, dst)
-
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        total_packets += 1
-        pkt_len = packet_length(pkt)
-        total_bytes += pkt_len
-
-        if type(pkt) is LitePacket:
-            # Only SNMP-port traffic goes further: the ports come from the
-            # record's only TCP/UDP header, the rest is never dissected.
-            l4 = pkt.lite_l4()
-            if l4 is None:
+            is_tcp, src, dst, sport, dport, _seq, _flags, data, _lost = found
+            if data[:1] != b"\x30" or is_tcp and not own & {sport, dport}:
                 continue
-            if l4 is not UNSUPPORTED and l4[1] not in SNMP_PORTS and l4[2] not in SNMP_PORTS:
-                continue
-            pkt = pkt.materialize()
-
-        transport = pkt.getlayer(UDP) if UDP is not None else None
-        proto = "UDP"
-        if transport is None and TCP is not None:
-            transport = pkt.getlayer(TCP)
-            proto = "TCP"
-        if transport is None:
-            continue
-        sport = int(getattr(transport, "sport", 0) or 0)
-        dport = int(getattr(transport, "dport", 0) or 0)
-        if sport not in SNMP_PORTS and dport not in SNMP_PORTS:
-            continue
-        try:
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-            try:
-                payload = bytes(transport.payload)
-            except Exception:
-                payload = b""
-
-            snmp_packets += 1
-            protocol_counts[proto] += 1
-            # The report window spans SNMP traffic, not every packet in scope.
-            ts = safe_float(getattr(pkt, "time", None))
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
-
-            # Roles by port: an agent answers from its well-known port to the
-            # manager's ephemeral port; everything else (requests to 161, traps
-            # to 162) flows from the client side to the listener. Counting the
-            # packet's src as "client" made every polled agent a client too.
-            if sport in SNMP_PORTS and dport not in SNMP_PORTS:
-                client_ip, server_ip, server_port = dst_ip, src_ip, sport
-            else:
-                client_ip, server_ip, server_port = src_ip, dst_ip, dport
-            server_ports[server_port] += 1
-
-            msg = _parse_snmp_message(payload) if payload else None
-            if not msg:
-                continue
-            conv_key = (client_ip, server_ip, proto, int(server_port))
-            if conv_key not in conv_map and len(conv_map) >= MAX_SNMP_FLOWS:
-                skipped_flows += 1
-                continue
-
-            total_messages += 1
-            version = str(msg.get("version", "unknown"))
-            community = str(msg.get("community", ""))
-            pdu = str(msg.get("pdu", "-"))
-            varbinds = msg.get("varbinds", [])
-
-            version_counts[version] += 1
-            usm_name = str(msg.get("username", "") or "").strip()
-            if usm_name:
-                usm_users[usm_name] += 1
-            if community and version in {"v1", "v2c"}:
-                community_counts[community] += 1
-            if pdu:
-                pdu_counts[pdu] += 1
-            request_id = msg.get("request_id")
-            if pdu == "SetRequest" and len(set_records) < 500:
-                set_records.append({
-                    "ts": ts, "manager": client_ip, "agent": server_ip, "community": community,
-                    "request_id": request_id, "varbinds": list(varbinds)[:8], "result": "",
-                })
-                pending_sets[(client_ip, server_ip, request_id)] = len(set_records) - 1
-            elif pdu in ("GetResponse", "Response") and (client_ip, server_ip, request_id) in pending_sets:
-                index = pending_sets.pop((client_ip, server_ip, request_id))
-                status = int(msg.get("error_status") or 0)
-                set_records[index]["result"] = SNMP_ERROR_STATUS.get(status, f"error {status}")
-
-            flow = (client_ip, server_ip)
-            client_counts[client_ip] += 1
-            server_counts[server_ip] += 1
-            source_destinations = dst_by_src[client_ip]
-            if len(source_destinations) < 20:
-                source_destinations.add(server_ip)
-            if community and version in {"v1", "v2c"}:
-                # Only six distinct values are needed to identify likely brute
-                # forcing; retaining every observed string wastes memory.
-                flow_communities = community_by_flow[flow]
-                if len(flow_communities) < 6:
-                    flow_communities.add(community)
-
-            if ts is not None and pdu in _REQUEST_PDUS:
-                times = request_times[flow]
-                if len(times) < _MAX_REQUEST_TIMES:
-                    times.append(ts)
-
-            # Both directions keyed on the same (client, server) flow so the
-            # exfil ratio compares an agent's responses with the requests that
-            # elicited them (keyed by packet direction they never met, and the
-            # request side always read as 1 byte).
-            if pdu in _RESPONSE_PDUS:
-                response_bytes[flow] += pkt_len
-            else:
-                request_bytes[flow] += pkt_len
-
-            conv = conv_map.get(conv_key)
-            if conv is None:
-                conv = {
-                    "packets": 0,
-                    "bytes": 0,
-                    "first_seen": ts,
-                    "last_seen": ts,
-                }
-                conv_map[conv_key] = conv
-            conv["packets"] = int(conv["packets"]) + 1
-            conv["bytes"] = int(conv["bytes"]) + pkt_len
-            if ts is not None:
-                if conv["first_seen"] is None or ts < conv["first_seen"]:
-                    conv["first_seen"] = ts
-                if conv["last_seen"] is None or ts > conv["last_seen"]:
-                    conv["last_seen"] = ts
-
-            if isinstance(varbinds, list):
-                for oid, value in varbinds:
-                    if not oid:
-                        continue
-                    label = OID_LABELS.get(oid)
-                    oid_counts[oid] += 1
-                    if label:
-                        _artifact(label, value, src_ip, dst_ip)
-                    if not value:
-                        continue
-                    if label == "sysName":
-                        hostnames[value] += 1
-                    elif label == "sysDescr":
-                        plaintext_strings[_truncate(value, 120)] += 1
-                        if "windows" in value.lower():
-                            _detect(
-                                "info",
-                                "Windows SNMP device observed",
-                                f"{src_ip}->{dst_ip} {value[:80]}",
-                            )
-                        _device_artifacts(value, "SNMP sysDescr", src_ip, dst_ip)
-                    elif label == "ipAdEntAddr":
-                        ip_addresses[value] += 1
-                    elif label == "ifPhysAddress":
-                        mac = _format_mac(value)
-                        if mac:
-                            mac_addresses[mac] += 1
-                    elif label in _LABELLED_SERVICE_OIDS:
-                        services[_truncate(value, 80)] += 1
-                        _device_artifacts(value, f"SNMP {label}", src_ip, dst_ip)
-                    for pattern, reason in SUSPICIOUS_PATTERNS:
-                        if pattern.search(value):
-                            _detect(
-                                "warning",
-                                f"Suspicious SNMP value: {reason}",
-                                f"{src_ip}->{dst_ip} {value[:120]}",
-                            )
-        except Exception as exc:  # noqa: BLE001 — one malformed message must not end the pass
-            skipped_packets += 1
-            if first_skip_error is None:
-                first_skip_error = f"{type(exc).__name__}: {exc}"
-
-    if skipped_packets:
-        errors.append(
-            f"{skipped_packets} SNMP packet(s) skipped after a parse error "
-            f"(first: {first_skip_error}); counts are lower bounds."
-        )
-    if skipped_flows:
-        errors.append(
-            f"SNMP flow tracking cap reached; {skipped_flows} message(s) from "
-            "additional flows were omitted from detailed analysis."
-        )
-
-    accepted = [r for r in set_records if r.get("result") == "noError"]
-    refused = [r for r in set_records if r.get("result") and r.get("result") != "noError"]
-    for community in community_counts:
-        if community.lower() in {"public", "private"}:
-            wrote = any(str(r.get("community", "")) == community for r in accepted)
-            detections.append(
-                {
-                    # A default community that wrote something is the device
-                    # handed over; one that only read is the inventory exposed.
-                    "severity": "high" if wrote else "warning",
-                    "summary": "Default SNMP community string detected",
-                    "details": f"Community '{community}' "
-                    + ("wrote to an agent (SET accepted)" if wrote else "observed for reads")
-                    + ": anyone on the path can use it (T1602.001).",
-                    "source": "SNMP",
-                    "mitre": "T1602.001",
-                }
-            )
-
-    copies = [r for r in set_records
-              if any(str(oid).startswith(CONFIG_COPY_OIDS) for oid, _v in (r.get("varbinds") or []))]
-    if copies:
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "SNMP configuration copy requested",
-                "details": (
-                    f"{copies[0].get('manager')} wrote Cisco's config-copy objects on {copies[0].get('agent')}"
-                    + (f" ({len(copies)} requests)" if len(copies) > 1 else "")
-                    + ": the device sends its configuration to a TFTP/FTP server -- credentials and "
-                    "topology leave with it (T1602.002)."
-                ),
-                "source": "SNMP",
-                "mitre": "T1602.002",
-                "src": copies[0].get("manager"),
-                "dst": copies[0].get("agent"),
-            }
-        )
-    if pdu_counts.get("SetRequest"):
-        written = sorted({str(oid) for r in set_records for oid, _value in (r.get("varbinds") or [])})
-        detections.append(
-            {
-                "severity": "high" if accepted else "warning",
-                "summary": "SNMP SET operations observed",
-                "details": (
-                    f"{pdu_counts.get('SetRequest')} SetRequest(s)"
-                    + (f": {len(accepted)} accepted" if accepted else "")
-                    + (f", {len(refused)} refused" if refused else "")
-                    + (f"; OIDs {', '.join(written[:3])}" + (" ..." if len(written) > 3 else "") if written else "")
-                    + " (configuration changed on the agent; the Writes table lists them)."
-                ),
-                "source": "SNMP",
-            }
-        )
-
-    if version_counts.get("v1"):
-        detections.append(
-            {
-                # Posture: v1 is cleartext, as v2c is; the community findings
-                # say what that exposed.
-                "severity": "info",
-                "summary": "Legacy SNMPv1 observed",
-                "details": f"{version_counts.get('v1')} SNMPv1 message(s) detected.",
-                "source": "SNMP",
-            }
-        )
-
-    for src, dsts in dst_by_src.items():
-        if len(dsts) >= 20:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "SNMP scanning/probing detected",
-                    "details": f"{src} contacted {len(dsts)} SNMP endpoints.",
-                    "source": "SNMP",
-                }
-            )
-
-    for (src, dst), comms in community_by_flow.items():
-        if len(comms) >= 6:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "SNMP community brute-force suspected",
-                    "details": f"{src} tried {len(comms)} community strings against {dst}.",
-                    "source": "SNMP",
-                }
-            )
-
-    for flow, times in request_times.items():
-        score = _snmp_beacon(times)
-        if score:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "SNMP beaconing suspected",
-                    "details": f"{flow[0]}->{flow[1]} avg {score['avg']:.1f}s interval.",
-                    "source": "SNMP",
-                }
-            )
-
-    for flow, resp_bytes in response_bytes.items():
-        req_bytes = request_bytes.get(flow, 1)
-        if resp_bytes > 50_000 and resp_bytes > req_bytes * 5:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "SNMP data exfiltration suspected",
-                    "details": f"{flow[0]}->{flow[1]} response bytes {resp_bytes}.",
-                    "source": "SNMP",
-                }
-            )
-
-    conversations: list[SnmpConversation] = []
-    for (src, dst, proto, port), data in conv_map.items():
-        conversations.append(
-            SnmpConversation(
-                client_ip=src,
-                server_ip=dst,
-                protocol=proto,
-                server_port=port,
-                packets=int(data["packets"]),
-                bytes=int(data["bytes"]),
-                first_seen=data.get("first_seen"),
-                last_seen=data.get("last_seen"),
-            )
-        )
-    conversations.sort(key=lambda c: c.packets, reverse=True)
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
+            origin = _Origin(frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+            read.message(data, src, dst, sport, dport, origin)
+            while is_tcp and 0 < (size := wire.whole_size(data)) < len(data):
+                data = data[size:]
+                read.message(data, src, dst, sport, dport, origin)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    detections = read.finish()
+    if read.full:
+        errors.append(f"More than {MAX_ROWS:,} hosts, objects, settings or traps: only the first are listed (PCAPPER_MAX_SNMP_ROWS).")
     return SnmpSummary(
-        path=path,
-        total_packets=total_packets,
-        snmp_packets=snmp_packets,
-        total_bytes=total_bytes,
-        total_messages=total_messages,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        protocol_counts=protocol_counts,
-        version_counts=version_counts,
-        community_counts=community_counts,
-        pdu_counts=pdu_counts,
-        oid_counts=oid_counts,
-        hostnames=hostnames,
-        ip_addresses=ip_addresses,
-        mac_addresses=mac_addresses,
-        services=services,
-        plaintext_strings=plaintext_strings,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        usm_users=usm_users,
-        set_records=set_records,
-    )
-
-
-def _truncate(value: str, limit: int) -> str:
-    if len(value) <= limit:
-        return value
-    return value[: limit - 3] + "..."
-
-
-def merge_snmp_summaries(summaries: Iterable[SnmpSummary]) -> SnmpSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return SnmpSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            snmp_packets=0,
-            total_bytes=0,
-            total_messages=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            protocol_counts=Counter(),
-            version_counts=Counter(),
-            community_counts=Counter(),
-            pdu_counts=Counter(),
-            oid_counts=Counter(),
-            hostnames=Counter(),
-            ip_addresses=Counter(),
-            mac_addresses=Counter(),
-            services=Counter(),
-            plaintext_strings=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=0.0,
-        )
-
-    total_packets = 0
-    snmp_packets = 0
-    total_bytes = 0
-    total_messages = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    duration_seconds = 0.0
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    version_counts: Counter[str] = Counter()
-    community_counts: Counter[str] = Counter()
-    pdu_counts: Counter[str] = Counter()
-    oid_counts: Counter[str] = Counter()
-    hostnames: Counter[str] = Counter()
-    ip_addresses: Counter[str] = Counter()
-    mac_addresses: Counter[str] = Counter()
-    services: Counter[str] = Counter()
-    plaintext_strings: Counter[str] = Counter()
-    usm_users: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    artifacts: list[SnmpArtifact] = []
-    errors: list[str] = []
-
-    conv_map: dict[tuple[str, str, str, int], dict[str, object]] = {}
-    det_seen: set[tuple[str, str, str]] = set()
-    err_seen: set[str] = set()
-
-    for summary in summary_list:
-        total_packets += summary.total_packets
-        snmp_packets += summary.snmp_packets
-        total_bytes += summary.total_bytes
-        total_messages += summary.total_messages
-        if summary.first_seen is not None:
-            if first_seen is None or summary.first_seen < first_seen:
-                first_seen = summary.first_seen
-        if summary.last_seen is not None:
-            if last_seen is None or summary.last_seen > last_seen:
-                last_seen = summary.last_seen
-        if summary.duration_seconds is not None:
-            duration_seconds += summary.duration_seconds
-
-        client_counts.update(summary.client_counts)
-        server_counts.update(summary.server_counts)
-        server_ports.update(summary.server_ports)
-        protocol_counts.update(summary.protocol_counts)
-        version_counts.update(summary.version_counts)
-        community_counts.update(summary.community_counts)
-        pdu_counts.update(summary.pdu_counts)
-        oid_counts.update(summary.oid_counts)
-        hostnames.update(summary.hostnames)
-        ip_addresses.update(summary.ip_addresses)
-        mac_addresses.update(summary.mac_addresses)
-        services.update(summary.services)
-        plaintext_strings.update(summary.plaintext_strings)
-        usm_users.update(getattr(summary, "usm_users", Counter()))
-
-        for item in summary.detections:
-            key = (
-                str(item.get("severity", "")),
-                str(item.get("summary", "")),
-                str(item.get("details", "")),
-            )
-            if key in det_seen:
-                continue
-            det_seen.add(key)
-            detections.append(item)
-        for err in summary.errors:
-            if err in err_seen:
-                continue
-            err_seen.add(err)
-            errors.append(err)
-
-        for conv in summary.conversations:
-            key = (conv.client_ip, conv.server_ip, conv.protocol, conv.server_port)
-            current = conv_map.get(key)
-            if current is None:
-                conv_map[key] = {
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                }
-                continue
-            current["packets"] = int(current["packets"]) + conv.packets
-            current["bytes"] = int(current["bytes"]) + conv.bytes
-            if conv.first_seen is not None and (
-                current["first_seen"] is None or conv.first_seen < current["first_seen"]
-            ):
-                current["first_seen"] = conv.first_seen
-            if conv.last_seen is not None and (
-                current["last_seen"] is None or conv.last_seen > current["last_seen"]
-            ):
-                current["last_seen"] = conv.last_seen
-
-    # A row or string seen in several captures is listed once, its counts added.
-    from .rollup import merge_records
-
-    anomalies = merge_records([list(summary.anomalies or []) for summary in summary_list])
-    artifacts = merge_records([list(summary.artifacts or []) for summary in summary_list])
-
-    conversations = [
-        SnmpConversation(
-            client_ip=key[0],
-            server_ip=key[1],
-            protocol=key[2],
-            server_port=key[3],
-            packets=int(val["packets"]),
-            bytes=int(val["bytes"]),
-            first_seen=val.get("first_seen"),
-            last_seen=val.get("last_seen"),
-        )
-        for key, val in conv_map.items()
-    ]
-    conversations.sort(key=lambda c: c.packets, reverse=True)
-
-    # The rolled-up duration is the window the merged report spans (min
-    # first_seen to max last_seen), as the base summary does; summing the
-    # per-capture durations made one report show two different durations for
-    # the same inputs, and undercounted every rate derived from it.
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, float(last_seen) - float(first_seen))
-    return SnmpSummary(
-        path=Path(f"ALL_PCAPS_{len(summary_list)}"),
-        total_packets=total_packets,
-        snmp_packets=snmp_packets,
-        total_bytes=total_bytes,
-        total_messages=total_messages,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        protocol_counts=protocol_counts,
-        version_counts=version_counts,
-        community_counts=community_counts,
-        pdu_counts=pdu_counts,
-        oid_counts=oid_counts,
-        hostnames=hostnames,
-        ip_addresses=ip_addresses,
-        mac_addresses=mac_addresses,
-        services=services,
-        plaintext_strings=plaintext_strings,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        usm_users=usm_users,
-        set_records=[r for one in summary_list for r in (getattr(one, 'set_records', None) or [])],
+        path=path, total_packets=total, message_count=read.messages, request_count=read.asked, unanswered_count=len(read.open), trap_count=read.told,
+        versions=read.versions, agents=read.agents,
+        talks=sorted(read.talks.values(), key=lambda row: (-row.request_count, row.manager, row.agent)), changes=read.changes,
+        traps=sorted(read.traps.values(), key=lambda row: (-row.trap_count, row.sender, row.name)), users=list(read.users.values()),
+        objects=read.objects, detections=detections, errors=errors,
+        first_seen=read.first, last_seen=read.last,
+        duration_seconds=read.last - read.first if read.first is not None and read.last is not None else None,
     )

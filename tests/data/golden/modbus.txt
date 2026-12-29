@@ -1,31 +1,31 @@
 
 MODBUS · modbus.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  HIGH      1 finding · state-changing commands: confirm an authorized master and change window
-            6 Modbus packets · 396 B · 0.05s
-            1 master -> 1 server · unit 1 · 2 reads / 1 write / 0 exceptions
+  MEDIUM    1 finding · writes or probing to check
+            6 Modbus packets · 50.0 ms · 2021-01-01T00:00:00Z
+            1 client -> 1 device · 3 requests · 1 write
 
 Findings ───────────────────────────────────────────────────────────────────────
-  HIGH      Modbus Coil Force (output manipulation)  192.168.10.50 -> 192.168.10.10  T0831 Manipulation of Control
-            2021-01-01T00:00:00Z  Write Single Coil to unit 1: 1 accepted [coil[3] value=0xff00]
+  MEDIUM    Coils written over Modbus  192.168.10.50 -> 192.168.10.10  T1692.001 Unauthorized Message: Command Message
+            2021-01-01T00:00:00Z  coil 3: on, unit 1; accepted
 
-Writes ─────────────────────────────────────────────────────────────────────────
-  192.168.10.50 -> 192.168.10.10  unit 1  Write Single Coil  coil[3]
-            1 write · 1 accepted · 1 distinct value set · 2021-01-01T00:00:00Z
+Changes to the devices ─────────────────────────────────────────────────────────
+  TIME                  PACKET  CLIENT         DEVICE         WHAT           DETAIL              OUTCOME
+  2021-01-01T00:00:00Z       5  192.168.10.50  192.168.10.10  Coils written  coil 3: on, unit 1  accepted
 
-Commands ───────────────────────────────────────────────────────────────────────
-  FUNCTION                COUNT  CLASS
-  Read Holding Registers      2  read
-  Read Input Registers        2  read
-  Write Single Coil           2  write
+Conversations ──────────────────────────────────────────────────────────────────
+  CLIENT         DEVICE         UNITS  REQUESTS  WRITES   SIZE  FIRST                 LAST
+  192.168.10.50  192.168.10.10  1             3       1  396 B  2021-01-01T00:00:00Z  2021-01-01T00:00:00Z
 
-Endpoints ──────────────────────────────────────────────────────────────────────
-  ROLE    ADDRESS        PACKETS  BYTES  UNITS
-  master  192.168.10.50        6  396 B
-  server  192.168.10.10        6  396 B  1
+Requests ───────────────────────────────────────────────────────────────────────
+  REQUEST                 CHANGES  ASKED  FLOW
+  Write Single Coil       values       1  192.168.10.50 -> 192.168.10.10
+  Read Holding Registers  -            1  192.168.10.50 -> 192.168.10.10
+  Read Input Registers    -            1  192.168.10.50 -> 192.168.10.10
 
 Next ───────────────────────────────────────────────────────────────────────────
-  pcapper <capture> --hostdetails -ip 192.168.10.50  the host behind the finding
-  pcapper <capture> --timeline -ip 192.168.10.50     what it did before and after
+  pcapper <capture> --control-loop                   where those values stood before, and which others moved
+  pcapper <capture> --hostdetails -ip 192.168.10.50  what else that host did
+  pcapper <capture> --ot-commands                    every protocol's commands that change a device
 
-  -v adds  traffic · register map · response times · transaction pairing · function endpoints · sizes · +2 more
+  -v adds  values written · polled ranges · response times · single writes

@@ -15,6 +15,7 @@ import base64
 import json
 import struct
 
+import pytest
 from scapy.all import Ether, IP, TCP, UDP, Raw, wrpcap  # type: ignore
 
 from pcapper.creds import analyze_creds
@@ -89,8 +90,7 @@ def test_ftp_logins_on_any_port(tmp_path):
              ("c", b"PASS FtpS3cret!\r\n"), ("s", b"230 Logged in\r\n")]
     late = [("c", b"USER carol\r\n"), ("s", b"331 Password required\r\n"), ("c", b"PASS c4rol!x\r\n")]
     _summary, hits = _hits(tmp_path, "ftp", _tcp(login, 2100) + _tcp(late, 4021, sport=50002))
-    assert {("FTP USER", "bob", None), ("FTP PASS", None, "FtpS3cret!"),
-            ("FTP USER", "carol", None), ("FTP PASS", None, "c4rol!x")} <= hits
+    assert {("FTP Login", "bob", "FtpS3cret!"), ("FTP Login", "carol", "c4rol!x")} <= hits
 
 
 def test_http_request_with_an_odd_version_string(tmp_path):
@@ -102,14 +102,14 @@ def test_http_request_with_an_odd_version_string(tmp_path):
 
 def test_every_telnet_login_of_a_session(tmp_path):
     """A rejected attempt followed by the one that worked: both are reported,
-    in order, and the first is marked rejected."""
+    in order, each with its outcome and the packet that completed it."""
     session = [("s", b"login: "), ("c", b"alice\r\n"), ("s", b"Password: "), ("c", b"wrong1\r\n"),
                ("s", b"\r\nLogin incorrect\r\nlogin: "), ("c", b"alice\r\n"), ("s", b"Password: "),
                ("c", b"right2\r\n"), ("s", b"\r\nWelcome\r\n$ ")]
     summary, _hits_ = _hits(tmp_path, "telnet", _tcp(session, 23))
-    logins = [(h.username, h.secret, h.evidence) for h in summary.hits if h.kind == "Telnet Login"]
-    assert [(u, s) for u, s, _e in logins] == [("alice", "wrong1"), ("alice", "right2")]
-    assert "rejected by the server" in logins[0][2] and "rejected" not in logins[1][2]
+    logins = [(h.username, h.secret, h.outcome) for h in summary.hits if h.kind == "Telnet Login"]
+    assert logins == [("alice", "wrong1", "failed"), ("alice", "right2", "ok")]
+    assert all(h.packet_number for h in summary.hits)
 
 
 def test_privileged_account_after_two_hundred_hits(tmp_path):
@@ -123,9 +123,10 @@ def test_privileged_account_after_two_hundred_hits(tmp_path):
         messages += [("c", b"USER administrator\r\n"), ("s", b"331 Password required\r\n"),
                      ("c", f"PASS admin{i}\r\n".encode()), ("s", b"530 Login incorrect\r\n")]
     summary, _hits_ = _hits(tmp_path, "brute", _tcp(messages, 21))
-    assert summary.matches == len(summary.hits) == 320 and not summary.truncated
-    admin = [row for row in summary.privileged_exposures if row["user"] == "administrator"]
-    assert len(admin) == 1 and admin[0]["count"] == 10
+    assert summary.matches == len(summary.hits) == 160 and not summary.truncated
+    assert sum(hit.username == "administrator" and hit.outcome == "failed" for hit in summary.hits) == 10
+    (guessing,) = summary.detections
+    assert guessing["summary"] == "FTP password guessing" and "guest, administrator" in guessing["details"]
 
 
 def test_credentials_written_in_a_mail(tmp_path):
@@ -133,8 +134,7 @@ def test_credentials_written_in_a_mail(tmp_path):
             ("s", b"354 go ahead\r\n"),
             ("c", b"Subject: VPN\r\n\r\nYour login is user=jdoe password=Welcome2024!\r\nPassword: has been reset\r\n.\r\n")]
     _summary, hits = _hits(tmp_path, "mail", _tcp(mail, 25))
-    assert ("Mail Body Credential Field", None, "Welcome2024!") in hits
-    assert ("Mail Body Credential Field", "jdoe", None) in hits
+    assert ("Mail Body Credential Field", "jdoe", "Welcome2024!") in hits
     assert not any(secret == "has" for _kind, _user, secret in hits)
     # "Your login is user=..." in an SMTP flow is not an IMAP LOGIN command.
     assert not any(kind == "IMAP LOGIN" for kind, _user, _secret in hits)
@@ -168,8 +168,9 @@ def test_sip_digest_is_an_offline_guessable_exchange(tmp_path):
                 "uri=\"sip:pbx.local\", response=\"0123456789abcdef0123456789abcdef\", algorithm=MD5\r\n"
                 "Content-Length: 0\r\n\r\n").encode()
     summary, hits = _hits(tmp_path, "sip", [_udp(register, 5060, sport=5060)])
-    assert ("SIP Digest Challenge Response", "alice", None) in hits
-    assert summary.deterministic_checks["crackable_hash_capture"]
+    assert [(kind, user) for kind, user, _line in hits] == [("SIP Digest Challenge Response", "alice")]
+    assert summary.hits[0].secret.startswith("$sip$*") and "hashcat -m 11400" in summary.hits[0].evidence
+    assert [item["summary"] for item in summary.detections] == ["Logon that can be guessed offline"]
 
 
 def test_routing_cleartext_passwords(tmp_path):
@@ -227,8 +228,10 @@ def test_snmpv3_user_name(tmp_path):
 def test_vnc_password_authentication(tmp_path):
     rfb = [("s", b"RFB 003.008\n"), ("c", b"RFB 003.008\n"), ("s", b"\x01\x02"), ("c", b"\x02"),
            ("s", bytes(range(16))), ("c", bytes(range(100, 116))), ("s", b"\x00\x00\x00\x00")]
-    _summary, hits = _hits(tmp_path, "vnc", _tcp(rfb, 5900))
-    assert ("VNC Authentication Challenge Response", None, None) in hits
+    summary, hits = _hits(tmp_path, "vnc", _tcp(rfb, 5900))
+    line = f"$vnc$*{bytes(range(16)).hex().upper()}*{bytes(range(100, 116)).hex().upper()}"  # as John the Ripper takes it
+    assert ("VNC Authentication Challenge Response", None, line) in hits
+    assert [hit.outcome for hit in summary.hits if hit.protocol == "VNC"] == ["ok"]
 
 
 # --- OT passwords ----------------------------------------------------------------------
@@ -271,6 +274,36 @@ def test_secrets_in_scripts_cookies_and_tokens(tmp_path):
             ("Password Hash Dump Line", "Administrator", None)} <= hits
 
 
+def _made_up(head: str, size: int) -> str:
+    """A token of that form that opens nothing."""
+    return head + ("Ab3" * size)[:size]
+
+
+@pytest.mark.parametrize("service, token, text", [
+    ("GitHub", _made_up("ghp_", 36), "remote=https://{}@github.example/x.git"),
+    ("GitLab", _made_up("glpat-", 20), "PRIVATE-TOKEN: {}"),
+    ("Slack", _made_up("xoxb-", 40), "{{\"slack\": \"{}\"}}"),
+    ("Slack Webhook", "T12345678/B12345678/" + _made_up("", 24), "https://hooks.slack.com/services/{}"),
+    ("Discord Webhook", "123456789012345678/" + _made_up("", 68), "https://discord.com/api/webhooks/{}"),
+    ("Telegram Bot", "123456789:" + _made_up("AA", 33), "https://api.telegram.org/bot{}/sendDocument"),
+    ("Stripe", _made_up("sk_" + "live_", 24), "key={}"),
+    ("SendGrid", "SG." + _made_up("", 22) + "." + _made_up("", 43), "{}"),
+    ("npm", _made_up("npm_", 36), "//registry.npmjs.org/:_authToken={}"),
+])
+def test_tokens_that_show_what_they_open(service: str, token: str, text: str, tmp_path) -> None:
+    said = f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{text.format(token)}\n".encode()
+    summary, hits = _hits(tmp_path, "token", _tcp([("c", b"GET /config HTTP/1.1\r\nHost: app\r\n\r\n"), ("s", said)], 8080))
+    assert (f"{service} Access Token", None, token) in hits
+    assert ("warning", "Access token in clear text") in {(row["severity"], row["summary"]) for row in summary.detections}
+
+
+@pytest.mark.parametrize("text", ["ghp_tooshort", "AIza" + "x" * 35, "/bot/index.html", "xoxo-hugs-and-kisses", "SG.a.b", "pk_live_" + "a" * 24])
+def test_what_only_looks_like_a_token(text: str) -> None:
+    from pcapper.cred_sources import service_tokens
+
+    assert service_tokens(text, text.lower()) == []
+
+
 def test_ike_aggressive_mode_identity(tmp_path):
     def payload(next_type, body):
         return bytes([next_type, 0]) + struct.pack(">H", 4 + len(body)) + body
@@ -288,7 +321,7 @@ def test_radius_tacacs_bfd_ppp_and_eap(tmp_path):
     body = bytes([1, 1, 2, 1, len(user), len(port), 0, len(secret)]) + user + port + secret
     tacacs = bytes([0xC1, 1, 1, 1]) + b"\x00\x00\x00\x2a" + struct.pack(">I", len(body)) + body
     bfd_auth = bytes([1, 3 + 7, 1]) + b"bfdpass"
-    bfd = bytes([0x20, 0xC4, 3, 24 + len(bfd_auth)]) + bytes(20) + bfd_auth
+    bfd = bytes([0x20, 0xC4, 3, 24 + len(bfd_auth)]) + struct.pack(">5I", 1, 2, 300_000, 300_000, 0) + bfd_auth
     pap = bytes([1, 1]) + struct.pack(">H", 6 + 7 + 7) + bytes([7]) + b"pppuser" + bytes([7]) + b"ppppass"
     ppp = struct.pack(">H", 0xC023) + pap
     pppoe = Ether(src="00:11:22:33:44:55", dst="66:77:88:99:aa:bb", type=0x8864) / Raw(
@@ -299,5 +332,5 @@ def test_radius_tacacs_bfd_ppp_and_eap(tmp_path):
     pkts = [_udp(radius, 1812), *_tcp([("c", tacacs)], 49, sport=50008), _udp(bfd, 3784, sport=49152), pppoe, eapol]
     _summary, hits = _hits(tmp_path, "access", pkts)
     assert {("RADIUS PAP Access-Request", "radiususer", None), ("TACACS+ PAP Password", "tacuser", "tacpass"),
-            ("BFD Simple Password", None, "bfdpass"), ("PPP PAP Password", "pppuser", "ppppass"),
+            ("BFD Cleartext Authentication", None, "bfdpass"), ("PPP PAP Password", "pppuser", "ppppass"),
             ("EAP Identity", "dot1xuser", None)} <= hits

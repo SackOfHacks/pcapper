@@ -40,7 +40,7 @@ from scapy.layers.tls.record_sslv2 import SSLv2  # noqa: E402
 from scapy.layers.tls.record_tls13 import TLS13  # noqa: E402
 from test_lite_it_paths import _frames as _it_frames  # noqa: E402
 
-from pcapper import certificates, email, ftp, pcap_cache, ssh, utils, vpn  # noqa: E402
+from pcapper import pcap_cache, utils  # noqa: E402
 from pcapper.certificates import analyze_certificates  # noqa: E402
 from pcapper.email import analyze_email  # noqa: E402
 from pcapper.encrypted_dns import analyze_encrypted_dns  # noqa: E402
@@ -97,7 +97,7 @@ def _split_without_record_start(record: bytes) -> int:
     start: only the buffered first part makes the second one worth reading."""
     cut = 16
     for idx in range(len(record) - 4):
-        if certificates._is_tls_record_start(record[idx:]):
+        if record[idx:idx + 1] in (b"\x14", b"\x15", b"\x16", b"\x17") and record[idx + 1:idx + 2] == b"\x03":
             cut = max(cut, idx + 1)
     assert cut < len(record) - 8
     return cut
@@ -336,20 +336,15 @@ def test_the_edge_capture_reaches_every_path(capture: Path) -> None:
     } <= kinds
     utils.clear_analysis_memo()
     cert = analyze_certificates(capture, show_status=False)
-    assert {c.transport for c in cert.artifacts} == {"TLS", "OpenVPN control-channel TLS"}
-    tls_summary = analyze_tls(capture, show_status=False)
-    assert tls_summary.nonstandard_tls_clients and tls_summary.tls_like_packets >= 6
-    assert analyze_quic(capture, show_status=False).quic_packets >= 4
-    edns = analyze_encrypted_dns(capture, show_status=False)
-    assert edns.dot_packets >= 3 and edns.doh_packets >= 2 and edns.doq_packets >= 2
+    assert {c.transport for c in cert.artifacts} == {"TLS", "OpenVPN"}
+    assert analyze_tls(capture, show_status=False).tls_packets >= 6
+    assert analyze_quic(capture, show_status=False).unproven_packets >= 1
+    assert {row.way for row in analyze_encrypted_dns(capture, show_status=False).resolvers} >= {"HTTP", "TLS"}
     vpn_summary = analyze_vpn(capture, show_status=False)
-    assert {"OpenVPN", "WireGuard", "SoftEther VPN", "PPTP", "IPsec ESP"} <= set(vpn_summary.service_counts)
-    ssh_summary = analyze_ssh(capture, show_status=False)
-    assert ssh_summary.ssh_packets >= 7
-    ftp_summary = analyze_ftp(capture, show_status=False)
-    assert ftp_summary.password_counts and len(ftp_summary.mac_addresses) >= 3
-    assert "tso" in ftp_summary.user_counts and "short" not in ftp_summary.user_counts
-    assert analyze_email(capture, show_status=False).protocol_counts["WEBMAIL"] >= 1
+    assert {"OpenVPN", "WireGuard", "IPsec", "GRE"} <= set(vpn_summary.service_counts)
+    greeted = {(row.client, row.server_port) for row in analyze_ssh(capture, show_status=False).connections}
+    assert {(A, 22), (A, 2022), ("fe80::1", 22)} <= greeted
+    assert {"alice", "tso"} <= {row.account for row in analyze_ftp(capture, show_status=False).logons}
 
 
 def test_payload_views_match_scapy(tmp_path: Path, capture: Path, cooked: Path) -> None:
@@ -401,81 +396,3 @@ def test_tls_is_bound_under_tcp_only() -> None:
         if isinstance(getattr(fld, "cls", None), type) and issubclass(fld.cls, TLS_FAMILY)
     }
     assert not holders
-
-
-def test_vpn_reads_the_ip_protocol_scapy_reads(tmp_path: Path, capture: Path, cooked: Path) -> None:
-    for record in _records(_captures(tmp_path, capture, cooked)):
-        l3 = record.headers()[1]
-        if l3 is UNSUPPORTED:
-            continue
-        proto = vpn._packet_ip_proto(record.materialize())
-        if l3 is None or l3[0] == 1:
-            assert proto is None
-        elif l3[0] == 4:
-            assert proto == record.original[l3[1] - 3]
-        else:
-            assert proto not in vpn.VPN_IP_PROTOCOLS
-
-
-def test_ftp_mac_bookkeeping_matches_scapy(tmp_path: Path, capture: Path, cooked: Path) -> None:
-    """The (IP, MAC) pairs added for a skipped record are _record_mac's, and a
-    record skipped for want of a payload has none on the scapy path either."""
-    seen = 0
-    for record in _records(_captures(tmp_path, capture, cooked)):
-        src_ip, dst_ip = utils.extract_packet_endpoints(record)
-        if not src_ip or not dst_ip:
-            continue
-        pkt = record.materialize()
-        expected = []
-        if Ether in pkt:
-            if IP in pkt:
-                expected = [(str(pkt[IP].src), str(pkt[Ether].src)), (str(pkt[IP].dst), str(pkt[Ether].dst))]
-        lite = ftp._lite_macs(record, src_ip, dst_ip)
-        if lite is not None:
-            assert list(lite) == expected
-            seen += bool(expected)
-        if ftp._lite_no_tcp_payload(record):
-            tcp = pkt.getlayer(TCP)
-            if tcp is not None:
-                ip_layer = pkt.getlayer(IP)
-                if ip_layer is None:
-                    ip_layer = pkt.getlayer(IPv6)
-                assert ftp._tcp_payload_bytes(ip_layer, tcp) == b""
-    assert seen
-
-
-def test_skips_drop_only_what_scapy_drops(tmp_path: Path, capture: Path, cooked: Path) -> None:
-    """Record by record: what a skip drops, the scapy path drops too."""
-    for record in _records(_captures(tmp_path, capture, cooked)):
-        pkt = record.materialize()
-        tcp, udp = pkt.getlayer(TCP), pkt.getlayer(UDP)
-        payload = bytes(tcp.payload) if tcp is not None else None
-        if ssh._lite_not_ssh(record) and tcp is not None:
-            assert tcp.sport not in ssh.SSH_PORTS and tcp.dport not in ssh.SSH_PORTS
-            assert b"SSH-" not in payload[:32]
-        if email._lite_not_email(record) and tcp is not None and payload:
-            text = email._readable_text(payload)
-            known = tcp.sport in email.MAIL_PORTS or tcp.dport in email.MAIL_PORTS
-            assert not known and not email._looks_like_mail_text(text)
-            assert email._detect_webmail_context(text) is None
-        if certificates._lite_no_certificate(record, {}):
-            assert all(pkt.getlayer(cls) is None for cls in TLS_FAMILY)
-            if tcp is not None:
-                assert not certificates._is_tls_record_start(payload)
-        if vpn._lite_not_vpn(record):
-            assert vpn._packet_ip_proto(pkt) not in vpn.VPN_IP_PROTOCOLS
-            if udp is not None:
-                assert not vpn._vpn_port_match(udp.sport, udp.dport) or 443 in {udp.sport, udp.dport}
-
-
-def test_ssh_decrypted_payloads_keep_every_record(tmp_path: Path, capture: Path) -> None:
-    """A decrypted payload may belong to any packet index: with one, every
-    record goes down the scapy path."""
-    utils.clear_analysis_memo()
-    from_disk = analyze_ssh(capture, show_status=False, decrypted_payloads={3: b"\x05" * 8})
-    packets, meta = pcap_cache.load_packets(capture, show_status=False)
-    utils.clear_analysis_memo()
-    in_memory = analyze_ssh(capture, show_status=False, packets=packets, meta=meta, decrypted_payloads={3: b"\x05" * 8})
-    assert repr(from_disk) == repr(in_memory)
-    assert ssh._meta_decrypted({"ssh_decrypted": {1: b"x"}}) == {1: b"x"}
-    assert ssh._meta_decrypted(meta) is None

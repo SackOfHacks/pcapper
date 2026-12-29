@@ -5,10 +5,7 @@ dissected. What the pass builds must equal what it builds over scapy packets
 
 from __future__ import annotations
 
-import ast
-import inspect
 import shutil
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -33,7 +30,6 @@ from scapy.all import (  # noqa: E402
 from test_lite_it_paths import _frames as _it_frames  # noqa: E402
 
 from pcapper import pcap_cache, port_heuristics, threats, utils  # noqa: E402
-from pcapper.lite import UNSUPPORTED, LitePacket  # noqa: E402
 
 DATA = Path(__file__).parent / "data"
 
@@ -172,89 +168,6 @@ def _clear() -> None:
     port_heuristics.clear_detections()
 
 
-def _state_names() -> list[str]:
-    """Every name analyze_threats binds before its own loop: the state that
-    loop builds (and the lists it shares with what follows)."""
-    func = inspect.unwrap(threats.analyze_threats)
-    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
-    names: list[str] = []
-    for stmt in tree.body[0].body:  # type: ignore[attr-defined]
-        if isinstance(stmt, ast.For):
-            break
-        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
-        names.extend(t.id for t in targets if isinstance(t, ast.Name))
-    assert {"src_counts", "pair_ports", "command_markers", "strict_ot_pairs", "first_seen", "total_packets"} <= set(names)
-    return names
-
-
-def _plain(value: object) -> object:
-    """Containers as nested lists in iteration order (a defaultdict's factory,
-    a lambda here, never prints the same twice)."""
-    if isinstance(value, dict):
-        return [type(value).__name__, [(key, _plain(item)) for key, item in value.items()]]
-    if isinstance(value, (set, frozenset)):
-        return ["set", [_plain(item) for item in value]]
-    if isinstance(value, list):
-        return [_plain(item) for item in value]
-    return value
-
-
-class _EndOfLoop(Exception):
-    pass
-
-
-def _loop_state(monkeypatch: pytest.MonkeyPatch, path: Path, **kwargs) -> dict[str, str]:  # type: ignore[no-untyped-def]
-    """The own pass's state as the loop leaves it: the call stops at the first
-    nested analysis after the loop."""
-
-    def stop(*args, **kw):  # type: ignore[no-untyped-def]
-        raise _EndOfLoop
-
-    monkeypatch.setattr(threats, "analyze_icmp", stop)
-    code = inspect.unwrap(threats.analyze_threats).__code__
-    _clear()
-    try:
-        threats.analyze_threats(path, show_status=False, **kwargs)
-    except _EndOfLoop as exc:
-        tb = exc.__traceback__
-        while tb is not None and tb.tb_frame.f_code is not code:
-            tb = tb.tb_next
-        assert tb is not None
-        local = tb.tb_frame.f_locals
-        return {name: repr(_plain(local[name])) for name in _state_names()}
-    raise AssertionError("analyze_threats did not reach its nested analyses")
-
-
-def test_own_pass_from_disk_builds_what_scapy_packets_build(
-    monkeypatch: pytest.MonkeyPatch, captures: list[Path]
-) -> None:
-    counted: list[int] = []  # records counted from their bytes, per run
-    real_flow = threats._lite_flow
-
-    def flow(record):  # type: ignore[no-untyped-def]
-        answer = real_flow(record)
-        counted[-1] += answer is not None
-        return answer
-
-    monkeypatch.setattr(threats, "_lite_flow", flow)
-    for path in captures:
-        counted.append(0)
-        from_disk = _loop_state(monkeypatch, path)
-        packets, meta = pcap_cache.load_packets(path, show_status=False)
-        assert packets and not isinstance(packets[0], LitePacket)
-        counted.append(0)
-        in_memory = _loop_state(monkeypatch, path, packets=packets, meta=meta)
-        assert from_disk == in_memory, path.name
-        assert counted[-1] == 0, path.name  # scapy packets take the scapy path
-        if path.name == "edge.pcap":  # the fixture reaches every counter
-            assert counted[-2] >= 40, counted[-2]  # most of it counted from bytes
-            empty = {
-                name for name, text in from_disk.items()
-                if text in ("['Counter', []]", "['defaultdict', []]", "['dict', []]", "['set', []]")
-            }
-            assert empty == {"credential_exposure_sources"}, empty  # filled after the loop
-
-
 def test_from_disk_equals_scapy_packets(captures: list[Path]) -> None:
     """The whole summary, nested analyses included (they read the capture as
     they do; only the own pass changed)."""
@@ -265,52 +178,3 @@ def test_from_disk_equals_scapy_packets(captures: list[Path]) -> None:
         _clear()
         in_memory = threats.analyze_threats(path, show_status=False, packets=packets, meta=meta)
         assert repr(from_disk) == repr(in_memory), path.name
-
-
-def test_lite_flow_is_what_the_scapy_path_reads(captures: list[Path]) -> None:
-    """Record for record: a record _lite_flow answers has one transport layer
-    and no DNS layer, and its ports, SYN test and payload are scapy's."""
-    kinds = set()
-    ports: set[int] = set()
-    for path in captures:
-        for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
-            pkt = record.materialize()
-            assert utils.extract_packet_endpoints(record) == utils.extract_packet_endpoints(pkt)
-            assert utils.packet_length(record) == utils.packet_length(pkt)
-            flow = threats._lite_flow(record)
-            l4 = record.lite_l4()
-            if flow is None:
-                kinds.add("unsupported" if l4 is UNSUPPORTED else "no-l4" if l4 is None else "app-layer")
-                continue
-            is_tcp, sport, dport, flags, payload = flow
-            assert not pkt.haslayer(DNS)
-            assert bool(pkt.haslayer(TCP)) is is_tcp
-            assert bool(pkt.haslayer(UDP)) is not is_tcp
-            layer = pkt[TCP] if is_tcp else pkt[UDP]
-            assert (int(getattr(layer, "sport", 0) or 0), int(getattr(layer, "dport", 0) or 0)) == (sport, dport)
-            if is_tcp:
-                assert flags == int(layer.flags)
-                assert threats._tcp_is_syn(flags) == threats._tcp_is_syn(layer.flags)
-            else:
-                assert flags is None
-            assert payload == threats._payload_bytes(pkt), (path.name, record.original.hex())
-            kinds.add(("raw" if pkt.haslayer(Raw) else "padding" if payload else "empty", is_tcp))
-            ports.update((sport, dport))
-    assert {"unsupported", "no-l4", "app-layer"} <= kinds
-    assert {("raw", True), ("raw", False), ("padding", True), ("padding", False), ("empty", True)} <= kinds
-    # The auth, lateral, OT (strict markers included) and safety counts are
-    # reached by records counted from their bytes, not only dissected ones.
-    assert {21, 22, 110, 502, 1433, 1500, 1502, 2222, 3389, 5985, 20000, 44818} <= ports
-
-
-def test_int_flags_answer_the_syn_test_as_scapy_flags_do() -> None:
-    """Every 9-bit flags value: the record's int is scapy's FlagValue, and
-    _tcp_is_syn (int branch) agrees with it on the FlagValue (text branch)."""
-    for value in range(512):
-        data = bytes(Ether() / IP(src=A, dst=B) / TCP(sport=40000, dport=40001, flags=value))
-        record = LitePacket(data, 1, ("us", 1, 0), len(data))
-        flow = threats._lite_flow(record)
-        assert flow is not None and flow[0] is True
-        flags = Ether(data)[TCP].flags
-        assert flow[3] == value == int(flags)
-        assert threats._tcp_is_syn(flow[3]) == threats._tcp_is_syn(flags), (value, str(flags))

@@ -1,132 +1,74 @@
-"""Rendered output for NTLM: who authenticated where (domain, user,
-workstation, NTLM version), the crackable Net-NTLM hashes, and the
-negotiation; conversations and analysis notes are -v detail."""
+"""Rendered output for NTLM: attacks on it, who logged on where, and what the
+servers say about themselves."""
 
 from __future__ import annotations
 
-from collections import Counter
-
-from typing import TYPE_CHECKING
-
+from ..ntlm import NtlmAnalysis
 from . import _style as st
-from ._common import _render_deterministic_checks
 from ._kv import counter_line, findings_for
 
-if TYPE_CHECKING:
-    from ..ntlm import NtlmAnalysis
+_FLAGS = {"SMB": "--smb", "RPC": "--rpc", "LDAP": "--ldap", "HTTP": "--http", "SMTP": "--email", "IMAP": "--email", "POP3": "--email"}
 
 
-def _account(domain: object, user: object) -> str:
-    dom = str(domain or "")
-    name = str(user or "-")
-    return f"{dom}\\{name}" if dom and dom not in ("Unknown", "<NO_DOMAIN>") else name
+def _scheme(name: str) -> str:
+    return name if name in ("NTLMv2", "") else st.caution(name)
 
 
-def render_ntlm_summary(summary: "NtlmAnalysis") -> str:
+def _number(count: int) -> str:
+    return st.count(count) if count else "-"
+
+
+def render_ntlm_summary(summary: NtlmAnalysis) -> str:
     rep = st.Report("NTLM", summary.path)
-    findings = findings_for(summary, ot=False)
-    if not summary.sessions and not getattr(summary, "ntlm_packets", 0) and not st.material(findings):
+    findings = findings_for(summary)
+    if not summary.message_counts:
         return rep.absent("NTLM authentication", summary.errors)
-    v1 = [s for s in summary.sessions if s.version == "NTLMv1"]
-    severity, text = st.verdict(findings, high="high-severity NTLM activity: investigate",
-                                medium="NTLM activity to review",
-                                clean=st.join(["no findings", st.bad(f"{len(v1)} NTLMv1 session(s)") if v1 else ""]))
-    if v1 and severity is None:
-        severity, text = "medium", f"legacy NTLMv1 in {st.plural(len(v1), 'session')}: crackable to the NT hash"
+    severity, text = st.verdict(findings, high="NTLM logons attacked", medium="NTLM logons to review")
+    counts = [(sum(getattr(row, name) for row in summary.logons), word) for name, word in (
+        ("accepted_count", "let in"), ("refused_count", "refused"), ("unanswered_count", "without a captured answer"))]
+    duration = (summary.last_seen or 0.0) - (summary.first_seen or 0.0)
     rep.headline(severity, text, st.join([
-        f"{st.count(getattr(summary, 'ntlm_packets', 0))} NTLM packets" if getattr(summary, "ntlm_packets", 0) else "",
-        st.plural(summary.authenticated_sessions, "authentication"),
-        st.duration(summary.duration) if summary.duration else "",
-        counter_line("", getattr(summary, "versions", None), 3)[1],
+        st.plural(sum(summary.message_counts.values()), "NTLM message"), st.duration(duration) if duration else "",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    rep.scope(f"{st.plural(len(summary.src_counts), 'source')} -> {st.plural(len(summary.dst_counts), 'destination')}")
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    people = {row.account.lower() for row in summary.logons if row.account}
+    clients, servers = {row.client for row in summary.handshakes}, {row.server for row in summary.handshakes}
+    rep.scope(st.join([
+        f"{st.plural(len(clients), 'client')} -> {st.plural(len(servers), 'server')}",
+        st.plural(len(people), "account") if people else "no account named",
+        f"{st.plural(sum(count for count, _word in counts), 'logon')}: " + ", ".join(f"{st.count(count)} {word}" for count, word in counts if count)
+        if summary.logons else "no logon beyond the server's challenge",
+    ]))
+    rep.errors(summary.errors)
     rep.findings(findings)
-
-    auths = sorted((s for s in summary.sessions if s.message_type == "Authenticate"), key=lambda s: s.ts or 0.0)
-    rep.section("Authentications", st.table(
-        ["Time", "Flow", "Account", "Workstation", "Version"],
-        [[st.ts(s.ts), f"{s.src_ip}:{s.src_port} -> {s.dst_ip}:{s.dst_port}", _account(s.domain, s.username),
-          s.workstation if s.workstation and s.workstation != "Unknown" else "-",
-          st.bad(s.version) if s.version == "NTLMv1" else s.version] for s in auths],
-        max_rows=10, noun="authentication",
+    rep.section("Logons", st.table(
+        ["Account", "Client", "Server", "Over", "Workstation", "Kind", "Let in", "Refused", "Why", "First"]
+        + (["Last", "Client's system"] if st.verbose() else []),
+        [[row.account or st.dim("(anonymous)"), row.client, f"{row.server}:{row.port}", row.carrier, row.workstation or "-",
+          _scheme(row.scheme) or "-", _number(row.accepted_count), _number(row.refused_count),
+          ", ".join([f"{why} ({st.count(count)})" if count > 1 or len(row.reasons) > 1 else why for why, count in row.reasons.most_common()]
+                    + ([f"no answer captured ({st.count(row.unanswered_count)})"] if row.unanswered_count else [])) or "-",
+          st.ts(row.first_seen)] + ([st.ts(row.last_seen), row.system or "-"] if st.verbose() else []) for row in summary.logons],
+        align="llllllrrllll", noun="logon", spare=("Workstation", "Kind", "Refused", "Why"), keep=("Account",), below={"First": ()},
     ))
-
-    # The hashes themselves are --creds' (one home for every recovered
-    # secret) and -v's: a hashcat line is hundreds of characters, whole or
-    # useless. The default view says which accounts have one.
-    crackable = list(getattr(summary, "crackable_hashes", None) or [])
-    if crackable:
-        by_account = Counter(f"{_account(rec.get('domain'), rec.get('username'))} ({rec.get('version', '?')}, "
-                             f"-m {rec.get('hashcat_mode', '?')})" for rec in crackable)
-        lines = [f"  {st.bad(st.plural(len(crackable), 'crackable hash', 'crackable hashes'))}  "
-                 f"{st.top(by_account, 4)}"]
-        if st.verbose():
-            for rec in crackable:
-                lines.append(f"  {st.strong(_account(rec.get('domain'), rec.get('username')))}  "
-                             + st.dim(f"{rec.get('version', '?')} · {rec.get('src_ip', '?')} -> {rec.get('dst_ip', '?')} · "
-                                      f"-m {rec.get('hashcat_mode', '?')}"))
-                lines.append(f"    {rec.get('hash', '')}")
-        rep.section("Crackable hashes", lines)
-
-    users = sorted({_account(d, u) for d, u in summary.unique_users})
-    rep.section("Accounts", st.kv([
-        ("Users", ", ".join(users) if st.verbose() or len(users) <= 10 else ", ".join(users[:10]) + st.dim(f", +{len(users) - 10} more")),
-        ("Domains", ", ".join(sorted(summary.unique_domains))),
-        ("Workstations", ", ".join(sorted(summary.unique_workstations))),
-    ]))
-    messages = sorted(set(summary.request_counts) | set(summary.response_counts))
-    rep.section("Protocol", st.kv([
-        ("Messages", ", ".join(f"{m} ({summary.request_counts.get(m, 0)} req / {summary.response_counts.get(m, 0)} resp)"
-                               for m in messages)),
-        counter_line("Services", summary.services, 6),
-        counter_line("Status codes", summary.status_codes, 6),
-    ]))
-
-    rep.section("Conversations", st.table(
-        ["Source", "Destination", "Packets", "First", "Last"],
-        [[f"{c.src_ip}:{c.src_port}", f"{c.dst_ip}:{c.dst_port}", st.count(c.packets), st.ts(c.first_seen), st.ts(c.last_seen)]
-         for c in sorted(summary.conversations, key=lambda c: c.packets, reverse=True)],
-        align="llrll", max_rows=None, noun="conversation",
+    rep.section("What the servers say", st.table(
+        ["Server", "Name", "Domain", "System", "Over", "Challenges", "First"],
+        [[row.address, row.name or "-", row.domain or "-", row.system or "-", st.listing(row.carriers, 3), st.count(row.challenge_count),
+          st.ts(row.first_seen)] for row in summary.servers],
+        align="lllllrl", noun="server", spare=("Name", "Domain", "System"), below={"First": ()},
+    ))
+    rep.section("Handshakes", st.table(
+        ["Time", "Packet", "Client", "Server", "Over", "Account", "Workstation", "Kind", "Meant for", "Outcome"],
+        [[st.ts(row.ts), st.count(row.packet), f"{row.client}:{row.client_port}", f"{row.server}:{row.port}", row.carrier, row.account or "-",
+          row.workstation or "-", row.scheme or "-", row.meant_for or "-", row.outcome] for row in summary.handshakes],
+        align="lrllllllll", noun="handshake",
     ), detail=True)
-    rep.section("Session records", st.table(
-        ["Time", "Flow", "Type", "Account", "Version"],
-        [[st.ts(s.ts), f"{s.src_ip}:{s.src_port} -> {s.dst_ip}:{s.dst_port}", s.message_type, _account(s.domain, s.username),
-          s.version] for s in sorted(summary.sessions, key=lambda s: s.ts or 0.0)],
-        max_rows=None, noun="record",
-    ), detail=True)
-    rep.section("Artifacts", st.table(["Artifact", "Description"], [[a.value, a.description] for a in summary.artifacts],
-                                      max_rows=None), detail=True)
-    hyp = [f"[{h.get('confidence', '?')}] {h.get('hypothesis', '-')} (evidence={h.get('evidence', '')})"
-           for h in (getattr(summary, "threat_hypotheses", None) or [])]
-    rep.section("Threat hypotheses", st.bullets(hyp, max_items=None), detail=True)
-    rep.section("Benign context", st.bullets(getattr(summary, "benign_context", None) or [], max_items=None), detail=True)
-    rep.section("Traffic", st.kv([
-        ("Duration", f"{summary.duration:.2f}s"),
-        ("Packets", f"{getattr(summary, 'total_packets', 0)} total · {getattr(summary, 'ntlm_packets', 0)} NTLM"),
-        ("Sources", st.top(summary.src_counts, None)),
-        ("Destinations", st.top(summary.dst_counts, None)),
-    ]), detail=True)
-
-    if st.analysis_sections():
-        legacy: list[str] = []
-        _render_deterministic_checks(legacy, summary, "Deterministic NTLM Security Checks", [
-            ("ntlmv1_legacy_authentication", "NTLMv1 Legacy Authentication"),
-            ("anonymous_or_null_session_attempts", "Anonymous/Null Session Attempts"),
-            ("auth_failure_burst", "Authentication Failure Burst"),
-            ("credential_reuse_spread", "Credential Reuse Spread"),
-            ("cross_service_ntlm_usage", "Cross-Service NTLM Usage"),
-            ("high_volume_ntlm_source", "High-Volume NTLM Source"),
-            ("incomplete_handshake_patterns", "Incomplete Handshake Patterns"),
-            ("public_endpoint_ntlm_activity", "Public Endpoint NTLM Activity"),
-        ])
-        rep.section("Deterministic checks", legacy[2:])
-
-    host = st.focus_host(findings) or (str(summary.src_counts.most_common(1)[0][0]) if summary.src_counts else "")
+    rep.section("Messages", st.kv([counter_line("By type", summary.message_counts, None)]), detail=True)
+    flags = list(dict.fromkeys(flag for carrier, flag in _FLAGS.items() if any(row.carrier == carrier for row in summary.logons)))
+    host = st.focus_host(findings) or next((row.client for row in summary.logons if row.account), "")
     rep.chain(
-        ("--creds", "the crackable hashes as hashcat lines, with every other credential") if crackable else None,
-        (f"--hostdetails -ip {host}", "the host that authenticated") if host else None,
-        ("--smb --winrm --rpc", "what the authenticated sessions did") if auths else None,
+        ("--creds", "from what these passwords can be guessed, as hashcat takes it") if people else None,
+        (f"--hostdetails -ip {host}", "the host that logged on") if host else None,
+        (" ".join(flags), "what was done after the logons") if flags and counts[0][0] else None,
     )
     return rep.render()

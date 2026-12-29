@@ -1,655 +1,880 @@
 # pcapper reference
 
-Per-feature reference for every analysis mode: what it does, the flags that
-drive it, and a worked example. For an overview, installation and a quick start,
-see the [README](../README.md).
+What pcapper does and how to install it is in the [README](../README.md). This page is for looking things up: how to read a
+report, how to choose what is read, what each report shows, and every limit there is.
 
-Split out of the README, which had reached 28 KB. Content is verbatim.
+- [Reading a report](#reading-a-report)
+- [Choosing what is read](#choosing-what-is-read)
+- [The reports](#the-reports): [enterprise](#enterprise-reports), [plant](#plant-reports), [notes on single reports](#notes-on-single-reports)
+- [Several captures](#several-captures)
+- [Large captures](#large-captures)
+- [Plant protocols on other ports](#plant-protocols-on-other-ports)
+- [Baselines](#baselines)
+- [Your own indicators and rules](#your-own-indicators-and-rules)
+- [Files, streams and decryption](#files-streams-and-decryption)
+- [Exports and cases](#exports-and-cases)
+- [Configuration, logging, plugins](#configuration-logging-plugins)
+- [General flags](#general-flags)
+- [Limits and other variables](#limits-and-other-variables)
+- [What a capture can't show](#what-a-capture-cant-show)
+- [What leaves your machine](#what-leaves-your-machine)
 
-## Summarize behavior
+## Reading a report
 
-Use `-summarize` (single dash) to aggregate selected analyses across all resolved target pcaps.
+```text
+MODBUS · modbus.pcap
+════════════════════════════════════════════════════════════════════════════════
+  MEDIUM    1 finding · writes or probing to check
+            6 Modbus packets · 50.0 ms · 2021-01-01T00:00:00Z
+            1 client -> 1 device · 3 requests · 1 write
 
-- Summarize renders merged rollup output only (no per‑pcap sections), one report per analysis, in the order the analyses were asked for, titled `all captures (N)`.
-- Recursive directory traversal is enabled only with `-r/--recursive`.
-- **The order the captures are named in does not matter:** they are merged in chronological order of their first packet (by name when that is unknown), so lists read in time order and `-summarize a.pcap b.pcap` and `-summarize b.pcap a.pcap` print the same report.
-- **A rollup says what the captures say together.** Counts are summed; first/last-seen times take the earliest and latest; sets and host lists are unions; histograms are merged per bucket; verdicts are recomputed from the merged data where the analysis allows it, and otherwise take the most severe capture's.
-- **What the captures share is listed once.** A conversation, host, service, lease, technique hit or finding that several captures hold is one row, with its packets and bytes added and its first/last widened -- a conversation whichever way round another capture first saw it. An event at the same moment in two captures (overlapping captures, or one file given twice) is one event.
-- **Counts of distinct things count them once:** hosts, flows, unique strings, a service's clients, detections and findings are counted over the captures together, not added up per capture. `-summarize a.pcap a-copy.pcap` lists every row once with its counts doubled and leaves every distinct count as it was.
-- **A duration is the span** from the captures' first packet to their last (consecutive ring-buffer files: their total time); rates are taken over it.
-- **A capture without the traffic changes nothing.** A quiet capture's "No DNS traffic detected", its claims of absence ("no SYN scan observed") and its empty statistics are left out of the merge: a claim of absence stands only when every capture makes it. Benign explanations of what a capture did hold are kept.
-- **Percentiles across captures are estimates**, shown with `≈` (`p50 ≈64`): min and max are exact; averages and percentiles are weighted by each capture's samples.
-- Free-text finding details are never added up: identical details merge, differing ones are listed as variants.
-- `pcapmeta` stays per capture (file metadata describes each file); `--json`/`--csv`/`--sqlite` export the merged summaries, Modbus and DNP3 included.
-- Rows that come from one capture (CTF candidates, DNS queries, obfuscation sessions, malware downloads) name it; rows located by a packet number keep their capture, since the number means nothing in another file.
-
-## DNS Queries
-
-`--dnsqueries` lists every DNS lookup in a capture with the response observed
-for it: the client, the server it asked (for LLMNR, the host that answered), the
-name and type, and what came back -- the answers, NXDOMAIN or another error,
-`no response`, or `(query not captured)` for a response whose query predates the
-capture. LLMNR and mDNS lookups use the DNS wire format and are included,
-labelled by protocol.
-
-- The default view lists each distinct lookup once, at its first sighting, with
-  how often it repeated (×N); `-v` lists every query in time order with its
-  packet number, transaction ID and round-trip time.
-- `-ip <IP>` lists only that host's lookups (as client or as server), like every
-  other step; `-summarize` merges captures and names each row's capture; `-vt`
-  adds a VirusTotal column; `--json` / `--csv` / `--sqlite` carry every record.
-- `--timeline` and `--hostdetails` no longer list DNS lookups: they say how many
-  there were and point here (a lookup VirusTotal flags stays on the timeline).
-- `PCAPPER_MAX_DNS_QUERY_RECORDS` (default 200000) caps the records kept per
-  capture; the rest are counted.
-
-```bash
-python -m pcapper capture.pcapng --dnsqueries -ip 10.0.0.5
-python -m pcapper ./captures/ -r --dnsqueries -summarize -v
+Findings ───────────────────────────────────────────────────────────────────────
+  MEDIUM    Coils written over Modbus  192.168.10.50 -> 192.168.10.10  T1692.001 Unauthorized Message: Command Message
+            2021-01-01T00:00:00Z  coil 3: on, unit 1; accepted
 ```
 
-## Decryption
+- **The line under the title** has the grade of the worst finding and what it means. `OK` stands for no finding, `•` for a report
+  that lists and doesn't judge, `–` for a capture without this protocol.
+- **A finding** says what happened, `who did it -> to whom`, how often (`×3`) and which [ATT&CK](https://attack.mitre.org/)
+  technique that is; beneath it when, and the proof. A weakness that nobody used, such as an old protocol version, has no technique.
+- **Outcomes** are told apart: accepted, refused (and why), or no answer captured. What was refused is graded one step lower.
+- **Each thing is told once.** Passwords are findings of `--creds`, files of `--files`, scans of `--scan`, check-ins of `--beacon`; the report
+  on the protocol that carried them mentions them without counting them again. `--threats` lists the findings of all reports.
+- **Tables** show the rows that matter most and say how many more there are. `-v` shows every row, every section, the evidence, and
+  times to the microsecond.
+- **Next** has the commands that lead on from here.
+- Times are UTC. Packet numbers are those of Wireshark, also when only a part of the capture is read.
+- The *client* is the end that opened the connection or asked, the *server* or *device* the end that answers, whichever way a packet
+  travels.
 
-Pcapper can drive a tshark-based TLS/SSH decryption workflow when key logs are available.
+| Grade | When |
+| --- | --- |
+| CRITICAL | proven compromise, or damage done: malicious code in a safety controller, a device reset to factory settings |
+| HIGH | a step of an attack that worked, or that has no innocent reading |
+| MEDIUM | worth a look by itself: a value written to a controller, a script fetched from the internet |
+| LOW | a weakness, or something small that failed |
+| INFO | facts to know, only with `-v` |
 
-Example:
+Work on controllers is reported, whoever does it: pcapper can't know whose maintenance window it is. That is what
+[baselines](#baselines) are for.
 
-```bash
-python -m pcapper capture.pcap --tls --decrypt --tls-keylog ~/sslkeys.log --decrypt-out decrypted/
+## Choosing what is read
+
+| Flag | Limits every report to |
+| --- | --- |
+| `-ip ADDRESS` | the packets from, to or about an address: also inside a tunnel, in ARP, and in the DHCP messages that deal with it |
+| `--bpf EXPR` | the packets that a capture filter lets through, as in tcpdump |
+| `--time-start TIME`, `--time-end TIME` | a window of time (epoch seconds or ISO 8601) |
+
+They can be combined, and the title of each report says what it is limited to: `HTTP · capture.pcap · only 10.0.0.5`. So does the
+JSON export, under `limited_to`. For `--timeline`, `--hostdetails`, `--hostnames`, `--ip`, `--mac` and `--packet` the address is a question
+instead, answered from the whole capture. `--pcapmeta`, `--suricata` and `--decrypt` always read the whole file and say so.
+
+`-port`, `-name` and `-search` narrow the reports named in their help. `--packet N` shows one packet in hex.
+
+## The reports
+
+Without any flag pcapper prints what the capture is: packets, time span, interfaces, hashes and protocols. Every other report has a flag;
+flags can be combined, and the capture is read once for all of them.
+
+### Enterprise reports
+
+| Flag | What it shows |
+| --- | --- |
+| `--aim` | AIM and ICQ: who wrote what to whom, logons, files sent. |
+| `--arp` | ARP: which card answers for which address, poisoning, sweeps, addresses that nobody has. |
+| `--beacon` | Beacons: regular check-ins with hosts outside, by HTTP, TLS, DNS or any port, with their rhythm. |
+| `--certificates` | TLS certificates: who showed which to whom, and what is wrong with them. |
+| `--compromised` | Hosts that look compromised and what speaks for it, in order of time, with the servers behind it, file hashes and accounts. |
+| `--creds` | Credentials in clear text or open to guessing, from every protocol pcapper reads, with the server's answer to them. |
+| `--ctf` | CTF flags: candidates in payloads and files, decoded through the usual encodings. |
+| `--dhcp` | DHCP: who got which address, name and settings from which server, and what abuses it. |
+| `--dns` | DNS: who asked whom for what, answers and failures, zone transfers, tunnels, poisoned answers. |
+| `--dnsqueries` | Every DNS lookup (DNS, LLMNR, mDNS) with its answer: client, server, name, type, answers or error, each once with its count; -v lists every query with packet number, ID and response time. Works with -ip, -summarize, -vt and the exports. |
+| `--domain` | Active Directory: domains, controllers, computers, accounts and their logons, policies fetched. |
+| `--email` | Mail over SMTP, POP3 and IMAP: messages and whether the server took them, files with hashes, links, logons, forged senders. |
+| `--encrypted-dns` | DNS over HTTPS, TLS and QUIC: who asks which server past the network's own. |
+| `--exfil` | Data that left: large transfers to hosts outside, over what, how fast, and what they carried. |
+| `--files` | Files carried by HTTP, SMB, FTP, TFTP, mail, NFS and OT protocols, with type, size and hash (filters: -ip, -name, -port, -search, -exe; actions: -extract, -view, -hash, -raw). |
+| `--ftp` | FTP: sessions with account and outcome, transfers, commands and what the server made of them. |
+| `--health` | Health of the network: segments lost and on which side, waiting times of the servers, full buffers, cycles of plant traffic, forged segments. |
+| `--hostdetails` | All about one host (-ip or -name): identity, addresses, what it serves and uses, findings, files, fingerprints; filters -port and -search. |
+| `--hostnames` | Host names and their addresses, from DNS, DHCP, NetBIOS, TLS, HTTP, SMB, OT protocols and others (filters: -ip, -name, -port, -search). |
+| `--http` | HTTP: sites, programs, answers, uploads and downloads, attacks on web servers (filters: -ip, -name, -port, -search). |
+| `--http2` | HTTP/2 in clear text: connections, upgrades, requests. |
+| `--icmp` | ICMP: pings, routes traced, errors by cause, redirects, sweeps, tunnels. |
+| `--ioc` | Your own indicators (--ioc-file) in the capture: addresses, names, links, hashes; who, when, how often. |
+| `--ip` | The IP addresses seen with a MAC address (-mac; without it, every pair). |
+| `--ips` | IP addresses: roles, names, systems, who talks to whom and how much (--ip-geo adds country and network). |
+| `--kerberos` | Kerberos: which account asked which controller for which ticket and got it, failures, encryption, roasting, guessing. |
+| `--ldap` | LDAP: logons with their outcome, what was searched for in the directory and what was changed. |
+| `--mac` | The MAC addresses seen with an IP address (-ip; without it, every pair). |
+| `--malware` | Malware: programs and scripts that came in, hidden ones among them, commands, gates of exploit kits. |
+| `--mitre` | The findings of all reports by ATT&CK tactic and technique (Enterprise and ICS), with who did it and to whom. |
+| `--netbios` | NetBIOS: names, groups and roles of Windows hosts, name conflicts, answers for names of others. |
+| `--nfs` | NFS: exports, mounts and files with the server's answer, and who claims to be whom. |
+| `--ntlm` | NTLM: who logged on where, with which account, version and outcome. |
+| `--ntp` | NTP: time servers with stratum and source, clocks that are off, monlist and other abuse. |
+| `--obfuscation` | Encoded and hidden data: what was decoded out of which message, and payloads that are no known protocol. |
+| `--overview` | The capture at a glance: what it is, its hosts and their roles, the gravest findings, where to look next. |
+| `--pcapmeta` | The capture file itself: hashes, damage, drops, cut packets, times, how it was made, interfaces, session keys. |
+| `--powershell` | PowerShell: scripts and command lines the traffic carried, and remoting sessions. |
+| `--protocols` | Protocols by packets, bytes and hosts, who speaks which to whom, and the report that reads each. |
+| `--qos` | QoS: which DSCP, VLAN and Wi-Fi priorities are in use, by whom, and whether the network changes them. |
+| `--quic` | QUIC: connections with version, server name and application. |
+| `--rdp` | Remote Desktop: sessions with client, account, security and outcome. |
+| `--routing` | Routing protocols (OSPF, IS-IS, BGP, RIP, EIGRP, VRRP, HSRP): routers, neighbours, routes, who is the gateway. |
+| `--rpc` | DCE/RPC: who called which interface, services and tasks created, replication, forced logons. |
+| `--scan` | Scans: who looked for hosts, ports or systems, how, and what was found open. |
+| `--secrets` | Web tokens, forged ones among them, private keys, and texts behind Base64, hex or URL encoding. |
+| `--services` | Services: which ports answered, with product and clients, and which are open to the internet. |
+| `--sip` | Same as --voip. |
+| `--sizes` | Packet sizes: their distribution by direction and protocol. |
+| `--smb` | SMB: sessions, shares and files with the server's answer, signing, old versions, exploits. |
+| `--snmp` | SNMP: agents and what they say they are, what was read and set by whom, traps, versions. |
+| `--socks` | SOCKS: proxies and their clients, each connection with its target and outcome, hosts that dialled out to serve as a proxy. |
+| `--ssdp` | SSDP/UPnP: devices and what they are, who searches for what, and its abuse. |
+| `--ssh` | SSH: sessions with versions, algorithms and host keys, logon attempts, volume. |
+| `--streams` | TCP streams: ends, state, duration, volume (-id N: one packet by packet; -established, -view, -port, -search). |
+| `--strings` | Readable text in the traffic, by conversation: names, links, paths, addresses, messages. |
+| `--suricata` | Run a local Suricata over the capture and show its alerts among the findings. |
+| `--suricata-config PATH` | With --suricata: path of suricata.yaml. |
+| `--suricata-eve-types LIST` | With --suricata: which kinds of eve events to read, separated by commas (alert,dns,http,tls,fileinfo,anomaly). |
+| `--suricata-only-sid LIST` | With --suricata: only these signature numbers, separated by commas. |
+| `--suricata-rules PATH` | With --suricata: path of a rules file. |
+| `--suricata-strict` | With --suricata: end with an error when Suricata does. |
+| `--suricata-suppress-sid LIST` | With --suricata: without these signature numbers, separated by commas. |
+| `--syslog` | Syslog: devices, their messages by severity and program, logons they report. |
+| `--tcp` | TCP: who connects to whom on which port, refused and unanswered connections. |
+| `--teamviewer` | TeamViewer: hosts that run it, its servers, sessions. |
+| `--telnet` | Telnet: sessions with logon and outcome, commands typed, banners. |
+| `--threats` | The findings of all reports in one list, worst first. |
+| `--timeline` | What one host did and what was done to it, in time order, with the findings that name it (needs -ip). |
+| `--tls` | TLS: server names, versions, ciphers, fingerprints, sessions refused (also --tlsm; filters: -ip, -name, -port, -search). |
+| `--udp` | UDP: who sends what to whom on which port, services without an answer, amplification. |
+| `--vlan` | VLANs: who sends in which, trunks, tags within tags. |
+| `--vnc` | VNC: sessions with security type, outcome, desktop name; repeaters. |
+| `--voip` | Calls over IP (SIP, Skinny, MGCP, MEGACO, IAX2, H.323; also --sip): who called whom and how it ended, registrations, sound, keys pressed, guessed extensions and passwords. |
+| `--vpn` | VPNs and tunnels: IPsec, OpenVPN, WireGuard, PPTP, L2TP, GRE and others; who to whom, encrypted or not. |
+| `--webrequests` | Web requests with their answers: an overview, or with -ip those of one host in full (-host: headers and body; filters: -post, -high, -search). |
+| `--winrm` | WinRM: sessions with account, client, server and outcome, and commands where they are in clear. |
+| `--wlan` | Wi-Fi: networks and their protection, stations, handshakes, refused logons, deauthentication, twins of an access point. |
+| `--wmic` | WMI: processes started on other computers with their command and result, what else was called, written or asked for. |
+| `--tlsm` | Same as --tls. |
+
+### Plant reports
+
+| Flag | What it shows |
+| --- | --- |
+| `--ads` | Beckhoff TwinCAT (ADS/AMS): devices, values read and written, state changes, routes added. |
+| `--bacnet` | BACnet (building automation): devices, values written, devices restarted or silenced, programs and files. |
+| `--bsap` | BSAP (Bristol, Emerson): signals read and written, programs loaded, with the answers. |
+| `--c1222` | ANSI C12.22 smart meters: logons, tables read and written, procedures run, with the meter's answer. |
+| `--cip` | CIP (Rockwell and others): tags written, programs loaded, mode changes and restarts, with the controller's answer. |
+| `--coap` | CoAP: devices with their resources, who read, wrote or observed them, with values and refusals. |
+| `--codesys` | CODESYS controllers: logons, programs loaded, start, stop and reset, values written, with the answer. |
+| `--control-loop` | How the values of the process moved: who wrote which, where each stood before, writes far outside its range. |
+| `--crimson` | Red Lion Crimson V3: devices with their model, who asked for it, and who sent them data. |
+| `--csp` | Allen-Bradley CSP (AB/Ethernet, TCP 2222): who talks to whom; its messages are not public. |
+| `--df1` | Allen-Bradley DF1 frames: PCCC commands to older controllers. |
+| `--dlms` | DLMS/COSEM smart meters: associations, objects read and written, supply disconnected, firmware, with the meter's answer. |
+| `--dnp3` | DNP3: commands to outstations with their answer, restarts, files, clocks, reports turned off. |
+| `--enip` | EtherNet/IP: devices and what they say they are, sessions, connections, I/O data. |
+| `--ethercat` | EtherCAT: the slaves, what their master had them do (states, settings, files), and whether they took it. |
+| `--fins` | Omron FINS: memory read and written, controllers stopped, programs, files, access rights. |
+| `--genisys` | Genisys (rail signalling): controls sent to stations and what they indicate. |
+| `--goose` | IEC 61850 GOOSE: publishers and their messages, changes of state, two senders for one message. |
+| `--hart` | HART-IP: field devices with tag and type, commands that change them, with the answer. |
+| `--honeywell` | Honeywell CDA: which hosts use its port; its messages are not public. |
+| `--iccp` | ICCP/TASE.2 between control centres: commands to each other's points, tags, transfer sets, what each end says it is. |
+| `--iec101-103` | IEC 60870-5-101/103 over IP: commands, setpoints and clock settings, by station. |
+| `--iec104` | IEC 60870-5-104: commands and setpoints with the station's answer, interrogations, resets. |
+| `--knx` | KNXnet/IP (building automation): group addresses with their values and who wrote them, devices programmed or restarted, scans of the bus. |
+| `--lldp` | LLDP, CDP and PROFINET DCP: devices with name, model, address and the port they are at. |
+| `--lontalk` | LonTalk over IP (building automation): network variables and which nodes update them, nodes programmed or restarted. |
+| `--melsec` | Mitsubishi MELSEC (MC protocol, MELSOFT): devices read and written, controllers started and stopped. |
+| `--mms` | MMS, spoken by IEC 61850 substations: commands, settings and files with the device's answer, its reports, what it says it is. |
+| `--modbus` | Modbus/TCP: registers and coils read and written by unit, with the answer; ranges polled, response times. |
+| `--modicon` | Schneider UMAS (Modbus function 0x5A): programs, start and stop, reservations, values written. |
+| `--mqtt` | MQTT: clients with their accounts, topics with who published and who received them, Sparkplug commands, what the broker refused. |
+| `--niagara` | Niagara Fox (building automation): who speaks to which station, what each station is, what was changed. |
+| `--opc` | OPC UA: servers with endpoints and security, sessions, values written, methods called. |
+| `--opc-classic` | OPC Classic (DCOM): client programs and their servers, items read and written, with the server's answer. |
+| `--ot-commands` | What changed a device, over all OT protocols: who, which device, what, and whether it was accepted. |
+| `--ot-commands-config OT_COMMANDS_CONFIG` | With --ot-commands: JSON or YAML file with words of your own that make a request a change. |
+| `--ot-commands-fast` | Like --ot-commands, but only for the most common control protocols. |
+| `--ot-commands-sessions OT_COMMANDS_SESSIONS` | With --ot-commands: how many pairs of client and device are listed (default: 10). |
+| `--pccc` | PCCC, the commands of older Allen-Bradley controllers, over CIP or DF1: values written, mode changes. |
+| `--pcworx` | Phoenix Contact PC WORX: controllers with type, firmware and project, started and stopped. |
+| `--powerlink` | Ethernet POWERLINK: nodes, cycles, states ordered, objects written, a second managing node. |
+| `--prconos` | ProConOS (KW-Software, Phoenix Contact): controllers with type and project, started, stopped or loaded. |
+| `--profinet` | PROFINET: controllers and devices, names and addresses set, records written, alarms, cyclic data. |
+| `--ptp` | IEEE 1588 (PTP) time: clocks with their rank, who is master, masters that take over, jumps of the time. |
+| `--rocplus` | Emerson ROC Plus: logons, parameters written, outputs switched, restarts, files, with the device's answer. |
+| `--s7` | Siemens S7 (S7comm and S7comm-plus): what was read, written, started, stopped and loaded, and what the controllers answered. |
+| `--safety` | Triconex safety controllers (TriStation, TSAA): what was read, written, started, stopped and loaded, what they answered, code of the TRITON malware. |
+| `--srtp` | GE SRTP: memory read and written, programs loaded, modes changed, with the controller's answer. |
+| `--sv` | IEC 61850 Sampled Values: streams with their rate, lost samples, samples that the merging unit didn't send. |
+| `--synchrophasor` | Synchrophasors (IEEE C37.118): measuring devices, who receives their data, who turns it off. |
+| `--xgt` | LS ELECTRIC XGT FEnet: variables read and written, with the values and the answer. |
+| `--yokogawa` | Yokogawa Vnet/IP: which hosts use its port; its messages are not public. |
+
+### Notes on single reports
+
+What isn't obvious from the report itself:
+
+**`--overview`** is the place to start: what kind of capture it is, its hosts with their roles, the gravest findings, and which report to open next.
+
+**`--threats`** has the findings of all reports, worst first; within a grade, what touches a domain controller comes first.
+
+**`--compromised`** calls a host compromised when one HIGH finding or two different MEDIUM ones accuse it, each showing an attacker's technique. It
+tells hosts apart that are *infected*, that were *attacked*, and that *attack*. A password in clear text or an open service accuses nobody.
+Neither does work on a controller, unless it is CRITICAL or comes from the internet. Hosts with a single sign are listed apart.
+
+**`--mitre`** sorts those findings by tactic and technique. A technique is there because a report showed it, never because a word matched.
+
+**`--timeline -ip ADDRESS`** puts together what the other reports know about one host: its lease, connections by peer and port, lookups, web
+requests, files, logons, command lines, shares, changes to devices, and the findings that name it. `->` is what it did to a peer, `<-` what
+came from there, `!` marks a peer that stands in a HIGH finding. The default view has the 60 events that say most, `-v` all of them.
+`-categories "File Transfer,DNS"` picks kinds of events, `-not` leaves them out, `-categories false` lists them.
+
+**`--beacon`** needs at least five check-ins over 40 seconds, two seconds or more apart and more regular than chance would make them.
+Software that is known to call home regularly is named as such. Each capture is judged by itself.
+
+**`--scan`** tells a port scan from 15 ports of one host that were tried in vain, a sweep from 10 hosts tried in vain on one port, and
+probes with flags that no connection has (NULL, FIN, Xmas) from five ports on. A slower or smaller scan isn't told.
+
+**`--arp`** calls it poisoning when a card insists on an address that belongs to another, or tells two hosts in turn that it is the other one.
+Routers that answer for many addresses, clusters and virtual addresses are not.
+
+**`--creds`** shows what a protocol sent in clear, with the server's answer: a password that worked is graded higher than one that was refused, one
+of a privileged account or one that crossed the internet highest. Hashes that can be guessed offline (NTLM, Kerberos, SIP, SNMPv3 and others) come as
+lines that hashcat reads, where the capture holds all of it. HTTP/2 in clear text, gRPC among it, is read like HTTP/1.1, and tokens of well-known services
+(GitHub, GitLab, Slack, Discord, Telegram, Stripe, SendGrid, npm, AWS) are known by their form. Secrets are shown; `--redact` masks them.
+
+**`--files`** names a file by its bytes, not by its name: a program called `.jpg`, one encoded in Base64 or XOR, or a script without an extension is a
+finding.
+
+**`--http`, `--tls`, `--hostnames`** read messages over as many packets as they take. JA3 and JA4 are fingerprints of client programs, not proof of
+one.
+
+**`--hostnames`** weighs its sources: a name that a host gives itself, as over DHCP or NetBIOS, counts more than one that others use for it.
+
+**`--ot-commands`** has everything that changed a device over any plant protocol: who, which device, what, and whether it was accepted. With
+`--ot-commands-config FILE` words of your own make a request a change:
+
+```json
+{"write_markers": ["calibrate"], "protocol_markers": {"MODBUS": ["Diagnostics"]}}
 ```
 
-Notes:
-- `tshark` must be installed and on `PATH`.
-- TLS uses NSS `SSLKEYLOGFILE` format. SSH decryption depends on tshark keylog support.
+**`--control-loop`** needs to have seen a value ten times before it says that a write lies far outside its range.
 
-## Stream Carving
+**`--bacnet`** writes devices behind a router as `net 3/108`: station 108 of network 3.
 
-Reassemble TCP streams and carve common file signatures.
+**`--cip`** finds program downloads in the services of the controller's project: it shows the project's name, what was created, and for how long the
+controller stood.
 
-```bash
-python -m pcapper capture.pcap --carve --carve-out carved/
-```
+**`--ethercat`**: "no slave took it" means that the frame came back with a working counter of zero.
 
-## Obfuscation Heuristics
+**`--safety`** reads TriStation as Triconex tools speak it, and knows the code of the TRITON malware by its instructions.
 
-Detect high‑entropy or encoded payloads that may indicate tunneling or obfuscation.
 
-```bash
-python -m pcapper capture.pcap --obfuscation
-```
+**`--dns`, `--dnsqueries`** answer who asked whom for what, and what came back. Findings of `--dns`: data tunnelled through names and answers,
+domains made up by an algorithm, fast flux, script code in TXT records, forged answers, hosts that pose as any name over LLMNR or mDNS, zone
+transfers with their outcome, other protocols on port 53. `--dnsqueries` lists each lookup once with its count and the address it led to; `-v`
+lists every query with packet number, ID and the wait. `no response` means that none was captured, `(no query)` that the question is not in the capture.
 
-## Control-Loop Validation
+**`--encrypted-dns`** knows a resolver by the application the client names, by port 853, or by its public name or address. A private server under an
+ordinary name can't be told from a website.
 
-Analyze Modbus/DNP3 value changes for rapid shifts, oscillations, and outliers.
+**`--quic`** proves a connection by its first packet, whose key anyone can derive, on any port. What comes after stays sealed.
 
-```bash
-python -m pcapper capture.pcap --control-loop
-```
+**`--exfil`** weighs what a host sends to a server outside: uploads from 50 KB on, at least three times what came back. The grade follows what is unusual
+about it: no known protocol, an address instead of a name, a service where anybody can leave files, the size, its share of all the host sends.
+Tunnels through DNS and ICMP are told by `--dns` and `--icmp`, uploads over FTP by `--ftp`.
 
-## Safety PLC Detection
+**`--obfuscation`** looks for code behind an encoding (Base64, hexadecimal, percent and character codes, GZIP, one inside the other) in every text that was
+transferred, and says what comes out without printing it. High entropy alone is no finding: pictures and archives have it too.
 
-`--safety` reports Triconex/TriStation traffic (TCP/UDP 1500-1502) and decodes TriStation (layout and codes per Nozomi Networks' tricotools dissector): the request/reply/reject mix, the key switch position and program state from CP status replies, the project name, and a timeline of logic and state-changing commands. Findings: TRITON-pattern reprogramming (logic upload, download change/allocate program, run), program download, OVD disable, point writes, run-state changes and a key switch left in PROGRAM/REMOTE.
+**`--email`** has each mail with its outcome, files and links, and looks into the files: a macro in a document, a program in an archive, a script in a
+OneNote file. A mail is forged when a server's check failed or two hints agree. Of mail inside TLS it tells the connections.
 
-```bash
-python -m pcapper capture.pcap --safety
-```
+**`--voip`** tells calls with how they ended and whether a logon was asked for. `--voip-out` writes the sound of G.711 calls; other codecs are named.
 
-## Capture Input
+**`--kerberos`** has the account's name from the domain controller's answer. A ticket itself names nobody: it is known again by its first bytes, so its
+account is empty when the capture lacks the answer that handed it out.
 
-- A target is a capture when its header says so (pcap, nanosecond pcap, modified pcap, pcapng); the extension is never consulted, so `cap_00001_20210318035345` is accepted. A directory scan names any `*.pcap` file without a capture header instead of dropping it.
-- A gzip-compressed capture (`.pcap.gz`, `.pcapng.gz`, or any gzip file holding a capture) is read decompressed, like any other capture; its report names, sizes and hashes the file as given (`Type : pcap (gzip)`). It cannot be cut into `--split` windows, and its packet count (for the memory budget) is estimated from its start.
-- Split captures (`X.pcap.part000.pcap`, `X.pcap.part001.pcap` ...) found together are analysed as one capture, streamed part by part: one timeline, one conversation table, titled `X.pcap [N parts joined]`, hashed over the parts in order. Suricata and `--decrypt` run per part. `--no-join-parts` analyses them one by one; a single part named on its own is always analysed alone.
+**`--ntlm`** finds logons in SMB, RPC, LDAP, HTTP, mail and SQL Server, on any port. "Passed on to another server" needs both connections in the capture.
 
-## Large Captures
+**`--ldap`** follows each connection: logons, searches with how much came back, changes with the server's answer. Signed messages are read, sealed ones and
+those in TLS are only counted.
 
-A capture larger than the in-memory budget is read from disk. Several things keep that fast without changing what any analysis reports:
+**`--ssh`, `--rdp`**: a logon is encrypted, but the size and number of the server's answers show how it went. Where they don't, the report says `not
+readable`. `--telnet` and `--vnc` list what was typed, except for passwords.
 
-- **Lightweight records.** Every OT analyzer (the port- and EtherType-based ones, Modbus, DNP3, CIP, ENIP, GOOSE and R-GOOSE, SV, PTP, LLDP/PROFINET-DCP, IEC 101/103, synchrophasor, safety/TriStation, OPC Classic), the `--files` stream pass and auto-decode parse a few header bytes per packet instead of a full scapy dissection, and fall back to scapy for anything the header parser does not reproduce exactly. So does every analysis `--threats` and `--overview` start -- the capture summary and protocol hierarchy, scans, TCP/UDP statistics, hosts and flows, beaconing and exfiltration, DNS, TLS and certificates, HTTP, SMB, Kerberos, LDAP, NTLM, credentials, remote access and the rest: each dissects only the packets it looks at. A packet it would drop -- a segment without a payload, off its ports, or whose payload does not open like its protocol -- is dropped from its header bytes, and the header fields an analysis counts for every packet (addresses, ports, flags, lengths) are read from them; anything else goes through scapy unchanged. A TCP segment scapy cannot parse (a TCP-AO option with a one-byte value, which scapy keeps as Raw) is left to scapy. Ethernet, Linux cooked, raw-IP and BSD-loopback captures are parsed this way. `PCAPPER_RAW_READER=0` disables it.
-- **Prefilters.** Those analyzers skip packets they can never claim before parsing them; totals and time spans still count every packet. An analyzer covering several encodings (POWERLINK: EtherType, UDP and v1; PROFINET: PNIO-CM ports and the RT EtherType) analyses them all in one read.
-- **One read per run.** A run plans every analysis its steps start -- the steps' own and the ones they nest (the file analysis behind `--http`, QUIC and certificates behind `--tls`, the dozens behind `--threats` or `--overview`) -- with one dry run, and computes them all from one read of the capture: held in memory when it fits (a single step that nests others is kept in memory too), else in one shared pass from disk where they run concurrently. When every analysis reads lightweight records (`--threats`, `--overview`, `--creds`, `--http`, several OT flags together) and the capture is mostly packets without a payload -- a scan: 60% or more of the records in its first 256 KiB, for a capture of 8 MiB or more -- it is streamed even when it fits: those packets then need no dissection, where loading would dissect every one (maccdc2010, 250,000 packets, `--overview`: 17.5 s streamed, 62.7 s loaded). A capture whose packets mostly carry data is loaded, as it dissects them either way. `PCAPPER_LITE_STREAM=1` always streams such a run, `=0` never does. Analyses that combine others read their own packets first and combine afterwards, so they share that pass rather than adding one. The capture's SHA-256/SHA-1 come from the same read, and so do a pcapng's interface and section details (the summary's capture details). A single analysis streams the capture. From disk, the decode-as port detection reads up to the first 50,000 packets before the analyses run; the records are kept (up to `PCAPPER_PRIME_MAX_BYTES`, default 64 MiB) and the read that follows replays them and carries on where the detection stopped, so it adds no read. `PCAPPER_SHARED_PASS=0` disables shared passes, `PCAPPER_SHARED_PASS_DEBUG=1` prints every read and the analyses it fed.
-- **`--jobs N`** spreads those analyses over N processes (0 = one per CPU, 1 = a single process); the report is identical. Each worker computes a share of the plan's analyses side by side -- orchestrators and analyses that need others' results included -- balanced by their cost: an analysis that needs a result another worker computes runs its own packet loop meanwhile and then waits for that result, which the main process passes on as soon as it is done (a result that cannot be sent, or a worker that fails, leaves it to be computed where it is needed). A capture held in memory is shared with the forked workers: they read the packets from shared memory, no read and no copy. From disk, workers read no file: the main process's own read copies every byte into a pipe per worker (buffered up to `PCAPPER_TEE_BUFFER_BYTES`, 64 MiB, per worker), and each parses the capture from there -- replaying the head the decode-as check kept, from the memory it inherits -- dissecting it with scapy only when one of its analyses wants scapy packets (analyses that read lightweight records are grouped together). Only the analyses reporting the capture's hashes stay in the main process, whose read computes them. A worker whose copy falls short of the file computes nothing from it. Without `--jobs`: when the run is worth it (two analyses or more, packets × analyses 500,000+) one process per usable CPU, at most 16, never more than the plan has analyses; in memory no more than half the available memory allows (~6 KB per packet per worker). A run that queries VirusTotal or geolocation stays in one process unless `--jobs` says otherwise: concurrent queries could meet a rate limit a single process does not.
-- **Suricata** (`--suricata`) reads the capture file itself (a compressed one from an inflated copy, a split one part by part); the capture's hash comes from the run's read. `PCAPPER_SURICATA_FEED=1` feeds it a copy of the run's read through a FIFO instead -- one read for pcapper and Suricata together -- but Suricata 6's alerts depend on the pace it is fed at, and a slow run costs it alerts, so it is off by default. With a copy waiting, the run reads the capture before the steps, even for one analysis. Each alert's examples are its five earliest events, whatever order Suricata's threads wrote them in.
-- **`--decrypt`** lists the TLS/SSH streams with tshark fed the same way -- down its standard input where there are no FIFOs (`PCAPPER_TSHARK_FEED=0` has it read the file) -- then follows them all -- TLS and SSH together -- in one tshark run of its own (up to 200 streams per run) that stops at the last frame they need: at most two reads of the capture in all, whatever the number of streams.
-- **Filtered runs** (`--bpf`, `--time-start`/`--time-end`) read once too: tcpdump filters a copy of pcapper's read down its standard input (macOS: tcpdump reads the file), and every analysis, nested ones included, sees the filtered packets. `--split N` reads the capture twice: once to index the windows (equal packet counts need the total first; the capture's hashes come from that walk), once in the windows.
-- **Split and compressed captures** read once too: a split capture's hashes carry on from part to part through the run's read, and `--jobs` workers are copied every part (framed by its size) from it; a gzip-compressed capture is inflated by pcapper's own reader, so what wants it inflated (tshark, a pcapng's details) takes it from the same read.
-- **`--split N`** cuts the capture into N contiguous windows (at record boundaries, equal packet counts) and analyses them in parallel, printing one report per window. Each report is exact for its window; conversations and detections spanning windows are seen in parts. Packet filters, exports, `-summarize`, `--correlate`, baselines and `--packet`/`--streams`/`--carve`/`--extract`/`--decrypt`/`--suricata` analyse the capture whole.
-- **Memory budget.** A capture is kept in memory when its estimated packet count fits `PCAPPER_CACHE_MAX_PACKETS` (default a quarter of available memory at ~6 KB per dissected packet, 100k–4M packets), in addition to the byte budget below.
-- **`--timeline` keeps each record's time** (8 bytes) for its first `PCAPPER_TIMELINE_TIMES_MAX` records (default 16,000,000) to date the file transfers it lists; transfers past them are dated from a scan of the record times.
-- **Web requests.** `--webrequests` lists the first `PCAPPER_MAX_WEB_REQUESTS` requests (default 50,000; the rest are counted) and keeps up to `PCAPPER_MAX_WEB_REQUEST_BODY` bytes of each request's body (default 1 MiB). Once the listed bodies come to 256 MiB, 4 KiB of each further one are kept. The report says how many are listed in part.
-- **Notice.** Above `PCAPPER_LARGE_CAPTURE_PACKETS` (default 1,000,000) pcapper prints the estimated packet count, how long one full read takes on this machine, whether the capture stays in memory, and the options above.
+**`--winrm`, `--powershell`, `--wmic`** show sessions, scripts and commands, as far as they weren't sealed. An administrator's sealed session is no finding.
 
-For one question about a huge capture, the fastest route is still a narrower input: a single protocol flag, or `editcap -A/-B` for a time window and `tcpdump -r IN -w OUT 'tcp port 502'` for one protocol.
+**`--rpc`** tells what a remote call did: a service, a task, the registry, accounts, replication, with account and answer. Calls that are sealed show
+only their number and size, and the report says so.
 
-## OT Protocols on Non-Standard Ports
+**`--syslog`** reads what devices log, by the whole form of a message, never by a single word.
 
-Every OT analyzer selects traffic by port. `--decode-as` adds ports (repeatable):
+**`--health`** says on which side of the capture point a segment got lost: before it, the receiver asks again for what the capture never saw; behind it, the
+capture has the segment twice. A cycle counts as interrupted after more than three missed ones, as a PROFINET watchdog counts.
 
-```bash
-python -m pcapper plc.pcap --s7 --decode-as tcp/10203=s7
-python -m pcapper plc.pcap --s7 --decode-as 'tcp.port==10203,s7comm'   # tshark -d syntax
-```
+**`--routing`** calls a role taken over only when the router that had it was still there. A standby that steps in is no finding.
 
-Without it, the busiest server ports in the first 50,000 packets are tested against S7/MMS (TPKT), Modbus, DNP3, EtherNet/IP, IEC-104, OPC UA, BACnet, KNXnet/IP, ADS, XGT, FINS, MELSEC, HART-IP, ROC Plus, C12.22, DLMS and R-GOOSE. A port is assigned only when the protocol's own length fields frame at least 60% of its payload packets exactly and at least 3 carry protocol content; each detection is printed, scoped to its capture, shown in `--overview` and reported by `--threats` (T1571). `--no-auto-decode` turns it off.
+**`--services`** lists only what answered, by what it speaks: a port 443 whose server begins with something else is `not HTTPS`. A service "answers the internet" when a
+public client got an answer from a server of your network.
 
-## Kill-Chain Timeline Tags
+**`--domain`** puts together what the reports on Kerberos, NTLM, LDAP, NetBIOS, RPC, SMB and DNS know about the domains, their controllers, accounts and computers.
+Findings are told there.
 
-Timeline output includes attribution tags and causal links between related events.
+**`--pcapmeta`** looks at the file as evidence: complete or not, packets dropped or cut short while capturing, times that can't be, session keys in it. It reads the
+whole file, whatever filter is set.
 
-```bash
-python -m pcapper capture.pcap --timeline -ip 10.0.0.5
-```
+**`--qos`, `--sizes`, `--strings`, `--webrequests`** list and don't judge.
 
-## LOLBAS Recognition
+**`--secrets`** decodes what was only encoded: web tokens, private keys, texts under Base64 or hex. It never prints a token; `--creds` has the credentials.
 
-File transfer analysis highlights living-off-the-land binary artifacts when observed.
+**`--ctf`** looks for `flag{...}`, `HTB{...}`, `THM{...}`, `...CTF{...}` and the like in payloads, names, header fields, padding, comments and carried files, under several
+encodings.
+
+**`--decode TEXT`** needs no capture: it names the encoding that makes a text readable, also several on top of each other, and finds the key of a Caesar or
+one-byte XOR cipher by itself.
+
+## Several captures
+
+Name several files, a wildcard or a folder (`-r` for the folders below) and each capture gets its own reports. `-summarize` makes one report
+over all of them:
 
 ```bash
-python -m pcapper capture.pcap --files
+pcapper captures/ -r -summarize --threats
+pcapper 'plant-*.pcap' -summarize --modbus --dnp3
 ```
 
-## Correlation
+- Counts are added, first and last times are the earliest and the latest, and what several captures hold (a host, a conversation, a finding) is
+  one row. An event at the same moment in two captures is one event, so a file given twice changes nothing but the counts.
+- The order in which the captures are named doesn't matter: they are merged by the time of their first packet.
+- Medians and percentiles over several captures are estimates and marked with `≈`.
+- `--beacon`, `--arp`, `--dhcp` and `--scan` judge each capture by itself. For a ring buffer of small files, join them first with
+  `mergecap`.
+- `--pcapmeta` describes each file.
 
-Correlate repeated hosts/services across multiple pcaps.
+The parts of a split capture (`X.pcap.part000.pcap`, `X.pcap.part001.pcap` ...) found together are read as one capture;
+`--no-join-parts` reads them one by one.
+
+`--correlate` compares captures: which outside addresses, hosts and services turn up in at least two of them (`--correlate-min N` for more), which
+machines have another address in another capture, and which names lead to other addresses.
+
+## Large captures
+
+A capture that fits is held in memory (by default up to a quarter of the free memory), a larger one is read from disk, once for all reports of
+a run. What makes a run faster:
+
+- **Fewer packets.** `-ip`, `--bpf` and a window of time limit the work. `editcap -A/-B` and `tcpdump -r IN -w OUT 'tcp port 502'` make
+  smaller files for good.
+- **More memory.** `--cache-mb 1024` lets a larger capture be held; a packet in memory takes about 6 KB, whatever its size on disk.
+- **More processes.** `--jobs N` runs the analyses side by side where processes can fork (Linux, macOS); the report stays the same.
+- **Windows of time.** `--split N` cuts the capture into N windows of equally many packets and reports on each by itself. What crosses a
+  border is seen in parts.
+
+With `-v` pcapper says how long one read takes and what would help. A limit that a capture reaches is named in the report, with the variable
+that raises it: see [Limits](#limits-and-other-variables).
+
+## Plant protocols on other ports
+
+Plant protocols are looked for on their registered ports. In addition the busiest server ports among the first 50,000 packets are
+checked, and a port is read as a protocol when at least 60% of its payloads frame exactly as that protocol does and three or more carry
+content of it. Each such port is named in the report and by `--threats`, and counts for its capture only. `--no-auto-decode` turns this
+off, `--decode-as` names a port yourself:
 
 ```bash
-python -m pcapper captures/*.pcap --correlate -summarize
+pcapper plc.pcap --s7 --decode-as tcp/10203=s7
+pcapper plc.pcap --s7 --decode-as 'tcp.port==10203,s7comm'   # as with tshark -d
 ```
-
-## Case Metadata
-
-When using `--case-dir`, Pcapper writes `case.json` with analyst info, hashes, timestamps, and CLI options.
 
 ## Baselines
 
-Record what a network normally does, then report what deviates from it.
+`--baseline` writes down what is normal in a capture, `--baseline-diff` compares another capture with it. This pays off most in a plant, where the same devices talk about the same things all day: whatever is new there is worth a look.
 
 ```bash
-# Record: capture.pcap -> capture.baseline.json next to the capture
-python -m pcapper capture.pcap --baseline
-# Several captures, one merged baseline named after their common prefix
-# (site-1.pcap, site-2.pcap -> site.baseline.json); without -summarize, one per capture
-python -m pcapper -summarize site-*.pcap --baseline
-# Compare against a saved baseline, or straight against a known-good capture
-python -m pcapper today.pcap --baseline-diff capture.baseline.json
-python -m pcapper today.pcap --baseline-diff known-good.pcap
+pcapper normal-day.pcap --baseline                       # writes normal-day.baseline.json beside the capture
+pcapper normal-day.pcap --baseline plant.json            # ... or where you say
+pcapper today.pcap --baseline-diff plant.json
+pcapper monday.pcap tuesday.pcap -summarize --baseline week.json
 ```
 
-`--baseline [PATH]` names the file, or a directory for one file per capture. `--baseline` and `--baseline-diff` together record the new baseline and compare it in one run. On their own they print only their report; add any analysis flag to see its report too (each analysis runs once either way). `--baseline-fast` scans OT commands on their TCP/UDP control ports only.
+Take a baseline of a time that you know to be clean, long enough for everything that happens in a day or a shift. The file can be read by its owner only.
 
-A baseline (`schema_version` 2) records:
+### What a baseline holds
 
 | Section | What it holds |
 | --- | --- |
-| `flows` | Every conversation as client -> server on the service port, with its protocol, class (OT, IoT, IT, other), packets, bytes, time span, and request cadence: the median interval between client -> server data packets and its jitter (median absolute deviation / median). |
-| `pair_commands` | The commands each pair exchanges, reads and writes, from every OT/ICS/IoT analyzer `--ot-commands` runs (replies and confirmations left out). |
-| `l2_flows` | Layer-2 industrial streams between MAC addresses: GOOSE, SV, PROFINET RT, EtherCAT, PTP, LLDP. |
-| `ip_macs` | The MAC addresses each IP sent from (its own frames and ARP), with vendor. |
-| `registers` | Modbus register value ranges per server, unit, register type and address (min, max, samples), from read responses paired with their requests and from written values. |
-| `hosts`, `services` | The host and service inventories. |
-| `ot_commands`, `control_targets` | Write/control command totals per protocol and their targets. |
+| `capture`, `sources`, `created_at`, `pcapper_version` | which captures, how many packets, from when to when; `duration_seconds` is the sum of the captures' spans, without the time between them |
+| `hosts` | address, MAC addresses, names, system. Private addresses, and public ones whose own MAC address is known |
+| `services` | of these hosts: port, protocol, service, software, clients |
+| `flows` | each conversation: client, server, transport, port, protocol, class (`OT`, `IoT`, `IT`), packets, bytes, requests, whether the server answered or refused, first and last time, median time between requests with its jitter. The client is who opened the connection; where that isn't in the capture the ports tell (`certain: false` when they don't). Broadcast and multicast are kept for OT and IoT only |
+| `l2_flows` | GOOSE, Sampled Values, PROFINET RT, EtherCAT, POWERLINK, SERCOS III, LLDP and PTP between MAC addresses, with their rhythm |
+| `ip_macs` | from which MAC addresses each address sent, with maker, frames, first and last time (IP and ARP) |
+| `pair_commands` | what each client asked of each device, over all protocols of `--ot-commands`: whether it changes the device, how often, whether all of it was refused |
+| `control_targets` | what was written to: "10.0.0.5 unit 1 holding register 40" |
+| `values` | lowest and highest value of each Modbus register, and of the points of the other protocols of `--control-loop` that moved or were written |
 
-`--baseline-diff` turns each difference into a finding, using fixed rules (thresholds in `pcapper/baseline.py`):
+`--baseline-fast` reads commands for the most common control protocols only, and values for Modbus only.
 
-| Severity | Deviation |
+### What counts as a change
+
+Every finding says what is now and what was before. An *OT host* is one that spoke an OT or IoT protocol in the baseline, or answers one now.
+
+| Grade | Finding | When |
+| --- | --- | --- |
+| HIGH | First command to a device | the client changed something there and never did before; MEDIUM when it read from the device before |
+| HIGH | New client of an OT device | it never was a client of an OT device; MEDIUM "New host calls for OT devices" when it only asks all |
+| HIGH | Flood of packets to an OT device | at least 100 packets a second and five times what the device had, from one sender or many |
+| HIGH | Address taken over by another host | an address also, or now, sent from the MAC address of another host |
+| HIGH | Remote access to an OT host | SSH, Telnet, RDP, VNC, WinRM, FTP, TFTP, r-commands, SMB, RPC that weren't there; MEDIUM for SMB and RPC between hosts of the baseline, and for "Remote access from an OT host" |
+| HIGH | OT host reached from the internet | MEDIUM "OT host in touch with the internet" the other way round |
+| HIGH | New sender of layer-2 OT frames | from a MAC address the baseline doesn't have; else MEDIUM; LOW for LLDP and PTP |
+| MEDIUM | New command to a device; New points written; Device commanded more often | a known writer: another command, another register or point, three times as often |
+| MEDIUM | New OT conversation; New client of an IoT service | the client is known, the device or protocol is new for it |
+| MEDIUM | Device polled faster / slower | the median time between requests changed by a factor of 1.5 and 50 ms (10 intervals on both sides) |
+| MEDIUM | Device polled irregularly | jitter up to 10 % before, 30 % or more now |
+| MEDIUM | Far more / Far less OT traffic | packets a minute, by a factor of 3 (both captures at least 30 s) |
+| MEDIUM | OT conversation missing; Layer-2 OT stream missing | although three of its polls were due |
+| MEDIUM | Constant value changed; Value far beyond its range | five samples on both sides; far: by more than the whole range. LOW "Value beyond its range" from 10 % of the range on |
+| MEDIUM | Address with another MAC address; New service; Service with other software; New host | of an OT host (New host: it talks with one); LOW elsewhere |
+| LOW | New conversation, New IoT conversation, New request to a device, New registers in use, New hosts behind one MAC address, Host with another system, Host under another name, Far more data than before | of an OT host, where it says nothing else |
+| INFO (`-v`) | Conversation, host or requests missing; new conversations with servers of the internet | |
+
+An attempt without an answer is one grade lower and says so. A scan is one finding, not one for each port. Routers and the virtual addresses of VRRP and HSRP may change.
+
+### Files of earlier versions
+
+Files of the format before this one (`schema_version` 2, since pcapper 3.0) are read: hosts, services, conversations, layer 2, MAC addresses and Modbus registers are compared, of the commands only who writes over Modbus and never did, because the others have other names now. The report says so and asks you to write the baseline anew. Of files up to version 2 only hosts and services can be compared.
+
+## Your own indicators and rules
+
+### Indicators
+
+`--ioc --ioc-file LIST` looks for your indicators and says who had to do with each: contacted it, looked it up, opened it, carried it; when, how often, and
+whether anything came back. `--mitre --ioc-file LIST` adds the techniques that the list names. A list may be
+
+- plain text, one indicator a line, `#` begins a comment; or CSV, of which the first field that is an indicator counts,
+- JSON: strings, or objects with `value` and, as far as you have them, `source`, `confidence`, `tags`, `mitre`; an export of MISP works too,
+- STIX 2.
+
+```json
+{"indicators": [{"value": "192.0.2.7", "source": "Vendor X", "confidence": 80, "mitre": ["T1071.001"], "tags": ["c2"]}]}
+```
+
+Known are addresses (`192.0.2.7`, `192.0.2.7:8443`), networks, domains with everything below them, links, MD5, SHA-1 and SHA-256 of files that the traffic
+carried, mail addresses, JA3 and JA4. `hxxp`, `[.]` and the like are undone. What is none of these is named in the report. A link that begins with `https` can only
+be matched by its host, and the report says so.
+
+### Rules
+
+`--rules PACK` applies rules of your own to the findings of the reports in the run; run it with `--threats` to have all of them. A pack is JSON, or YAML
+if PyYAML is installed: a list of rules.
+
+```json
+[{"id": "OT_WRITE", "title": "Written to a controller from the office", "severity": "high",
+  "match": {"all": [{"field": "source", "op": "in", "value": ["Modbus", "S7", "CIP"]},
+                    {"field": "src", "op": "eq", "value": "10.1.0.0/16"}],
+            "any": [{"field": "title", "op": "regex", "value": "written|stopped"},
+                    {"field": "severity", "op": "gte", "value": "high"}]}}]
+```
+
+A rule matches when every condition of `all` and, if there is an `any`, one of `any` holds.
+
+| Field | What it holds |
 | --- | --- |
-| HIGH | New OT communication pair, or a new OT protocol between known hosts |
-| HIGH | New writer to an OT device (the pair never wrote), new write/control command on a pair |
-| HIGH | Remote-access or file-transfer protocol (SMB, RDP, SSH, Telnet, VNC, FTP, TFTP, RPC, WinRM) to or from an OT host |
-| HIGH | An IP seen from a different MAC (or from an additional one: possible spoofing), unless both MACs are a gateway's |
-| HIGH | New layer-2 industrial stream (GOOSE, SV, PROFINET RT, EtherCAT) |
-| HIGH | A Modbus register constant throughout the baseline holds another value |
-| MED | A Modbus register value beyond its baseline range by more than 10% of the range (at least 1) |
-| HIGH / MED | New service (HIGH on an OT host) |
-| MED | New IoT pair; other IT protocol on an OT host; new host; OS or service software change |
-| MED | OT/IoT conversation absent although the capture spans 3 of its baseline polling intervals |
-| MED | Polling cadence changed by 1.5x or more (and by at least 50 ms); regular polling (jitter <= 0.10) became irregular (>= 0.30) |
-| MED | Traffic or write/control command rate changed by 3x or more |
-| LOW | New conversation between IT hosts; new OT read/diagnostic command; a register of a known server not seen in the baseline |
-| INFO | Absent hosts, commands and IT conversations |
+| `source` | the report: its name in `--threats` (`Modbus`), its flag, or its key in the exports |
+| `severity` | the grade |
+| `title`, `details`, `evidence` | the texts of the finding |
+| `src`, `dst`, `host` | who did it, to whom, either of them |
+| `attack` | the technique |
+| any other name | the field of that name in the finding, as `--json` shows it |
 
-The drift report reads like an incident report:
+| `op` | Holds when |
+| --- | --- |
+| `eq`, `in` | one of the values is the same, whatever the case; an address lies in a network; a technique is the same or stands below it |
+| `neq` | none of the values is |
+| `contains` (when `op` is left out) | the text holds one of the values, whatever the case |
+| `regex` | a regular expression of Python matches somewhere, whatever the case |
+| `gt`, `gte`, `lt`, `lte` | numbers and grades compare that way |
 
-- **Headline**: the lead incident (worst first, then the best corroborated), and counts of deviations, informational changes and background changes.
-- **Incidents**: the deviations correlated per actor, with fixed rules in `pcapper/baseline.py` (`correlate_incidents`): a *rogue OT master* (control activity from a host that never acted as an OT client in the baseline, with the register values that changed on its targets as its impact), *new control activity* from a known master, *adversary-in-the-middle* (an IP sending from another device's MAC, attributed to the IP that owns that MAC), *remote access to an OT asset*, *process values changed with no new writer seen*, and *OT communication lost*. Each shows when it ran (first sighting to last activity, with duration), its ATT&CK for ICS techniques, the evidence, and the pcapper commands to run next (the protocol dissectors involved, `--arp`, `--control-loop`, `--hostdetails -ip`, `--timeline -ip`).
-- **Findings**: every deviation that fired, with its first sighting and technique. **Timeline**: the same, in time order. Then the evidence tables.
-- **Background chatter** (broadcast, multicast, link-local and unspecified addresses coming and going) and informational absences are counted but shown only with `-v`.
+A rule that can't be read is left out and named with the reason; so is a field that no finding of the run has.
 
-Rates are compared per minute of capture, and only when both captures span at least 30 s. Cadence needs at least 10 intervals on each side; requests less than 5 ms apart count as one poll. A register needs 5 samples on each side. A baseline written by an earlier `--baseline-save` (schema 1) still compares: hosts, services and OT command totals are diffed, and the profile sections are noted as not in the baseline. `--baseline-save PATH` and `--baseline-compare REF` remain as aliases.
+`--hypothesis REGEX` marks the findings that bear on an assumption of yours, in every report, without hiding any.
 
-## Rules
+## Files, streams and decryption
 
-Apply rule packs to detections.
+- `--files` lists what HTTP, SMB, FTP, TFTP, mail, NFS and plant protocols carried. `-extract NAME` writes a file into `./files`, `-view NAME` shows it,
+  `-hash` adds the hashes. Treat what you extract as hostile.
+- `--carve` cuts files out of every TCP stream by their signature, whatever the protocol, and writes them into `--carve-out` (default `./carved`), named by packet
+  and flow. Where a file ends is read from its own structure; one that isn't whole says why.
+- `--streams` lists TCP streams under the numbers that Wireshark gives them; `-id N` shows what both sides said in turn, `-search` finds a text across segments. It
+  writes nothing.
+- `--strings`, `--search TEXT` read every conversation in the order it was sent. Sealed connections and sound are passed over by `--strings`.
+- `--decrypt` opens TLS with a key log (`--tls-keylog`, the `SSLKEYLOGFILE` of a browser or curl) and SSH with the secrets of its key exchanges (`--ssh-keylog`, lines
+  as Wireshark takes them: `<cookie> SHARED_SECRET <key>`). tshark does it and must be installed. Each connection goes into a text file in `--decrypt-out`, what TLS carried
+  also into `tls/decrypted.pcap`, which every other report can read: `pcapper decrypted/tls/decrypted.pcap --http --files --creds`. Of an SSH session you see the account, the
+  commands, the terminal and the connections passed on. A connection without a key is listed with the reason. QUIC isn't decrypted.
 
-```bash
-python -m pcapper capture.pcap --rules rules.json
-```
+Whatever pcapper writes out of a capture is readable by you only (mode 0600 where the system has modes).
 
-Minimal `rules.json` example:
+## Exports and cases
 
-```json
-[
-  {
-    "id": "OT_CONTROL_WRITE",
-    "title": "OT control writes",
-    "severity": "high",
-    "match": {
-      "all": [
-        {"field": "source", "op": "in", "value": ["ot_commands", "iec104", "modbus", "dnp3", "s7"]}
-      ],
-      "any": [
-        {"field": "summary", "op": "regex", "value": "control|write"},
-        {"field": "details", "op": "regex", "value": "setpoint|operate"}
-      ]
-    }
-  }
-]
-```
+| Flag | Writes |
+| --- | --- |
+| `--json PATH` | everything the reports of the run know, one entry for each under `summaries` |
+| `--csv PATH` | the findings, one a row, into PATH; files, changes to devices, a host's timeline, other artifacts and hosts into `PATH_files.csv`, `PATH_changes.csv`, `PATH_events.csv`, `PATH_artifacts.csv` and `PATH_hosts.csv`, as far as there are any |
+| `--sqlite PATH` | the same tables (`detections`, `files`, `changes`, `events`, `artifacts`, `hosts`) in one database |
 
-## IOC Enrichment
+The columns of a table don't depend on the capture. Times are ISO 8601 in UTC, several values in a cell are separated by ` | `, and a text
+that a spreadsheet would take for a formula gets an apostrophe in front. With several captures and no `-summarize`, each gets its own file.
+`--redact` masks secrets in exports, too.
 
-You can provide enriched IOC metadata via JSON.
+`--case-dir DIR` collects exports and extracted files in one folder with a `case.json`. Every run is added to it: who worked on the case, when, with which
+options, on which captures with which hashes, and the files it wrote, with theirs.
 
-```json
-{
-  "indicators": [
-    {
-      "value": "1.2.3.4",
-      "type": "ip",
-      "source": "VendorX",
-      "confidence": 80,
-      "mitre": ["TA0011"],
-      "tags": ["c2"]
-    }
-  ]
-}
-```
+## Configuration, logging, plugins
 
-## Configuration
-
-Pcapper can load default flag values from a TOML config file. Lookup order:
-- `--config PATH` on the command line
-- `PCAPPER_CONFIG` in the environment
-- `~/.pcapper.toml`
-- `~/.config/pcapper/config.toml`
-
-A `pcapper.toml` in the **current directory is not loaded automatically**.
-pcapper is often run from inside an evidence directory, and a config planted
-there could enable outbound VirusTotal/ip-api lookups or redirect output paths
-without any sign on the command line. Pass it explicitly with `--config` if
-that is what you want.
-
-Whenever a config is applied, pcapper prints `Config: <path>` to stderr, lists
-any keys that match no option, and prints a notice for any key that enables
-network egress (`vt`, `ip_geo`). A config that exists but cannot be parsed is
-an error (exit 2), not a silent fallback to defaults.
-
-Example:
+Options you always use can stand in a TOML file: `--config PATH`, else `$PCAPPER_CONFIG`, else `~/.pcapper.toml`, else
+`~/.config/pcapper/config.toml`. A `pcapper.toml` in the current folder is **not** read: pcapper is often run inside an evidence folder, and a file
+planted there could send lookups to the internet. The names are those of the long flags with underscores; the command line wins.
 
 ```toml
 [defaults]
 no_color = true
 timeline_bins = 48
-vt = true
 log_file = "pcapper.log"
-log_json = true
 ```
 
-Config keys match argparse dest names (use underscores, not dashes). Options
-given on the command line always take precedence over the config.
+When a configuration is used, pcapper says so on stderr, names keys it doesn't know, and points out those that allow lookups. One that can't be
+read is an error (exit code 2).
 
-## Logging
+`--log-file PATH` writes a log of the run, `--log-json` as JSON lines.
 
-Use `--log-file PATH` to emit structured events and `--log-json` for JSONL output. If no `--log-file` is provided, JSON logs are sent to stderr.
-
-## Plugins
-
-Pcapper supports analyzers via entry points under the `pcapper.plugins` group. A plugin should return one or more `PluginSpec` instances from `pcapper.plugins`.
-Only install plugins from sources you trust; plugin code is imported and executed in-process.
-
-Minimal example (in your plugin package):
+A plugin is an entry point in the group `pcapper.plugins` that returns one or more `PluginSpec`; it is loaded only with `--enable-plugins`, since its code
+runs inside pcapper:
 
 ```python
 from pcapper.plugins import PluginSpec
 
 def register():
-    return PluginSpec(
-        name="my_analyzer",
-        flag="--my-analyzer",
-        help="Custom analyzer example",
-        group="it",
-        analyze=analyze_my_analyzer,
-        render=render_my_analyzer,
-        merge=merge_my_analyzer,
-        title="MY ANALYZER",
-    )
+    return PluginSpec(name="my_analyzer", flag="--my-analyzer", help="What it shows", group="it", title="MY ANALYZER",
+                      analyze=analyze_my_analyzer, render=render_my_analyzer, merge=merge_my_analyzer)
 ```
 
-## CLI Flag Groups
+A plugin without a `render` gets a report made of its findings and counters. One that fails is named, and the other reports go on.
 
-Pcapper help is split into:
-- `GENERAL FLAGS`
-- `IT/ENTERPRISE FUNCTIONS`
-- `OT/ICS/INDUSTRIAL FUNCTIONS`
+`--self-check` says which parts are there, and what doesn't work without the others.
 
-Both IT and ICS/OT function groups are alphabetically ordered.
+Exit codes: 0 done, 1 a report or plugin failed (the others are there), 2 wrong options or a file that is no capture, 130 stopped with Ctrl-C.
 
-You can verify the live menu any time with:
+## General flags
 
-```bash
-python -m pcapper --help
-```
+**Options**
 
-### General flags
-
-- `--base`
-- `--baseline [PATH]`
-- `--baseline-compare REF`
-- `--baseline-diff REF`
-- `--baseline-fast`
-- `--baseline-save PATH`
-- `--bpf EXPR`
-- `--carve`
-- `--carve-limit N`
-- `--carve-max-bytes N`
-- `--carve-out DIR`
-- `--carve-stream-bytes N`
-- `--case-analyst NAME`
-- `--case-dir DIR`
-- `--case-id ID`
-- `--case-name NAME`
-- `--case-notes TEXT`
-- `--config PATH`
-- `--correlate`
-- `--correlate-min N`
-- `--csv PATH`
-- `--decode INPUT`
-- `--decode-as SPEC`
-- `--decrypt`
-- `--decrypt-limit N`
-- `--decrypt-out DIR`
-- `--cache-mb MB`
-- `--ioc-file PATH`
-- `--jobs N` / `-j N`
-- `--json PATH`
-- `--list-plugins`
-- `--log-file PATH`
-- `--log-json`
-- `--no-auto-decode`
-- `--no-color`
-- `--no-join-parts`
-- `--no-status`
-- `--packet N`
-- `--profile`
-- `--split N`
-- `--profile-out PATH`
-- `--rules PATH`
-- `--search STRING`
-- `--self-check`
-- `--sqlite PATH`
-- `--ssh-keylog PATH`
-- `--streams-full`
-- `--time-end TIME`
-- `--time-start TIME`
-- `--timeline-bins N`
-- `--timeline-storyline-off`
-- `--tls-keylog PATH`
-- `-aes KEY`
-- `-case`
-- `-categories, --timeline-categories LIST`
-- `-established`
-- `-exe`
-- `-extract FILENAME`
-- `-hash FILENAME`
-- `-high`
-- `-host`
-- `-id STREAM_ID`
-- `-ip TIMELINE_IP`
-- `-l, --limit-protocols N`
-- `-mac LOOKUP_MAC`
-- `-name HOSTNAME`
-- `-port STREAM_PORT`
-- `-post`
-- `-r, --recursive`
-- `-raw` (shows `-view`/`--packet` output as raw text, no ASCII/HEX framing)
-- `-rsa KEY_OR_@PATH`
-- `-search TERM`
-- `-summarize`
-- `-v, --verbose`
-- `-view FILENAME`
-- `-vt, --vt`
-- `-xor KEY`
-
-### IT/Enterprise functions (alphabetical)
-
-- `--aim`
-- `--arp`
-- `--beacon`
-- `--certificates`
-- `--compromised`
-- `--creds`
-- `--ctf`
-- `--dhcp`
-- `--dns`
-- `--dnsqueries`
-- `--domain`
-- `--email`
-- `--encrypted-dns`
-- `--exfil`
-- `--files`
-- `--ftp`
-- `--health`
-- `--hostdetails`
-- `--hostnames`
-- `--http`
-- `--http2`
-- `--icmp`
-- `--ioc`
-- `--ip`
-- `--ips`
-- `--kerberos`
-- `--ldap`
-- `--mac`
-- `--malware`
-- `--mitre`
-- `--netbios`
-- `--nfs`
-- `--ntlm`
-- `--ntp`
-- `--obfuscation`
-- `--overview`
-- `--opc-classic`
-- `--pcapmeta`
-- `--powershell`
-- `--protocols`
-- `--qos`
-- `--quic`
-- `--rdp`
-- `--routing`
-- `--rpc`
-- `--scan`
-- `--secrets`
-- `--services`
-- `--sizes`
-- `--smb`
-- `--snmp`
-- `--ssdp`
-- `--ssh`
-- `--streams`
-- `--strings`
-- `--suricata`
-- `--suricata-config`
-- `--suricata-eve-types`
-- `--suricata-only-sid`
-- `--suricata-rules`
-- `--suricata-strict`
-- `--suricata-suppress-sid`
-- `--syslog`
-- `--tcp`
-- `--teamviewer`
-- `--telnet`
-- `--threats`
-- `--timeline`
-- `--tls`
-- `--tlsm`
-- `--udp`
-- `--vlan`
-- `--vnc`
-- `--vpn`
-- `--webrequests`
-- `--winrm`
-- `--wlan`
-- `--wmic`
-
-Count: 78 flags
-
-### OT/ICS/Industrial functions (alphabetical)
-
-- `--ads`
-- `--bacnet`
-- `--c1222`
-- `--cip`
-- `--coap`
-- `--codesys`
-- `--control-loop`
-- `--crimson`
-- `--csp`
-- `--df1`
-- `--dlms`
-- `--dnp3`
-- `--enip`
-- `--ethercat`
-- `--fins`
-- `--goose`
-- `--hart`
-- `--honeywell`
-- `--iccp`
-- `--iec101-103`
-- `--iec104`
-- `--knx`
-- `--lldp`
-- `--lontalk`
-- `--melsec`
-- `--mms`
-- `--modbus`
-- `--modicon`
-- `--mqtt`
-- `--niagara`
-- `--opc`
-- `--ot-commands`
-- `--ot-commands-config`
-- `--ot-commands-fast`
-- `--ot-commands-sessions`
-- `--pccc`
-- `--pcworx`
-- `--powerlink`
-- `--prconos`
-- `--profinet`
-- `--ptp`
-- `--rocplus`
-- `--s7`
-- `--safety`
-- `--srtp`
-- `--sv`
-- `--xgt`
-- `--yokogawa`
-
-Count: 48 flags
-
-## Phone Over IP (VoIP)
-
-`--voip` (alias `--sip`) analyses the whole call path, not one protocol.
-
-```bash
-python -m pcapper capture.pcap --voip
-python -m pcapper capture.pcap --voip --voip-out voip/     # also recover audio
-python -m pcapper capture.pcap --voip -ip 10.1.2.3         # one endpoint
-```
-
-| Layer | Covered |
+| Flag | What it does |
 | --- | --- |
-| Signalling | SIP (any port, UDP/TCP/TLS), Cisco SCCP/Skinny, MGCP, MEGACO/H.248, IAX2, H.323 (H.225 call signalling and RAS) |
-| Session description | SDP — addresses, ports, codecs, direction, SRTP keying |
-| Media | RTP, RTCP, SRTP, T.38 fax over UDPTL |
-| NAT traversal | STUN / TURN / ICE |
-| Provisioning | TFTP and HTTP phone configuration fetches |
-| Numbering | ENUM (`e164.arpa` NAPTR lookups) |
+| `-h`, `--help` | show this help message and exit |
 
-SIP is recognised by its start line rather than its port, so a PBX moved to 5080
-— or a service hiding on an arbitrary port — is still analysed, and the
-non-standard port is reported.
+**General flags**
 
-### What it recovers
+| Flag | What it does |
+| --- | --- |
+| `--config PATH` | TOML configuration file (default: ~/.pcapper.toml, then ~/.config/pcapper/config.toml; never one of the current directory). |
+| `--self-check` | Check the dependencies and the environment, then exit. |
+| `--list-plugins` | List the plugins found, then exit. |
+| `--enable-plugins` | Load third-party plugins (pcapper.plugins entry points). Their code runs in this process, so it is off unless asked for. |
+| `--network NETWORK` | Which lookups may leave this machine: 'enrichment' allows those asked for by another flag, 'offline' and 'off' none. |
+| `--redact` | Mask passwords, tokens and keys in reports and exports. |
+| `--full-secrets` | Show and export secrets in full, even where PCAPPER_REDACT is set. |
+| `--log-file PATH` | Write a log of the run to PATH. |
+| `--log-json` | Write that log as JSON lines instead of key=value. |
+| `--base` | Print the summary of the capture before the reports asked for. |
+| `-extract FILENAME` | With --files: write the file of this name into ./files. |
+| `-ip TIMELINE_IP` | Only the traffic of this address, in most reports. --timeline needs it, --hostnames shows the names of that address, --mac looks it up. |
+| `-mac LOOKUP_MAC` | With --ip: the MAC address to look up (aa:bb:cc:dd:ee:ff). |
+| `-post` | With --webrequests: only POST requests, each in full. |
+| `-high` | With --webrequests: only the requests with something to look at (an attack, a scanner, a password in clear, a program, a bare address), each in full. |
+| `-host` | With --webrequests: each request in full, with headers and body. |
+| `-port STREAM_PORT` | Only this port, of either side, in --streams, --hostnames, --hostdetails, --http, --tls and --files; goes together with -ip. |
+| `-established` | With --streams: only connections whose handshake is complete. |
+| `-search TERM` | Only what contains this text, in --streams, --webrequests (all requests, whatever -ip, -post and -high say), --hostnames, --hostdetails, --http, --tls and --files. |
+| `-name HOSTNAME` | Only this host name, in --hostnames, --hostdetails, --http, --tls and --files. |
+| `-exe` | With --files: only programs, in full detail. |
+| `-l LIMIT_PROTOCOLS`, `--limit-protocols LIMIT_PROTOCOLS` | How many protocols the summary of the capture lists. |
+| `--no-color` | No colors. |
+| `--no-status` | No progress bar, and with -v no status lines. |
+| `--quiet`, `-q` | For other programs that read the output: no banner, no footers, no warnings of libraries. Implies --no-color and --no-status; the reports hold the same facts, -v still shows them whole. |
+| `--oui` | Has no effect any more: the maker of a network card stands beside every MAC address. |
+| `--cache-mb MB` | Memory for captures held between analyses, in megabytes, in all and per file. Default 256 and 64 (PCAPPER_CACHE_MAX_BYTES, PCAPPER_CACHE_FILE_MAX_BYTES); 0 or PCAPPER_CACHE_ENABLED=0 holds none. |
+| `--profile` | Measure pcapper itself and print where the time went to stderr. |
+| `--profile-out PATH` | With --profile: write the measurements (cProfile) to PATH. |
+| `--search STRING` | List the packets whose payload contains a text, in upper or lower case. |
+| `--decode INPUT` | Decode a text of yours: the usual encodings, several of them deep, simple ciphers and XOR with one byte; needs no capture. |
+| `-xor KEY` | With --decode: also try repeating-key XOR with this key. |
+| `-aes KEY` | With --decode: also try AES with this key (text, hex or base64). |
+| `-rsa KEY_OR_@PATH` | With --decode: also try RSA with this private key (PEM or DER as text, hex or base64, or @path). |
+| `--packet N` | Show packet N, counted from 1, in hex and ASCII. |
+| `-case` | With --search: upper and lower case differ. |
+| `-r`, `--recursive` | Look for captures in the folders below, too. |
+| `--decode-as SPEC` | Read a port as a protocol, like tshark -d: tcp/PORT=PROTO (tcp/10203=s7), tcp.port==PORT,PROTO, or PORT=PROTO for TCP and UDP. PROTO is a protocol flag of pcapper or a dissector name of tshark (s7, tpkt, modbus, dnp3, iec104, enip, mms, opcua, knx, xgt, roc, ads ...). Repeatable. |
+| `--no-auto-decode` | Don't look for OT protocols on other ports than their own. By default the first 50,000 packets are checked, and a port is read as a protocol when at least 60% of its payloads frame exactly as that protocol does and three or more carry content of it. Each such port is named, for its capture only. |
+| `--no-join-parts` | Read the parts of a split capture (X.pcap.part000.pcap, X.pcap.part001.pcap ...) one by one. By default parts found together are read as one capture, so nothing is cut at a border; a part named alone is always read alone. |
+| `--jobs N`, `-j N` | Run the analyses of a capture in N processes (0 = one per CPU, 1 = a single one). The report stays the same, since every analysis sees the whole capture, which is still read once; what gets faster is a run of many reports (--threats, --overview, --ot-commands ...). Default: one per usable CPU, at most 16, when the run is large enough to gain, and no more than half the free memory allows. Where processes can't fork (Windows), a single one. |
+| `--split N` | Read a large capture as N windows of time side by side, each with a report of its own (0 = one per CPU), as after editcap -c. What crosses the border of a window is seen in parts. Packet filters, exports, -summarize, --packet, --streams, --carve and -extract read the capture whole. |
+| `-summarize` | One report over all captures given, instead of one for each (a single dash: -summarize). |
+| `-v`, `--verbose` | Every section and every row, with evidence, exact times and the state of the work. |
+| `-vt`, `--vt` | Ask VirusTotal about what --dns, --dnsqueries, --http, --tls, --threats, --webrequests, --timeline and --compromised find (needs VT_API_KEY). This sends domains, addresses and whole URLs, with whatever a query string holds, to VirusTotal. |
+| `--ip-geo` | With --ips: country, network and owner of public addresses. Asks ip-api.com over plain HTTP, so it needs PCAPPER_ALLOW_PLAINTEXT_EGRESS=1. |
+| `-view FILENAME` | With --files: show the file of this name in hex and ASCII. With --streams, without a name: the content of the streams shown. |
+| `-hash FILENAME` | With --files: MD5 and SHA-256 of every file; with a name also the import hash of that program. |
+| `-raw` | With -view and --packet: as plain text, without hex. |
+| `--bpf EXPR` | Only packets that match this capture filter (BPF, as in tcpdump). |
+| `--timeline-bins TIMELINE_BINS` | With --timeline: how many bars its line of activity has (default: 24). |
+| `--timeline-storyline-off` | Has no effect any more; accepted so that older scripts go on working. |
+| `-categories LIST`, `--timeline-categories LIST` | With --timeline: only these kinds of events and findings, separated by commas (-categories false lists them). |
+| `-not` | With -categories: all kinds but these. |
+| `--time-start TIME` | Only packets from this time on (epoch seconds or ISO 8601). |
+| `--time-end TIME` | Only packets up to this time (epoch seconds or ISO 8601). |
+| `--baseline PATH` | Write what is normal here (hosts, services, conversations with their rhythm, commands and values of plant protocols, layer-2 streams, MAC addresses) as JSON: X.pcap -> X.baseline.json beside the capture, or PATH; with -summarize one for all captures. |
+| `--baseline-diff REF` | Compare each capture, or with -summarize all together, with REF (a .baseline.json or another capture) and report what differs. |
+| `--baseline-save PATH` | Same as --baseline PATH. |
+| `--baseline-compare REF` | Same as --baseline-diff REF. |
+| `--baseline-fast` | Read only the most common control protocols for the baseline, as --ot-commands-fast does. |
+| `--rules PATH` | Apply your own rules (JSON or YAML) to the findings of the reports in this run, such as --threats. |
+| `--tls-keylog PATH` | Keys of TLS sessions (SSLKEYLOGFILE) for --decrypt. |
+| `--ssh-keylog PATH` | Keys of SSH sessions for --decrypt. |
+| `--decrypt` | Decrypt TLS and SSH with those keys through tshark: each stream as text, and what TLS held as a capture for the other reports. |
+| `--decrypt-out DIR` | Folder for decrypted streams (default: ./decrypted or the case folder). |
+| `--decrypt-limit DECRYPT_LIMIT` | Decrypted streams per protocol, at most (default: 50). |
+| `--strict` | Judge regular check-ins on the pages of plant management products (Rockwell AssetCentre, aspenONE, PI Web API ...) like any others; without it they are LOW. |
+| `--hypothesis REGEX` | Mark the findings that bear on your hypothesis, in every report: [relevant] when this case-insensitive regular expression matches a finding's title, detail, evidence, hosts or ATT&CK technique (id or name), [adjacent] when it shows a technique of the same tactic as one named here by id. Marked findings come first within their severity; none is hidden. JSON exports carry it as hypothesis_relevance. Example: --hypothesis 'referrer\|SNI\|T1071' |
+| `--json PATH` | Write the results to PATH as JSON. |
+| `--csv PATH` | Write the results to PATH as CSV. |
+| `--sqlite PATH` | Write the results to PATH as an SQLite database. |
+| `--case-dir DIR` | Write exports and extracted files into this case folder. |
+| `--case-name NAME` | Name of the case's folder. |
+| `--case-id ID` | Number of the case, for its record. |
+| `--case-analyst NAME` | Who worked on the case, for its record (or PCAPPER_ANALYST). |
+| `--case-notes TEXT` | Notes for the case's record. |
+| `-id N` | With --streams: the stream with this number (Wireshark's tcp.stream), packet by packet, and what both sides said. |
+| `--streams-full` | With --streams: every stream, not only the largest. |
+| `--carve` | Carve files out of the TCP streams by their signatures, whatever protocol carried them, and write them to --carve-out. |
+| `--voip-out DIR` | With --voip: write the sound of calls (G.711) into this folder as WAV, readable by you only; other codecs are named, not decoded. |
+| `--carve-out DIR` | Folder for carved files (default: ./carved or the case folder). |
+| `--carve-limit CARVE_LIMIT` | Carved files per run, at most (default: 100). |
+| `--carve-max-bytes CARVE_MAX_BYTES` | Bytes per carved file, at most (default: 2097152). |
+| `--carve-stream-bytes CARVE_STREAM_BYTES` | Bytes put together per TCP stream, at most (default: 8388608). |
+| `--ioc-file PATH` | The list of indicators for --ioc and --mitre. |
+| `--correlate` | Which outside addresses, hosts and services several captures have in common, and which machines have another address in another. |
+| `--correlate-min CORRELATE_MIN` | With --correlate: in how many captures at least (default: 2). |
 
-- **Calls** — participants, dialled number, disposition (answered, busy,
-  cancelled, rejected, register failed …) and duration, from whichever protocol
-  carried them.
-- **Registrations** — accounts, contact bindings, source addresses, and the
-  success/challenge/failure counts behind them.
-- **Credentials** — SIP Digest responses as ready `hashcat -m 11400` lines, IAX2
-  MD5 challenge/response pairs and plaintext IAX2 passwords, and TURN long-term
-  credentials. Not redacted: recovering them is the point.
-- **Keypad digits** — RFC 4733 telephone-events in RTP, SIP INFO
-  `application/dtmf-relay`, Skinny `KeypadButton` and MGCP observed events.
-  These are routinely IVR PINs, calling-card numbers and card data.
-- **Media keys** — `a=crypto ... inline:` in SDP. If the signalling was not
-  itself encrypted, every "encrypted" call in the capture is decryptable by
-  whoever captured it.
-- **Media quality** — per stream: SSRC, codec, packet loss, reordering,
-  duplicates and interarrival jitter.
-- **Phone configuration fetches** — the richest credential source in a VoIP
-  capture, since config files carry the SIP password in the clear and TFTP has
-  no authentication at all.
-- **Audio** — with `--voip-out`, G.711 (PCMU/PCMA) streams are decoded to WAV.
-  Other codecs are reported but not decoded; SRTP-negotiated streams are skipped
-  rather than decoded into convincing noise.
+## Limits and other variables
 
-### What it detects
+pcapper keeps as much as an analysis needs, but never without a limit: a hostile capture must not fill your memory. When a limit is
+reached, the report says so under "Errors" and names the variable. Set a variable higher for one run:
 
-Scanner and attack tooling by User-Agent (SIPVicious, sipcli, sipsak, SIPp,
-smap and friends), extension enumeration by behaviour, registration brute force
-and password spraying, unauthenticated call setup, international and
-premium-rate dialling, registration hijacking, RTP with no matching SDP offer,
-multiple SSRCs on one media path, cleartext SRTP keys, cleartext signalling,
-internet exposure, and INVITE floods. Findings carry ATT&CK technique IDs, so
-they flow into `--threats` and `--mitre`.
+```bash
+PCAPPER_MAX_TCP_FLOWS=500000 pcapper big.pcap --tcp                       # Linux, macOS
+$env:PCAPPER_MAX_TCP_FLOWS = 500000; pcapper big.pcap --tcp                 # PowerShell
+```
 
-### Output limits
+**What a run may keep in memory**
 
-`PCAPPER_VOIP_MAX_CALLS` (5000), `PCAPPER_VOIP_MAX_CREDENTIALS` (2000),
-`PCAPPER_VOIP_MAX_RTP_STREAMS` (5000), `PCAPPER_VOIP_MAX_DTMF_DIGITS` (256),
-`PCAPPER_VOIP_MAX_AUDIO_BYTES` (16 MB per stream),
-`PCAPPER_VOIP_MIN_RTP_PACKETS` (4 — how many packets must agree on one SSRC
-before a stream is reported, which is what keeps arbitrary UDP from being
-mistaken for media).
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `PCAPPER_CACHE_ENABLED` | 1 | `0`: hold no capture in memory |
+| `PCAPPER_CACHE_MAX_BYTES` | 268,435,456 | bytes of all captures held in memory (as `--cache-mb`) |
+| `PCAPPER_CACHE_FILE_MAX_BYTES` | 67,108,864 | bytes of one capture held in memory |
+| `PCAPPER_CACHE_MAX_PACKETS` | - | packets of a capture held in memory; without it a quarter of the free memory, 100,000 to 4 million |
+| `PCAPPER_MAX_COUNTER_KEYS` | 100,000 | different values that one counter keeps |
+| `PCAPPER_MAX_SET_ITEMS` | 50,000 | different values that one list keeps |
+| `PCAPPER_FILES_TOTAL_STREAM_BYTES` | 512 MiB | bytes of TCP streams put together at one time for `--files` |
+| `PCAPPER_STREAM_TOTAL_MAX_BYTES` | 512 MiB | bytes of TCP streams put together at one time for `--streams` |
+| `PCAPPER_MAX_DECOMPRESSED_BYTES` | 10,485,760 | bytes that one compressed body may unpack to |
+| `PCAPPER_PRIME_MAX_BYTES` | 64 MiB | bytes of the first packets kept between the look at the ports and the read |
+| `PCAPPER_TEE_BUFFER_BYTES` | 64 MiB | bytes that a slower reader of the same capture may be behind |
 
-> `pcapper.srtp` is **GE SRTP**, an industrial PLC protocol on ports
-> 18245/18246. It is unrelated to Secure RTP, which is handled here.
+**How many rows a report keeps**
 
-## Notes
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `PCAPPER_MAX_BASELINE_FLOWS` | 200,000 | `--baseline`: conversations |
+| `PCAPPER_MAX_BASELINE_VALUES` | 20,000 | `--baseline`: process values, those seen most often |
+| `PCAPPER_MAX_BEACON_CONNECTIONS` | 250,000 | `--beacon`: connections compared |
+| `PCAPPER_CARVE_TOTAL_MAX_BYTES` | 512 MiB | `--carve`: bytes of all streams held at one time |
+| `PCAPPER_CARVE_MAX_BYTES` | 2 MiB | `--carve`: bytes of one file (as `--carve-max-bytes`) |
+| `PCAPPER_CARVE_STREAM_MAX_BYTES` | 8 MiB | `--carve`: bytes of one stream (as `--carve-stream-bytes`) |
+| `PCAPPER_CARVE_LIMIT` | 100 | `--carve`: files (as `--carve-limit`) |
+| `PCAPPER_MAX_CERTIFICATES` | 10,000 | `--certificates`: certificates |
+| `PCAPPER_MAX_CIP_ROWS` | 20,000 | `--cip`, `--enip`: rows of each table |
+| `PCAPPER_MAX_COAP_RESOURCES` | 20,000 | `--coap`: resources |
+| `PCAPPER_MAX_VALUE_CHANGES` | 20,000 | `--control-loop`: values followed |
+| `PCAPPER_MAX_DNS_UNIQUE` | 200,000 | `--dns`: different names and domains |
+| `PCAPPER_MAX_DNS_QUERY_RECORDS` | 200,000 | `--dnsqueries`: lookups |
+| `PCAPPER_MAX_MAIL_BYTES` | 256 MiB | `--email`: bytes of mail held at one time |
+| `PCAPPER_MAX_MAILS` | 50,000 | `--email`: mails |
+| `PCAPPER_MAX_DATA_FLOWS` | 200,000 | `--exfil`, `--obfuscation`: connections with data told apart |
+| `PCAPPER_MAX_FTP_DATA_CONNECTIONS` | 100,000 | `--ftp`: data connections matched with their commands |
+| `PCAPPER_MAX_GOOSE_CHANGES` | 20,000 | `--goose`: changed values |
+| `PCAPPER_MAX_OT_CYCLES` | 20,000 | `--health`: control cycles followed |
+| `PCAPPER_MAX_HOSTNAMES` | 200,000 | `--hostnames`: names |
+| `PCAPPER_MAX_HTTP2_CONNECTIONS` | 50,000 | `--http2`: connections |
+| `PCAPPER_MAX_HTTP2_REQUESTS` | 50,000 | `--http2`: requests |
+| `PCAPPER_MAX_HTTP_CONVERSATIONS` | 50,000 | `--http`: conversations |
+| `PCAPPER_MAX_HTTP_UNIQUE` | 50,000 | `--http`: different values of a kind (sites, pages, programs ...) |
+| `PCAPPER_MAX_IOC_SIGHTINGS` | 50,000 | `--ioc`: sightings |
+| `PCAPPER_MAX_CONVERSATIONS` | 50,000 | `--ips`: conversations |
+| `PCAPPER_MAX_UNIQUE_IPS` | 200,000 | `--ips`: different addresses counted |
+| `PCAPPER_MAX_ENDPOINTS` | 20,000 | `--ips`: hosts |
+| `PCAPPER_MAX_SET_VALUES` | 2,000 | `--ips`: protocols, peers and ports of one host |
+| `PCAPPER_MAX_KERBEROS_EXCHANGES` | 20,000 | `--kerberos`: requests listed one by one (all are counted) |
+| `PCAPPER_MAX_KNX_GROUPS` | 20,000 | `--knx`: group addresses |
+| `PCAPPER_MAX_LDAP_ROWS` | 20,000 | `--ldap`: different searches and changes |
+| `PCAPPER_MAX_LOGONS` | 100,000 | logons with NTLM or a Kerberos ticket, over any protocol |
+| `PCAPPER_MAX_LON_VARIABLES` | 20,000 | `--lontalk`: network variables |
+| `PCAPPER_MAX_MODBUS_ROWS` | 20,000 | `--modbus`: rows of each table |
+| `PCAPPER_MAX_MQTT_TOPICS` | 20,000 | `--mqtt`: topics |
+| `PCAPPER_MAX_NETBIOS_HOSTS` | 20,000 | `--netbios`: hosts |
+| `PCAPPER_MAX_NETBIOS_NAMES` | 50,000 | `--netbios`: names looked up |
+| `PCAPPER_MAX_NFS_ROWS` | 50,000 | `--nfs`: rows of each table |
+| `PCAPPER_MAX_NTP_SERVERS` | 20,000 | `--ntp`: servers |
+| `PCAPPER_MAX_OPC_ITEMS` | 20,000 | `--opc-classic`: items |
+| `PCAPPER_MAX_PROTOCOL_FLOWS` | 200,000 | `--protocols`: flows |
+| `PCAPPER_MAX_QOS_TALKS` | 100,000 | `--qos`: flows |
+| `PCAPPER_MAX_QUIC_FLOWS` | 50,000 | `--quic`: connections |
+| `PCAPPER_MAX_RDP_SESSIONS` | 50,000 | `--rdp`: connections |
+| `PCAPPER_MAX_REMOTE_SESSIONS` | 50,000 | remote sessions in `--timeline` and `--threats` |
+| `PCAPPER_MAX_ROUTING_ROWS` | 20,000 | `--routing`: routers, networks and changes |
+| `PCAPPER_MAX_RPC_CONNECTIONS` | 20,000 | `--rpc`: connections followed at one time |
+| `PCAPPER_MAX_RPC_ACTS` | 5,000 | `--rpc`: things that calls did |
+| `PCAPPER_SCAN_MAX_TRIES` | 500,000 | `--scan`: connection attempts compared |
+| `PCAPPER_MAX_SEARCH_HITS` | 10,000 | `--search`: matches |
+| `PCAPPER_MAX_SECRETS` | 20,000 | `--secrets`: encoded values |
+| `PCAPPER_MAX_SERVICE_TALKS` | 200,000 | `--services`: pairs of client and service |
+| `PCAPPER_MAX_SMB_CONVERSATIONS` | 50,000 | `--smb`: conversations |
+| `PCAPPER_MAX_SMB_UNIQUE` | 50,000 | `--smb`: different values of a kind |
+| `PCAPPER_MAX_SMB_FILES` | 50,000 | `--smb`: file operations |
+| `PCAPPER_MAX_SMB_FILE_IDS` | 100,000 | `--smb`: files open at one time |
+| `PCAPPER_MAX_SMB_ANOMALIES` | 2,000 | `--smb`: findings |
+| `PCAPPER_MAX_SMB_PENDING` | 50,000 | `--smb`: requests that wait for their answer |
+| `PCAPPER_MAX_SMB_SESSIONS` | 20,000 | `--smb`: sessions |
+| `PCAPPER_MAX_SMB_SHARES` | 20,000 | `--smb`: shares |
+| `PCAPPER_MAX_SMB_TREES` | 50,000 | `--smb`: shares open at one time |
+| `PCAPPER_MAX_SNMP_ROWS` | 20,000 | `--snmp`: rows of each table |
+| `PCAPPER_MAX_SOCKS_CONNECTIONS` | 50,000 | `--socks`: connections |
+| `PCAPPER_MAX_SSDP_HOSTS` | 20,000 | `--ssdp`: hosts |
+| `PCAPPER_MAX_SSH_SESSIONS` | 50,000 | `--ssh`: connections |
+| `PCAPPER_MAX_STRINGS` | 200,000 | `--strings`: different texts |
+| `PCAPPER_MAX_SYSLOG_MESSAGES` | 5,000 | `--syslog`: messages kept whole (all are judged) |
+| `PCAPPER_MAX_SYSLOG_ROWS` | 20,000 | `--syslog`: rows of each table |
+| `PCAPPER_MAX_TCP_FLOWS` | 50,000 | `--tcp`: one-way flows |
+| `PCAPPER_MAX_TEAMVIEWER_SESSIONS` | 20,000 | `--teamviewer`: sessions |
+| `PCAPPER_MAX_TELNET_COMMANDS` | 20,000 | `--telnet`: commands |
+| `PCAPPER_MAX_TELNET_SESSIONS` | 50,000 | `--telnet`: sessions |
+| `PCAPPER_TLS_MAX_SESSIONS` | 100,000 | `--tls`: sessions |
+| `PCAPPER_MAX_UDP_FLOWS` | 50,000 | `--udp`: one-way flows |
+| `PCAPPER_MAX_VNC_TYPED_LINES` | 10,000 | `--vnc`: lines typed at desktops |
+| `PCAPPER_MAX_VNC_SESSIONS` | 50,000 | `--vnc`: sessions |
+| `PCAPPER_VOIP_MAX_AUDIO_BYTES` | 16 MiB | `--voip-out`: bytes of sound held |
+| `PCAPPER_VOIP_MAX_CALLS` | 5,000 | `--voip`: calls |
+| `PCAPPER_VOIP_MAX_CREDENTIALS` | 2,000 | `--voip`: logons |
+| `PCAPPER_VOIP_MAX_RTP_STREAMS` | 5,000 | `--voip`: streams of sound |
+| `PCAPPER_MAX_VPN_TUNNELS` | 20,000 | `--vpn`: tunnels |
+| `PCAPPER_MAX_WEB_REQUEST_BODY` | 1 MiB | `--webrequests`: bytes of a request's body |
+| `PCAPPER_MAX_WEB_REQUESTS` | 50,000 | `--webrequests`: requests |
+| `PCAPPER_MAX_WINRM_COMMANDS` | 5,000 | `--winrm`: commands |
+| `PCAPPER_MAX_WINRM_CONNECTIONS` | 50,000 | `--winrm`: connections followed at one time |
+| `PCAPPER_MAX_WEP_IVS` | 1,000,000 | `--wlan`: WEP packets counted by their initialization vector |
+| `PCAPPER_MAX_WLAN_DEVICES` | 50,000 | `--wlan`: devices |
+| `PCAPPER_MAX_WMI_CALLS` | 5,000 | `--wmic`: calls |
 
-- For timeline mode, supply `-ip` with `--timeline`.
-- Use `-categories`/`--timeline-categories` with `--timeline` to filter event categories (comma-separated). Use `-categories false` or an empty value to print the supported list.
-- Timeline output keeps every event and includes TCP SYN/SYN-ACK connection events with port visibility. The default view shows each distinct event once at its first sighting (×N and the last time); `-v` lists every event in time order with exact timestamps and links between related events.
-- Every report is concise by default and complete with `-v`: the footer of the default view names the sections `-v` adds, and truncated tables say how many rows `-v` shows. Rankings of artifacts (domains, hosts, URLs, user agents, server names, fingerprints, commands, ports, protocols, conversations ...) show the top 10 and the bottom 10 -- the rarest, where the long tail of an investigation lives -- with a line saying how many sit between them. The scored "Analyst Verdict" of a report is a `-v` "Assessment" section; threat-hunt/forensics/CTF/OT highlights, immediate leads and the auto-run deep dives are part of `--overview` only.
-- Use `--timeline-bins` to control OT activity sparkline resolution and `--timeline-storyline-off` to disable the storyline block.
-- If your shell expands wildcards (for example `Un*`), pcapper now accepts the resulting multiple target arguments directly.
-- While captures are analysed, stderr shows one progress bar per capture (`[2/5] name.pcap ━━━━━━──── 62% 0:41`) and nothing else; it moves with each read pass and each finished analysis, weighted by cost, and disappears when the capture is done. `-v` shows the detail instead: each read pass's percentage, each analysis's spinner and start/finish timing, scapy's and Python's warnings, and the large-capture and auto decode-as notices — each on its own line. Errors are shown either way.
-- Use `--no-status` for cleaner output in logs/pipelines (no bar is drawn when stderr is not a terminal either).
-- `--ot-commands-config` accepts JSON/YAML with `write_markers` and `protocol_markers` overrides (YAML requires PyYAML).
-- Use `--ot-commands-sessions` to change the number of session rows in the OT commands block.
-- **Network egress.** pcapper contacts no outside service unless you configure one:
-  - VirusTotal lookups need `-vt`/`--vt` and a key in `VT_API_KEY` (`PCAPPER_VT_KEY` is also read).
-  - `--ips` reputation lookups need `PCAPPER_INTEL_OPT_IN=1` and run for the services whose keys are set: `PCAPPER_ABUSEIPDB_KEY`, `PCAPPER_OTX_KEY`, and the VirusTotal key above.
-  - `--ips` reads local MaxMind databases when `PCAPPER_GEOIP_CITY_DB` / `PCAPPER_GEOIP_ASN_DB` point at them (offline). `--ip-geo` asks ip-api.com instead, over plaintext HTTP, so it runs only with `PCAPPER_ALLOW_PLAINTEXT_EGRESS=1`.
-  - `--network off` (or `PCAPPER_NETWORK=off`) forbids every lookup, whatever is configured.
-- Set `PCAPPER_QUOTE` to override the banner quote, or `PCAPPER_QUOTE_SEED` for deterministic rotation.
-- Output ordering is deterministic by default; set `PCAPPER_DETERMINISTIC=0` to restore Python's default Counter tie ordering.
-- Use `--self-check` for a quick dependency and environment check, and `--list-plugins` to inspect loaded plugins.
-- Chained steps (e.g. `--ssh --tls --dns`), and a single step that runs others (`--tls` QUIC and certificates, `--ips` host names), parse the capture once and share the packet list across all analyzers. Runs whose analyses all read lightweight records (`--threats`, `--overview`, `--creds`, `--http`, OT flags together) stream a scan-heavy capture instead (see Large Captures). Captures are held in memory when they fit the cache budget (default 256 MB total / 64 MB per file; chained runs raise the per-file limit to the total budget). For larger captures, raise the budget with `--cache-mb` (e.g. `--cache-mb 1024`) so multi-step runs avoid re-parsing the file per step — a dissected packet takes ~6 KB, 30–90x the file size for typical captures, and a capture is also held only when its estimated packets fit `PCAPPER_CACHE_MAX_PACKETS`. Captures that are not held are read in shared passes (see Large Captures). Env equivalents: `PCAPPER_CACHE_MAX_BYTES`, `PCAPPER_CACHE_FILE_MAX_BYTES`, `PCAPPER_CACHE_ENABLED=0`.
-- Analyzers invoked multiple times in one run (top-level step plus internal fan-out from `--threats`, `--overview`, `--hostdetails`, `--ips`, `--files`) are computed once and replayed from an in-memory result cache. Disable with `PCAPPER_ANALYSIS_MEMO=0`. The cached object is shared, not copied, on a replay (results are immutable by contract); set `PCAPPER_ANALYSIS_MEMO_COPY=1` to restore deep copies.
-- **Roles.** In every per-protocol view the *client* is the end that talks to the service port and the *server* is the end that holds it, regardless of which way a given packet travels. A service port on the source side only identifies the service when the destination is an ephemeral port (>= 1024), so a flow from ephemeral 389 to 443 is not LDAP.
-- **Windows.** `First Seen` / `Last Seen` / `Duration` in a per-protocol view span that protocol's packets, not the whole capture; the capture-wide window is in the base summary and `--health`. Per-second rates in a protocol view are computed over the protocol window.
-- **Segment lengths** come from the IP/TCP headers, so the padding of a 60-byte minimum Ethernet frame is never read as payload (a padded pure ACK is 0 bytes of data, not 6).
-- `--decode` bounds every decompressor (gzip, zlib, bzip2, xz) at 32 MiB of output.
-- `--decrypt` bounds every tshark call at 120 s; override with `PCAPPER_TSHARK_TIMEOUT`.
-- A target whose extension says capture but whose magic does not (a gzip-compressed or renamed file) is rejected with exit code 2 rather than read as an empty capture.
+**Lookups**
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `VT_API_KEY` | - | key for VirusTotal |
+| `PCAPPER_VT_KEY` | - | the same key, under its former name |
+| `PCAPPER_VT_MAX_LOOKUPS` | 500 | VirusTotal: lookups in one run |
+| `PCAPPER_VT_BUDGET_SECONDS` | 120 | VirusTotal: seconds a run may spend |
+| `PCAPPER_VT_TIMEOUT` | 8 | VirusTotal: seconds to wait for one answer |
+| `PCAPPER_VT_CACHE_SIZE` | 2,048 | VirusTotal: answers remembered in a run |
+| `PCAPPER_INTEL_OPT_IN` | 0 | `1`: let `--ips` ask the reputation services whose keys are set |
+| `PCAPPER_IP_INTEL_LIMIT` | 10 | how many addresses `--ips` asks them about |
+| `PCAPPER_ABUSEIPDB_KEY` | - | key for AbuseIPDB |
+| `PCAPPER_OTX_KEY` | - | key for AlienVault OTX |
+| `PCAPPER_GEOIP_CITY_DB` | - | path of a MaxMind city database, asked offline |
+| `PCAPPER_GEOIP_ASN_DB` | - | path of a MaxMind network database, asked offline |
+| `PCAPPER_ALLOW_PLAINTEXT_EGRESS` | - | `1`: allow `--ip-geo`, which asks ip-api.com over plain HTTP |
+| `PCAPPER_NETWORK` | enrichment | as `--network` |
+
+**Other programs**
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `PCAPPER_TSHARK_BIN` | - | path of tshark |
+| `PCAPPER_TSHARK_TIMEOUT` | 120 | seconds one call of tshark may take |
+| `PCAPPER_TSHARK_FEED` | 1 | `0`: let tshark read the capture itself instead of a copy of pcapper's read |
+| `PCAPPER_SURICATA_BIN` | - | path of Suricata |
+| `PCAPPER_SURICATA_FEED` | 0 | `1`: feed Suricata a copy of pcapper's read (its alerts may then depend on the pace) |
+| `PCAPPER_SURICATA_SCAN_TIMEOUT` | - | seconds Suricata may take |
+| `PCAPPER_SURICATA_VERSION_TIMEOUT` | - | seconds to wait for its version |
+| `PCAPPER_SURICATA_EVE_MAX_LINES` | 1,000,000 | events of Suricata read |
+| `PCAPPER_SURICATA_EVE_MAX_LINE_BYTES` | 1,000,000 | bytes of one event read |
+
+**The program**
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `PCAPPER_CONFIG` | - | path of the configuration file |
+| `PCAPPER_ENABLE_PLUGINS` | - | `1`: as `--enable-plugins` |
+| `PCAPPER_ANALYST` | - | as `--case-analyst` |
+| `PCAPPER_REDACT` | - | `1`: as `--redact` |
+| `PCAPPER_QUIET` | - | `1`: no warnings of libraries while pcapper starts |
+| `PCAPPER_QUOTE` | - | the line under the banner |
+| `PCAPPER_QUOTE_SEED` | - | a number that fixes which line that is |
+| `PCAPPER_LARGE_CAPTURE_PACKETS` | _LARGE_CAPTURE_PACKETS | from how many packets on `-v` gives advice for large captures |
+
+**For those who work on pcapper**
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `PCAPPER_DETERMINISTIC` | 1 | `0`: ties in counters stay in the order they came in |
+| `PCAPPER_ANALYSIS_MEMO` | 1 | `0`: run an analysis again each time another one asks for it |
+| `PCAPPER_ANALYSIS_MEMO_COPY` | 0 | `1`: hand out copies of the results |
+| `PCAPPER_RAW_READER` | 1 | `0`: let scapy take every packet apart |
+| `PCAPPER_LITE_STREAM` | - | `1`: never load a capture for reports that need no scapy packets, `0`: always |
+| `PCAPPER_SHARED_PASS` | 1 | `0`: let each analysis read the capture itself |
+| `PCAPPER_SHARED_PASS_DEBUG` | - | `1`: print each read and which analyses it served |
+| `PCAPPER_SHARED_PASS_DEBUG_ALL` | - | `1`: the same with every record counted |
+
+## What a capture can't show
+
+- **What was encrypted.** From TLS, SSH, SMB 3 or a VPN pcapper reads names, versions, fingerprints, sizes and times, not the content, unless
+  you have the keys. TLS 1.3 hides certificates.
+- **What wasn't captured.** "No answer captured" is not "no answer". A capture that starts late lacks the start of connections, and a snaplen
+  cuts packets short; pcapper counts such packets and says so. A damaged file is read up to the damage, and the summary, `--overview`, `--threats` and `--pcapmeta` say
+  from which packet on the rest is lost.
+- **Traffic in some wrappers.** VLAN tags, PPPoE, MPLS, IP in IP, GRE, ERSPAN, VXLAN and Geneve are opened, GTP, Teredo and Frame Relay
+  are not. A datagram that IP cut into fragments is read as far as its first fragment.
+- **Protocols without a public description.** For some plant protocols only the ends of the conversation are shown; their report says so.
+- **Intent.** A program download can be maintenance or sabotage. pcapper says who did it, when, to which device and what came back.
+
+## What leaves your machine
+
+Nothing, unless you ask for a lookup:
+
+| Lookup | Needs | Sends |
+| --- | --- | --- |
+| VirusTotal | `-vt` and the key in `VT_API_KEY` | public domains, addresses and whole links, with what a query string holds |
+| Address reputation in `--ips` | `PCAPPER_INTEL_OPT_IN=1` and the keys `PCAPPER_ABUSEIPDB_KEY`, `PCAPPER_OTX_KEY`, `VT_API_KEY`, as far as you have them | public addresses |
+| Location of addresses | `--ip-geo` and `PCAPPER_ALLOW_PLAINTEXT_EGRESS=1`; ip-api.com answers over plain HTTP | public addresses |
+
+`PCAPPER_GEOIP_CITY_DB` and `PCAPPER_GEOIP_ASN_DB` name MaxMind databases on your disk, which are asked without the internet. `--network off` forbids every
+lookup, whatever else is set.

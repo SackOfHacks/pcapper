@@ -2,24 +2,24 @@
 HTTP · http.pcap
 ════════════════════════════════════════════════════════════════════════════════
   OK        no findings
-            1 requests / 1 responses · 0.01s · 2021-01-01T00:00:00Z
+            1 request / 1 response · 10.0 ms · 2021-01-01T00:00:00Z
             1 client -> 1 server · 1 host name
 
 Hosts ──────────────────────────────────────────────────────────────────────────
-  HOST                   REQUESTS  IPS                NOTE
-  intranet.corp.example         1  93.184.216.34 (1)
+  HOST                   ADDRESS        REQUESTS  ANSWERS  CLIENTS        FIRST
+  intranet.corp.example  93.184.216.34         1  200 (1)  192.168.10.50  2021-01-01T00:00:00Z
 
 URLs ───────────────────────────────────────────────────────────────────────────
   URL                                  REQUESTS
   http://intranet.corp.example/status         1
 
 User agents ────────────────────────────────────────────────────────────────────
-  USER-AGENT         REQUESTS
-  pcapper-tests/1.0         1
+  USER-AGENT         REQUESTS  CLIENTS        HOSTS
+  pcapper-tests/1.0         1  192.168.10.50  intranet.corp.example
 
 Clients ────────────────────────────────────────────────────────────────────────
-  CLIENT         REQUESTS
-  192.168.10.50         2
+  CLIENT         REQUESTS  RESPONSES  SERVERS   SENT  RECEIVED  FIRST                 LAST
+  192.168.10.50         1          1        1  140 B      90 B  2021-01-01T00:00:00Z  2021-01-01T00:00:00Z
 
 Requests and responses ─────────────────────────────────────────────────────────
   Methods:   GET (1)
@@ -30,4 +30,4 @@ Next ─────────────────────────
   pcapper <capture> --webrequests -ip 192.168.10.50  every request that host made, in order, with headers
   pcapper <capture> --tls                            the HTTPS the same hosts used
 
-  -v adds  assessment · traffic · servers · referrers · server software · sessions
+  -v adds  conversations · servers · server software

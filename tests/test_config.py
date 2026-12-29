@@ -127,7 +127,7 @@ class TestEndToEnd:
         proc = self._run([str(pcap("dns.pcap")), "--dns", "--quiet", "--config", str(cfg)], {})
         assert proc.returncode == 0, proc.stderr
         assert f"Config: {cfg}" in proc.stderr
-        assert "ignored unknown key(s): bogus_key" in proc.stderr
+        assert "ignored unknown keys: bogus_key" in proc.stderr
 
     def test_unparseable_config_exits_2(self, tmp_path, pcap) -> None:
         cfg = tmp_path / "c.toml"

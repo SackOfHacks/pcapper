@@ -2,40 +2,42 @@
 
 DNP3 file transfer (function codes 25-30 with Group 70 objects), MMS file
 services (FileOpen/FileRead/FileClose, FileDirectory, FileDelete, FileRename,
-ObtainFile) and BACnet AtomicReadFile/AtomicWriteFile are rebuilt from the
-TCP streams and UDP datagrams the dpkt pass of files.py collects.
+ObtainFile), S7 block download and upload, the CIP File Object (class 0x37)
+and BACnet AtomicReadFile/AtomicWriteFile are rebuilt from the TCP streams and
+UDP datagrams that files.py collects.
 
 Content is carved only when the protocol says where every piece belongs and
 all of them were captured: DNP3 blocks 0..N with the last-block flag, MMS
 FileRead replies on one FRSM up to ``moreFollows`` false (and the size
-FileOpen announced), BACnet stream data from position 0 up to end-of-file.
+FileOpen announced), S7 parts up to the one that says it is the last (and the
+size the request announced), CIP packets up to the last (and the size the
+transfer began with), BACnet stream data from position 0 up to end-of-file.
 Anything less is reported with its name, direction and declared size, without
 content, and its note says why.
 
-Not rebuilt here: ROC Plus, CODESYS and Modicon/UMAS file transfers, and DNP3
-AUTHENTICATE_FILE (it carries a user name and password, which are --creds'
-business, not a file).
+Not rebuilt here: S7comm-plus, ROC Plus, CODESYS and Modicon/UMAS transfers,
+Logix program downloads (tag and program services, which --cip reports), and
+DNP3 AUTHENTICATE_FILE (it carries a user name and password, which are
+--creds' business, not a file).
 """
 
 from __future__ import annotations
 
 import heapq
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Optional, Tuple
 
-from .dnp3 import (
-    QUALIFIER_ALL_OBJECTS,
-    QUALIFIER_COUNT_SIZES,
-    QUALIFIER_INDEX_PREFIX_SIZES,
-    QUALIFIER_RANGE_SIZES,
-    _check_crc,
-    _object_data_length,
-    _strip_crc_blocks,
-)
-from .mms import MMS_SERVICE_TAGS, _read_ber_tlv
+from . import bacnet_wire, dnp3_wire, mms_wire
+from .cip_names import FILE as _CIP_FILE_CLASS
+from .cip_wire import CipReader
+from .mms_wire import file_name, integer, tlvs
+from .s7 import block_label, block_name, error_text, is_firmware, load_size
+from .utils import plural
 
-TcpStreams = Dict[Tuple[str, str, int, int], List[Tuple[int, bytes, int]]]
+# By (source, destination, source port, destination port), with behind them the
+# number of the connection on these ports where the caller counts them.
+TcpStreams = Dict[tuple, List[Tuple[int, bytes, int]]]
 UdpPackets = List[Tuple[str, str, int, int, bytes, int]]
 Endpoint = Tuple[str, int]
 
@@ -71,6 +73,8 @@ class OtFileTransfer:
     size: Optional[int] = None
     payload: Optional[bytes] = None
     detail: str = ""
+    to_device: bool = False  # it changes what the controller, outstation or server holds
+    refused: bool = False
 
     @property
     def first_packet(self) -> int:
@@ -87,19 +91,27 @@ class _Pdu:
     dst: Endpoint
     packets: List[int]
     body: object
-    gap_before: bool = False
+    gap_before: int = 0  # bytes in one piece that the capture lacks before it
+
+
+def datagram_matters(sport: int, dport: int, payload: bytes) -> bool:
+    """Whether a UDP datagram can be part of a transfer found here."""
+    return payload.startswith(_DNP3_START) or _bacnet_says(sport, dport, payload)
 
 
 def extract_ot_file_transfers(
     tcp_streams: TcpStreams, udp_packets: UdpPackets
 ) -> Tuple[List[OtFileTransfer], List[str]]:
-    """Every DNP3, MMS and BACnet file transfer in the streams/datagrams,
-    and the errors met rebuilding them."""
+    """Every OT protocol's file transfers in the streams/datagrams, and the
+    errors met rebuilding them."""
     transfers: List[OtFileTransfer] = []
     errors: List[str] = []
+    units = _tsdus(tcp_streams)
     for label, finder in (
         ("DNP3", lambda: _dnp3_transfers(tcp_streams, udp_packets)),
-        ("MMS", lambda: _mms_transfers(tcp_streams)),
+        ("MMS", lambda: _mms_transfers(units)),
+        ("S7", lambda: [item for flow in units.values() for item in _s7_flow_transfers(flow)]),
+        ("CIP", lambda: _cip_transfers(tcp_streams)),
         ("BACnet", lambda: _bacnet_transfers(udp_packets)),
     ):
         try:
@@ -110,7 +122,7 @@ def extract_ot_file_transfers(
         found.sort(key=lambda item: item.first_packet)
         if len(found) > MAX_TRANSFERS_PER_PROTOCOL:
             errors.append(
-                f"{len(found) - MAX_TRANSFERS_PER_PROTOCOL} more {label} file transfer(s) "
+                f"{len(found) - MAX_TRANSFERS_PER_PROTOCOL:,} more {label} file transfers "
                 f"not listed (first {MAX_TRANSFERS_PER_PROTOCOL} kept)."
             )
             found = found[:MAX_TRANSFERS_PER_PROTOCOL]
@@ -135,18 +147,16 @@ def _ordered_segments(
     chunks: List[Tuple[int, bytes, int]],
 ) -> Iterator[Tuple[Optional[bytes], int]]:
     """A TCP direction's payload in sequence order as (bytes, packet number),
-    retransmitted bytes dropped. ``None`` marks a gap: bytes never captured,
-    or another connection on the same ports (OT masters often reuse a fixed
-    source port) whose sequence numbers start elsewhere. Each message keeps
-    the packet numbers it came in, so both directions still replay in
-    capture order."""
+    retransmitted bytes dropped. ``None`` marks a gap, with the number of
+    bytes that were never captured. Each message keeps the packet numbers it
+    came in, so both directions still replay in capture order."""
     expected: Optional[int] = None
     for seq, payload, idx in sorted(chunks, key=lambda item: (item[0], item[2])):
         if not payload:
             continue
         if expected is not None:
             if seq > expected:
-                yield None, idx
+                yield None, seq - expected
             elif seq < expected:
                 overlap = expected - seq
                 if overlap >= len(payload):
@@ -210,7 +220,7 @@ def _packets_text(packets: List[int]) -> str:
     ordered = sorted(set(packets))
     if len(ordered) <= 8:
         return ",".join(str(p) for p in ordered)
-    return f"{ordered[0]}-{ordered[-1]} ({len(ordered)} packets)"
+    return f"{ordered[0]}-{ordered[-1]} ({plural(len(ordered), 'packet')})"
 
 
 # --- DNP3 ---------------------------------------------------------------------
@@ -259,25 +269,20 @@ def _dnp3_frames(buf: _Buffer) -> Iterator[Tuple[int, int, bytes, List[int]]]:
         if len(data) - start < 10:
             buf.consume(start)
             return
-        length = data[start + 2]
-        header, header_crc = bytes(data[start : start + 8]), bytes(data[start + 8 : start + 10])
-        if length < 5 or not _check_crc(header, header_crc):
+        size = dnp3_wire.frame_size(data[start:start + 3])
+        if not size or not dnp3_wire.opens_frame(bytes(data[start:start + 10])):
             pos = start + 1
             continue
-        n_user = length - 5
-        end = start + 10 + n_user + 2 * ((n_user + 15) // 16)
+        end = start + size
         if end > len(data):
             buf.consume(start)
             return
-        frame = bytes(data[start:end])
+        frame = dnp3_wire.read_frame(bytes(data[start:end]))
         packets = buf.packets(start, end)
         buf.consume(end)
         pos = 0
-        user, crc_ok = _strip_crc_blocks(frame)
-        if crc_ok and user:
-            dl_dst = int.from_bytes(frame[4:6], "little")
-            dl_src = int.from_bytes(frame[6:8], "little")
-            yield dl_src, dl_dst, user, packets
+        if frame.intact and frame.user:
+            yield frame.source, frame.destination, frame.user, packets
 
 
 class _Dnp3Direction:
@@ -318,58 +323,11 @@ class _Dnp3Direction:
 
 def _dnp3_group70(fragment: bytes) -> Tuple[Optional[int], List[Tuple[int, bytes]]]:
     """(function code, [(variation, object bytes)]) of the Group 70 objects in
-    an application fragment. Free-format (0x5B) objects carry their own size;
-    other objects are skipped when their size is known, else parsing stops."""
-    if len(fragment) < 2:
+    an application fragment."""
+    read = dnp3_wire.read_fragment(fragment)
+    if read is None:
         return None, []
-    fc = fragment[1]
-    pos = 4 if fc in (129, 130) else 2
-    objects: List[Tuple[int, bytes]] = []
-    while pos + 3 <= len(fragment):
-        group, variation, qualifier = fragment[pos], fragment[pos + 1], fragment[pos + 2]
-        pos += 3
-        if qualifier == 0x5B:
-            if pos >= len(fragment):
-                break
-            count = fragment[pos]
-            pos += 1
-            for _ in range(count):
-                if pos + 2 > len(fragment):
-                    return fc, objects
-                size = int.from_bytes(fragment[pos : pos + 2], "little")
-                pos += 2
-                if pos + size > len(fragment):
-                    return fc, objects
-                if group == 70:
-                    objects.append((variation, fragment[pos : pos + size]))
-                pos += size
-            continue
-        if qualifier == QUALIFIER_ALL_OBJECTS:
-            continue
-        count: Optional[int] = None
-        if qualifier in QUALIFIER_RANGE_SIZES:
-            size = QUALIFIER_RANGE_SIZES[qualifier]
-            if pos + 2 * size > len(fragment):
-                break
-            first = int.from_bytes(fragment[pos : pos + size], "little")
-            last = int.from_bytes(fragment[pos + size : pos + 2 * size], "little")
-            count = max(last - first + 1, 0)
-            pos += 2 * size
-        elif qualifier in QUALIFIER_COUNT_SIZES:
-            size = QUALIFIER_COUNT_SIZES[qualifier]
-            if pos + size > len(fragment):
-                break
-            count = int.from_bytes(fragment[pos : pos + size], "little")
-            pos += size
-        else:
-            break
-        data_len = _object_data_length(
-            group, variation, count, QUALIFIER_INDEX_PREFIX_SIZES.get(qualifier, 0)
-        )
-        if data_len is None:
-            break
-        pos += data_len
-    return fc, objects
+    return read.function, [(block.variation, data) for block in read.blocks if block.group == dnp3_wire.FILES for _index, data in block.objects]
 
 
 def _u16(data: bytes, off: int) -> int:
@@ -471,7 +429,6 @@ class _Dnp3File:
     last_block: Optional[int] = None
     from_outstation: bool = False
     from_master: bool = False
-    gap: bool = False
     conflict: bool = False
     closing: bool = False
     aborted: bool = False
@@ -494,8 +451,6 @@ def _dnp3_finish(item: _Dnp3File) -> OtFileTransfer:
     elif any(block not in blocks for block in range(item.last_block + 1)):
         missing = sum(1 for block in range(item.last_block + 1) if block not in blocks)
         reasons.append(f"{missing} of {item.last_block + 1} blocks not captured")
-    elif item.gap:
-        reasons.append("capture gap in the transfer")
     elif item.conflict:
         reasons.append("a block number seen twice with different data")
     else:
@@ -504,14 +459,14 @@ def _dnp3_finish(item: _Dnp3File) -> OtFileTransfer:
             payload = None
             reasons.append("larger than the carving limit")
         elif reading and item.declared_size and item.declared_size != len(payload):
-            reasons.append(f"{len(payload)} B carved but {item.declared_size} B announced")
+            reasons.append(f"{len(payload):,} B carved but {item.declared_size:,} B announced")
             payload = None
     listing = _dnp3_directory(payload) if payload is not None and reading else None
     if listing is not None:
         operation = "directory"
         filename = f"dnp3_directory_{item.handle:08x}.bin"
         what = (
-            f"DNP3 directory listing of {wire_name or '?'}: {len(listing)} entries "
+            f"DNP3 directory listing of {wire_name or '?'}: {plural(len(listing), 'entry')} "
             f"({_names_preview(listing)})"
         )
     else:
@@ -520,7 +475,7 @@ def _dnp3_finish(item: _Dnp3File) -> OtFileTransfer:
         what = f"DNP3 file {operation} ({'upload from' if reading else 'download to'} outstation)"
         what += f" {wire_name}" if wire_name else ""
     if payload is not None:
-        what += f"; {len(blocks)} block(s), {len(payload)} B carved"
+        what += f"; {plural(len(blocks), 'block')}, {len(payload):,} B carved"
     else:
         size_text = f"; {item.declared_size} B announced" if item.declared_size else ""
         what = f"{NOT_CARVED} {what}; {'; '.join(reasons)}{size_text}"
@@ -541,6 +496,8 @@ def _dnp3_finish(item: _Dnp3File) -> OtFileTransfer:
         size=len(payload) if payload is not None else (item.declared_size or None),
         payload=payload,
         detail=what,
+        to_device=not reading,
+        refused=bool(item.write_errors),
     )
 
 
@@ -568,6 +525,8 @@ def _dnp3_no_content(
             f"{NO_CONTENT} DNP3 {operation} {wire_name or '?'} ({outcome}); "
             f"packets {_packets_text(packets)}"
         ),
+        to_device=operation.startswith("file delete") or "write" in operation or "append" in operation,
+        refused="refused" in operation or (operation == "file delete" and outcome != "success"),
     )
 
 
@@ -577,7 +536,7 @@ def _dnp3_candidate(chunks: List[Tuple[int, bytes, int]]) -> bool:
     for _seq, payload, _idx in heapq.nsmallest(4, chunks, key=lambda item: (item[0], item[2])):
         pos = payload.find(_DNP3_START)
         while 0 <= pos <= len(payload) - 10:
-            if _check_crc(payload[pos : pos + 8], payload[pos + 8 : pos + 10]):
+            if dnp3_wire.opens_frame(payload[pos : pos + 10]):
                 return True
             pos = payload.find(_DNP3_START, pos + 1)
     return False
@@ -587,21 +546,19 @@ def _dnp3_pdus(tcp_streams: TcpStreams, udp_packets: UdpPackets) -> Dict[tuple, 
     """Application fragments of every DNP3 flow (TCP on any port whose stream
     carries DNP3 link frames, UDP datagrams that start with one)."""
     flows: Dict[tuple, List[_Pdu]] = defaultdict(list)
-    for (src, dst, sport, dport), chunks in tcp_streams.items():
+    for key, chunks in tcp_streams.items():
         if not _dnp3_candidate(chunks):
             continue
+        src, dst, sport, dport = key[:4]
         direction = _Dnp3Direction()
-        gap = False
         for data, idx in _ordered_segments(chunks):
             if data is None:
                 direction.reset()
-                gap = True
                 continue
             for fragment, packets in direction.feed(data, idx):
-                flows[_flow_key((src, sport), (dst, dport))].append(
-                    _Pdu(max(packets), (src, sport), (dst, dport), packets, fragment, gap)
+                flows[(*_flow_key((src, sport), (dst, dport)), *key[4:])].append(
+                    _Pdu(max(packets), (src, sport), (dst, dport), packets, fragment)
                 )
-                gap = False
     udp_directions: Dict[Tuple[str, str, int, int], _Dnp3Direction] = {}
     for src, dst, sport, dport, payload, idx in udp_packets:
         if not payload.startswith(_DNP3_START):
@@ -662,9 +619,6 @@ def _dnp3_flow_transfers(pdus: List[_Pdu]) -> List[OtFileTransfer]:
     files: Dict[int, _Dnp3File] = {}  # by file handle
     for pdu in pdus:
         fc, objects = _dnp3_group70(pdu.body)  # type: ignore[arg-type]
-        if pdu.gap_before:
-            for item in files.values():
-                item.gap = True
         if fc is None or not objects:
             continue
         is_response = fc in (129, 130)
@@ -754,9 +708,9 @@ def _dnp3_flow_transfers(pdus: List[_Pdu]) -> List[OtFileTransfer]:
     return out
 
 
-# --- MMS ----------------------------------------------------------------------
+# --- ISO on TCP (port 102): MMS and S7 ----------------------------------------
 
-_MMS_PORT = 102
+_ISO_PORT = 102
 _MMS_FILE_SERVICES = {
     "FileOpen",
     "FileRead",
@@ -816,127 +770,75 @@ class _CotpDirection:
                 self.tsdu_packets = []
 
 
-def _tlvs(data: bytes) -> List[Tuple[int, bytes]]:
-    """The BER TLVs one after another in ``data`` (stopping at a bad one)."""
-    out: List[Tuple[int, bytes]] = []
-    idx = 0
-    while idx < len(data):
-        tag, value, end = _read_ber_tlv(data, idx)
-        if tag is None or end <= idx:
-            break
-        out.append((tag, value))
-        idx = end
-    return out
-
-
-def _mms_pdu(tsdu: bytes) -> Optional[bytes]:
-    """The MMS PDU of a session DATA TRANSFER carrying presentation
-    fully-encoded data with one single-ASN1-type value, else None."""
-    idx = 0
-    # GIVE-TOKENS and DATA-TRANSFER SPDUs (SI 1) and their parameters.
-    while idx + 2 <= len(tsdu) and tsdu[idx] == 0x01:
-        length = tsdu[idx + 1]
-        idx += 2
-        if length == 0xFF:
-            if idx + 2 > len(tsdu):
-                return None
-            length = int.from_bytes(tsdu[idx : idx + 2], "big")
-            idx += 2
-        idx += length
-    if idx >= len(tsdu) or tsdu[idx] != 0x61:  # fully-encoded-data
-        return None
-    tag, ppdu, _end = _read_ber_tlv(tsdu, idx)
-    if tag != 0x61:
-        return None
-    for list_tag, pdv in _tlvs(ppdu):
-        if list_tag != 0x30:
+def _tsdus(tcp_streams: TcpStreams) -> Dict[tuple, List[_Pdu]]:
+    """What the two sides of every ISO-on-TCP connection said, in the order
+    of the capture."""
+    flows: Dict[tuple, List[_Pdu]] = defaultdict(list)
+    for key, chunks in tcp_streams.items():
+        src, dst, sport, dport = key[:4]
+        if _ISO_PORT not in (sport, dport):
             continue
-        for item_tag, item in _tlvs(pdv):
-            if item_tag == 0xA0:  # single-ASN1-type
-                return item
-    return None
+        direction = _CotpDirection()
+        gap = 0
+        for data, idx in _ordered_segments(chunks):
+            if data is None:
+                direction.reset()
+                gap = max(gap, idx)
+                continue
+            for tsdu, packets in direction.feed(data, idx):
+                flows[(*_flow_key((src, sport), (dst, dport)), *key[4:])].append(
+                    _Pdu(max(packets), (src, sport), (dst, dport), list(packets), tsdu, gap)
+                )
+                gap = 0
+    for units in flows.values():
+        units.sort(key=lambda unit: unit.packet)
+    return flows
 
 
-def _ber_int(raw: bytes, signed: bool = True) -> Optional[int]:
-    if not raw or len(raw) > 8:
-        return None
-    return int.from_bytes(raw, "big", signed=signed)
+# --- MMS ----------------------------------------------------------------------
 
 
-def _mms_filename(value: bytes) -> str:
-    """FileName ::= SEQUENCE OF GraphicString."""
-    parts = [
-        item.decode("latin-1", errors="replace")
-        for tag, item in _tlvs(value)
-        if tag in (0x19, 0x1A, 0x16, 0x0C)
-    ]
-    return "/".join(part for part in parts if part)
-
-
-def _mms_message(pdu: bytes) -> Optional[dict]:
-    """A confirmed request/response for a file service, or a confirmed error
-    (any service: it is matched to its request by invoke id)."""
-    items = _tlvs(pdu)
-    if not items:
-        return None
-    tag, value = items[0]
-    if tag == 0xA2:  # Confirmed-ErrorPDU: invokeID [0] IMPLICIT
-        fields = _tlvs(value)
-        if not fields or fields[0][0] != 0x80:
-            return None
-        return {"pdu": "error", "invoke": _ber_int(fields[0][1], signed=False)}
-    if tag not in (0xA0, 0xA1):
-        return None
-    fields = _tlvs(value)
-    if not fields or fields[0][0] != 0x02:
-        return None
-    for service_tag, body in fields[1:]:
-        service = MMS_SERVICE_TAGS.get(service_tag)
-        if service is None:
-            continue
-        if service not in _MMS_FILE_SERVICES:
-            return None
-        return {
-            "pdu": "request" if tag == 0xA0 else "response",
-            "invoke": _ber_int(fields[0][1], signed=False),
-            "service": service,
-            "body": body,
-        }
+def _mms_message(tsdu: bytes) -> Optional[mms_wire.Message]:
+    """A confirmed request or answer of a file service, or a refusal (of any
+    service: it is matched to its request by invoke id)."""
+    for raw in mms_wire.unwrap(tsdu)[1]:
+        said = mms_wire.read(raw)
+        if said is not None and (said.kind == "refusal" or said.kind in ("request", "answer") and said.service in _MMS_FILE_SERVICES):
+            return said
     return None
 
 
 def _mms_file_size(attributes: bytes) -> Optional[int]:
     """sizeOfFile [0] of FileAttributes."""
-    for tag, item in _tlvs(attributes):
+    for tag, item in tlvs(attributes):
         if tag == 0x80:
-            return _ber_int(item, signed=False)
+            return integer(item, signed=False)
     return None
 
 
-def _mms_request(message: dict) -> Optional[dict]:
-    service = message["service"]
-    body = message["body"]
+def _mms_request(message: mms_wire.Message) -> Optional[dict]:
+    service, body = message.service, message.body
     request: dict = {"service": service, "name": "", "frsm": None, "extra": ""}
     if service == "FileOpen":
-        for tag, value in _tlvs(body):
+        for tag, value in tlvs(body):
             if tag == 0xA0:
-                request["name"] = _mms_filename(value)
+                request["name"] = file_name(value)
     elif service in ("FileRead", "FileClose"):
-        request["frsm"] = _ber_int(body)
+        request["frsm"] = integer(body)
         if request["frsm"] is None:
             return None
     elif service == "FileDelete":
-        request["name"] = _mms_filename(body)
+        request["name"] = file_name(body)
     elif service == "FileRename":
-        names = {tag: _mms_filename(value) for tag, value in _tlvs(body)}
+        names = {tag: file_name(value) for tag, value in tlvs(body)}
         request["name"] = names.get(0xA0, "")
         request["extra"] = f" -> {names.get(0xA1) or '?'}"
     elif service == "FileDirectory":
-        for tag, value in _tlvs(body):
+        for tag, value in tlvs(body):
             if tag == 0xA0:
-                request["name"] = _mms_filename(value)
+                request["name"] = file_name(value)
     elif service == "ObtainFile":
-        names = {tag: _mms_filename(value) for tag, value in _tlvs(body)}
+        names = {tag: file_name(value) for tag, value in tlvs(body)}
         request["name"] = names.get(0xA2, "")
         request["extra"] = f" from {names.get(0xA1) or '?'}"
     return request
@@ -946,25 +848,25 @@ def _mms_directory(body: bytes) -> Tuple[List[str], bool]:
     """Entry names (with sizes) and moreFollows of a FileDirectory response."""
     entries: List[str] = []
     more = False
-    for tag, value in _tlvs(body):
+    for tag, value in tlvs(body):
         if tag == 0x81:
             more = bool(value and value[0])
             continue
         if tag != 0xA0:
             continue
-        items = _tlvs(value)
+        items = list(tlvs(value))
         # [0] SEQUENCE OF DirectoryEntry, with or without its own SEQUENCE.
         if len(items) == 1 and items[0][0] == 0x30:
-            inner = _tlvs(items[0][1])
+            inner = list(tlvs(items[0][1]))
             if inner and all(inner_tag == 0x30 for inner_tag, _ in inner):
                 items = inner
         for entry_tag, entry in items:
             if entry_tag != 0x30:
                 continue
             name, size = "", None
-            for field_tag, field_value in _tlvs(entry):
+            for field_tag, field_value in tlvs(entry):
                 if field_tag == 0xA0:
-                    name = _mms_filename(field_value)
+                    name = file_name(field_value)
                 elif field_tag == 0xA1:
                     size = _mms_file_size(field_value)
             entries.append(f"{name} ({size} B)" if size is not None else name)
@@ -980,6 +882,7 @@ class _MmsFile:
     packets: List[int]
     chunks: List[bytes] = field(default_factory=list)
     finished: bool = False
+    gap: bool = False
     pending_reads: int = 0
     problems: List[str] = field(default_factory=list)
 
@@ -988,11 +891,13 @@ def _mms_finish(item: _MmsFile) -> OtFileTransfer:
     payload: Optional[bytes] = None
     reasons = list(item.problems)
     if item.pending_reads:
-        reasons.append(f"{item.pending_reads} FileRead response(s) not captured")
+        reasons.append(f"{plural(item.pending_reads, 'FileRead response')} not captured")
     if not item.chunks:
         reasons.append("no FileRead data captured")
     elif not item.finished:
         reasons.append("last FileRead (moreFollows false) not captured")
+    elif item.gap and item.declared_size is None:
+        reasons.append("capture gap in the transfer")
     if not reasons:
         payload = b"".join(item.chunks)
         if item.declared_size is not None and item.declared_size != len(payload):
@@ -1003,7 +908,7 @@ def _mms_finish(item: _MmsFile) -> OtFileTransfer:
             payload = None
     what = f"MMS file read {item.name or '?'}"
     if payload is not None:
-        what += f"; {len(item.chunks)} FileRead(s), {len(payload)} B carved"
+        what += f"; {plural(len(item.chunks), 'FileRead')}, {len(payload):,} B carved"
     else:
         size_text = f"; {item.declared_size} B announced" if item.declared_size else ""
         what = f"{NOT_CARVED} {what}; {'; '.join(dict.fromkeys(reasons))}{size_text}"
@@ -1052,33 +957,24 @@ def _mms_no_content(
             f"{NO_CONTENT} MMS {operation} {name or '?'}{request['extra']}{outcome}; "
             f"packets {_packets_text(packets)}"
         ),
+        to_device=request["service"] in ("FileDelete", "FileRename", "ObtainFile"),
+        refused=outcome == " (refused)",
     )
 
 
-def _mms_transfers(tcp_streams: TcpStreams) -> List[OtFileTransfer]:
-    flows: Dict[tuple, List[_Pdu]] = defaultdict(list)
-    for (src, dst, sport, dport), chunks in tcp_streams.items():
-        if _MMS_PORT not in (sport, dport):
-            continue
-        direction = _CotpDirection()
-        gap = False
-        for data, idx in _ordered_segments(chunks):
-            if data is None:
-                direction.reset()
-                gap = True
-                continue
-            for tsdu, packets in direction.feed(data, idx):
-                pdu = _mms_pdu(tsdu)
-                message = _mms_message(pdu) if pdu else None
-                if message is None:
-                    continue
-                flows[_flow_key((src, sport), (dst, dport))].append(
-                    _Pdu(max(packets), (src, sport), (dst, dport), list(packets), message, gap)
-                )
-                gap = False
+def _mms_transfers(units: Dict[tuple, List[_Pdu]]) -> List[OtFileTransfer]:
     out: List[OtFileTransfer] = []
-    for pdus in flows.values():
-        out.extend(_mms_flow_transfers(sorted(pdus, key=lambda pdu: pdu.packet)))
+    for flow in units.values():
+        messages: List[_Pdu] = []
+        gap = 0
+        for unit in flow:
+            gap = max(gap, unit.gap_before)
+            message = _mms_message(unit.body)  # type: ignore[arg-type]
+            if message is not None:
+                messages.append(replace(unit, body=message, gap_before=gap))
+                gap = 0
+        if messages:
+            out.extend(_mms_flow_transfers(messages))
     return out
 
 
@@ -1091,39 +987,39 @@ def _mms_flow_transfers(pdus: List[_Pdu]) -> List[OtFileTransfer]:
     pending: Dict[Tuple[Endpoint, Optional[int]], Tuple[dict, List[int], Endpoint]] = {}
     files: Dict[Tuple[Endpoint, int], _MmsFile] = {}
     for pdu in pdus:
-        message: dict = pdu.body  # type: ignore[assignment]
+        message: mms_wire.Message = pdu.body  # type: ignore[assignment]
         if pdu.gap_before:
             for item in files.values():
-                item.problems.append("capture gap in the transfer")
-        if message["pdu"] == "request":
+                item.gap = True
+        if message.kind == "request":
             request = _mms_request(message)
             if request is None:
                 continue
-            pending[(pdu.src, message["invoke"])] = (request, list(pdu.packets), pdu.dst)
+            pending[(pdu.src, message.number)] = (request, list(pdu.packets), pdu.dst)
             if request["service"] == "FileRead":
                 item = files.get((pdu.src, request["frsm"]))
                 if item is not None:
                     item.pending_reads += 1
                     item.packets.extend(pdu.packets)
             continue
-        entry = pending.pop((pdu.dst, message["invoke"]), None)
+        entry = pending.pop((pdu.dst, message.number), None)
         if entry is None:
             continue
         request, packets, _responder = entry
         packets = packets + list(pdu.packets)
         requester, responder = pdu.dst, pdu.src
         service = request["service"]
-        failed = message["pdu"] == "error"
-        if not failed and message["service"] != service:
+        failed = message.kind == "refusal"
+        if not failed and message.service != service:
             continue
         if service == "FileOpen":
             if failed:
                 out.append(_mms_no_content(request, requester, responder, packets, " (refused)"))
                 continue
             frsm, size = None, None
-            for tag, value in _tlvs(message["body"]):
+            for tag, value in tlvs(message.body):
                 if tag == 0x80:
-                    frsm = _ber_int(value)
+                    frsm = integer(value)
                 elif tag == 0xA1:
                     size = _mms_file_size(value)
             if frsm is None:
@@ -1147,7 +1043,7 @@ def _mms_flow_transfers(pdus: List[_Pdu]) -> List[OtFileTransfer]:
                 item.problems.append("FileRead refused")
                 continue
             data, more = b"", True
-            for tag, value in _tlvs(message["body"]):
+            for tag, value in tlvs(message.body):
                 if tag == 0x80:
                     data = value
                 elif tag == 0x81:
@@ -1164,10 +1060,10 @@ def _mms_flow_transfers(pdus: List[_Pdu]) -> List[OtFileTransfer]:
             if failed:
                 listing = " (refused)"
             else:
-                entries, more = _mms_directory(message["body"])
+                entries, more = _mms_directory(message.body)
                 listing = ": no entries"
                 if entries:
-                    listing = f": {len(entries)} entries ({_names_preview(entries)})"
+                    listing = f": {plural(len(entries), 'entry')} ({_names_preview(entries)})"
                 if more:
                     listing += ", more follow"
             out.append(_mms_no_content(request, requester, responder, packets, listing))
@@ -1184,200 +1080,365 @@ def _mms_flow_transfers(pdus: List[_Pdu]) -> List[OtFileTransfer]:
     return out
 
 
-# --- BACnet -------------------------------------------------------------------
+# --- S7 -----------------------------------------------------------------------
 
-_BACNET_PORT = 47808
-_BACNET_FILE_OBJECT = 10
-_ATOMIC_READ_FILE = 6
-_ATOMIC_WRITE_FILE = 7
+_S7_START_DOWNLOAD, _S7_FETCH, _S7_DOWNLOADED, _S7_START_UPLOAD, _S7_UPLOAD, _S7_UPLOADED = range(0x1A, 0x20)
+_S7_SMALLEST_PART = 26  # the reply that carries one byte of a block, TPKT and COTP headers included
 
 
-def _bacnet_apdu(payload: bytes) -> Optional[bytes]:
-    """The APDU of a BACnet/IP datagram (BVLC and NPDU stripped); None for a
-    network-layer message or anything that is not BACnet/IP."""
-    if len(payload) < 6 or payload[0] != 0x81:
-        return None
-    function = payload[1]
-    if function == 0x04:  # Forwarded-NPDU: origin address first
-        off = 10
-    elif function in (0x09, 0x0A, 0x0B):
-        off = 4
-    else:
-        return None
-    if off + 2 > len(payload) or payload[off] != 0x01:
-        return None
-    control = payload[off + 1]
-    idx = off + 2
-    if control & 0x80:
-        return None
-    if control & 0x20:  # DNET, DLEN, DADR (hop count follows SADR)
-        if idx + 3 > len(payload):
-            return None
-        idx += 3 + payload[idx + 2]
-    if control & 0x08:  # SNET, SLEN, SADR
-        if idx + 3 > len(payload):
-            return None
-        idx += 3 + payload[idx + 2]
-    if control & 0x20:
-        idx += 1  # hop count
-    if idx >= len(payload):
-        return None
-    return payload[idx:]
+@dataclass
+class _S7Block:
+    """A block on its way into the PLC (which fetches it part by part from
+    the engineering station) or out of it."""
+
+    name: str
+    station: Endpoint
+    plc: Endpoint
+    download: bool
+    declared: Optional[int] = None
+    parts: List[bytes] = field(default_factory=list)
+    packets: List[int] = field(default_factory=list)
+    whole: bool = False  # the last part came
+    gap: bool = False  # the capture may lack a part
+    refused: str = ""
+    problems: List[str] = field(default_factory=list)
+    listed: bool = False
 
 
-def _bacnet_tags(data: bytes) -> List[Tuple[int, bool, str, bytes]]:
-    """(tag number, context?, kind, value) of each tag; kind is "open",
-    "close" or "value". An application BOOLEAN holds its value in the tag."""
-    out: List[Tuple[int, bool, str, bytes]] = []
-    idx = 0
-    while idx < len(data):
-        first = data[idx]
-        idx += 1
-        number = first >> 4
-        context = bool(first & 0x08)
-        lvt = first & 0x07
-        if number == 0x0F:
-            if idx >= len(data):
-                break
-            number = data[idx]
-            idx += 1
-        if context and lvt in (6, 7):
-            out.append((number, True, "open" if lvt == 6 else "close", b""))
+def _s7_flow_transfers(units: List[_Pdu]) -> List[OtFileTransfer]:
+    out: List[OtFileTransfer] = []
+    jobs: Dict[Tuple[Endpoint, bytes], Tuple[int, _S7Block]] = {}  # by who asked, and its reference
+    downloads: Dict[str, _S7Block] = {}
+    uploads: Dict[bytes, _S7Block] = {}
+    for unit in units:
+        body: bytes = unit.body  # type: ignore[assignment]
+        if unit.gap_before >= _S7_SMALLEST_PART:
+            for block in (*downloads.values(), *uploads.values()):
+                block.gap = True
+        if len(body) < 11 or body[0] != 0x32 or body[1] not in (1, 3):
             continue
-        if not context and number == 1:  # BOOLEAN
-            out.append((number, False, "value", bytes([lvt])))
+        start = 10 if body[1] == 1 else 12  # a reply has its error class and code there
+        end = start + int.from_bytes(body[6:8], "big")
+        params, data = body[start:end], body[end:]
+        function = params[0] if params else 0
+        if not _S7_START_DOWNLOAD <= function <= _S7_UPLOADED:
             continue
-        length = lvt
-        if lvt == 5:
-            if idx >= len(data):
-                break
-            length = data[idx]
-            idx += 1
-            if length == 254:
-                length = int.from_bytes(data[idx : idx + 2], "big")
-                idx += 2
-            elif length == 255:
-                length = int.from_bytes(data[idx : idx + 4], "big")
-                idx += 4
-        if idx + length > len(data):
-            break
-        out.append((number, context, "value", data[idx : idx + length]))
-        idx += length
+        reference = body[4:6]
+        if body[1] == 1:
+            found = _s7_job(function, params, unit, downloads, uploads, out)
+            if found is not None:
+                found.packets.extend(unit.packets)
+                jobs[(unit.src, reference)] = (function, found)
+            continue
+        asked, block = jobs.pop((unit.dst, reference), (0, None))
+        if block is None or asked != function:
+            continue
+        block.packets.extend(unit.packets)
+        if body[10] or body[11]:
+            block.refused = error_text(body[10], body[11])
+        elif function in (_S7_FETCH, _S7_UPLOAD):
+            size = int.from_bytes(data[:2], "big")
+            block.parts.append(data[4 : 4 + size])
+            if len(data) < 4 + size:
+                block.problems.append("a part cut short in the capture")
+            block.whole = len(params) > 1 and not params[1] & 1
+        elif function == _S7_START_UPLOAD:
+            block.declared = int(params[9:]) if params[9:].isdigit() else None
+            uploads[params[4:8]] = block
+        if function in (_S7_DOWNLOADED, _S7_UPLOADED) or (block.refused and not block.parts):
+            for table in (downloads, uploads):
+                for key in [key for key, value in table.items() if value is block]:
+                    del table[key]
+            out.append(_s7_finish(block))
+    for block in (*downloads.values(), *uploads.values(), *(asked for _function, asked in jobs.values())):
+        if not block.listed:
+            out.append(_s7_finish(block))
     return out
 
 
-def _bacnet_signed(raw: bytes) -> int:
-    return int.from_bytes(raw, "big", signed=True) if raw else 0
+def _s7_job(function: int, params: bytes, unit: _Pdu, downloads: Dict[str, _S7Block], uploads: Dict[bytes, _S7Block],
+            out: List[OtFileTransfer]) -> Optional[_S7Block]:
+    """The block that a job is about."""
+    if function in (_S7_UPLOAD, _S7_UPLOADED):
+        block = uploads.get(params[4:8])
+        if block is None and function == _S7_UPLOAD:
+            block = uploads[params[4:8]] = _S7Block("", unit.src, unit.dst, False)
+            block.problems.append("start of the upload not captured")
+        return block
+    name = block_name(params)
+    if function == _S7_START_UPLOAD:
+        return _S7Block(name, unit.src, unit.dst, False)
+    if function == _S7_START_DOWNLOAD:
+        if name in downloads:
+            out.append(_s7_finish(downloads[name]))
+        block = downloads[name] = _S7Block(name, unit.src, unit.dst, True, load_size(params))
+        return block
+    block = downloads.get(name)
+    if block is None and function == _S7_FETCH:
+        block = downloads[name] = _S7Block(name, unit.dst, unit.src, True)
+        block.problems.append("start of the download not captured")
+    return block
 
 
-def _bacnet_file_request(service_data: bytes) -> Optional[dict]:
-    """fileIdentifier and access method of an AtomicReadFile/AtomicWriteFile
-    request: stream access [0] or record access [1], its start, then the rest
-    (count for a read, data for a write)."""
-    tags = _bacnet_tags(service_data)
-    if len(tags) < 3 or tags[0][:3] != (12, False, "value") or len(tags[0][3]) != 4:
-        return None
-    oid = int.from_bytes(tags[0][3], "big")
-    if (oid >> 22) != _BACNET_FILE_OBJECT:
-        return None
-    access = tags[1]
-    if access[2] != "open" or access[0] not in (0, 1):
-        return None
-    values = [tag for tag in tags[2:] if tag[2] == "value" and not tag[1]]
-    if not values:
-        return None
-    return {
-        "instance": oid & 0x3FFFFF,
-        "record": access[0] == 1,
-        "start": _bacnet_signed(values[0][3]),
-        "data": [tag[3] for tag in values[1:] if tag[0] == 6],
+def _s7_finish(block: _S7Block) -> OtFileTransfer:
+    block.listed = True
+    label = block_label(block.name)
+    size = sum(map(len, block.parts))
+    reasons = list(dict.fromkeys(block.problems))
+    if block.refused:
+        reasons.insert(0, f"refused: {block.refused}")
+    elif not block.parts:
+        reasons.append("no data captured")
+    elif not block.whole:
+        reasons.append("last part not captured")
+    elif block.declared is None and block.gap:
+        reasons.append("capture gap in the transfer")
+    elif block.declared is not None and block.declared != size:
+        reasons.append(f"{size:,} B carried but {block.declared:,} B announced")
+    kind = "block" if label != block.name else "file"
+    what = f"S7 {kind} {label or '?'} " + ("downloaded to the PLC" if block.download else "uploaded from the PLC")
+    if is_firmware(block.name):
+        what += " (its firmware)"
+    if reasons:
+        what = f"{NO_CONTENT if block.refused and not size else NOT_CARVED} {what}; {'; '.join(reasons)}"
+    else:
+        what += f"; {plural(len(block.parts), 'part')}, {size:,} B carved"
+    what += f"; packets {_packets_text(block.packets)}"
+    sender, receiver = (block.station, block.plc) if block.download else (block.plc, block.station)
+    first = min(block.packets, default=0)
+    return OtFileTransfer(
+        protocol="S7",
+        operation="download" if block.download else "upload",
+        name=(f"{label}.mc7" if kind == "block" else f"{label}.bin") if label else f"s7_upload_{first}.bin",
+        src_ip=sender[0],
+        dst_ip=receiver[0],
+        src_port=sender[1],
+        dst_port=receiver[1],
+        packets=sorted(set(block.packets)),
+        size=block.declared if reasons else size,
+        payload=None if reasons else b"".join(block.parts),
+        detail=what,
+        to_device=block.download,
+        refused=bool(block.refused),
+    )
+
+
+# --- CIP File Object ----------------------------------------------------------
+
+_ENIP_PORT = 44818
+_CIP_FILE_PATHS = (b"\x20\x37", b"\x21\x00\x37\x00")  # class 0x37 in a request's path
+_CIP_START_UPLOAD, _CIP_START_DOWNLOAD, _CIP_UPLOAD, _CIP_DOWNLOAD, _CIP_CLEAR = 0x4B, 0x4C, 0x4F, 0x50, 0x51
+_CIP_LAST_PACKETS = (2, 4)  # of several, or first and last at once; a checksum of 2 bytes ends it
+
+
+@dataclass
+class _CipFile:
+    instance: int
+    client: Endpoint
+    device: Endpoint
+    download: bool
+    declared: Optional[int]
+    parts: List[bytes] = field(default_factory=list)
+    packets: List[int] = field(default_factory=list)
+    number: Optional[int] = None  # of the last transfer packet
+    whole: bool = False
+
+
+def _enip_messages(tcp_streams: TcpStreams) -> Dict[tuple, List[_Pdu]]:
+    """The encapsulation messages of the connections in which a request names
+    the File Object."""
+    flows: Dict[tuple, List[_Pdu]] = defaultdict(list)
+    asked = {
+        frozenset(((key[0], key[2]), (key[1], key[3]))) for key, chunks in tcp_streams.items()
+        if _ENIP_PORT in key[2:4] and any(path in payload for _seq, payload, _idx in chunks for path in _CIP_FILE_PATHS)
     }
+    for key, chunks in tcp_streams.items():
+        src, dst, sport, dport = key[:4]
+        if frozenset(((src, sport), (dst, dport))) not in asked:
+            continue
+        buf = _Buffer()
+        for data, idx in _ordered_segments(chunks):
+            if data is None:
+                buf.clear()
+                continue
+            buf.add(data, idx)
+            while len(buf.data) >= 24:
+                end = 24 + int.from_bytes(buf.data[2:4], "little")
+                if buf.data[1] or end > 24 + 65511:
+                    buf.clear()  # framing lost: resynchronise on a later segment
+                    break
+                if len(buf.data) < end:
+                    break
+                packets = buf.packets(0, end)
+                flows[(*_flow_key((src, sport), (dst, dport)), *key[4:])].append(
+                    _Pdu(max(packets), (src, sport), (dst, dport), packets, bytes(buf.data[:end]))
+                )
+                buf.consume(end)
+    for messages in flows.values():
+        messages.sort(key=lambda message: message.packet)
+    return flows
 
 
-def _bacnet_read_ack(service_data: bytes) -> Optional[dict]:
-    """endOfFile, start and data of an AtomicReadFile-ACK."""
-    tags = _bacnet_tags(service_data)
-    if len(tags) < 3 or tags[0][:3] != (1, False, "value"):
-        return None
-    access = tags[1]
-    if access[2] != "open" or access[0] not in (0, 1):
-        return None
-    values = [tag for tag in tags[2:] if tag[2] == "value" and not tag[1]]
-    if not values:
-        return None
-    return {
-        "eof": bool(tags[0][3][0]),
-        "record": access[0] == 1,
-        "start": _bacnet_signed(values[0][3]),
-        "data": [tag[3] for tag in values[1:] if tag[0] == 6],
-    }
+def _cip_transfers(tcp_streams: TcpStreams) -> List[OtFileTransfer]:
+    out: List[OtFileTransfer] = []
+    for messages in _enip_messages(tcp_streams).values():
+        out.extend(_cip_flow_transfers(messages))
+    return out
+
+
+def _cip_flow_transfers(messages: List[_Pdu]) -> List[OtFileTransfer]:
+    out: List[OtFileTransfer] = []
+    files: Dict[Tuple[int, bool], _CipFile] = {}
+    reader = CipReader()
+    for message in messages:
+        reader.feed((*message.src, *message.dst), None, message.body, 0, message.packets)  # type: ignore[arg-type]
+    for x in reader.exchanges():  # those with an answer
+        if not x.request or x.path.cls != _CIP_FILE_CLASS:
+            continue
+        code, instance, status, request, data = x.service, x.path.instance or 0, x.status, x.data, x.answer
+        client, device = (x.client, x.client_port), (x.server, x.server_port)
+        packets = [*x.origin, *x.answer_origin]
+        download = code in (_CIP_START_DOWNLOAD, _CIP_DOWNLOAD)
+        key = (instance, download)
+        if code in (_CIP_START_UPLOAD, _CIP_START_DOWNLOAD, _CIP_CLEAR) and (status or code == _CIP_CLEAR):
+            action = {_CIP_START_UPLOAD: "upload", _CIP_START_DOWNLOAD: "download"}.get(code, "clear")
+            out.append(_cip_no_content(action, instance, client, device, packets, status))
+        elif code in (_CIP_START_UPLOAD, _CIP_START_DOWNLOAD):
+            if key in files:
+                out.append(_cip_finish(files[key]))
+            size = request[:4] if download else data[:4]
+            files[key] = _CipFile(
+                instance, client, device, download, int.from_bytes(size, "little") if len(size) == 4 else None,
+                packets=packets,
+            )
+        elif code in (_CIP_UPLOAD, _CIP_DOWNLOAD) and not status:
+            part = request if download else data
+            item = files.setdefault(key, _CipFile(instance, client, device, download, None))
+            item.packets.extend(packets)
+            if len(part) < 2:
+                continue
+            number, kind = part[0], part[1]
+            if number == item.number and item.parts:
+                item.parts.pop()  # asked for again
+            item.number = number
+            item.whole = kind in _CIP_LAST_PACKETS
+            item.parts.append(part[2:-2] if item.whole else part[2:])
+            if item.whole:
+                out.append(_cip_finish(files.pop(key)))
+    out.extend(_cip_finish(item) for item in files.values())
+    return out
+
+
+def _cip_name(instance: int) -> str:
+    return f"File Object instance {instance}" + (" (its EDS file)" if instance == 0xC8 else "")
+
+
+def _cip_no_content(
+    action: str, instance: int, client: Endpoint, device: Endpoint, packets: List[int], status: Optional[int]
+) -> OtFileTransfer:
+    outcome = f"refused, status 0x{status:02x}" if status else "accepted"
+    return OtFileTransfer(
+        protocol="CIP", operation=action, name=f"cip_file_{instance}.bin", src_ip=client[0], dst_ip=device[0],
+        src_port=client[1], dst_port=device[1], packets=sorted(set(packets)),
+        detail=f"{NO_CONTENT} CIP {action} of {_cip_name(instance)} ({outcome}); packets {_packets_text(packets)}",
+        to_device=action != "upload", refused=bool(status),
+    )
+
+
+def _cip_finish(item: _CipFile) -> OtFileTransfer:
+    size = sum(map(len, item.parts))
+    reasons = []
+    if not item.whole:
+        reasons.append("last packet not captured" if item.parts else "no data captured")
+    elif item.declared is None:
+        reasons.append("start of the transfer not captured")
+    elif item.declared != size:
+        reasons.append(f"{size:,} B carried but {item.declared:,} B announced")
+    what = f"CIP {'download to' if item.download else 'upload from'} the device of {_cip_name(item.instance)}"
+    if reasons:
+        what = f"{NOT_CARVED} {what}; {'; '.join(reasons)}"
+    else:
+        what += f"; {plural(len(item.parts), 'packet')}, {size:,} B carved"
+    what += f"; packets {_packets_text(item.packets)}"
+    sender, receiver = (item.client, item.device) if item.download else (item.device, item.client)
+    return OtFileTransfer(
+        protocol="CIP", operation="download" if item.download else "upload", name=f"cip_file_{item.instance}.bin",
+        src_ip=sender[0], dst_ip=receiver[0], src_port=sender[1], dst_port=receiver[1],
+        packets=sorted(set(item.packets)), size=item.declared if reasons else size,
+        payload=None if reasons else b"".join(item.parts), detail=what, to_device=item.download,
+    )
+
+
+# --- BACnet -------------------------------------------------------------------
+
+def _bacnet_says(sport: int, dport: int, payload: bytes) -> bool:
+    """Whether a datagram is a BACnet/IP message: on another port only one
+    whose length field is right, which devices get wrong."""
+    return bacnet_wire.opens(payload) and (bacnet_wire.PORT in (sport, dport) or bacnet_wire.length_is_right(payload))
 
 
 @dataclass
 class _BacnetRun:
-    """Consecutive reads (or writes) of one File object between two peers."""
+    """Reads, or writes, of one file one after the other."""
 
-    instance: int
+    file: bacnet_wire.FilePart
+    behind: str  # where the device is when a router stands between
     client: Endpoint
     server: Endpoint
     writing: bool
-    record: bool
-    pieces: Dict[int, List[bytes]] = field(default_factory=dict)
+    pieces: Dict[int, Tuple[int, List[bytes]]] = field(default_factory=dict)  # by request: a later one replaces what is there
     packets: List[int] = field(default_factory=list)
-    eof: bool = False
-    errors: int = 0
     requests: int = 0
-    last_start: Optional[int] = None
+    accepted: int = 0
+    refused: Dict[int, str] = field(default_factory=dict)  # by where the piece begins
+    unplaced: int = 0  # appended, and no captured answer says where
+    ends: bool = False
 
 
 def _bacnet_finish(run: _BacnetRun) -> OtFileTransfer:
     operation = "write" if run.writing else "read"
     reasons: List[str] = []
-    ordered: List[bytes] = []
-    position = 0
-    for start in sorted(run.pieces):
-        piece = run.pieces[start]
-        span = len(piece) if run.record else sum(len(chunk) for chunk in piece)
-        if start > position:
+    end = 0  # of what is there without a hole, in bytes or records
+    spans = [(start, start + (len(data) if run.file.records else sum(map(len, data)))) for start, data in run.pieces.values()]
+    for start, behind in sorted(spans):
+        if start > end:
             reasons.append("data does not run contiguously from the start of the file")
             break
-        if start < position:
-            if start + span > position:
-                reasons.append("overlapping file data")
-                break
-            continue  # repeated data already placed
-        ordered.extend(piece)
-        position += span
-    if not run.pieces:
+        end = max(end, behind)
+    there = {start for start, _behind in spans}
+    refused = [why for start, why in run.refused.items() if start not in there]
+    if refused:
+        reasons.append((f"{len(refused):,} pieces " if len(refused) > 1 else "") + f"refused ({refused[0]})")
+    if run.unplaced:
+        reasons.append("appended to a file whose content was not captured")
+    if not run.pieces and not reasons:
         reasons.append("no file data captured")
-    elif not run.writing and not run.eof:
+    elif run.pieces and not run.writing and not run.ends:
         reasons.append("end of file not reached")
-    if run.errors:
-        reasons.append(f"{run.errors} error response(s)")
+    if sum(len(piece) for _start, data in run.pieces.values() for piece in data) > MAX_FILE_BYTES:
+        reasons.append("larger than the carving limit")
     payload: Optional[bytes] = None
     if not reasons:
-        payload = b"".join(ordered)
-        if len(payload) > MAX_FILE_BYTES:
-            payload = None
-            reasons.append("larger than the carving limit")
-    if run.writing:
-        what = f"BACnet AtomicWriteFile (download to device) of File object {run.instance}"
+        if run.file.records:
+            records = {start + number: record for start, data in run.pieces.values() for number, record in enumerate(data)}
+            payload = b"".join(records[number] for number in range(end))
+        else:
+            content = bytearray(end)
+            for start, data in run.pieces.values():
+                piece = b"".join(data)
+                content[start:start + len(piece)] = piece
+            payload = bytes(content)
+    what = f"BACnet file {operation}, file {run.file.file}" + (f" of {run.behind}" if run.behind else "")
+    if payload is not None:
+        what += f"; {plural(run.requests, 'request')}, " + (f"{len(payload):,} B carved" if payload else "empty file (0 B)")
     else:
-        what = f"BACnet AtomicReadFile (upload from device) of File object {run.instance}"
-    what += f" ({'record' if run.record else 'stream'} access, {run.requests} request(s))"
-    if payload == b"":
-        what += "; empty file (0 B)"
-    elif payload is not None:
-        what += f"; {len(payload)} B carved"
-    else:
-        what = f"{NOT_CARVED} {what}; {'; '.join(dict.fromkeys(reasons))}"
+        what = f"{NOT_CARVED} {what}; {'; '.join(reasons)}"
     what += f"; packets {_packets_text(run.packets)}"
     sender, receiver = (run.client, run.server) if run.writing else (run.server, run.client)
-    first = min(run.packets) if run.packets else 0
     return OtFileTransfer(
         protocol="BACnet",
         operation=operation,
-        name=f"bacnet_file_{run.instance}_{operation}_{first}.bin",
+        name=f"bacnet_file_{run.file.file}_{operation}_{min(run.packets)}.bin",
         src_ip=sender[0],
         dst_ip=receiver[0],
         src_port=sender[1],
@@ -1386,94 +1447,75 @@ def _bacnet_finish(run: _BacnetRun) -> OtFileTransfer:
         size=len(payload) if payload is not None else None,
         payload=payload,
         detail=what,
+        to_device=run.writing,
+        refused=bool(refused) and not run.accepted,
     )
 
 
 def _bacnet_transfers(udp_packets: UdpPackets) -> List[OtFileTransfer]:
-    """AtomicReadFile/AtomicWriteFile requests matched to their ACKs by
-    invoke id (segmented APDUs joined first). A run of reads or writes of one
-    File object is one transfer; it starts over when position 0 is asked
-    for again."""
-    out: List[OtFileTransfer] = []
-    pending: Dict[Tuple[Endpoint, Endpoint, int], Tuple[int, dict]] = {}
-    segments: Dict[Tuple[Endpoint, Endpoint, int, int], Dict[int, Tuple[bytes, int]]] = {}
-    runs: Dict[Tuple[Endpoint, Endpoint, int, bool], _BacnetRun] = {}
-
-    def run_for(client: Endpoint, server: Endpoint, request: dict, writing: bool) -> _BacnetRun:
-        key = (client, server, request["instance"], writing)
-        run = runs.get(key)
-        restart = run is not None and bool(run.pieces) and request["start"] == 0
-        if run is None or restart or run.record != request["record"]:
-            if run is not None:
-                out.append(_bacnet_finish(run))
-            run = _BacnetRun(request["instance"], client, server, writing, request["record"])
-            runs[key] = run
-        return run
-
+    """AtomicReadFile and AtomicWriteFile requests with their answers. Those
+    for one file of one device are one transfer; it starts over when the
+    start of the file is asked for again."""
+    transfers: List[_BacnetRun] = []
+    running: Dict[tuple, _BacnetRun] = {}
+    asked: Dict[tuple, Tuple[bacnet_wire.FilePart, _BacnetRun, int, bool]] = {}  # with the request's place in the run, and whether it was answered
+    segments = bacnet_wire.Segments()
     for src, dst, sport, dport, payload, idx in udp_packets:
-        if _BACNET_PORT not in (sport, dport):
+        message = bacnet_wire.read(payload) if _bacnet_says(sport, dport, payload) else None
+        if message is None or message.layer != "application":
             continue
-        apdu = _bacnet_apdu(payload)
-        if not apdu or len(apdu) < 3:
-            continue
-        pdu_type = apdu[0] >> 4
         sender, receiver = (src, sport), (dst, dport)
-        if pdu_type in (0, 3):  # Confirmed-Request / Complex-ACK
-            segmented = bool(apdu[0] & 0x08)
-            more = bool(apdu[0] & 0x04)
-            invoke = apdu[2] if pdu_type == 0 else apdu[1]
-            head = (5 if segmented else 3) if pdu_type == 0 else (4 if segmented else 2)
-            if len(apdu) <= head or apdu[head] not in (_ATOMIC_READ_FILE, _ATOMIC_WRITE_FILE):
+        whole = segments.whole((sender, receiver, message.to, message.sender), message, idx)
+        if whole is None:
+            continue
+        message, packets = whole
+        if message.kind == bacnet_wire.REQUEST:
+            key = (sender, receiver, message.to, message.number)
+            before = asked.pop(key, None)
+            part, writing = bacnet_wire.file_part(message), message.service == 7
+            if part is None:
                 continue
-            service = apdu[head]
-            body = apdu[head + 1 :]
-            packets = [idx]
-            if segmented:
-                seq = apdu[head - 2]
-                key = (sender, receiver, invoke, pdu_type)
-                parts = segments.setdefault(key, {})
-                parts[seq] = (body, idx)
-                if more or any(n not in parts for n in range(seq)):
-                    continue
-                segments.pop(key, None)
-                body = b"".join(parts[n][0] for n in range(seq + 1))
-                packets = [parts[n][1] for n in range(seq + 1)]
-            if pdu_type == 0:
-                request = _bacnet_file_request(body)
-                if request is None:
-                    continue
-                writing = service == _ATOMIC_WRITE_FILE
-                pending[(sender, receiver, invoke)] = (service, request)
-                run = run_for(sender, receiver, request, writing)
-                run.requests += 1
-                run.packets.extend(packets)
-                run.last_start = request["start"]
-                if writing and request["start"] >= 0 and request["data"]:
-                    run.pieces.setdefault(request["start"], request["data"])
+            place = (*key[:3], part.file, writing)
+            run = running.get(place)
+            if before is not None and before[1] is run and before[2] == run.requests and before[0] == part:
+                run.packets.extend(packets)  # sent again: the client did not get the answer
+                asked[key] = part, run, run.requests, False
                 continue
-            entry = pending.pop((receiver, sender, invoke), None)
-            if entry is None or entry[0] != service:
-                continue
-            run = runs.get((receiver, sender, entry[1]["instance"], service == _ATOMIC_WRITE_FILE))
-            if run is None:
-                continue
+            if run is None or run.file.records != part.records or (part.start == 0 and run.pieces):
+                run = running[place] = _BacnetRun(part, message.to, sender, receiver, writing)
+                transfers.append(run)
+            run.requests += 1
             run.packets.extend(packets)
-            if service == _ATOMIC_READ_FILE:
-                ack = _bacnet_read_ack(body)
-                if ack is None:
-                    continue
-                if ack["data"] and ack["start"] >= 0:
-                    run.pieces.setdefault(ack["start"], ack["data"])
-                if ack["eof"]:
-                    run.eof = True
-        elif pdu_type in (5, 6, 7):  # Error / Reject / Abort
-            entry = pending.pop((receiver, sender, apdu[1]), None)
-            if entry is None:
-                continue
-            run = runs.get((receiver, sender, entry[1]["instance"], entry[0] == _ATOMIC_WRITE_FILE))
-            if run is not None:
-                run.errors += 1
-                run.packets.append(idx)
-    for run in runs.values():
-        out.append(_bacnet_finish(run))
-    return out
+            asked[key] = part, run, run.requests, False
+            if writing and part.data:  # written, unless the device says otherwise
+                if part.start >= 0:
+                    run.pieces[run.requests] = part.start, part.data
+                else:
+                    run.unplaced += 1
+            continue
+        if message.asks or message.kind == bacnet_wire.SEGMENT:
+            continue
+        key = (receiver, sender, message.sender, message.number)
+        if key not in asked or asked[key][3]:
+            continue
+        part, run, number, _answered = asked[key]
+        asked[key] = part, run, number, True
+        run.packets.extend(packets)
+        refusal, answer = bacnet_wire.refusal(message)[0], bacnet_wire.file_part(message)
+        if refusal:
+            run.refused[part.start] = refusal
+            if run.writing and part.start < 0:
+                run.unplaced -= 1
+            run.pieces.pop(number, None)
+            continue
+        run.accepted += 1
+        if answer is None or answer.start < 0:
+            continue
+        if not run.writing:
+            run.ends = run.ends or answer.ends
+            if answer.data:
+                run.pieces[number] = answer.start, answer.data
+        elif part.start < 0 and part.data:
+            run.unplaced -= 1
+            run.pieces[number] = answer.start, part.data
+    return [_bacnet_finish(run) for run in transfers]

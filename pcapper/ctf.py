@@ -1,663 +1,356 @@
+"""Flags of capture-the-flag challenges ("flag{...}", "picoCTF{...}") wherever a
+capture holds one: in clear in any layer, also in a frame's padding, a packet's
+comment or a file that was carried; under Base64, hex, percent signs, ROT13 and
+the like, several of them deep; and in pieces, over segments, datagrams, the
+names of DNS queries or one header field of many packets."""
+
 from __future__ import annotations
 
 import base64
 import binascii
+import codecs
+import io
 import re
 import urllib.parse
-from collections import Counter
+import zipfile
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Iterator, Optional
 
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .utils import dns_questions, extract_packet_endpoints, fan_out, memoize_analysis, safe_float
-from .utils import is_public_ip as _is_public_ip
+from .files import FileArtifact, _safe_decompress, analyze_files
+from .lite import UNSUPPORTED, LitePacket, frame_bytes
+from .pcap_cache import PcapMeta
+from .payloads import Line, Payloads, TextLines
+from .utils import fan_out, memoize_analysis, safe_float, transport_of
 
-try:
-    from scapy.layers.dns import DNS, DNSQR, DNSRR  # type: ignore
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    DNS = None  # type: ignore
-    DNSQR = None  # type: ignore
-    DNSRR = None  # type: ignore
-    Raw = None  # type: ignore
-
-
-FLAG_PATTERNS = [
-    re.compile(r"(flag\{[^}]{4,512}\})", re.IGNORECASE),
-    re.compile(r"(ctf\{[^}]{4,512}\})", re.IGNORECASE),
-    re.compile(r"(htb\{[^}]{4,512}\})", re.IGNORECASE),
-    re.compile(r"(picoCTF\{[^}]{4,512}\})", re.IGNORECASE),
-]
-
-FILE_HINT_PATTERNS = [
-    re.compile(r"(flag\.txt)$", re.IGNORECASE),
-    re.compile(r"(root\.txt)$", re.IGNORECASE),
-    re.compile(r"(user\.txt)$", re.IGNORECASE),
-    re.compile(r"(proof\.txt)$", re.IGNORECASE),
-    re.compile(r"(\bflag\b)", re.IGNORECASE),
-    re.compile(r"(\bctf\b)", re.IGNORECASE),
-]
-
-SECRETISH_PATTERNS = [
-    re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-]
-
-HTTP_METHOD_RE = re.compile(
-    r"^(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD|TRACE|CONNECT)\s+([^\s]+)", re.IGNORECASE
+# The words of the common ones, whatever comes before "CTF"; and any name in
+# capitals in front of what a flag is made of. Not a rule of a style sheet
+# (".flag{color:red}").
+FLAG_PATTERNS = (
+    re.compile(r"(?<![.#])((?:(?<![A-Za-z0-9])[A-Za-z0-9_]{1,15})?ctf\{[^}\r\n\x00]{4,512}\}|(?<![.#])(?:flag|htb|thm)\{[^}\r\n\x00]{4,512}\})",
+               re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9.#$\\])([A-Z]{3,12}[0-9]{0,4}\{(?=[^}]*[A-Za-z0-9]_[A-Za-z0-9])[A-Za-z0-9_!?@$.-]{8,120}\})"),
 )
-GENERIC_TOKEN_RE = re.compile(r"[A-Za-z0-9%+/=_:.-]{10,}")
-HTTP_BASIC_AUTH_RE = re.compile(
-    r"(?im)^authorization:\s*basic\s+([A-Za-z0-9+/=]{8,})\s*$"
-)
-HTTP_CRED_PARAM_RE = re.compile(
-    r"(?i)\b(pass(?:word|wd|phrase)?|psk|wpa(?:2)?passphrase|key)\s*=\s*([^&\s;]{1,160})"
-)
-PLAUSIBLE_CRED_PAIR_RE = re.compile(r"^[A-Za-z0-9_.@\-]{1,64}:[^\s:]{1,96}$")
+_STYLE_RE = re.compile(r"\{\s*[\w-]{3,30}\s*:\s*[^}]*(?:;|\d(?:px|em|%)|#[0-9a-f]{3,6}|auto|none|bold|block|left|right|center)", re.IGNORECASE)
+_CODE_SIGNS = frozenset(";:,(\"'<>[]#=")
+_JOINED_RE = re.compile(r"[^ _]_[A-Za-z0-9]")
+_WORD_RE = re.compile(r"[A-Za-z0-9%+/=_:.-]{10,}")
+_PARAM_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,40}=([^=].*)$")  # not the padding of Base64
+_HINT_RE = re.compile(r"(?i)(?:^|[\\/])(?:flag|root|user|proof)\.txt$|(?<![a-z])(?:flag|ctf)(?![a-z])")
+_NAMES = {"param": "", "url": "percent signs", "hex": "hex", "b64": "Base64", "b64url": "Base64", "b32": "Base32", "rot13": "ROT13",
+          "reversed": "backwards"}
+_DEEP = 3
+_MOST_TOKENS = 2_000_000
+_MOST_FLOWS, _MOST_FIELDS = 50_000, 1 << 20
+_MOST_INSIDE = 64 << 20  # bytes read out of one archive
 
 
-def _pattern_name(pattern: re.Pattern[str]) -> str:
-    text = pattern.pattern.lower()
-    if "flag\\{" in text:
-        return "flag{}"
-    if "ctf\\{" in text:
-        return "ctf{}"
-    if "htb\\{" in text:
-        return "htb{}"
-    if "picoctf\\{" in text:
-        return "picoctf{}"
-    return "ctf-pattern"
-
-
-@dataclass(frozen=True)
-class CtfHit:
-    src_ip: str
-    dst_ip: str
-    protocol: str
-    context: str
+@dataclass
+class FlagHit:
+    flag: str
+    how: str = "in clear"
+    where: str = ""  # a file, or the part of the packets that held it
+    count: int = 0
+    src: str = ""
+    src_port: int = 0
+    dst: str = ""
+    dst_port: int = 0
+    protocol: str = ""
+    packet: int = 0
+    first_seen: Optional[float] = None
+    capture: str = ""  # its file name: a packet number means nothing without it
 
 
 @dataclass(frozen=True)
 class CtfSummary:
     path: Path
-    total_packets: int
-    hits: list[CtfHit]
-    decoded_hits: list[str]
-    token_counts: Counter[str]
-    file_hints: list[str]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    confidence_counts: Counter[str] = field(default_factory=Counter)
-    candidate_findings: list[dict[str, object]] = field(default_factory=list)
-    deterministic_checks: dict[str, list[str]] = field(default_factory=dict)
-    timeline: list[dict[str, object]] = field(default_factory=list)
-    false_positive_context: list[str] = field(default_factory=list)
+    total_packets: int = 0
+    flags: list[FlagHit] = field(default_factory=list)
+    file_hints: list[str] = field(default_factory=list)  # files named like a challenge's
+    sealed: Counter[str] = field(default_factory=Counter)  # what is encrypted, and so not searched
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _extract_payload(pkt) -> bytes:
-    if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
+def _is_flag(text: str) -> bool:
+    """Its word in one case, and more letters than signs in it. Several kinds of
+    the signs that code is made of only where underscores join its words: neither
+    a rule of a style sheet nor scrambled code is one."""
+    word, _, inside = text.partition("{")
+    regular = word[-3:].isupper() or word[-3:].islower()
+    signs = {"(" if char == ")" else char for char in inside[:-1] if not (char.isalnum() or char in "_- ")}
+    joined = " " not in inside and bool(_JOINED_RE.search(inside))
+    return (regular and not _STYLE_RE.search(text) and (joined or len(signs & _CODE_SIGNS) < 2)
+            and sum(not (char.isalnum() or char in "_- ") for char in inside[:-1]) * 3 <= len(inside))
+
+
+def flags_in(text: str) -> list[str]:
+    """The flags that a text holds in clear."""
+    if "{" not in text:
+        return []
+    found = [flag for flag in FLAG_PATTERNS[0].findall(text) if _is_flag(flag)]
+    return found + [flag for flag in FLAG_PATTERNS[1].findall(text) if not any(flag in known or known in flag for known in found)]
+
+
+# --- Decoding ---------------------------------------------------------------
+
+
+def _printable(data: bytes) -> str:
+    """Text that may hold a flag, or be encoded once more."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+        return text if flags_in(text) else ""
+    return text if text.isprintable() or flags_in(text) else "".join(char if char.isprintable() else " "
+                                                                     for char in text) if text.strip().isprintable() else ""
+
+
+def _layers(value: str) -> Iterator[tuple[str, str]]:
+    """(name of the encoding, what is under it)."""
+    param = _PARAM_VALUE_RE.match(value)
+    if param:
+        yield "param", param.group(1)
+    if "%" in value:
+        yield "url", urllib.parse.unquote(value)
+    if len(value) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", value):
+        yield "hex", _printable(binascii.unhexlify(value))
+    if len(value) >= 8 and re.fullmatch(r"[A-Za-z0-9_+/-]+={0,2}", value) and len(value.rstrip("=")) % 4 != 1:
+        text = value.rstrip("=")
+        padded = text + "=" * (-len(text) % 4)
+        for name, decode in (("b64", base64.b64decode), ("b64url", base64.urlsafe_b64decode)):
+            if (name == "b64") == (not set("-_") & set(text)):
+                yield name, _printable(decode(padded))
+    if len(value) >= 16 and re.fullmatch(r"[A-Z2-7]+=*", value):
         try:
-            return bytes(pkt[Raw].load)  # type: ignore[index]
-        except Exception:
-            return b""
-    if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-        try:
-            return bytes(pkt[TCP].payload)  # type: ignore[index]
-        except Exception:
-            return b""
-    if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-        try:
-            return bytes(pkt[UDP].payload)  # type: ignore[index]
-        except Exception:
-            return b""
-    return b""
+            text = value.rstrip("=")
+            yield "b32", _printable(base64.b32decode(text + "=" * (-len(text) % 8)))
+        except binascii.Error:
+            pass
 
 
-def _lite_view(record: LitePacket) -> Optional[tuple[str, bytes]]:
-    """``(_proto_label, _extract_payload)`` of a lite record whose only TCP/UDP
-    layer carries a ``Raw`` payload or nothing, from its bytes: the Raw load
-    (padding-stripped), or without a Raw layer ``bytes(transport.payload)``,
-    i.e. the Ethernet padding behind an empty segment -- scanned like any
-    payload, and it runs into the flow's tail. Such a record has no DNS layer.
-    None when only scapy can tell."""
-    l4 = record.lite_l4()
-    if l4 is None or l4 is UNSUPPORTED or l4[5] < 0:
-        return None
-    label = f"{'TCP' if l4[0] else 'UDP'}/{l4[2]}"
-    if l4[6] > l4[5]:
-        return label, record.original[l4[5] : l4[6]]
-    return label, record.original[l4[7] :]
-
-
-# ``key=value`` with a real value (not just base64 ``=`` padding).
-_PARAM_VALUE_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,40}=([^=].*)$")
-
-
-def _iter_decode_candidates(token: str, max_depth: int = 3) -> list[tuple[str, str]]:
+def _iter_decode_candidates(token: str, max_depth: int = _DEEP) -> list[tuple[str, str]]:
+    """What a token can stand for, with the way there ("raw -> param -> b64")."""
     queue: list[tuple[str, str, int]] = [(token, "raw", 0)]
-    seen: set[str] = {token}
-    out: list[tuple[str, str]] = []
-
-    while queue:
+    seen, out = {token}, []
+    while queue and len(out) < 24:
         value, chain, depth = queue.pop(0)
         out.append((value, chain))
-        if depth >= max_depth:
-            continue
+        if depth < max_depth:
+            for name, inner in _layers(value):
+                if inner and inner not in seen:
+                    seen.add(inner)
+                    queue.append((inner, f"{chain} -> {name}", depth + 1))
+    return out
 
-        # A ``key=value`` token (query string, form body, cookie): decode the
-        # value on its own -- ``d=<base64>`` never decodes as one string.
-        param = _PARAM_VALUE_RE.match(value)
-        if param and param.group(1) not in seen:
-            seen.add(param.group(1))
-            queue.append((param.group(1), f"{chain}->param", depth + 1))
 
-        # URL decode
+def _way(chain: str) -> str:
+    """The way to a flag in words, the outermost encoding last."""
+    names = [_NAMES[name] for name in chain.split(" -> ")[1:] if _NAMES[name]]
+    return " in ".join(reversed(names)) or "in clear"
+
+
+def _turned(text: str) -> Iterator[tuple[str, str]]:
+    """The same text by ROT13 and backwards, where that can make a flag."""
+    if "{" in text and re.search(r"(?i)(?:synt|pgs|ugo|guz)\{", text):
+        yield "ROT13", codecs.decode(text, "rot13")
+    if "}" in text and re.search(r"(?i)\{(?:galf|ftc|bth|mht)", text):
+        yield "backwards", text[::-1]
+
+
+# --- Reading a capture ------------------------------------------------------
+
+
+class _Lines(TextLines):
+    names = True
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.hits: dict[tuple[str, str, str], FlagHit] = {}
+        self.known: set[str] = set()  # tokens that hold nothing
+        self.outside: dict[str, FlagHit] = {}  # in a frame, whatever part of it
+        self.fields: dict[tuple, dict[str, bytearray]] = {}  # what one field of many packets spells
+        self.starts: dict[tuple, tuple[int, Optional[float]]] = {}
+        self.labels: dict[tuple, list[str]] = defaultdict(list)  # the first label of DNS names, by the rest of them
+
+    def add(self, flag: str, how: str, ends: tuple, packet: int, ts: Optional[float], where: str = "") -> None:
+        row = self.hits.get((flag, how, where))
+        if row is None:
+            row = self.hits[flag, how, where] = FlagHit(flag, how, where, 0, *ends, packet, ts)
+        row.count += 1
+
+    def text(self, text: str, ends: tuple, packet: int, ts: Optional[float], where: str = "") -> None:
+        """Look for flags in a text, as it is and under what it is encoded in."""
+        for flag in flags_in(text):
+            self.add(flag, "in clear", ends, packet, ts, where)
+        for how, turned in _turned(text):
+            for flag in flags_in(turned):
+                self.add(flag, how, ends, packet, ts, where)
+        tokens = _WORD_RE.findall(text)
+        tokens += [part for token in tokens if "." in token for part in token.split(".") if len(part) >= 10]  # a label of a name
+        for token in tokens:
+            if token in self.known or len(token) > 1 << 16:
+                continue
+            nothing = True
+            for value, chain in _iter_decode_candidates(token)[1:]:
+                for flag in flags_in(value):
+                    nothing = False
+                    if flag not in text:
+                        self.add(flag, _way(chain), ends, packet, ts, where)
+            if nothing and len(self.known) < _MOST_TOKENS:
+                self.known.add(token)
+
+    def line(self, line: Line) -> None:
+        self.text(line.text, line.ends, line.packet, line.ts)
+        if 53 in (line.ends[1], line.ends[3]) and " " not in line.text and "." in line.text:
+            first, _, rest = line.text.partition(".")
+            said = self.labels[line.ends[0], line.ends[2], rest]
+            if len(said) < 10_000 and (not said or said[-1] != first):
+                said.append(first)
+            self.starts.setdefault((line.ends[0], line.ends[2], rest), (line.packet, line.ts))
+
+    def frame(self, pkt: object, number: int) -> None:
+        """What stands outside of the payloads, and what a field of the headers
+        spells from packet to packet."""
+        data, linktype = frame_bytes(pkt)
+        for text in getattr(pkt, "comments", None) or ():
+            said = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+            self.text(said, ("", 0, "", 0, ""), number, safe_float(getattr(pkt, "time", None)), "packet comment")
+        if b"{" in data and b"}" in data:
+            for flag in flags_in(data.decode("latin-1")):
+                if flag not in self.outside:
+                    ts = safe_float(getattr(pkt, "time", None))
+                    found = transport_of(pkt)
+                    ends = (found[1], found[3], found[2], found[4], "TCP" if found[0] else "UDP") if found else ("", 0, "", 0, "")
+                    self.outside[flag] = FlagHit(flag, "in clear", "outside of the payload", 1, *ends, number, ts)
+        record = pkt if type(pkt) is LitePacket else LitePacket(data, linktype, ("us", 0, 0), len(data))
+        l3, l4 = record.headers()[1:]
+        if l3 in (None, UNSUPPORTED) or l3[0] != 4 or l4 is UNSUPPORTED:
+            return
+        at, ends = l3[1], record.lite_endpoints()
+        protocol = "ICMP" if data[at - 3] == 1 else "TCP" if l4 and l4[0] else "UDP" if l4 else str(data[at - 3])
+        key = (*ends, protocol)
+        fields = self.fields.get(key)
+        if fields is None:
+            if len(self.fields) >= _MOST_FLOWS:
+                return
+            fields = self.fields[key] = defaultdict(bytearray)
+            self.starts[key] = (number, safe_float(getattr(pkt, "time", None)))
+        said = {"IP identifier": data[at - 8 : at - 6], "TTL": data[at - 4 : at - 3]}
+        if l4:
+            said["source port"], said["destination port"] = l4[1].to_bytes(2, "big"), l4[2].to_bytes(2, "big")
+            if not l4[0]:
+                said["payload"] = record.wire_payload()[0]
+        elif protocol == "ICMP":
+            said["payload"], said["ICMP sequence number"] = data[at + 16 :], data[at + 14 : at + 16]
+            said["length"] = min(len(data) - at - 16, 255).to_bytes(1, "big") if len(data) >= at + 16 else b""
+        for name, part in said.items():
+            row = fields[name]
+            if len(row) < _MOST_FIELDS:
+                row += part
+
+    def finish(self) -> None:
+        known = {flag for flag, _how, _where in self.hits}
+        for flag, hit in self.outside.items():
+            if not any(flag in other or other in flag for other in known):
+                self.hits[flag, hit.how, hit.where] = hit
+                known.add(flag)
+        for key, fields in self.fields.items():
+            packet, ts = self.starts[key]
+            ends = (key[0], 0, key[1], 0, key[2])
+            for name, said in fields.items():
+                for part, text in self._spelled(name, bytes(said)):
+                    before = len(self.hits)
+                    if name == "payload":
+                        self._pieces(text, ends, packet, ts, known, "payloads of several packets")
+                    else:
+                        for flag in flags_in(text):
+                            self.add(flag, "one character a packet", ends, packet, ts, f"{part}{name}")
+                    if len(self.hits) > before:
+                        break
+        for key, labels in self.labels.items():
+            if len(labels) > 1:
+                self._pieces("".join(labels), (key[0], 0, key[1], 53, "DNS"), *self.starts[key], known, f"names under {key[2]}")
+
+    def _pieces(self, text: str, ends: tuple, packet: int, ts: Optional[float], known: set[str], where: str) -> None:
+        """A text put together: only what isn't whole in one of its parts."""
+        found = _Reader()
+        found.text(text, ends, packet, ts, where)
+        for key, hit in found.hits.items():
+            if key[0] not in known:
+                self.hits.setdefault(key, hit)
+
+    @staticmethod
+    def _spelled(name: str, said: bytes) -> Iterator[tuple[str, str]]:
+        if name in ("payload", "TTL", "length"):
+            yield "", said.decode("latin-1")
+        elif b"{" in said:
+            for part, text in (("", said), ("low byte of the ", said[1::2]), ("high byte of the ", said[::2])):
+                yield part, text.decode("latin-1")
+
+
+def _inside(name: str, content: bytes) -> Iterator[tuple[str, bytes]]:
+    """A file's content, and that of what it packs."""
+    yield name, content
+    if content[:4] == b"PK\x03\x04":
         try:
-            url_dec = urllib.parse.unquote(value)
-            if url_dec and url_dec != value and url_dec not in seen:
-                seen.add(url_dec)
-                queue.append((url_dec, f"{chain}->url", depth + 1))
-        except Exception:
-            pass
-
-        # Hex decode
-        try:
-            if len(value) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", value):
-                hex_dec = binascii.unhexlify(value).decode("utf-8", errors="ignore")
-                if hex_dec and hex_dec not in seen:
-                    seen.add(hex_dec)
-                    queue.append((hex_dec, f"{chain}->hex", depth + 1))
-        except Exception:
-            pass
-
-        # Base64 decode (std/urlsafe)
-        if len(value) >= 8 and re.fullmatch(r"[A-Za-z0-9_+/=-]+", value):
-            for decoder_name, decoder in (
-                ("b64", base64.b64decode),
-                ("b64url", base64.urlsafe_b64decode),
-            ):
-                try:
-                    padded = value + ("=" * (-len(value) % 4))
-                    dec = decoder(padded).decode("utf-8", errors="ignore")
-                    if dec and dec not in seen:
-                        seen.add(dec)
-                        queue.append((dec, f"{chain}->{decoder_name}", depth + 1))
-                except Exception:
-                    pass
-
-    # Bound returned candidates to avoid pathological payloads.
-    return out[:24]
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                room = _MOST_INSIDE
+                for member in archive.infolist():
+                    if member.flag_bits & 1 or member.file_size > room or member.is_dir():
+                        continue
+                    room -= member.file_size
+                    yield f"{name}: {member.filename}", archive.read(member)
+        except Exception:  # noqa: BLE001 -- a damaged archive has no members
+            return
+    elif content[:2] == b"\x1f\x8b":
+        yield f"{name}, unpacked", _safe_decompress(content, "gzip", _MOST_INSIDE)
 
 
-def _is_secretish_token(value: str) -> bool:
-    if any(pattern.search(value) for pattern in SECRETISH_PATTERNS):
-        return True
-    if len(value) >= 32 and value.lower().startswith(
-        ("ghp_", "glpat-", "xoxb-", "xoxp-", "sk_")
-    ):
-        return True
-    return False
-
-
-def _candidate_score(
-    value: str, chain: str, source: str, external: bool, reassembled: bool
-) -> tuple[int, str]:
-    score = 0
-    lower = value.lower()
-
-    matched = any(pattern.search(value) for pattern in FLAG_PATTERNS)
-    if matched:
-        score += 4
-    if chain != "raw":
-        score += 1
-    if source == "dns":
-        score += 1
-    if source == "http":
-        score += 1
-    if external:
-        score += 1
-    if reassembled:
-        score += 1
-    if PLAUSIBLE_CRED_PAIR_RE.fullmatch(value):
-        score += 3
-    if any(
-        marker in lower
-        for marker in (
-            "passphrase=",
-            "password=",
-            "passwd=",
-            "pwd=",
-            "psk=",
-            "wpa2passphrase=",
-        )
-    ):
-        score += 2
-    if _is_secretish_token(value) and not matched:
-        score -= 2
-    if any(prefix in lower for prefix in ("flag{", "ctf{", "htb{", "picoctf{")):
-        score += 2
-
-    if score >= 6:
-        return score, "high"
-    if score >= 3:
-        return score, "medium"
-    return score, "low"
-
-
-def _proto_label(pkt) -> str:
-    if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-        try:
-            dport = int(pkt[TCP].dport)  # type: ignore[index]
-            return f"TCP/{dport}"
-        except Exception:
-            return "TCP"
-    if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-        try:
-            dport = int(pkt[UDP].dport)  # type: ignore[index]
-            return f"UDP/{dport}"
-        except Exception:
-            return "UDP"
-    return "OTHER"
+def _in_files(read: _Reader, artifacts: Iterable[FileArtifact]) -> list[str]:
+    """Flags in what was carried, where the packets don't show them in clear;
+    returns the files named like one of a challenge."""
+    hints = []
+    for item in artifacts:
+        ends = (item.src_ip, item.src_port or 0, item.dst_ip, item.dst_port or 0, item.protocol)
+        if item.filename and _HINT_RE.search(item.filename):
+            hints.append(f"{item.filename} {item.src_ip} -> {item.dst_ip} {item.protocol}")
+        for name, content in _inside(item.filename or "file", item.payload or b""):
+            found = _Reader()
+            for text in (content.decode("latin-1"), content.decode("utf-16-le", "ignore") if content[1:2] == b"\0" or content[:2] == b"\xff\xfe"
+                         else ""):
+                found.text(text, ends, item.packet_index, item.ts, f"file {name}")
+            known = {flag for flag, _how, _where in read.hits}
+            for key, hit in found.hits.items():
+                if key[0] not in known:
+                    read.hits[key] = hit
+    return list(dict.fromkeys(hints))
 
 
 @fan_out
 @memoize_analysis
-def analyze_ctf(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> CtfSummary:
-    total_packets = 0
-    hits: list[CtfHit] = []
-    decoded_hits: list[str] = []
-    token_counts: Counter[str] = Counter()
-    file_hints: list[str] = []
-    errors: list[str] = []
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    confidence_counts: Counter[str] = Counter()
-    candidate_findings: list[dict[str, object]] = []
-    timeline: list[dict[str, object]] = []
-    false_positive_context: list[str] = []
-    source_counts: Counter[str] = Counter()
-    destination_counts: Counter[str] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    token_to_sources: dict[str, set[str]] = {}
-    token_to_dests: dict[str, set[str]] = {}
-    flow_text_tail: dict[tuple[str, str, str], str] = {}
-    seen_finding_keys: set[tuple[str, int, str, str]] = set()
-
-    deterministic_checks: dict[str, list[str]] = {
-        "flag_wrapper_pattern_present": [],
-        "decoded_wrapper_pattern_present": [],
-        "multi_source_corroboration": [],
-        "stream_reassembled_match": [],
-        "external_replay_exfil_behavior": [],
-        "challenge_file_hint_correlation": [],
-        "likely_secret_not_flag": [],
-        "credential_pattern_present": [],
-        "passphrase_parameter_present": [],
-    }
-
-    def _record_candidate(
-        *,
-        value: str,
-        decode_chain: str,
-        source: str,
-        context: str,
-        packet_number: int,
-        ts: Optional[float],
-        src_ip: str,
-        dst_ip: str,
-        protocol: str,
-        reassembled: bool = False,
-    ) -> None:
-        if not value.strip():
-            return
-        external = _is_public_ip(dst_ip)
-        score, confidence = _candidate_score(
-            value, decode_chain, source, external, reassembled
-        )
-        key = (value[:96], packet_number, src_ip, dst_ip)
-        if key in seen_finding_keys:
-            return
-        seen_finding_keys.add(key)
-
-        confidence_counts[confidence] += 1
-        source_counts[src_ip] += 1
-        destination_counts[dst_ip] += 1
-        protocol_counts[protocol] += 1
-
-        normalized = value.strip().lower()
-        token_to_sources.setdefault(normalized, set()).add(src_ip)
-        token_to_dests.setdefault(normalized, set()).add(dst_ip)
-
-        finding = {
-            "candidate": value,
-            "normalized": normalized[:120],
-            "score": score,
-            "confidence": confidence,
-            "decode_chain": decode_chain,
-            "source": source,
-            "reassembled": reassembled,
-            "packet": packet_number,
-            "ts": ts,
-            "src": src_ip,
-            "dst": dst_ip,
-            "protocol": protocol,
-            "context": context[:180],
-        }
-        candidate_findings.append(finding)
-        timeline.append(
-            {
-                "ts": ts,
-                "event": "candidate",
-                "candidate": value[:80],
-                "confidence": confidence,
-                "src": src_ip,
-                "dst": dst_ip,
-                "protocol": protocol,
-                "packet": packet_number,
-            }
-        )
-
-        if _is_secretish_token(value) and not any(
-            pattern.search(value) for pattern in FLAG_PATTERNS
-        ):
-            deterministic_checks["likely_secret_not_flag"].append(
-                f"pkt={packet_number} {src_ip}->{dst_ip} token looked secret-like (not CTF wrapper)"
-            )
-            false_positive_context.append(
-                f"Likely secret-like token (downranked): pkt={packet_number} {src_ip}->{dst_ip} {value[:40]}"
-            )
-
-        for pattern in FLAG_PATTERNS:
-            m = pattern.search(value)
-            if not m:
-                continue
-            matched_value = m.group(1)
-            token_counts[matched_value] += 1
-            hits.append(
-                CtfHit(
-                    src_ip=src_ip,
-                    dst_ip=dst_ip,
-                    protocol=protocol,
-                    context=matched_value,
-                )
-            )
-            deterministic_checks["flag_wrapper_pattern_present"].append(
-                f"pkt={packet_number} {_pattern_name(pattern)} {src_ip}->{dst_ip}"
-            )
-            if decode_chain != "raw":
-                decoded_hits.append(value)
-                deterministic_checks["decoded_wrapper_pattern_present"].append(
-                    f"pkt={packet_number} {_pattern_name(pattern)} via {decode_chain}"
-                )
-
-    # Read from disk, records come lite: the protocol label and payload of
-    # most are read from their bytes instead of a dissection.
-    for pkt_index, pkt in enumerate(
-        iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True),
-        start=1,
-    ):
-        total_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-        if not src_ip or not dst_ip:
-            continue
-
-        view = _lite_view(pkt) if type(pkt) is LitePacket else None
-        if view is not None:
-            protocol, payload = view
-        else:
-            if type(pkt) is LitePacket:
-                pkt = pkt.materialize()
-            protocol = _proto_label(pkt)
-
-            payload = _extract_payload(pkt)
-        if not payload:
-            continue
-        text = payload.decode("latin-1", errors="ignore")
-
-        # Raw payload wrapper checks.
-        for pattern in FLAG_PATTERNS:
-            for match in pattern.findall(text):
-                _record_candidate(
-                    value=match,
-                    decode_chain="raw",
-                    source="payload",
-                    context="raw payload wrapper match",
-                    packet_number=pkt_index,
-                    ts=ts,
-                    src_ip=src_ip,
-                    dst_ip=dst_ip,
-                    protocol=protocol,
-                )
-
-        # HTTP-aware extraction for URI/body candidates.
-        lines = text.splitlines()
-        if lines:
-            method_match = HTTP_METHOD_RE.match(lines[0].strip())
-            if method_match:
-                uri = method_match.group(2)
-                for token in GENERIC_TOKEN_RE.findall(uri):
-                    for value, chain in _iter_decode_candidates(token):
-                        if any(pattern.search(value) for pattern in FLAG_PATTERNS):
-                            _record_candidate(
-                                value=value,
-                                decode_chain=chain,
-                                source="http",
-                                context=f"http-uri token={token[:40]}",
-                                packet_number=pkt_index,
-                                ts=ts,
-                                src_ip=src_ip,
-                                dst_ip=dst_ip,
-                                protocol=protocol,
-                            )
-                # HTTP Basic credentials (e.g., Authorization: Basic YWRtaW46YWRtaW4=).
-                for match in HTTP_BASIC_AUTH_RE.finditer(text):
-                    token = str(match.group(1) or "").strip()
-                    if not token:
-                        continue
-                    decoded = ""
-                    try:
-                        padded = token + ("=" * (-len(token) % 4))
-                        decoded = (
-                            base64.b64decode(padded, validate=False)
-                            .decode("utf-8", errors="ignore")
-                            .strip()
-                        )
-                    except Exception:
-                        decoded = ""
-                    if decoded and PLAUSIBLE_CRED_PAIR_RE.fullmatch(decoded):
-                        deterministic_checks["credential_pattern_present"].append(
-                            f"pkt={pkt_index} http-basic {src_ip}->{dst_ip} credential-pair observed"
-                        )
-                        _record_candidate(
-                            value=decoded,
-                            decode_chain="http-basic",
-                            source="http",
-                            context="http authorization basic decoded credential",
-                            packet_number=pkt_index,
-                            ts=ts,
-                            src_ip=src_ip,
-                            dst_ip=dst_ip,
-                            protocol=protocol,
-                        )
-
-                # Passphrase/password style key=value parameters in URI/body.
-                for match in HTTP_CRED_PARAM_RE.finditer(text):
-                    key = str(match.group(1) or "").strip()
-                    value = str(match.group(2) or "").strip()
-                    if not key or not value:
-                        continue
-                    candidate = f"{key}={value}"
-                    deterministic_checks["passphrase_parameter_present"].append(
-                        f"pkt={pkt_index} {src_ip}->{dst_ip} parameter {key}={value}"
-                    )
-                    _record_candidate(
-                        value=candidate,
-                        decode_chain="http-param",
-                        source="http",
-                        context=f"http credential parameter {key}",
-                        packet_number=pkt_index,
-                        ts=ts,
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                        protocol=protocol,
-                    )
-
-        # Generic token decode pipeline.
-        token_budget = 80
-        seen_tokens: set[str] = set()
-        for token in GENERIC_TOKEN_RE.findall(text):
-            if token in seen_tokens:
-                continue
-            seen_tokens.add(token)
-            if len(seen_tokens) > token_budget:
-                break
-            for value, chain in _iter_decode_candidates(token):
-                if any(pattern.search(value) for pattern in FLAG_PATTERNS):
-                    _record_candidate(
-                        value=value,
-                        decode_chain=chain,
-                        source="payload",
-                        context=f"decoded token={token[:40]}",
-                        packet_number=pkt_index,
-                        ts=ts,
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                        protocol=protocol,
-                    )
-
-        # Simple stream-boundary reconstruction to catch split wrappers.
-        flow_key = (src_ip, dst_ip, protocol)
-        prior = flow_text_tail.get(flow_key, "")
-        combined = (prior + text)[-8192:]
-        for pattern in FLAG_PATTERNS:
-            for match in pattern.findall(combined):
-                if match not in text and match in combined:
-                    deterministic_checks["stream_reassembled_match"].append(
-                        f"pkt={pkt_index} flow={src_ip}->{dst_ip} protocol={protocol}"
-                    )
-                    _record_candidate(
-                        value=match,
-                        decode_chain="raw",
-                        source="reassembly",
-                        context="flow tail reassembly",
-                        packet_number=pkt_index,
-                        ts=ts,
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                        protocol=protocol,
-                        reassembled=True,
-                    )
-        flow_text_tail[flow_key] = combined[-256:]
-
-        # A lite view's record has no DNS layer.
-        if view is None and DNS is not None and pkt.haslayer(DNS):  # type: ignore[truthy-bool]
-            try:
-                dns_layer = pkt[DNS]  # type: ignore[index]
-                for qname, _qtype in dns_questions(dns_layer):
-                    if qname:
-                        for value, chain in _iter_decode_candidates(qname):
-                            if any(
-                                pattern.search(value) for pattern in FLAG_PATTERNS
-                            ):
-                                _record_candidate(
-                                    value=value,
-                                    decode_chain=chain,
-                                    source="dns",
-                                    context=f"dns-qname={qname[:80]}",
-                                    packet_number=pkt_index,
-                                    ts=ts,
-                                    src_ip=src_ip,
-                                    dst_ip=dst_ip,
-                                    protocol=protocol,
-                                )
-            except Exception:
-                pass
-
-
+def analyze_ctf(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> CtfSummary:
+    read, errors, hints = _Reader(), [], []
+    payloads = Payloads(path, _Lines, packets=packets, meta=meta, show_status=show_status)
+    payloads.also = read.frame
     try:
-        from .files import analyze_files
-
-        file_summary = analyze_files(path, show_status=False)
-        for art in file_summary.artifacts:
-            name = (art.filename or "").lower()
-            if not name:
-                continue
-            if any(pattern.search(name) for pattern in FILE_HINT_PATTERNS):
-                line = f"{art.filename} {art.src_ip}->{art.dst_ip} {art.protocol}"
-                file_hints.append(line)
-                deterministic_checks["challenge_file_hint_correlation"].append(line)
-    except Exception:
-        pass
-
-    # Multi-source corroboration and replay/exfil style behavior for candidates.
-    for token, srcs in token_to_sources.items():
-        if len(srcs) >= 2:
-            deterministic_checks["multi_source_corroboration"].append(
-                f"candidate={token[:48]} seen from {len(srcs)} sources"
-            )
-
-    for token, dsts in token_to_dests.items():
-        public_dsts = [dst for dst in dsts if _is_public_ip(dst)]
-        if len(dsts) >= 2 or len(public_dsts) >= 1:
-            deterministic_checks["external_replay_exfil_behavior"].append(
-                f"candidate={token[:48]} dsts={len(dsts)} public={len(public_dsts)}"
-            )
-
-    candidate_findings.sort(
-        key=lambda item: (
-            int(item.get("score", 0) or 0),
-            str(item.get("confidence", "")) == "high",
-            int(item.get("packet", 0) or 0),
-        ),
-        reverse=True,
-    )
-
-    timeline.sort(key=lambda item: float(item.get("ts", 0.0) or 0.0))
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
+        for line in payloads:
+            read.line(line)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    read.finish()
+    try:
+        # Asked for by name (any with an ending), files come with their content.
+        hints = _in_files(read, analyze_files(path, show_status=False, hash_name=".", packets=packets, meta=meta).artifacts)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"The files that were carried could not be searched: {type(exc).__name__}: {exc}")
+    for hit in read.hits.values():
+        hit.capture = path.name
     return CtfSummary(
-        path=path,
-        total_packets=total_packets,
-        hits=hits,
-        decoded_hits=decoded_hits[:50],
-        token_counts=token_counts,
-        file_hints=file_hints,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-        confidence_counts=confidence_counts,
-        candidate_findings=candidate_findings[:200],
-        deterministic_checks={
-            key: value[:40] for key, value in deterministic_checks.items()
-        },
-        timeline=timeline[:200],
-        false_positive_context=false_positive_context[:30],
+        path=path, total_packets=payloads.packets, flags=sorted(read.hits.values(), key=lambda hit: (hit.packet, hit.flag, hit.how)),
+        file_hints=hints, sealed=payloads.passed_over,
+        errors=errors + payloads.errors, first_seen=payloads.first_seen, last_seen=payloads.last_seen,
     )

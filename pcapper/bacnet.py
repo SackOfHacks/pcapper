@@ -1,1160 +1,412 @@
+"""BACnet/IP, the protocol of building automation: what controllers are asked,
+told and commanded to do, and what they say to it."""
+
 from __future__ import annotations
 
-from .utils import is_public_ip as _is_public_ip
-from .utils import memoize_analysis
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
+from typing import Any, Iterable, NamedTuple, Optional
 
-from .industrial_helpers import (
-    append_public_exposure_anomaly,
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-)
+from . import bacnet_wire as wire
+from .bacnet_names import LINK_FUNCTIONS, vendor_name
+from .bacnet_wire import Item, Message, find, nodes, number
+from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
+from .ot_acts import SENT, Act, Exchanges, Identities, Password, Talk, Tally
+from .tcp_order import Piece
+from .utils import format_duration, is_public_ip, memoize_analysis, plural, some
 
-BACNET_PORT = 47808
+BACNET_PORT = wire.PORT
 PROTOCOL_NAME = "BACnet"
 
-# Confirmed services whose request carries a password (a CharacterString in
-# the clear) and the context tag that holds it: DeviceCommunicationControl
-# [2], ReinitializeDevice [1] (ASHRAE 135, clauses 16.1 and 16.4).
-PASSWORD_SERVICES = {0x11: ("DeviceCommunicationControl", 2), 0x14: ("ReinitializeDevice", 1)}
-
-BVLC_FUNCTIONS = {
-    0x00: "BVLC-Result",
-    0x01: "Write-Broadcast-Distribution-Table",
-    0x02: "Read-Broadcast-Distribution-Table",
-    0x03: "Read-Broadcast-Distribution-Table-Ack",
-    0x04: "Forwarded-NPDU",
-    0x05: "Register-Foreign-Device",
-    0x06: "Read-Foreign-Device-Table",
-    0x07: "Read-Foreign-Device-Table-Ack",
-    0x08: "Delete-Foreign-Device-Table",  # Delete-Foreign-Device-Table-Entry
-    0x09: "Distribute-Broadcast-To-Network",
-    0x0A: "Original-Unicast-NPDU",
-    0x0B: "Original-Broadcast-NPDU",
-    0x0C: "Secure-BVLL",
+_WRITES = frozenset({
+    "AtomicWriteFile", "AddListElement", "RemoveListElement", "CreateObject", "DeleteObject", "WriteProperty", "WritePropertyMultiple", "WriteGroup",
+    "Write-Broadcast-Distribution-Table", "Delete-Foreign-Device-Table-Entry",
+})
+_COMMANDS = frozenset({
+    "AcknowledgeAlarm", "DeviceCommunicationControl", "ReinitializeDevice", "LifeSafetyOperation", "TimeSynchronization", "UTC-TimeSynchronization",
+    "You-Are",
+})
+_SETS_UP = frozenset({
+    "SubscribeCOV", "SubscribeCOVProperty", "SubscribeCOVPropertyMultiple", "VT-Open", "VT-Close", "Authenticate", "RequestKey", "AuthRequest",
+    "Register-Foreign-Device", "Establish-Connection-To-Network", "Disconnect-Connection-To-Network",
+})
+_READS = frozenset({
+    "GetAlarmSummary", "GetEnrollmentSummary", "AtomicReadFile", "ReadProperty", "ReadPropertyConditional", "ReadPropertyMultiple", "ReadRange",
+    "GetEventInformation", "AuditLogQuery", "Who-Has", "Who-Is", "Read-Broadcast-Distribution-Table", "Read-Foreign-Device-Table",
+    "Who-Is-Router-To-Network", "What-Is-Network-Number",
+})
+_WRITTEN = Act("MEDIUM", "Values written over BACnet", "Values written", "T0836")
+_NETWORK = Act("HIGH", "Network settings changed over BACnet", "Network settings changed", "T0836")
+_ALARMS = Act("MEDIUM", "Alarm settings changed over BACnet", "Alarm settings changed", "T0838")
+_LIFE_SAFETY = Act("HIGH", "Life safety settings written over BACnet", "Life safety settings written", "T0838")
+_STOPPED = Act("HIGH", "Program stopped over BACnet", "Program stopped", "T0881")
+_STARTED = Act("MEDIUM", "Program started over BACnet", "Program started", "T0858")
+_OUT = Act("HIGH", "Points taken out of service over BACnet", "Taken out of service", "T0832")
+_IN = Act("", "", "Put back in service")
+_CREATED = Act("MEDIUM", "Objects created over BACnet", "Object created", "T0836")
+_DELETED = Act("HIGH", "Objects deleted over BACnet", "Object deleted", "T0809")
+_FILE_WRITTEN = Act("HIGH", "File written over BACnet", "File written", "T0867", "Files")
+_FILE_READ = Act("MEDIUM", "File read over BACnet", "", "T0893", "Files")
+_REGISTERED = Act("MEDIUM", "Foreign device registered over BACnet", "Foreign device registered", "T0884")
+_CLOCK = Act("LOW", "Clock set over BACnet", "Clock set")
+_ACKNOWLEDGED = Act("", "", "Alarm acknowledged")
+_ALARM_SILENCED = Act("HIGH", "Life safety operation over BACnet", "Life safety operation", "T0878")
+_ALARM_BACK = Act("", "", "Life safety operation")
+_SILENCED = Act("HIGH", "Device silenced over BACnet", "Device silenced", "T0814")
+_SPEAKS = Act("", "", "Device allowed to speak")
+_RESTARTED = Act("HIGH", "Device restarted over BACnet", "Device restarted", "T0816")
+_RESTORED = Act("HIGH", "Configuration restored over BACnet", "Configuration restored", "T0843")
+_REINITIALIZED: dict[int, tuple[Optional[Act], str]] = {
+    0: (_RESTARTED, "cold start"), 1: (_RESTARTED, "warm start"),
+    2: (Act("MEDIUM", "Configuration backup over BACnet", "", "T0845"), ""), 3: (None, ""), 4: (_RESTORED, ""), 5: (None, ""), 6: (None, ""),
+    7: (Act("MEDIUM", "Changed settings activated over BACnet", "Changed settings activated", "T0836"), ""),
 }
-
-BVLC_RESULT_CODES = {
-    0x0000: "Successful-Completion",
-    0x0010: "Write-BDT-NAK",
-    0x0020: "Read-BDT-NAK",
-    0x0030: "Register-FD-NAK",
-    0x0040: "Read-FDT-NAK",
-    0x0050: "Delete-FDT-NAK",
-    0x0060: "Distribute-Broadcast-NAK",
+_ALARM_PROPERTIES = frozenset({
+    "alarm-value", "alarm-values", "event-enable", "high-limit", "low-limit", "limit-enable", "deadband", "time-delay", "notify-type",
+    "recipient-list", "event-detection-enable", "event-algorithm-inhibit",
+})
+_LIFE_SAFETY_OPERATIONS = ("none", "silence", "silence audible", "silence visual", "reset", "reset alarm", "reset fault", "unsilence",
+                           "unsilence audible", "unsilence visual")
+_DEVICE, _LIFE_SAFETY_OBJECTS, _NETWORK_PORT = 8, (21, 22), 56
+_ANY_DEVICE = 0x3FFFFF  # what a client writes for the number of a device that it does not know
+_FACTS = {  # what a device's own object says of it
+    "object-name": "name", "vendor-name": "vendor", "model-name": "model", "firmware-revision": "firmware", "application-software-version": "software",
+    "location": "location", "description": "description",
 }
-
-APDU_TYPES = {
-    0x00: "Confirmed-Request",
-    0x01: "Unconfirmed-Request",
-    0x02: "Simple-ACK",
-    0x03: "Complex-ACK",
-    0x04: "Segment-ACK",
-    0x05: "Error",
-    0x06: "Reject",
-    0x07: "Abort",
-}
-
-CONFIRMED_SERVICE_CHOICES = {
-    0x00: "AcknowledgeAlarm",
-    0x01: "ConfirmedCOVNotification",
-    0x02: "ConfirmedEventNotification",
-    0x03: "GetAlarmSummary",
-    0x04: "GetEnrollmentSummary",
-    0x05: "SubscribeCOV",
-    0x06: "AtomicReadFile",
-    0x07: "AtomicWriteFile",
-    0x08: "AddListElement",
-    0x09: "RemoveListElement",
-    0x0A: "CreateObject",
-    0x0B: "DeleteObject",
-    0x0C: "ReadProperty",
-    0x0D: "ReadPropertyConditional",
-    0x0E: "ReadPropertyMultiple",
-    0x0F: "WriteProperty",
-    0x10: "WritePropertyMultiple",
-    0x11: "DeviceCommunicationControl",
-    0x12: "ConfirmedPrivateTransfer",
-    0x13: "ConfirmedTextMessage",
-    0x14: "ReinitializeDevice",
-    0x15: "VT-Open",
-    0x16: "VT-Close",
-    0x17: "VT-Data",
-    0x18: "Authenticate",
-    0x19: "RequestKey",
-    0x1A: "ReadRange",
-    0x1B: "LifeSafetyOperation",
-    0x1C: "SubscribeCOVProperty",
-    0x1D: "GetEventInformation",
-    0x1E: "SubscribeCOVPropertyMultiple",
-}
-
-UNCONFIRMED_SERVICE_CHOICES = {
-    0x00: "I-Am",
-    0x01: "I-Have",
-    0x02: "UnconfirmedCOVNotification",
-    0x03: "UnconfirmedEventNotification",
-    0x04: "UnconfirmedPrivateTransfer",
-    0x05: "UnconfirmedTextMessage",
-    0x06: "TimeSynchronization",
-    0x07: "Who-Has",
-    0x08: "Who-Is",
-    0x09: "UTC-TimeSynchronization",
-    0x0A: "WriteGroup",
-}
-
-NPDU_NETWORK_MESSAGES = {
-    0x00: "Who-Is-Router-To-Network",
-    0x01: "I-Am-Router-To-Network",
-    0x02: "I-Could-Be-Router-To-Network",
-    0x03: "Reject-Message-To-Network",
-    0x04: "Router-Busy-To-Network",
-    0x05: "Router-Available-To-Network",
-    0x06: "Initialize-Routing-Table",
-    0x07: "Initialize-Routing-Table-Ack",
-    0x08: "Establish-Connection-To-Network",
-    0x09: "Disconnect-Connection-To-Network",
-    0x0A: "Challenge-Request",
-    0x0B: "Security-Payload",
-    0x0C: "Security-Response",
-    0x0D: "Request-Key-Update",
-    0x0E: "Update-Key-Set",
-    0x0F: "Update-Distribution-Key",
-    0x10: "Request-Master-Key",
-    0x11: "Set-Master-Key",
-    0x12: "What-Is-Network-Number",
-    0x13: "Network-Number-Is",
-}
-
-REJECT_REASONS = {
-    0x00: "Other",
-    0x01: "BufferOverflow",
-    0x02: "InconsistentParameters",
-    0x03: "InvalidParameterDataType",
-    0x04: "InvalidTag",
-    0x05: "MissingRequiredParameter",
-    0x06: "ParameterOutOfRange",
-    0x07: "TooManyArguments",
-    0x08: "UndefinedEnumeration",
-    0x09: "UnrecognizedService",
-}
-
-ABORT_REASONS = {
-    0x00: "Other",
-    0x01: "BufferOverflow",
-    0x02: "InvalidAPDUInThisState",
-    0x03: "PreemptedByHigherPriorityTask",
-    0x04: "SegmentationNotSupported",
-    0x05: "SecurityError",
-    0x06: "InsufficientSecurity",
-    0x07: "WindowSizeOutOfRange",
-    0x08: "ApplicationExceededReplyTime",
-    0x09: "OutOfResources",
-    0x0A: "TSMTimeout",
-    0x0B: "APDUTooLong",
-}
-
-BACNET_OBJECT_TYPES = {
-    0: "analog-input",
-    1: "analog-output",
-    2: "analog-value",
-    3: "binary-input",
-    4: "binary-output",
-    5: "binary-value",
-    8: "device",
-    13: "multi-state-input",
-    14: "multi-state-output",
-    19: "multi-state-value",
-    20: "notification-class",
-    28: "loop",
-    31: "program",
-    56: "network-port",
-}
-
-BACNET_PROPERTY_IDS = {
-    28: "Description",
-    44: "Feedback_Value",
-    75: "Object_Identifier",
-    76: "Object_List",
-    77: "Object_Name",
-    79: "Object_Type",
-    85: "Present_Value",
-    87: "Priority_Array",
-    88: "Priority_For_Writing",
-    104: "Relinquish_Default",
-    111: "Status_Flags",
-    112: "System_Status",
-    117: "Units",
-    121: "Vendor_Name",
-    122: "Vendor_Identifier",
-}
-
-CONTROL_SERVICES = {
-    "WriteProperty",
-    "WritePropertyMultiple",
-    "CreateObject",
-    "DeleteObject",
-    "DeviceCommunicationControl",
-    "ReinitializeDevice",
-    "AtomicWriteFile",
-    "LifeSafetyOperation",
-    "WriteGroup",
-}
-
-DISCOVERY_SERVICES = {
-    "Who-Is",
-    "Who-Has",
-    "I-Am",
-    "I-Have",
-    "ReadProperty",
-    "ReadPropertyMultiple",
-    "Read-Broadcast-Distribution-Table",
-    "Read-Foreign-Device-Table",
-    "Who-Is-Router-To-Network",
-}
-
-HIGH_RISK_NETWORK_MESSAGES = {
-    "Initialize-Routing-Table",
-    "Establish-Connection-To-Network",
-    "Disconnect-Connection-To-Network",
-    "Set-Master-Key",
-    "Update-Key-Set",
-    "Update-Distribution-Key",
-}
+_STATES = ("normal", "fault", "off normal", "high limit", "low limit", "life safety alarm")
+_MOST = 6  # entries of a table in one detail
+_REFUSES = {1: 1, 2: 2, 3: 5, 4: 6, 5: 8, 6: 9}  # the link function that a result code, by its first digit, refuses
 
 
-def _parse_context_tag(data: bytes, idx: int) -> tuple[dict[str, object] | None, int]:
-    if idx >= len(data):
-        return None, idx
+class _Write(NamedTuple):
+    """The value that a request gives to a point, for its history."""
 
-    first = data[idx]
-    idx += 1
-    tag_number = (first >> 4) & 0x0F
-    tag_class = (first >> 3) & 0x01
-    lvt = first & 0x07
-
-    if tag_number == 0x0F:
-        if idx >= len(data):
-            return None, len(data)
-        tag_number = data[idx]
-        idx += 1
-
-    if tag_class == 1 and lvt in {6, 7}:
-        return {
-            "tag_number": tag_number,
-            "tag_class": tag_class,
-            "opening": lvt == 6,
-            "closing": lvt == 7,
-            "value": b"",
-        }, idx
-
-    if lvt <= 4:
-        length = lvt
-    elif lvt == 5:
-        if idx >= len(data):
-            return None, len(data)
-        ext = data[idx]
-        idx += 1
-        if ext == 254:
-            if idx + 2 > len(data):
-                return None, len(data)
-            length = int.from_bytes(data[idx : idx + 2], "big")
-            idx += 2
-        elif ext == 255:
-            if idx + 4 > len(data):
-                return None, len(data)
-            length = int.from_bytes(data[idx : idx + 4], "big")
-            idx += 4
-        else:
-            length = ext
-    else:
-        # For application tags, 6/7 are normal lengths.
-        length = lvt
-
-    if idx + length > len(data):
-        return None, len(data)
-    value = data[idx : idx + length]
-    idx += length
-    return {
-        "tag_number": tag_number,
-        "tag_class": tag_class,
-        "opening": False,
-        "closing": False,
-        "value": value,
-    }, idx
+    place: str
+    level: float
 
 
-def _context_primitive_value(
-    data: bytes, tag_number: int, max_tags: int = 24
-) -> bytes | None:
-    idx = 0
-    seen = 0
-    while idx < len(data) and seen < max_tags:
-        parsed, next_idx = _parse_context_tag(data, idx)
-        if parsed is None or next_idx <= idx:
-            break
-        idx = next_idx
-        seen += 1
-        if int(parsed.get("tag_class", -1)) != 1:
-            continue
-        if bool(parsed.get("opening")) or bool(parsed.get("closing")):
-            continue
-        if int(parsed.get("tag_number", -1)) != tag_number:
-            continue
-        value = parsed.get("value")
-        if isinstance(value, bytes):
-            return value
-    return None
-
-
-def _context_unsigned(data: bytes, tag_number: int) -> int | None:
-    raw = _context_primitive_value(data, tag_number)
-    if raw is None or not raw or len(raw) > 8:
-        return None
-    return int.from_bytes(raw, "big")
-
-
-def _decode_object_identifier(raw: bytes) -> tuple[int | None, str | None, int | None]:
-    if len(raw) != 4:
-        return None, None, None
-    oid = int.from_bytes(raw, "big")
-    obj_type_code = (oid >> 22) & 0x03FF
-    instance = oid & 0x3FFFFF
-    obj_name = BACNET_OBJECT_TYPES.get(obj_type_code, f"object-{obj_type_code}")
-    return obj_type_code, obj_name, instance
-
-
-def _format_target(info: dict[str, object]) -> str:
-    obj_name = str(info.get("object_type_name") or "")
-    obj_instance = info.get("object_instance")
-    prop_name = str(info.get("property_name") or "")
-    prop_id = info.get("property_id")
-
-    parts: list[str] = []
-    if obj_name and isinstance(obj_instance, int):
-        parts.append(f"object={obj_name}:{obj_instance}")
-    if prop_name and isinstance(prop_id, int):
-        parts.append(f"property={prop_name}({prop_id})")
-    elif isinstance(prop_id, int):
-        parts.append(f"property={prop_id}")
-    return " ".join(parts)
-
-
-def _parse_bacnet_payload(payload: bytes) -> dict[str, object]:
-    info: dict[str, object] = {
-        "valid": False,
-        "issues": [],
-        "bvlc_type": None,
-        "bvlc_function": None,
-        "bvlc_name": "",
-        "bvlc_length": 0,
-        "bvlc_result_code": None,
-        "bvlc_result_name": "",
-        "foreign_ttl": None,
-        "forwarded_from": None,
-        "forwarded_ip": None,
-        "forwarded_port": None,
-        "delete_fdt_target": None,
-        "bdt_entries": [],
-        "npdu_control": None,
-        "npdu_expect_reply": False,
-        "npdu_network_message": False,
-        "npdu_message_type": None,
-        "npdu_message_name": "",
-        "dnet": None,
-        "snet": None,
-        "apdu_type": None,
-        "apdu_name": "",
-        "invoke_id": None,
-        "service_choice": None,
-        "service_name": "",
-        "reject_reason": None,
-        "abort_reason": None,
-        "object_type_code": None,
-        "object_type_name": None,
-        "object_instance": None,
-        "property_id": None,
-        "property_name": None,
-        "who_is_low_limit": None,
-        "who_is_high_limit": None,
-    }
-    issues: list[str] = info["issues"]  # type: ignore[assignment]
-
-    # A packet too short for a BVLC header, or not starting with the BACnet/IP
-    # type byte 0x81, simply is not BACnet/IP (noise / another protocol on the
-    # port) — not a *malformed* BACnet frame. Returning without recording an
-    # "issue" avoids flagging hundreds of non-BACnet packets as "BACnet
-    # Malformed Frame". Genuine structural problems (bad BVLC length, truncated
-    # NPDU, etc.) on real 0x81 frames are still recorded below.
-    if not payload or payload[0] != 0x81:
-        return info
-
-    info["valid"] = True
-    if len(payload) < 4:
-        issues.append("Truncated BVLC header.")
-        return info
-    bvlc_func = payload[1]
-    bvlc_len = int.from_bytes(payload[2:4], "big")
-    info["bvlc_type"] = payload[0]
-    info["bvlc_function"] = bvlc_func
-    info["bvlc_name"] = BVLC_FUNCTIONS.get(bvlc_func, f"BVLC Func 0x{bvlc_func:02x}")
-    info["bvlc_length"] = bvlc_len
-
-    if bvlc_len < 4:
-        issues.append(f"Invalid BVLC length {bvlc_len}.")
-    if bvlc_len != len(payload):
-        issues.append(
-            f"BVLC length {bvlc_len} does not match UDP payload length {len(payload)}."
-        )
-    body_end = min(len(payload), bvlc_len) if bvlc_len >= 4 else 4
-    frame = payload[:body_end]
-    body = frame[4:]
-
-    if bvlc_func == 0x00 and len(body) >= 2:
-        result_code = int.from_bytes(body[:2], "big")
-        info["bvlc_result_code"] = result_code
-        info["bvlc_result_name"] = BVLC_RESULT_CODES.get(
-            result_code, f"Result-0x{result_code:04x}"
-        )
-    elif bvlc_func == 0x05 and len(body) >= 2:
-        info["foreign_ttl"] = int.from_bytes(body[:2], "big")
-    elif bvlc_func == 0x08 and len(body) >= 6:  # Delete-Foreign-Device-Table-Entry
-        target_ip = ".".join(str(part) for part in body[:4])
-        target_port = int.from_bytes(body[4:6], "big")
-        info["delete_fdt_target"] = f"{target_ip}:{target_port}"
-    elif bvlc_func in {0x01, 0x03} and body:
-        entries: list[str] = []
-        for idx in range(0, len(body), 10):
-            if idx + 10 > len(body):
-                break
-            ip_raw = body[idx : idx + 4]
-            port = int.from_bytes(body[idx + 4 : idx + 6], "big")
-            mask_raw = body[idx + 6 : idx + 10]
-            ip_text = ".".join(str(part) for part in ip_raw)
-            mask_text = ".".join(str(part) for part in mask_raw)
-            entries.append(f"{ip_text}:{port} mask={mask_text}")
-        if len(body) % 10 != 0:
-            issues.append(
-                "BDT payload has trailing bytes not aligned to 10-byte entries."
-            )
-        info["bdt_entries"] = entries
-
-    npdu_start = 4
-    if bvlc_func == 0x04:
-        if len(frame) < 10:
-            issues.append("Forwarded-NPDU is missing 6-byte origin address.")
-            return info
-        origin_ip = ".".join(str(part) for part in frame[4:8])
-        origin_port = int.from_bytes(frame[8:10], "big")
-        info["forwarded_from"] = f"{origin_ip}:{origin_port}"
-        info["forwarded_ip"] = origin_ip
-        info["forwarded_port"] = origin_port
-        npdu_start = 10
-
-    # The functions that carry an NPDU (Annex J): Forwarded, Distribute-
-    # Broadcast-To-Network, Original-Unicast and Original-Broadcast. The old
-    # set was off by one and never parsed a broadcast (Who-Is, I-Am).
-    if bvlc_func not in {0x04, 0x09, 0x0A, 0x0B}:
-        return info
-
-    if npdu_start + 2 > len(frame):
-        issues.append("Truncated NPDU header.")
-        return info
-    npdu_version = frame[npdu_start]
-    if npdu_version != 0x01:
-        issues.append(f"Unexpected NPDU version 0x{npdu_version:02x}.")
-        return info
-
-    idx = npdu_start + 1
-    npdu_control = frame[idx]
-    idx += 1
-    info["npdu_control"] = npdu_control
-    info["npdu_expect_reply"] = bool(npdu_control & 0x04)
-    info["npdu_network_message"] = bool(npdu_control & 0x80)
-
-    if npdu_control & 0x20:
-        if idx + 3 > len(frame):
-            issues.append("Truncated NPDU destination specifier.")
-            return info
-        dnet = int.from_bytes(frame[idx : idx + 2], "big")
-        dlen = frame[idx + 2]
-        idx += 3
-        info["dnet"] = dnet
-        if idx + dlen > len(frame):
-            issues.append("Truncated NPDU destination address.")
-            return info
-        idx += dlen
-        if idx >= len(frame):
-            issues.append("Truncated NPDU hop-count.")
-            return info
-        idx += 1
-
-    if npdu_control & 0x08:
-        if idx + 3 > len(frame):
-            issues.append("Truncated NPDU source specifier.")
-            return info
-        snet = int.from_bytes(frame[idx : idx + 2], "big")
-        slen = frame[idx + 2]
-        idx += 3
-        info["snet"] = snet
-        if idx + slen > len(frame):
-            issues.append("Truncated NPDU source address.")
-            return info
-        idx += slen
-
-    if npdu_control & 0x80:
-        if idx >= len(frame):
-            issues.append("Truncated NPDU network message type.")
-            return info
-        msg_type = frame[idx]
-        info["npdu_message_type"] = msg_type
-        info["npdu_message_name"] = NPDU_NETWORK_MESSAGES.get(
-            msg_type, f"NPDU-Message-0x{msg_type:02x}"
-        )
-        return info
-
-    if idx >= len(frame):
-        return info
-
-    apdu = frame[idx:]
-    pdu_type = (apdu[0] >> 4) & 0x0F
-    info["apdu_type"] = pdu_type
-    info["apdu_name"] = APDU_TYPES.get(pdu_type, f"APDU {pdu_type}")
-
-    service_choice = None
-    service_data = b""
-    if pdu_type == 0x00:
-        segmented = bool(apdu[0] & 0x08)
-        if len(apdu) >= 3:
-            info["invoke_id"] = apdu[2]
-        offset = 5 if segmented else 3
-        if offset < len(apdu):
-            service_choice = apdu[offset]
-            info["service_name"] = CONFIRMED_SERVICE_CHOICES.get(
-                service_choice, f"Confirmed Service 0x{service_choice:02x}"
-            )
-            service_data = apdu[offset + 1 :]
-            info["service_data"] = service_data
-    elif pdu_type == 0x01:
-        if len(apdu) >= 2:
-            service_choice = apdu[1]
-            info["service_name"] = UNCONFIRMED_SERVICE_CHOICES.get(
-                service_choice, f"Unconfirmed Service 0x{service_choice:02x}"
-            )
-            service_data = apdu[2:]
-    elif pdu_type == 0x02:
-        if len(apdu) >= 2:
-            info["invoke_id"] = apdu[1]
-        if len(apdu) >= 3:
-            service_choice = apdu[2]
-            info["service_name"] = CONFIRMED_SERVICE_CHOICES.get(
-                service_choice, f"Confirmed Service 0x{service_choice:02x}"
-            )
-            service_data = apdu[3:]
-    elif pdu_type == 0x03:
-        segmented = bool(apdu[0] & 0x08)
-        if len(apdu) >= 2:
-            info["invoke_id"] = apdu[1]
-        offset = 4 if segmented else 2
-        if offset < len(apdu):
-            service_choice = apdu[offset]
-            info["service_name"] = CONFIRMED_SERVICE_CHOICES.get(
-                service_choice, f"Confirmed Service 0x{service_choice:02x}"
-            )
-            service_data = apdu[offset + 1 :]
-    elif pdu_type == 0x05:
-        if len(apdu) >= 2:
-            info["invoke_id"] = apdu[1]
-        if len(apdu) >= 3:
-            service_choice = apdu[2]
-            info["service_name"] = CONFIRMED_SERVICE_CHOICES.get(
-                service_choice, f"Confirmed Service 0x{service_choice:02x}"
-            )
-            service_data = apdu[3:]
-    elif pdu_type == 0x06:
-        if len(apdu) >= 2:
-            info["invoke_id"] = apdu[1]
-        if len(apdu) >= 3:
-            reason = apdu[2]
-            info["reject_reason"] = REJECT_REASONS.get(reason, f"Reason-0x{reason:02x}")
-    elif pdu_type == 0x07:
-        if len(apdu) >= 2:
-            info["invoke_id"] = apdu[1]
-        if len(apdu) >= 3:
-            reason = apdu[2]
-            info["abort_reason"] = ABORT_REASONS.get(reason, f"Reason-0x{reason:02x}")
-
-    info["service_choice"] = service_choice
-
-    if isinstance(service_choice, int) and service_data:
-        if service_choice in {0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x1A}:
-            object_raw = _context_primitive_value(service_data, 0)
-            if isinstance(object_raw, bytes):
-                type_code, type_name, instance = _decode_object_identifier(object_raw)
-                info["object_type_code"] = type_code
-                info["object_type_name"] = type_name
-                info["object_instance"] = instance
-            property_id = _context_unsigned(service_data, 1)
-            if isinstance(property_id, int):
-                info["property_id"] = property_id
-                info["property_name"] = BACNET_PROPERTY_IDS.get(
-                    property_id, f"Property-{property_id}"
-                )
-        elif service_choice == 0x08:
-            info["who_is_low_limit"] = _context_unsigned(service_data, 0)
-            info["who_is_high_limit"] = _context_unsigned(service_data, 1)
-
-    return info
-
-
-def _character_string(raw: bytes) -> str | None:
-    """A BACnet CharacterString: a character-set byte, then the text."""
-    if len(raw) < 2:
-        return None
-    charset, text = raw[0], raw[1:]
-    if charset == 4:  # UCS-2
-        return text.decode("utf-16-be", errors="replace")
-    return text.decode("utf-8" if charset == 0 else "latin-1", errors="replace")
-
-
-def service_password(payload: bytes) -> tuple[str, str] | None:
-    """(service name, password) of a DeviceCommunicationControl or
-    ReinitializeDevice request, or None."""
-    if not payload or payload[0] != 0x81:
-        return None
-    info = _parse_bacnet_payload(payload)
-    if info.get("apdu_type") != 0x00:
-        return None
-    service = PASSWORD_SERVICES.get(info.get("service_choice"))  # type: ignore[arg-type]
-    if service is None:
-        return None
-    name, tag = service
-    raw = _context_primitive_value(info.get("service_data") or b"", tag)  # type: ignore[arg-type]
-    password = _character_string(raw) if raw else None
-    return (name, password) if password else None
+def service_password(message: Message) -> str:
+    """The password of a request to silence or restart a device."""
+    where = {17: 2, 20: 1}.get(message.service) if message.kind == wire.REQUEST and message.layer == "application" else None
+    node = None if where is None else find(nodes(message.body), where)
+    return "" if node is None else wire.text(node.value)
 
 
 def credentials(payload: bytes) -> list[tuple[str, str | None, str | None, str]]:
     """``--creds`` tuples for one UDP payload."""
-    found = service_password(payload)
-    if found is None:
-        return []
-    name, password = found
-    return [("BACnet Service Password", None, password, f"{name} request password {password!r}")]
+    message = wire.read(payload)
+    password = service_password(message) if message is not None else ""
+    return [("BACnet Service Password", None, password, f"{message.name} request password {password!r}")] if message and password else []
 
 
-def _parse_commands(payload: bytes) -> list[str]:
-    info = _parse_bacnet_payload(payload)
-    if not info.get("valid"):
-        return []
-
-    commands: list[str] = ["BVLC"]
-    bvlc_name = str(info.get("bvlc_name") or "")
-    if bvlc_name:
-        commands.append(bvlc_name)
-    npdu_msg = str(info.get("npdu_message_name") or "")
-    if npdu_msg:
-        commands.append(npdu_msg)
-    apdu_name = str(info.get("apdu_name") or "")
-    if apdu_name:
-        commands.append(f"APDU {apdu_name}")
-    service_name = str(info.get("service_name") or "")
-    if service_name:
-        commands.append(service_name)
-    reject_reason = str(info.get("reject_reason") or "")
-    if reject_reason:
-        commands.append(f"Reject {reject_reason}")
-    abort_reason = str(info.get("abort_reason") or "")
-    if abort_reason:
-        commands.append(f"Abort {abort_reason}")
-    if info.get("issues"):
-        commands.append("Malformed BACnet Frame")
-    return list(dict.fromkeys(commands))
+def _written(item: Item) -> Act:
+    """What a write to a property does."""
+    name = item.property_name
+    if name == "out-of-service":
+        return _IN if item.value == "false" else _OUT
+    if item.kind == _NETWORK_PORT:
+        return _NETWORK
+    if name == "program-change":
+        return _STOPPED if item.value in ("halt", "unload") else _STARTED
+    if name in _ALARM_PROPERTIES:
+        return _ALARMS
+    return _LIFE_SAFETY if item.kind in _LIFE_SAFETY_OBJECTS else _WRITTEN
 
 
-def _parse_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    info = _parse_bacnet_payload(payload)
-    if not info.get("valid"):
-        return []
+def _hosts(table: bytes) -> str:
+    """Of a broadcast distribution table: address, port and mask each."""
+    return " ".join([".".join(map(str, table[at:at + 4])) for at in range(0, len(table) - 9, 10)][:_MOST]) or "emptied"
 
-    artifacts: list[tuple[str, str]] = []
-    bvlc_name = str(info.get("bvlc_name") or "")
-    if bvlc_name:
-        artifacts.append(
-            ("bacnet_bvlc", f"{bvlc_name} len={info.get('bvlc_length', 0)}")
-        )
 
-    result_name = str(info.get("bvlc_result_name") or "")
-    result_code = info.get("bvlc_result_code")
-    if result_name and isinstance(result_code, int):
-        artifacts.append(("bacnet_bvlc_result", f"{result_name} (0x{result_code:04x})"))
+class _Known(Identities):
+    order = ("device", "name", "vendor", "maker", "model", "firmware", "software", "location", "description")
 
-    ttl = info.get("foreign_ttl")
-    if isinstance(ttl, int):
-        artifacts.append(("bacnet_foreign_device_ttl", f"{ttl}s"))
+    def says(self, address: str, fact: str, value: str, to: str, origin: Any, part: str) -> None:
+        text = value.strip('"')
+        if text:
+            self.learn(address, fact, {"vendor": text, "model": text, "firmware": f"firmware {text}", "software": f"software {text}"}.get(
+                fact, value if fact == "name" else f"{fact} {value}"), to, origin, part)
 
-    delete_fdt_target = str(info.get("delete_fdt_target") or "")
-    if delete_fdt_target:
-        artifacts.append(("bacnet_fdt_target", delete_fdt_target))
 
-    for entry in (info.get("bdt_entries") or [])[:4]:
-        artifacts.append(("bacnet_bdt_entry", str(entry)))
+class _Reader(Exchanges):
+    home = frozenset({BACNET_PORT})
+    protocol, unknown, absent = PROTOCOL_NAME, frozenset({"unrecognized service"}), frozenset({"unknown object"})
+    wrong = frozenset({"password failure"})
 
-    forwarded_from = str(info.get("forwarded_from") or "")
-    if forwarded_from:
-        artifacts.append(("bacnet_forwarded_origin", forwarded_from))
+    def __init__(self) -> None:
+        super().__init__()
+        self.known = _Known()
+        self.segments = wire.Segments()
+        self.lengths: dict[tuple[str, str], Tally] = {}  # messages whose length field is wrong
+        self.strangers: dict[str, tuple[Tally, Counter[str]]] = {}  # who asked for a device whose number they did not know
+        self.acquainted: set[str] = set()  # who asked for anything else
+        self.passed_on: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}  # from public addresses
+        self._last: tuple[bytes, Optional[Message]] = b"", None
 
-    npdu_msg = str(info.get("npdu_message_name") or "")
-    if npdu_msg:
-        artifacts.append(("bacnet_network_message", npdu_msg))
+    def _message(self, raw: bytes) -> Optional[Message]:
+        if raw != self._last[0]:
+            self._last = raw, wire.read(raw)
+        return self._last[1]
 
-    service_name = str(info.get("service_name") or "")
-    if service_name:
-        if (
-            service_name in CONTROL_SERVICES
-            and info.get("apdu_type") in {0, 1}
-        ):
-            kind = "bacnet_control_service"
-        elif service_name in DISCOVERY_SERVICES:
-            kind = "bacnet_discovery"
+    def feed(self, payload: bytes, talk: Talk, asks: bool, origin: Any, seq: Optional[int], lost: int) -> list[str]:
+        if lost and int.from_bytes(payload[2:4], "big") != len(payload):
+            return []  # not all of the message was captured
+        return self._read([Piece(payload, wire.opens(payload), (talk, asks), origin)], (talk, asks))
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        message = self._message(payload)
+        return None if message is None else message.asks
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        message = self._message(raw)
+        if message is None:
+            self.misread(raw, talk, asks, origin)
+            return ["Malformed message"]
+        if not wire.length_is_right(raw):
+            self.lengths.setdefault(talk.pair, Tally()).add(origin, SENT)
+        whole = self.segments.whole((talk, asks, message.to, message.sender), message, origin)
+        if whole is None:
+            return []
+        message, origin = whole[0], whole[1][0]
+        if message.origin and is_public_ip(message.origin.rpartition(":")[0]):
+            by = talk.client if asks else talk.server
+            tally, names = self.passed_on.setdefault((message.origin.rpartition(":")[0], by), (Tally(), Counter()))
+            tally.add(origin, SENT)
+            names[message.name] += 1
+        if message.layer == "link":
+            return self._link(message, talk, origin)
+        if message.layer == "network":
+            return self._network(message, talk, origin)
+        if message.kind in (wire.REQUEST, wire.REPORT):
+            return self._request(message, talk, origin) if message.asks else self._news(message, talk, origin)
+        return self._answer(message, talk, origin)
+
+    # -- the network itself -------------------------------------------------------
+    def _link(self, message: Message, talk: Talk, origin: Any) -> list[str]:
+        function, body = message.kind, message.body
+        if function == 0:
+            code = int.from_bytes(body[:2], "big")
+            asked = [_REFUSES.get(code >> 4, 0)] if code else [one for one in (1, 5, 8) if self.waits(talk, ("link", one))][:1]
+            for one in asked:
+                self.answered(talk, ("link", one), "NAK" if code else "")
+            return [f"{LINK_FUNCTIONS[asked[0]] if asked else message.name} (answer)"]
+        if function in (3, 7):
+            self.answered(talk, ("link", function - 1))
+            return [f"{LINK_FUNCTIONS[function - 1]} (answer)"]
+        act, detail = None, ""
+        if function == 1:
+            act, detail = _NETWORK, f"broadcast distribution table: {_hosts(body)}"
+        elif function == 5:
+            act, detail = _REGISTERED, f"for {format_duration(int.from_bytes(body[:2], 'big'))}"
+        elif function == 8:
+            act, detail = _NETWORK, "foreign device removed: " + ".".join(map(str, body[:4])) + f":{int.from_bytes(body[4:6], 'big')}"
+        self.asked(talk, ("link", function), message.name, _kind(message.name), origin, act, detail)
+        return [message.name]
+
+    def _network(self, message: Message, talk: Talk, origin: Any) -> list[str]:
+        name, body = message.name, message.body
+        if message.kind == 6:  # reads the table when it brings no entries
+            networks, at = [], 1
+            while at + 4 <= len(body):
+                networks.append(int.from_bytes(body[at:at + 2], "big"))
+                at += 4 + body[at + 3]
+            writes = bool(body[:1].strip(b"\0"))
+            self.asked(talk, "routes", name, "write" if writes else "read", origin, _NETWORK if writes else None,
+                       f"routing table: net {' '.join(map(str, networks[:_MOST]))}" if writes else "")
+        elif message.kind == 7:
+            self.answered(talk, "routes")
+            return ["Initialize-Routing-Table (answer)"]
+        elif message.asks:
+            self.operation(name, _kind(name), talk, SENT, origin)
+        return [name]
+
+    # -- requests ----------------------------------------------------------------
+    def _request(self, message: Message, talk: Talk, origin: Any) -> list[str]:
+        name, said = message.name, nodes(message.body)
+        kind, act, detail, about = _kind(name), None, "", None
+        wanted = wire.items(message, said)
+        stranger = any(item.kind == _DEVICE and item.instance == _ANY_DEVICE for item in wanted)
+        if stranger:
+            tally, devices = self.strangers.setdefault(talk.client, (Tally(), Counter()))
+            tally.add(origin, None)
+            devices[talk.server] += 1
+        elif kind != "other" and name not in ("Who-Is", "Who-Has"):
+            self.acquainted.add(talk.client)
+        if name == "WritePropertyMultiple":
+            about = wanted
+        elif name in ("WriteProperty", "AddListElement", "RemoveListElement") and wanted:
+            act, detail, about = self._write(message, wanted[0], name)
+        elif name == "ReadProperty" and wanted:
+            detail = _at(message, wanted[0].object_name)
+        elif name in ("DeviceCommunicationControl", "ReinitializeDevice"):
+            act, how = _silence(said) if name[0] == "D" else _REINITIALIZED.get(number(said, 0) or 0, (None, ""))
+            detail = _detail(message, "", how)
+            if service_password(message):
+                about = Password(service_password(message))
+                self.artifact("logon", "service password", *talk.pair, origin)
+        elif name.endswith("PrivateTransfer"):
+            name += f": {vendor_name(number(said, 0) or 0)} service {number(said, 1) or 0}"
+        elif name.endswith("TextMessage"):
+            text = find(said, 3)
+            self.artifact("message", wire.text(text.value) if text is not None else "", *talk.pair, origin)
         else:
-            kind = "bacnet_service"
-        artifacts.append((kind, service_name))
+            act, *where = _command(name, said)
+            detail = _detail(message, *where)
+        if message.kind == wire.REPORT:
+            self.done(talk, name, kind, origin, act, detail)
+            return [message.name]
+        key = message.to, message.number
+        self.asked(talk, key, name, kind, origin, act, detail, about)
+        for index, item in enumerate(about if isinstance(about, list) else ()):
+            act, detail, one = self._write(message, item)
+            self.asked(talk, (key, index), "", kind, origin, act, detail, one)
+        return [message.name]
 
-        target = _format_target(info)
-        if target:
-            artifacts.append(("bacnet_target", f"{service_name} {target}"))
+    def _write(self, message: Message, item: Item, name: str = "") -> tuple[Act, str, Optional[_Write]]:
+        level, change = item.level, item.change
+        if name in ("AddListElement", "RemoveListElement"):
+            change = change.replace(": ", ": added " if name[0] == "A" else ": removed ", 1)
+        return _written(item), _at(message, change), None if level is None else _Write(_at(message, item.object_name), level)
 
-    who_is_low = info.get("who_is_low_limit")
-    who_is_high = info.get("who_is_high_limit")
-    if isinstance(who_is_low, int) and isinstance(who_is_high, int):
-        artifacts.append(
-            ("bacnet_discovery_scope", f"Who-Is range {who_is_low}-{who_is_high}")
-        )
+    def _settle(self, talk: Talk, request: Any, refusal: Optional[str]) -> None:
+        super()._settle(talk, request, refusal)
+        if isinstance(request.about, _Write) and not refusal:  # a write that the device did not refuse
+            self.values.wrote((talk.server, request.about.place), request.about.level, talk.client, request.origin)
 
-    for issue in (info.get("issues") or [])[:3]:
-        artifacts.append(("bacnet_parser_issue", str(issue)))
-    return artifacts
+    # -- answers, and what devices say of themselves ------------------------------
+    def _answer(self, message: Message, talk: Talk, origin: Any) -> list[str]:
+        if message.asks:  # the client has heard a report
+            return [f"{message.name} (answer)" if message.service >= 0 else "Segment-ACK"]
+        if message.kind == wire.SEGMENT:
+            return ["Segment-ACK"]
+        refusal, failed = wire.refusal(message)
+        key = message.sender, message.number
+        request = self.answered(talk, key, refusal)
+        if request is not None and isinstance(request.about, list):
+            # The writes before the one that failed were carried out.
+            last = next((index for index, item in enumerate(request.about) if failed is not None and item[:4] == failed[:4]), 0)
+            for index in range(len(request.about)):
+                self.answered(talk, (key, index), "" if not refusal or index < last else refusal if index == last else "not carried out")
+        if message.kind == wire.RESULT:
+            for item in wire.items(message, nodes(message.body)):
+                if item.error in self.absent:
+                    self.nowhere(talk, _at(message, item.object_name), item.error, origin)
+                self._seen(message, item, talk, origin)
+        name = message.name if message.service >= 0 else request.name.partition(":")[0] if request is not None else ""
+        return [f"{name} (answer)" if name else "Reject" if message.kind == wire.REJECT else "Abort"]
 
+    def _seen(self, message: Message, item: Item, talk: Talk, origin: Any) -> None:
+        if item.level is not None:
+            self.values.saw((talk.server, _at(message, item.object_name)), item.level, origin[1])
+        if item.kind != _DEVICE:
+            return
+        about = talk.server, talk.client, origin, message.sender
+        if item.instance != _ANY_DEVICE:
+            self._numbered(item.instance, *about)
+        name = item.property_name
+        if name in _FACTS:
+            self.known.says(about[0], _FACTS[name], item.value, *about[1:])
+        elif name == "object-identifier" and item.values and len(item.values[0].value) == 4:
+            self._numbered(wire.object_id(item.values[0].value)[1], *about)
+        elif name == "vendor-identifier" and item.value.isdigit():
+            self.known.learn(about[0], "maker", vendor_name(int(item.value)), *about[1:])
 
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    info = _parse_bacnet_payload(payload)
-    command_set = set(commands)
-    if info.get("apdu_type") not in {0, 1}:
-        command_set.difference_update(CONTROL_SERVICES)
-        command_set.discard("ConfirmedPrivateTransfer")
-        command_set.discard("UnconfirmedPrivateTransfer")
+    def _numbered(self, instance: int, address: str, to: str, origin: Any, part: str) -> None:
+        self.known.learn(address, "device", f"device {instance}" if instance != _ANY_DEVICE else "device number not set", to, origin, part)
 
-    target_suffix = _format_target(info)
-    if target_suffix:
-        target_suffix = f" Target: {target_suffix}."
+    def _news(self, message: Message, talk: Talk, origin: Any) -> list[str]:
+        """What a device says without being asked, or to whoever asked."""
+        said, name = nodes(message.body), message.name
+        address = message.origin.rpartition(":")[0] or talk.server
+        if name == "I-Am" and said and len(said[0].value) == 4:
+            self._numbered(wire.object_id(said[0].value)[1], address, talk.client, origin, message.sender)
+            if len(said) > 3:
+                self.known.learn(address, "maker", vendor_name(int.from_bytes(said[3].value, "big")), talk.client, origin, message.sender)
+        elif name.endswith("EventNotification"):
+            which, state = find(said, 2), number(said, 11)
+            if which is not None and state:
+                text = _STATES[state] if state < len(_STATES) else f"state {state}"
+                self.artifact("alarm", _detail(message, wire.object_text(*wire.object_id(which.value)), text), talk.server, talk.client, origin)
+        for item in wire.items(message, said):
+            self._seen(message, item, talk, origin)
+        return [name]
 
-    if "Write-Broadcast-Distribution-Table" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Broadcast Table Write",
-                description="Broadcast Distribution Table write observed; this can alter BBMD routing and aid lateral movement.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "Register-Foreign-Device" in command_set:
-        ttl = info.get("foreign_ttl")
-        ttl_text = f" TTL={ttl}s." if isinstance(ttl, int) else ""
-        severity = "HIGH" if isinstance(ttl, int) and ttl >= 21600 else "MEDIUM"
-        anomalies.append(
-            IndustrialAnomaly(
-                severity=severity,
-                title="BACnet Foreign Device Registration",
-                description=f"Foreign device registration observed.{ttl_text}",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "Read-Foreign-Device-Table" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="BACnet Foreign Device Enumeration",
-                description="Foreign device table read observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "Delete-Foreign-Device-Table" in command_set:
-        target = str(info.get("delete_fdt_target") or "")
-        target_text = f" Target={target}." if target else ""
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Foreign Device Table Modification",
-                description=f"Foreign device table deletion observed.{target_text}",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "Distribute-Broadcast-To-Network" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="BACnet Broadcast Distribution",
-                description="Broadcast distribution to network observed; can be abused for traffic fan-out.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    # Routine WriteProperty is the DOMINANT normal operation on a BMS/control
-    # network (supervisory setpoint writes), so it is MEDIUM context, not HIGH.
-    # High-consequence operations (DeviceCommunicationControl, ReinitializeDevice,
-    # program/config writes) are flagged HIGH separately below.
-    if "WriteProperty" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="BACnet WriteProperty",
-                description=f"WriteProperty service request observed.{target_suffix}",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "WritePropertyMultiple" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="BACnet WritePropertyMultiple",
-                description=f"WritePropertyMultiple service request observed.{target_suffix}",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "DeviceCommunicationControl" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Device Communication Control",
-                description="DeviceCommunicationControl service request observed; can disable communications.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "ReinitializeDevice" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Reinitialize Device",
-                description="ReinitializeDevice service request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "CreateObject" in command_set or "DeleteObject" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Object Lifecycle Change",
-                description="CreateObject/DeleteObject service request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "AtomicWriteFile" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet File Write Operation",
-                description="AtomicWriteFile request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if "LifeSafetyOperation" in command_set:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Life Safety Operation",
-                description="LifeSafetyOperation request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    if (
-        "ConfirmedPrivateTransfer" in command_set
-        or "UnconfirmedPrivateTransfer" in command_set
-    ):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="BACnet Private Transfer",
-                description="Vendor-specific private transfer observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-
-    npdu_msg = str(info.get("npdu_message_name") or "")
-    if npdu_msg in HIGH_RISK_NETWORK_MESSAGES:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Routing/Security Control Message",
-                description=f"NPDU network message observed: {npdu_msg}.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    elif npdu_msg == "Who-Is-Router-To-Network":
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="BACnet Router Discovery",
-                description="Who-Is-Router-To-Network message observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-
-    forwarded_ip = str(info.get("forwarded_ip") or "")
-    forwarded_from = str(info.get("forwarded_from") or "")
-    if forwarded_from:
-        if forwarded_ip and _is_public_ip(forwarded_ip):
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="BACnet Forwarded NPDU from Public Origin",
-                    description=f"Forwarded-NPDU origin is public ({forwarded_from}).",
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                )
-            )
-        else:
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="LOW",
-                    title="BACnet Forwarded NPDU",
-                    description=f"Forwarded-NPDU observed with origin {forwarded_from}.",
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                )
-            )
-
-    who_is_low = info.get("who_is_low_limit")
-    who_is_high = info.get("who_is_high_limit")
-    if (
-        "Who-Is" in command_set
-        and isinstance(who_is_low, int)
-        and isinstance(who_is_high, int)
-    ):
-        if who_is_low == 0 and who_is_high >= 4_194_303:
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="MEDIUM",
-                    title="BACnet Global Who-Is Discovery",
-                    description=f"Who-Is query spans full device range ({who_is_low}-{who_is_high}).",
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                )
-            )
-
-    issues = [str(item) for item in (info.get("issues") or [])]
-    if issues:
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="BACnet Malformed Frame",
-                description=issues[0],
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    return anomalies
+    # -- at the end ----------------------------------------------------------------
+    def tell(self) -> None:
+        super().tell()
+        for facts in self.known.facts.values():
+            if "vendor" in facts:  # its own words before the number's
+                facts.pop("maker", None)
+        self.known.tell(self)
+        for pair, tally in self.lengths.items():
+            self.acts.note(*pair, tally, "LOW", "Malformed BACnet messages", f"{plural(tally.asked, 'message')} whose length field is wrong")
+        for client, (tally, devices) in self.strangers.items():
+            only = client not in self.acquainted
+            self.acts.anomalies.append(IndustrialAnomaly(
+                "MEDIUM" if only else "LOW", "BACnet devices identified",
+                f"{plural(tally.asked, 'request')} to devices whose number the client did not know" + ("; it asked for nothing else" if only else ""),
+                client, "" if len(devices) > 1 else next(iter(devices)), tally.first or 0.0, attack="T0888" if only else "",
+                evidence=[f"packet {tally.packet}"], top_destinations=devices.most_common() if len(devices) > 1 else []))
+        for (public, by), (tally, names) in self.passed_on.items():
+            self.acts.note(public, by, tally, "HIGH", "Broadcasts from the internet passed on", some([name for name, _n in names.most_common()]), "T0883")
 
 
-def _split_endpoint_pair(value: str) -> tuple[str, str] | None:
-    if " -> " not in value:
-        return None
-    src, dst = value.split(" -> ", 1)
-    src = src.strip()
-    dst = dst.strip()
-    if not src or not dst:
-        return None
-    return src, dst
+def _kind(name: str) -> str:
+    return ("write" if name in _WRITES else "control" if name in _COMMANDS else "setup" if name in _SETS_UP else "read" if name in _READS else "other")
 
 
-def _append_behavioral_anomalies(analysis: IndustrialAnalysis) -> None:
-    max_anomalies = 200
-    if len(analysis.anomalies) >= max_anomalies:
-        return
+def _at(message: Message, place: str) -> str:
+    """A place of the device behind the router that a message goes to or
+    comes from."""
+    routed = message.to if message.asks else message.sender
+    return " ".join(part for part in (routed, place) if part)
 
-    endpoint_map = getattr(analysis, "service_endpoints", {}) or {}
-    commands = getattr(analysis, "commands", Counter()) or Counter()
 
-    who_is_src_to_dst: dict[str, set[str]] = defaultdict(set)
-    for endpoint in endpoint_map.get("Who-Is", Counter()):
-        pair = _split_endpoint_pair(str(endpoint))
-        if pair:
-            who_is_src_to_dst[pair[0]].add(pair[1])
+def _detail(message: Message, place: str, how: str = "") -> str:
+    return ": ".join(part for part in (_at(message, place), how) if part)
 
-    for src, dsts in who_is_src_to_dst.items():
-        if len(dsts) >= 15 and len(analysis.anomalies) < max_anomalies:
-            analysis.anomalies.append(
-                IndustrialAnomaly(
-                    severity="MEDIUM",
-                    title="BACnet Discovery Sweep",
-                    description=f"Source issued Who-Is queries to {len(dsts)} distinct endpoints.",
-                    src=src,
-                    dst="*",
-                    ts=0.0,
-                )
-            )
 
-    read_src_to_dst: dict[str, set[str]] = defaultdict(set)
-    for command_name in (
-        "ReadProperty",
-        "ReadPropertyMultiple",
-        "Read-Broadcast-Distribution-Table",
-        "Read-Foreign-Device-Table",
-    ):
-        for endpoint, count in endpoint_map.get(command_name, Counter()).items():
-            pair = _split_endpoint_pair(str(endpoint))
-            if pair and count:
-                read_src_to_dst[pair[0]].add(pair[1])
-    for src, dsts in read_src_to_dst.items():
-        if len(dsts) >= 12 and len(analysis.anomalies) < max_anomalies:
-            analysis.anomalies.append(
-                IndustrialAnomaly(
-                    severity="MEDIUM",
-                    title="BACnet Property/Topology Enumeration",
-                    description=f"Source queried {len(dsts)} BACnet endpoints for discovery/read operations.",
-                    src=src,
-                    dst="*",
-                    ts=0.0,
-                )
-            )
+def _silence(said: list[wire.Node]) -> tuple[Act, str]:
+    state, minutes = number(said, 1) or 0, number(said, 0)
+    if not state:
+        return _SPEAKS, ""
+    return _SILENCED, ("no messages at all" if state == 1 else "no messages of its own") + (
+        f" for {format_duration(minutes * 60)}" if minutes else " until told otherwise")
 
-    control_counts: Counter[str] = Counter()
-    control_dsts: dict[str, set[str]] = defaultdict(set)
-    for command_name in CONTROL_SERVICES:
-        for endpoint, count in endpoint_map.get(command_name, Counter()).items():
-            pair = _split_endpoint_pair(str(endpoint))
-            if not pair or not count:
-                continue
-            src, dst = pair
-            control_counts[src] += int(count)
-            control_dsts[src].add(dst)
-    for src, total in control_counts.items():
-        if (
-            total >= 20
-            and len(control_dsts[src]) >= 4
-            and len(analysis.anomalies) < max_anomalies
-        ):
-            analysis.anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="BACnet Multi-Target Control Burst",
-                    description=f"Source issued {total} control/write operations across {len(control_dsts[src])} endpoints.",
-                    src=src,
-                    dst="*",
-                    ts=0.0,
-                )
-            )
-        if (
-            src in who_is_src_to_dst
-            and total >= 5
-            and len(control_dsts[src]) >= 2
-            and len(analysis.anomalies) < max_anomalies
-        ):
-            analysis.anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="BACnet Discovery Followed by Control",
-                    description=f"Source performed discovery and then sent {total} control/write operations.",
-                    src=src,
-                    dst="*",
-                    ts=0.0,
-                )
-            )
 
-    bvlc_admin_ops = int(commands.get("Write-Broadcast-Distribution-Table", 0)) + int(
-        commands.get("Delete-Foreign-Device-Table", 0)
-    )
-    if bvlc_admin_ops >= 3 and len(analysis.anomalies) < max_anomalies:
-        analysis.anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="BACnet Repeated BBMD/FDT Administration",
-                description=f"Observed {bvlc_admin_ops} BBMD/FDT administrative change operations.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
-        )
-
-    apdu_total = sum(
-        int(count) for cmd, count in commands.items() if str(cmd).startswith("APDU ")
-    )
-    error_total = (
-        int(commands.get("APDU Error", 0))
-        + int(commands.get("APDU Reject", 0))
-        + int(commands.get("APDU Abort", 0))
-    )
-    if (
-        apdu_total >= 20
-        and error_total >= 6
-        and error_total / max(apdu_total, 1) >= 0.25
-        and len(analysis.anomalies) < max_anomalies
-    ):
-        analysis.anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="BACnet High APDU Failure Rate",
-                description=f"APDU error/reject/abort ratio is {error_total}/{apdu_total}.",
-                src="*",
-                dst="*",
-                ts=0.0,
-            )
-        )
+def _command(name: str, said: list[wire.Node]) -> tuple[Optional[Act], str, str]:
+    """The act of a service that is not about properties, the place that it
+    goes to, and what it does there."""
+    first = said[0] if said else wire.Node(0, False)
+    if name in ("AtomicWriteFile", "AtomicReadFile") and len(first.value) == 4:
+        return _FILE_WRITTEN if name == "AtomicWriteFile" else _FILE_READ, wire.object_text(*wire.object_id(first.value)), ""
+    if name == "CreateObject":
+        [kind, *_rest] = first.inside or [wire.Node(0, True)]
+        if kind.tag == 1:
+            return _CREATED, wire.object_text(*wire.object_id(kind.value)), ""
+        return _CREATED, f"another {wire.object_text(int.from_bytes(kind.value, 'big'), 0).rpartition(' ')[0]}", ""
+    if name == "DeleteObject" and len(first.value) == 4:
+        return _DELETED, wire.object_text(*wire.object_id(first.value)), ""
+    if name.endswith("TimeSynchronization") and len(said) > 1:
+        return _CLOCK, "", " ".join(wire.value_text(node) for node in said[:2]) + (" UTC" if name.startswith("UTC") else "")
+    if name == "WriteGroup":
+        return _WRITTEN, f"group {number(said, 0) or 0}", ""
+    if name == "You-Are":
+        given = next((str(wire.object_id(node.value)[1]) for node in said if node.tag == 12 and len(node.value) == 4), "")
+        return _NETWORK, "device number" if given else "device address", given
+    if name in ("AcknowledgeAlarm", "LifeSafetyOperation"):
+        alarm = name == "AcknowledgeAlarm"
+        which, by = find(said, 1 if alarm else 3), find(said, 4 if alarm else 1)
+        operation = number(said, 2) or 0
+        how = "" if alarm else _LIFE_SAFETY_OPERATIONS[operation] if operation < len(_LIFE_SAFETY_OPERATIONS) else f"operation {operation}"
+        who = f'by "{wire.text(by.value)}"' if by is not None and wire.text(by.value) else ""
+        return (_ACKNOWLEDGED if alarm else _ALARM_SILENCED if 0 < operation < 7 else _ALARM_BACK,
+                wire.object_text(*wire.object_id(which.value)) if which is not None and len(which.value) == 4 else "",
+                " ".join(part for part in (how, who) if part))
+    return None, "", ""
 
 
 @memoize_analysis
 def analyze_bacnet(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    analysis = analyze_port_protocol(
-        port_key="bacnet",
-        path=path,
-        protocol_name="BACnet",
-        tcp_ports={BACNET_PORT},
-        udp_ports={BACNET_PORT},
-        command_parser=_parse_commands,
-        artifact_parser=_parse_artifacts,
-        anomaly_detector=_detect_anomalies,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    _append_behavioral_anomalies(analysis)
-
-    append_public_exposure_anomaly(analysis, "BACnet")
-    return analysis
+    return analyze_port_protocol(
+        port_key="bacnet", path=path, protocol_name=PROTOCOL_NAME, udp_ports={BACNET_PORT}, reader=_Reader(), show_status=show_status)

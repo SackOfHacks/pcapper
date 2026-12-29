@@ -17,7 +17,8 @@ from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+from urllib.parse import parse_qsl
 
 try:
     from scapy.layers.inet import IP  # type: ignore
@@ -37,11 +38,13 @@ except Exception:  # pragma: no cover
 
 try:
     from scapy.layers.inet import TCP, UDP  # type: ignore
+    from scapy.packet import Raw  # type: ignore
 except Exception:  # pragma: no cover
-    TCP = UDP = None  # type: ignore
+    TCP = UDP = Raw = None  # type: ignore
 
 from . import progress as _progress
 from .coloring import ANSI_BLACK, BACKGROUNDS, PALETTE
+from .file_types import detect_file_type_bytes
 from .lite import UNSUPPORTED as _LITE_UNSUPPORTED
 from .lite import LitePacket as _LitePacket
 
@@ -90,9 +93,8 @@ def env_int(name: str, default: int, *, minimum: int | None = None) -> int:
 _DECODE_CACHE: "OrderedDict[tuple[bytes, str, bool], str]" = OrderedDict()
 _DECODE_CACHE_MAX_ITEMS = 2048
 _DECODE_CACHE_MAX_BYTES = 4096
-_MAX_COUNTER_KEYS = env_int("PCAPPER_MAX_COUNTER_KEYS", 50000, minimum=1)
+_MAX_COUNTER_KEYS = env_int("PCAPPER_MAX_COUNTER_KEYS", 100_000, minimum=1)  # so that a count by port has room for all
 _MAX_SET_ITEMS = env_int("PCAPPER_MAX_SET_ITEMS", 50000, minimum=1)
-_MAX_SET_VALUES = env_int("PCAPPER_MAX_SET_VALUES", 2000, minimum=1)
 _REDACT_OUTPUT = os.environ.get("PCAPPER_REDACT", "").strip().lower() in {
     "1", "true", "yes", "on",
 }
@@ -245,6 +247,29 @@ def allow_plaintext_egress() -> bool:
     }
 
 
+def text_of(data: bytes) -> str:
+    """Text whose encoding nobody names (a login, a file name, a comment):
+    UTF-8 where the bytes are, else Latin-1, so that nothing gets lost."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def form_fields(text: str, *, blank: bool = False, most: int = 500) -> list[tuple[str, str]]:
+    """The first fields of a form or a query, each decoded for itself, from
+    text that was read as Latin-1."""
+    text = "&".join(text.split("&", most)[:most])
+    return [(_from_latin(name), _from_latin(value)) for name, value in parse_qsl(text, keep_blank_values=blank, encoding="latin-1")]
+
+
+def _from_latin(text: str) -> str:
+    try:
+        return text if text.isascii() else text_of(text.encode("latin-1"))
+    except UnicodeEncodeError:  # was decoded before
+        return text
+
+
 def decode_payload(
     payload: bytes | None,
     *,
@@ -282,12 +307,6 @@ def decode_payload(
             except KeyError:
                 pass
     return text
-
-
-def decode_payload_lower(
-    payload: bytes | None, *, encoding: str = "latin-1", limit: int | None = None
-) -> str:
-    return decode_payload(payload, encoding=encoding, lower=True, limit=limit)
 
 
 def record_error(errors: list[str] | None, context: str, exc: Exception) -> None:
@@ -503,27 +522,12 @@ def counter_inc(
     if key in counter or len(counter) < limit:
         counter[key] = int(counter.get(key, 0)) + inc
     else:
-        counter["__other__"] = int(counter.get("__other__", 0)) + inc
+        counter["others"] = int(counter.get("others", 0)) + inc
 
 
-def setdict_add(
-    store: dict[object, set[object]],
-    key: object,
-    value: object,
-    *,
-    max_keys: int | None = None,
-    max_values: int | None = None,
-) -> None:
-    limit = _MAX_COUNTER_KEYS if max_keys is None else max_keys
-    value_limit = _MAX_SET_VALUES if max_values is None else max_values
-    if key not in store:
-        if len(store) >= limit:
-            return
-        store[key] = set()
-    bucket = store[key]
-    if len(bucket) >= value_limit:
-        return
-    bucket.add(value)
+def limit_note(limit: int, what: str, variable: str, rest: str = "only the first are listed") -> str:
+    """What a report says under "Errors" when it reached a limit."""
+    return f"More than {limit:,} {what}: {rest} ({variable})."
 
 
 def set_add_cap(
@@ -669,43 +673,128 @@ def capture_type_from_header(header: bytes) -> str:
     return "unknown"
 
 
-def detect_file_type_bytes(data: bytes) -> str:
-    if data.startswith(b"MZ"):
-        return "EXE/DLL"
-    if data.startswith(b"%PDF"):
-        return "PDF"
-    if data.startswith(b"PK\x03\x04"):
-        return "ZIP/Office"
-    if data.startswith(b"\x7fELF"):
-        return "ELF"
-    if data.startswith(b"\x89PNG"):
-        return "PNG"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "JPG"
-    if data.startswith(b"GIF8"):
-        return "GIF"
-    if data.startswith(b"\x1f\x8b"):
-        return "GZIP"
-    # OLE2 / Compound File Binary — legacy Office (.doc/.xls/.ppt) and the
-    # dominant macro-malware delivery container (Hancitor, Emotet, Dridex lures).
-    if data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
-        return "OLE2/Office"
-    if data.startswith(b"Rar!\x1a\x07"):
-        return "RAR"
-    if data.startswith(b"7z\xbc\xaf\x27\x1c"):
-        return "7Z"
-    if data.startswith(b"MSCF"):  # Microsoft Cabinet — seen in malware staging
-        return "CAB"
-    if data.startswith((b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")):
-        return "MACHO"
-    # Windows shortcut (LNK) — common phishing/exec lure (HasLinkTargetIDList).
-    if data.startswith(b"L\x00\x00\x00\x01\x14\x02\x00"):
-        return "LNK"
-    if data.startswith(b"<!DOCTYPE html") or data.startswith(b"<html"):
-        return "HTML"
-    if data.lstrip().startswith(b"{\\rtf"):
-        return "RTF"
-    return "BINARY"
+# Captures that other tools write, by their first bytes, as editcap writes them.
+_OTHER_CAPTURES = (
+    (b"GMBU", "Microsoft Network Monitor"), (b"RTSS", "Microsoft Network Monitor"), (b"snoop\x00\x00\x00", "snoop"),
+    (b"TRSNIFF data", "Sniffer"), (b"XCP\x00", "Sniffer"), (b"ObserverPktBuffe", "Observer"),
+)
+
+
+def why_not_a_capture(path: Path) -> str:
+    """What a file is that is no pcap or pcapng, and what to do about it."""
+    try:
+        head = capture_head(path)
+    except Exception:  # noqa: BLE001 - whatever a damaged .pcap.gz raises
+        return "is a damaged gzip file" if is_gzip_file(path) else "can't be read"
+    for magic, tool in _OTHER_CAPTURES:
+        if head.startswith(magic):
+            return (f"is a {tool} capture, which pcapper does not read; convert it first: "
+                    f'editcap -F pcapng "{path.name}" "{path.stem}.pcapng"')
+    if detect_file_type_bytes(head) in ("ZIP/Office", "RAR", "7Z"):
+        return "is an archive; extract the capture first"
+    return "is not a pcap/pcapng capture (unrecognised file header)" if head else "is empty"
+
+
+def ntlm_names(payload: bytes) -> Optional[tuple[str, str, str]]:
+    """(user, domain, workstation) of the NTLM AUTHENTICATE message in
+    ``payload``, None when it holds none. An empty user is an anonymous (null
+    session) logon. MS-NLMP 2.2.1.3."""
+    at = payload.find(b"NTLMSSP\x00")
+    while at >= 0:
+        message = payload[at:]
+        if len(message) >= 52 and message[8:12] == b"\x03\x00\x00\x00":
+            unicode = len(message) < 64 or bool(message[60] & 1)
+            names = []
+            for field in (36, 28, 44):
+                size = int.from_bytes(message[field : field + 2], "little")
+                start = int.from_bytes(message[field + 4 : field + 8], "little")
+                raw = message[start : start + size]
+                names.append(raw.decode("utf-16le" if unicode else "cp1252", errors="ignore").strip("\x00 "))
+            return names[0], names[1], names[2]
+        at = payload.find(b"NTLMSSP\x00", at + 8)
+    return None
+
+
+def cut_short(pkt: object) -> bool:
+    """The capture's snaplen cut this packet: what it carried is not known in
+    full. A frame without its checksum or padding, which some drivers leave
+    out, still holds all that its headers announce."""
+    segment = transport_of(pkt)
+    if segment is not None:
+        return segment[8] > 0
+    try:
+        wire = int(getattr(pkt, "wirelen", 0) or 0)
+        return wire > len(getattr(pkt, "original", b"") or b"") > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def arp_ends(layer: object) -> tuple[str, str, str, str]:
+    """(sender IP, sender MAC, target IP, target MAC) of an ARP layer. Scapy
+    returns raw bytes when the header's address lengths are not 4 and 6 (a
+    crafted or leaking frame); the address is still at the front of them."""
+    out = []
+    for name, size in (("psrc", 4), ("hwsrc", 6), ("pdst", 4), ("hwdst", 6)):
+        value = getattr(layer, name, "")
+        if isinstance(value, (bytes, bytearray)):
+            head = bytes(value[:size])
+            if len(head) < size:
+                value = ""
+            else:
+                value = ".".join(map(str, head)) if size == 4 else ":".join(f"{b:02x}" for b in head)
+        out.append(str(value or "").strip())
+    return out[0], out[1], out[2], out[3]
+
+
+def noun_for(n: object, noun: str) -> str:
+    """``noun`` in the number ``n`` takes: 1 packet, 2 packets, 0 queries."""
+    if str(n) == "1":
+        return noun
+    if noun.endswith("y") and noun[-2:-1] not in "aeiou":
+        return noun[:-1] + "ies"
+    if noun.endswith(("s", "x", "z", "ch", "sh")):
+        return noun + "es"  # addresses, boxes
+    return noun + "s"
+
+
+def plural(n: object, noun: str, many: Optional[str] = None) -> str:
+    """``1 address`` / ``3,120 addresses``: a count and its noun, the way
+    every finding and report prints one. ``many`` is an irregular plural."""
+    try:
+        text = f"{int(n):,}"  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        text = str(n)
+    return f"{text} {noun if text == '1' else (many or noun_for(text, noun))}"
+
+
+def some(values: Iterable[object], most: int = 3) -> str:
+    """``a, b, c +4``: the first few of a list, and how many it goes on with."""
+    names = [str(value) for value in values]
+    return ", ".join(names[:most]) + (f" +{len(names) - most:,}" if len(names) > most else "")
+
+
+# The services an intruder moves between hosts with, and how many internal
+# hosts a client reaches over them before it stands out.
+LATERAL_PORTS: dict[int, str] = {
+    135: "MSRPC",
+    139: "NetBIOS-SSN",
+    445: "SMB",
+    3389: "RDP",
+    5985: "WinRM",
+    5986: "WinRM TLS",
+    22: "SSH",
+    5900: "VNC",
+    1433: "MSSQL",
+}
+LATERAL_HOSTS = 12
+
+
+def lateral_reach(client: str, hosts_by_service: dict[str, set[str]]) -> str:
+    """``10.0.0.5 reached 14 internal hosts: SMB (12), RDP (2)``."""
+    services = sorted(hosts_by_service.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    hosts = {host for _service, reached in services for host in reached}
+    return (f"{client} reached {plural(len(hosts), 'internal host')}: "
+            + ", ".join(f"{service} ({len(reached)})" for service, reached in services))
 
 
 def format_bytes_as_mb(size_bytes: int) -> str:
@@ -745,17 +834,21 @@ def format_ts(ts: Optional[float]) -> str:
 
 
 def format_duration(seconds: Optional[float]) -> str:
+    """``134.9 ms``, ``5.2 s``, ``37m 57s``, ``3h 05m``, ``2d 04h``; whole ones
+    without the zeros behind: ``10m``, ``8d``."""
     if seconds is None:
         return "-"
     if seconds < 1:
-        return f"{seconds * 1000:.1f} ms"
-    if seconds < 60:
-        return f"{seconds:.2f} s"
-    minutes, sec = divmod(seconds, 60)
-    if minutes < 60:
-        return f"{int(minutes)}m {sec:.1f}s"
-    hours, minutes = divmod(minutes, 60)
-    return f"{int(hours)}h {int(minutes)}m {sec:.1f}s"
+        return f"{seconds * 1000:.1f} ms" if seconds else "0 s"
+    if round(seconds, 1) < 60:
+        return f"{seconds:.1f} s"
+    minutes, rest = divmod(round(seconds), 60)
+    large, small, units = minutes, rest, "ms"
+    if minutes >= 60:
+        large, small, units = *divmod(minutes, 60), "hm"
+        if large >= 48:
+            large, small, units = *divmod(large, 24), "dh"
+    return f"{large:,}{units[0]}" + (f" {small:02d}{units[1]}" if small else "")
 
 
 def format_speed_bps(speed_bps: Optional[int]) -> str:
@@ -825,6 +918,18 @@ def is_valid_ip(value: str) -> bool:
     return ip_object(value) is not None
 
 
+def is_outside(address: str, seen_from: str) -> bool:
+    """Whether ``address`` is a public host outside the network of the other
+    one (which may well use public addresses itself)."""
+    if not is_public_ip(address):
+        return False
+    there, here = ip_object(address), ip_object(seen_from)
+    if here is None or there is None or here.version != there.version:
+        return True
+    shared = 16 if here.version == 4 else 80  # a /16, or a /48
+    return int(here) >> shared != int(there) >> shared
+
+
 def is_public_ip(value: str) -> bool:
     # "Public" means a routable internet UNICAST peer. Python reports
     # global-scope IPv6 multicast (e.g. ff0e::/16, and even link-local ff02::
@@ -875,6 +980,14 @@ def is_unicast_host_ip(value: str) -> bool:
         if int(obj) & 0xFF == 0xFF:
             return False
     return True
+
+
+def count_hosts(addresses: Iterable[str]) -> tuple[int, int]:
+    """(internal, public): how many hosts ``addresses`` are. A broadcast or
+    multicast group is none, nor is 0.0.0.0."""
+    different = set(addresses)
+    public = sum(1 for value in different if is_public_ip(value))
+    return sum(1 for value in different if is_unicast_host_ip(value) and not is_public_ip(value)), public
 
 
 def shannon_entropy(value: str | bytes) -> float:
@@ -936,6 +1049,114 @@ def extract_packet_endpoints(
     return result
 
 
+def quotes_a_packet(pkt: object) -> bool:
+    """Whether a packet is an ICMP error or redirect, which carries the start
+    of the packet it is about: the other side sent that one, and it was
+    counted when it went by. Its content is none of this packet's sender."""
+    if type(pkt) is _LitePacket:
+        _ether, l3, l4 = pkt.headers()  # type: ignore[attr-defined]
+        if l3 is None or (l4 is not _LITE_UNSUPPORTED and l3 is not _LITE_UNSUPPORTED):
+            return False
+        if l3 is not _LITE_UNSUPPORTED and l3[0] == 4 and pkt.original[l3[1] - 3] == 1:  # type: ignore[attr-defined]
+            quote = pkt.original[l3[1] + 16 :]  # type: ignore[attr-defined]
+            return bool(quote) and quote[0] >> 4 == 4
+        pkt = pkt.materialize()  # type: ignore[attr-defined]
+    layer = pkt
+    while layer:
+        if type(layer).__name__ in ("IPerror", "IPerror6"):
+            return True
+        layer = getattr(layer, "payload", None)
+    return False
+
+
+def transport_of(pkt: object) -> Optional[tuple]:
+    """``(is_tcp, src, dst, sport, dport, seq, flags, payload, lost)`` of a
+    packet's innermost TCP or UDP layer, None without one. The payload is what
+    was on the wire, whatever scapy dissects it into, without the frame's
+    padding; ``lost`` bytes of it the capture's snaplen cut off. Inside a
+    tunnel the addresses are the inner packet's. A scapy packet keeps the
+    answer on itself, as with :func:`extract_packet_endpoints`."""
+    if type(pkt) is _LitePacket:
+        l4 = pkt.lite_ports()  # type: ignore[attr-defined]
+        if l4 is None:
+            return None
+        if l4 is not _LITE_UNSUPPORTED:
+            ends = pkt.lite_endpoints()  # type: ignore[attr-defined]
+            if ends is not _LITE_UNSUPPORTED:
+                payload, lost = pkt.wire_payload()  # type: ignore[attr-defined]
+                return (l4[0], ends[0], ends[1], l4[1], l4[2], l4[3] or 0, l4[4] or 0, payload, lost)
+        pkt = pkt.materialize()  # type: ignore[attr-defined]
+    store = getattr(pkt, "__dict__", None)
+    if store is None:
+        return _innermost_transport(pkt)
+    if "_pcapper_l4" not in store:
+        store["_pcapper_l4"] = _innermost_transport(pkt)
+    return store["_pcapper_l4"]
+
+
+def _innermost_transport(pkt: object) -> Optional[tuple]:
+    """What :func:`transport_of` says of a scapy packet."""
+    found = None
+    layer = pkt
+    while layer:
+        if type(layer) in (TCP, UDP):  # not the TCP header that an ICMP error quotes
+            found = layer
+        layer = getattr(layer, "payload", None)
+    if found is None:
+        return None
+    ip = found.underlayer
+    while ip is not None and type(ip) not in (IP, IPv6):
+        ip = ip.underlayer
+    if ip is None:
+        return None
+    is_tcp = type(found) is TCP
+    header = 4 * int(found.dataofs) if is_tcp and found.dataofs else 20 if is_tcp else 8
+    # Not the payload's own bytes: scapy cuts some off for a UDP length below 8.
+    whole = bytes(getattr(found, "original", None) or b"")
+    payload = whole[header:] if whole else bytes(found.payload)
+    size = None
+    try:
+        if type(ip) is IP:
+            if ip.ihl and int(ip.len or 0) >= 4 * int(ip.ihl):  # less: segmentation offload
+                size = int(ip.len) - 4 * int(ip.ihl) - header
+        elif ip.plen:
+            extensions = 0 if ip.payload is found else len(ip.payload) - len(found)
+            size = int(ip.plen) - extensions - header
+        if not is_tcp and found.len and int(found.len) >= 8:
+            size = int(found.len) - 8 if size is None else min(size, int(found.len) - 8)
+    except (TypeError, ValueError):
+        size = None
+    lost = 0
+    if size is not None:
+        size = max(size, 0)
+        payload, lost = payload[:size], max(0, size - len(payload))
+    load = getattr(found.payload, "load", None) if type(found.payload) is Raw else None
+    if load == payload:
+        payload = load  # the bytes that the packet holds already, not a second copy of them
+    return (is_tcp, str(ip.src), str(ip.dst), int(found.sport), int(found.dport), int(found.seq) if is_tcp else 0,
+            int(found.flags) if is_tcp else 0, payload, lost)
+
+
+def tcp_ack_of(pkt: object) -> Optional[int]:
+    """The acknowledgement number of the TCP header :func:`transport_of` reads."""
+    if type(pkt) is _LitePacket:
+        l4 = pkt.lite_ports()  # type: ignore[attr-defined]
+        if l4 is None:
+            return None
+        if l4 is not _LITE_UNSUPPORTED and pkt.lite_endpoints() is not _LITE_UNSUPPORTED:  # type: ignore[attr-defined]
+            kind, source = pkt.headers()[1]  # type: ignore[attr-defined]
+            start = source + (8 if kind == 4 else 32) + 8  # the TCP header follows both addresses
+            return int.from_bytes(pkt.original[start : start + 4], "big") if l4[0] else None  # type: ignore[attr-defined]
+        pkt = pkt.materialize()  # type: ignore[attr-defined]
+    found = None
+    layer = pkt
+    while layer:
+        if type(layer) in (TCP, UDP):
+            found = layer
+        layer = getattr(layer, "payload", None)
+    return int(found.ack or 0) if type(found) is TCP else None
+
+
 def _extract_packet_endpoints(
     pkt: object,
     *,
@@ -973,8 +1194,7 @@ def _extract_packet_endpoints(
         if ARP is not None:
             layer = getlayer(ARP)
             if layer is not None:
-                src = str(getattr(layer, "psrc", "")).strip()
-                dst = str(getattr(layer, "pdst", "")).strip()
+                src, _, dst, _ = arp_ends(layer)
                 return (src or None), (dst or None)
     except Exception:
         pass
@@ -1117,51 +1337,6 @@ _BLOCK_HOOK: Optional[Any] = None
 # _MEMO_LOCK: it may block.
 _STORE_HOOK: Optional[Any] = None
 _NO_HIT = object()
-
-
-_DOMAIN_USER_RE = re.compile(r"\b([A-Za-z0-9_.-]{1,64})\\([A-Za-z0-9_.-]{1,64})\b")
-# Path components that the bare DOMAIN\user shape also matches: WMI namespaces
-# (root\cimv2), filesystem paths (windows\temp, system32\cmd.exe) and
-# registry keys. None of them is an account.
-_NOT_A_DOMAIN = frozenset({
-    "root", "windows", "winnt", "system32", "syswow64", "sysnative", "temp", "tmp", "users", "documents",
-    "programdata", "appdata", "local", "roaming", "microsoft", "software", "system", "currentcontrolset",
-    "controlset001", "control", "services", "policies", "hklm", "hkcu", "hku", "hkcr", "hkey_local_machine",
-    "hkey_current_user", "hkey_users", "hkey_classes_root", "wbem", "drivers", "tasks", "prefetch", "inetpub",
-    "wwwroot", "desktop", "downloads", "public", "default", "cimv2", "subscription", "standardcimv2",
-    "interop", "security", "microsoftdfs", "wmi", "rsop", "directory", "ldap", "policy", "cli", "ccm",
-})
-_NOT_A_USER = frozenset({
-    "cimv2", "standardcimv2", "subscription", "system32", "syswow64", "windows", "winnt", "temp", "tmp", "wbem",
-    "appdata", "programdata", "currentcontrolset", "software", "microsoft", "drivers", "tasks", "prefetch",
-    "inetpub", "wwwroot", "desktop", "downloads",
-})
-_FILE_SUFFIXES = (".exe", ".dll", ".sys", ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".js", ".txt", ".log", ".tmp",
-                  ".dat", ".ini", ".xml", ".lnk", ".msi", ".zip", ".evtx", ".hta", ".scr")
-
-
-def domain_user_pairs(text: str) -> list[tuple[str, str]]:
-    """``DOMAIN\\user`` account references in ``text``, as written.
-
-    The shape also matches WMI namespaces, file paths, registry keys and UNC
-    host\\share prefixes; those are skipped, so ``root\\cimv2`` or
-    ``C:\\windows\\temp`` never surface as a domain and a user."""
-    pairs: list[tuple[str, str]] = []
-    for match in _DOMAIN_USER_RE.finditer(text or ""):
-        start = match.start()
-        if start and text[start - 1] in "\\:/":  # UNC (\\host\\share) or a deeper path segment
-            continue
-        dom, user = match.group(1), match.group(2)
-        low_dom, low_user = dom.lower(), user.lower()
-        if low_dom in _NOT_A_DOMAIN or low_user in _NOT_A_USER or dom.isdigit() or is_valid_ip(dom):
-            continue
-        if low_user.endswith(_FILE_SUFFIXES) or low_dom.endswith(_FILE_SUFFIXES):
-            continue
-        end = match.end()
-        if end < len(text) and text[end] == "\\":  # a path continues: dir\\dir\\...
-            continue
-        pairs.append((dom, user))
-    return pairs
 
 
 def planning() -> bool:
@@ -1451,7 +1626,12 @@ def to_serializable(value: Any, *, redact: bool = False) -> Any:
                 continue
             out[redact_sensitive_text(key)] = to_serializable(v, redact=True)
         return out
-    if isinstance(value, (list, tuple, set)):
+    if isinstance(value, (set, frozenset)):  # Python lists them in another order in every run
+        try:
+            value = sorted(value)
+        except TypeError:
+            value = sorted(value, key=str)
+    if isinstance(value, (list, tuple)):
         return [to_serializable(item, redact=redact) for item in value]
     if hasattr(value, "to_dict") and callable(getattr(value, "to_dict")):
         try:
@@ -1545,10 +1725,6 @@ def _printable_runs(min_len: int) -> "re.Pattern[bytes]":
     return re.compile(rb"[\x20-\x7e]{%d,}" % min_len)
 
 
-_UTF16_PAIRS = re.compile(rb"(?:[\x20-\x7e]\x00)+")
-_ZERO_TO_FF = bytes([0xFF]) + bytes(255)  # translate(): 0x00 -> 0xFF, anything else -> 0x00
-
-
 def extract_ascii_strings(
     data: bytes, min_len: int = 4, max_len: int = 200
 ) -> list[str]:
@@ -1579,85 +1755,6 @@ def _ascii_strings_loop(data: bytes, min_len: int, max_len: int) -> list[str]:
     if len(current) >= min_len:
         results.append(current.decode("latin-1", errors="ignore")[:max_len])
     return results
-
-
-def extract_utf16le_strings(
-    data: bytes, min_len: int = 4, max_len: int = 200, *, aligned: bool = True
-) -> list[str]:
-    """Extract printable-ASCII runs encoded as UTF-16LE (Windows wide strings):
-    each printable byte followed by a 0x00, decoded latin-1.
-
-    ``aligned`` (the default) reads the buffer as pairs from offset 0, as a
-    scan stepping two bytes does; otherwise the scan steps one byte after a
-    pair that is not text and so also finds strings at odd offsets (the WMI
-    and RPC copies). Both run in C: the aligned scan masks every character
-    whose second byte is not 0x00 with one big-integer AND, the other is one
-    regex scan.
-    """
-    if not data or min_len < 1:
-        return _utf16le_strings_loop(data, min_len, max_len, aligned) if data else []
-    raw = bytes(data)
-    if not aligned:
-        return [m.group(0)[0::2].decode("latin-1")[:max_len] for m in _UTF16_PAIRS.finditer(raw)
-                if len(m.group(0)) >= 2 * min_len]
-    pairs = len(raw) // 2
-    if pairs < min_len:
-        return []
-    chars, highs = raw[0 : 2 * pairs : 2], raw[1 : 2 * pairs : 2]
-    masked = (int.from_bytes(chars, "big") & int.from_bytes(highs.translate(_ZERO_TO_FF), "big")).to_bytes(pairs, "big")
-    return [run.decode("latin-1")[:max_len] for run in _printable_runs(min_len).findall(masked)]
-
-
-def _utf16le_strings_loop(data: bytes, min_len: int, max_len: int, aligned: bool) -> list[str]:
-    results: list[str] = []
-    current = bytearray()
-    i = 0
-    while i + 1 < len(data):
-        ch = data[i]
-        if 32 <= ch <= 126 and data[i + 1] == 0:
-            current.append(ch)
-            i += 2
-            continue
-        if len(current) >= min_len:
-            results.append(current.decode("latin-1", errors="ignore")[:max_len])
-        current = bytearray()
-        i += 2 if aligned else 1
-    if len(current) >= min_len:
-        results.append(current.decode("latin-1", errors="ignore")[:max_len])
-    return results
-
-
-def beacon_score(
-    times: list[float],
-    *,
-    min_interval: float = 5.0,
-    max_interval: float = 86400.0,
-    rel_jitter: float = 0.25,
-    abs_jitter_floor: float = 5.0,
-) -> Optional[dict[str, float]]:
-    """Score a timestamp series for periodic (beaconing) behaviour.
-
-    Canonical implementation shared by the per-protocol analyzers (previously
-    copy-pasted as `_beaconing_score`/`_beacon_score`). Returns {avg, stddev} when
-    the inter-arrival deltas are regular (mean within [min_interval, max_interval]
-    and stddev <= max(abs_jitter_floor, mean*rel_jitter)), else None.
-    """
-    if len(times) < 5:
-        return None
-    times_sorted = sorted(times)
-    deltas = [b - a for a, b in zip(times_sorted, times_sorted[1:]) if b > a]
-    if len(deltas) < 4:
-        return None
-    avg = sum(deltas) / len(deltas)
-    if avg <= 0:
-        return None
-    variance = sum((d - avg) ** 2 for d in deltas) / len(deltas)
-    stddev = variance**0.5
-    if avg < min_interval or avg > max_interval:
-        return None
-    if stddev > max(abs_jitter_floor, avg * rel_jitter):
-        return None
-    return {"avg": avg, "stddev": stddev}
 
 
 _TCP_FLAG_BITS: tuple[tuple[str, int], ...] = (
@@ -1713,30 +1810,6 @@ def tcp_flags_text(flags: int) -> str:
     return out or "-"
 
 
-def extract_ethertype(pkt: object) -> Optional[int]:
-    """The Ethernet type field, from the Ether layer or the raw frame bytes.
-
-    Canonical implementation (was duplicated in analyzer.py and
-    industrial_helpers.py). Falls back to bytes 12–13 of the frame so a
-    capture whose link type scapy could not dissect still classifies.
-    """
-    getlayer = getattr(pkt, "getlayer", None)
-    if Ether is not None and callable(getlayer):
-        try:
-            layer = getlayer(Ether)
-            if layer is not None:
-                return int(layer.type)
-        except Exception:
-            pass
-    try:
-        raw = getattr(pkt, "original", None) or bytes(pkt)  # type: ignore[arg-type]
-        if len(raw) >= 14:
-            return int.from_bytes(raw[12:14], "big")
-    except Exception:
-        return None
-    return None
-
-
 # Top-level domains a domain-shaped token in free text must end with to be
 # counted as a domain: every delegated country code, the legacy generics,
 # common new generics and the internal suffixes analysts meet. Without it
@@ -1787,122 +1860,6 @@ def ranked_slice(items: list, keep: int, tail: int = 10) -> list:
     return items[: keep - tail] + (items[-tail:] if tail else [])
 
 
-def dns_questions(dns_layer: object) -> list[tuple[str, int]]:
-    """``(qname, qtype)`` for every question of a scapy DNS layer.
-
-    ``qd`` is a list of ``DNSQR`` in scapy >= 2.6 and a single record (or
-    None) before. The 2.6 shim still proxies ``.qname`` to the first entry,
-    but warns on every packet and hides every question after the first.
-    Names are decoded and returned without the trailing dot.
-    """
-    qd = getattr(dns_layer, "qd", None)
-    if qd is None:
-        return []
-    try:
-        items = list(qd)
-    except TypeError:
-        items = [qd]
-    out: list[tuple[str, int]] = []
-    for item in items:
-        raw = getattr(item, "qname", b"")
-        name = (
-            raw.decode("utf-8", errors="ignore")
-            if isinstance(raw, (bytes, bytearray))
-            else str(raw or "")
-        )
-        name = name.rstrip(".")
-        if not name:
-            continue
-        try:
-            qtype = int(getattr(item, "qtype", 0) or 0)
-        except (TypeError, ValueError):
-            qtype = 0
-        out.append((name, qtype))
-    return out
-
-
-def dns_message(pkt: object) -> object:
-    """The DNS-format layer of a packet, or None: DNS, or LLMNR -- scapy
-    decodes UDP 5355 as LLMNRQuery / LLMNRResponse, which are not DNS
-    subclasses, and getlayer() matches the exact class, so a getlayer(DNS)
-    alone never sees an LLMNR lookup."""
-    getlayer = getattr(pkt, "getlayer", None)
-    if getlayer is None:
-        return None
-    try:
-        from scapy.layers.dns import DNS
-        from scapy.layers.llmnr import LLMNRQuery, LLMNRResponse
-    except Exception:  # noqa: BLE001
-        return None
-    for layer in (DNS, LLMNRResponse, LLMNRQuery):
-        found = getlayer(layer)
-        if found is not None:
-            return found
-    return None
-
-
-def _dns_text(value: object) -> str:
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", errors="replace").rstrip(".")
-    return str(value if value is not None else "").rstrip(".")
-
-
-def dns_answers(dns_layer: object, limit: int = 32) -> list[tuple[int, str, str]]:
-    """``(rrtype, name, value)`` for the answer records of a scapy DNS layer:
-    the address for A/AAAA, the target name for CNAME/NS/PTR/DNAME,
-    ``"10 mail.example"`` for MX, ``"host:port"`` for SRV, the joined text for
-    TXT and the primary server for SOA. ``an`` is a list in scapy >= 2.6 and
-    a chained record before (walked through ``ancount``)."""
-    an = getattr(dns_layer, "an", None)
-    if an is None:
-        return []
-    if isinstance(an, (list, tuple)):
-        items = list(an)
-    else:
-        items = []
-        try:
-            for index in range(int(getattr(dns_layer, "ancount", 0) or 0)):
-                items.append(an[index])
-        except Exception:  # noqa: BLE001 - a truncated chain ends the walk
-            pass
-    out: list[tuple[int, str, str]] = []
-    for rr in items[:limit]:
-        try:
-            rrtype = int(getattr(rr, "type", 0) or 0)
-        except (TypeError, ValueError):
-            rrtype = 0
-        name = _dns_text(getattr(rr, "rrname", ""))
-        if rrtype == 15:
-            value = f"{getattr(rr, 'preference', '')} {_dns_text(getattr(rr, 'exchange', ''))}".strip()
-        elif rrtype == 33:
-            value = f"{_dns_text(getattr(rr, 'target', ''))}:{getattr(rr, 'port', '')}"
-        elif rrtype == 6:
-            value = _dns_text(getattr(rr, "mname", ""))
-        else:
-            data = getattr(rr, "rdata", "")
-            if isinstance(data, (list, tuple)):  # TXT: a list of strings
-                value = " ".join(_dns_text(part) for part in data)
-            else:
-                value = _dns_text(data)
-        out.append((rrtype, name, value))
-    return out
-
-
-def get_packet_ports(pkt: object) -> tuple[Optional[int], Optional[int], str]:
-    """Return (sport, dport, transport) for a packet; transport in TCP/UDP/OTHER."""
-    if TCP is not None and TCP in pkt:
-        try:
-            return (int(pkt[TCP].sport), int(pkt[TCP].dport), "TCP")
-        except Exception:
-            return (None, None, "TCP")
-    if UDP is not None and UDP in pkt:
-        try:
-            return (int(pkt[UDP].sport), int(pkt[UDP].dport), "UDP")
-        except Exception:
-            return (None, None, "UDP")
-    return (None, None, "OTHER")
-
-
 def x509_names(cert: object) -> tuple[str, str]:
     """(subject, issuer) as RFC 4514 strings, never raising.
 
@@ -1917,28 +1874,3 @@ def x509_names(cert: object) -> tuple[str, str]:
         except Exception:  # noqa: BLE001 - malformed name in an attacker cert
             names.append("<unparseable name>")
     return names[0], names[1]
-
-
-def collapse_detection_details(details: list[str]) -> str:
-    """Merge one detection's detail text from several capture results.
-
-    Identical texts are one. Different texts are listed as variants, never
-    added up: a number in free text may be a count, but also a port, an
-    extension, an account or a percentage, and summing every digit run once
-    turned three captures into "394.418.283.109 ... 600.0%" and two
-    "for 1 account(s): 1001" into account 2002.
-    """
-    cleaned = [str(item).strip() for item in details if str(item).strip()]
-    if not cleaned:
-        return ""
-    if len(set(cleaned)) == 1:
-        return cleaned[0]
-
-    unique = list(dict.fromkeys(cleaned))
-    if len(unique) == 2:
-        return f"{unique[0]} | {unique[1]}"
-    preview = " | ".join(unique[:2])
-    return (
-        f"{preview} | +{len(unique) - 2} additional detail variant(s) "
-        f"across {len(cleaned)} capture result(s)."
-    )

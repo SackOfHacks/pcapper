@@ -31,16 +31,17 @@ from __future__ import annotations
 import socket
 import struct
 import threading
-import time as _time
 from decimal import Decimal
-from typing import Optional
+from importlib import import_module
+from typing import Any, Optional
 
 try:  # pragma: no cover - exercised whenever scapy is installed
     from scapy.config import conf
     from scapy.layers.inet import ICMP, IP, TCP, UDP
     from scapy.layers.inet6 import IPv6
-    from scapy.layers.l2 import ARP, CookedLinux, Dot1AD, Dot1Q, Ether, Loopback, LoopbackOpenBSD
-    from scapy.packet import Packet, Raw
+    from scapy.layers.l2 import ARP, LLC, SNAP, CookedLinux, Dot1AD, Dot1Q, Ether, Loopback, LoopbackOpenBSD
+    from scapy.fields import ByteField, MACField
+    from scapy.packet import Packet, Raw, bind_layers
     from scapy.utils import EDecimal
 
     try:
@@ -51,7 +52,7 @@ try:  # pragma: no cover - exercised whenever scapy is installed
 except Exception:  # pragma: no cover - scapy missing
     _SCAPY = False
     conf = None  # type: ignore[assignment]
-    Packet = Raw = IP = IPv6 = TCP = UDP = ICMP = ARP = Ether = None  # type: ignore[assignment, misc]
+    Packet = Raw = IP = IPv6 = TCP = UDP = ICMP = ARP = Ether = SNAP = None  # type: ignore[assignment, misc]
     Dot1Q = Dot1AD = CookedLinux = CookedLinuxV2 = None  # type: ignore[assignment, misc]
     Loopback = LoopbackOpenBSD = None  # type: ignore[assignment, misc]
     EDecimal = Decimal  # type: ignore[assignment, misc]
@@ -63,6 +64,27 @@ __all__ = [
     "lite_available",
     "refresh_bindings",
 ]
+
+
+if _SCAPY:
+    # A BSD loopback header names IPv6 by the capturing system's AF_INET6:
+    # 24 on NetBSD/OpenBSD, 28 on FreeBSD, 30 on macOS, 10 on Linux. scapy
+    # knows only the value of the system it runs on, and left the IPv6 half
+    # of a macOS loopback capture undecoded.
+    for _family in (10, 24, 28, 30):
+        bind_layers(Loopback, IPv6, type=_family)
+        bind_layers(LoopbackOpenBSD, IPv6, type=_family)
+
+    class Fddi(Packet):
+        """FDDI frame (link type 10): frame control and addresses, then LLC.
+        scapy has no such layer, so every report said "no TCP traffic"."""
+
+        name = "FDDI"
+        fields_desc = [ByteField("fc", 0x50), MACField("dst", None), MACField("src", None)]
+
+    bind_layers(Fddi, LLC)
+    if conf.l2types.num2layer.get(10) is None:
+        conf.l2types.register(10, Fddi)
 
 
 class _Unsupported:
@@ -94,6 +116,34 @@ def lite_available() -> bool:
 
 def is_lite(pkt: object) -> bool:
     return type(pkt) is LitePacket
+
+
+WLAN_LINKTYPES = frozenset({105, 119, 127, 163, 192})  # 802.11 bare, and behind a Prism, radiotap, AVS or PPI header
+_LINKTYPES = {
+    "Ether": 1, "CookedLinux": 113, "CookedLinuxV2": 276, "RadioTap": 127, "Dot11": 105, "Dot11FCS": 105, "PrismHeader": 119,
+    "AVSWLANHeader": 163, "PPI": 192, "PPP": 9, "HDLC": 50, "IP": 101, "IPv6": 101,
+}
+
+
+def bytes_of(pkt: object) -> bytes:
+    """What a scapy packet was read from. One that was read from a file and has
+    no bytes stays empty: scapy would build a frame for it. One that was built
+    by a program has none yet."""
+    raw = getattr(pkt, "original", None)
+    if isinstance(raw, (bytes, bytearray)) and (raw or getattr(pkt, "wirelen", None) is not None):
+        return bytes(raw)
+    return bytes(pkt)  # type: ignore[call-overload]
+
+
+def frame_bytes(pkt: object) -> tuple[bytes, int]:
+    """A record's own bytes and its link type, of a lite or a scapy packet."""
+    if type(pkt) is LitePacket:
+        return pkt.original, pkt.linktype
+    try:
+        data = bytes_of(pkt)
+    except Exception:  # noqa: BLE001 -- a packet that scapy cannot build has none
+        return b"", -1
+    return data, _LINKTYPES.get(type(pkt).__name__, 1)
 
 
 class LitePacket:
@@ -158,8 +208,8 @@ class LitePacket:
             kind = spec[0]
             if kind == "ng":
                 value = EDecimal(spec[1]) / spec[2]
-            elif kind == "now":
-                value = spec[1]
+            elif kind == "none":  # the file has no time for it (a Simple Packet Block)
+                return None
             else:
                 value = EDecimal(spec[1] + _POW[kind] * spec[2])
             self._time = value
@@ -168,18 +218,6 @@ class LitePacket:
     @property
     def linktype(self) -> int:
         return self._linktype
-
-    def sort_key(self) -> tuple:
-        """Exact ordering key for the timestamp without building a Decimal."""
-        spec = self._tspec
-        kind = spec[0]
-        if kind == "us":
-            return (spec[1] * 1_000_000_000 + spec[2] * 1000, 1)
-        if kind == "ns":
-            return (spec[1] * 1_000_000_000 + spec[2], 1)
-        if kind == "ng":
-            return (spec[1], spec[2])
-        return (spec[1], 0)
 
     # -- scapy fallback ----------------------------------------------------
     def materialize(self) -> object:
@@ -268,6 +306,15 @@ class LitePacket:
             return l4
         return l4 if _nothing_below(hdr) else UNSUPPORTED
 
+    def lite_app_class(self) -> object:
+        """The class scapy builds from the transport payload (``Raw`` for bytes
+        it does not know), where :meth:`lite_l4` answers; None or UNSUPPORTED
+        where that says so."""
+        l4 = self.lite_l4()
+        if l4 is None or l4 is UNSUPPORTED:
+            return l4
+        return _RAW if l4[5] >= 0 else _app_class(l4[0], l4[1], l4[2])
+
     def lite_transport(self):  # type: ignore[no-untyped-def]
         """``(is_tcp, sport, dport, seq, flags, payload)`` / ``None`` / UNSUPPORTED.
 
@@ -288,6 +335,29 @@ class LitePacket:
         if l4 is None or l4 is UNSUPPORTED or l4[5] < 0:
             return None
         return self.original[l4[5] : l4[6]]
+
+    def wire_payload(self) -> Optional[tuple]:
+        """``(payload, lost)`` of the first transport layer as it was on the
+        wire, whatever scapy dissects it into and without the frame's padding;
+        ``lost`` bytes of it the snaplen cut off. None: no such layer, or only
+        scapy can tell."""
+        _ether, l3, l4 = self.headers()
+        if l4 is None or l4 is UNSUPPORTED:
+            return None
+        data, start = self.original, l4[7]
+        if l3[0] == 4:
+            off = l3[1] - 12
+            total = (data[off + 2] << 8) | data[off + 3]
+            end = off + total if total >= 20 else len(data)  # 0: segmentation offload
+        else:
+            off = l3[1] - 8
+            total = (data[off + 4] << 8) | data[off + 5]
+            end = off + 40 + total if total else len(data)
+        if not l4[0]:
+            length = (data[start - 4] << 8) | data[start - 3]
+            if length >= 8:
+                end = min(end, start - 8 + length)
+        return data[start:end], max(0, end - max(len(data), start))
 
     def lite_endpoints(self, include_arp: bool = True):  # type: ignore[no-untyped-def]
         l3 = self.headers()[1]
@@ -400,8 +470,9 @@ _VLAN_NEXT: dict[int, object] = {}
 _IP_NEXT: dict[int, object] = {}
 _SLL_NEXT: dict[int, object] = {}
 _LOOP_NEXT: dict[tuple, object] = {}
+_SNAP_NEXT: dict[int, object] = {}
 _APP_NEXT: dict[tuple, object] = {}
-_MEMOS = (_TERMINAL, _ETHER_NEXT, _VLAN_NEXT, _IP_NEXT, _SLL_NEXT, _LOOP_NEXT, _APP_NEXT)
+_MEMOS = (_TERMINAL, _ETHER_NEXT, _VLAN_NEXT, _IP_NEXT, _SLL_NEXT, _LOOP_NEXT, _SNAP_NEXT, _APP_NEXT)
 _DYNAMIC_HOOKS = (
     "guess_payload_class",
     "default_payload_class",
@@ -409,6 +480,21 @@ _DYNAMIC_HOOKS = (
     "do_dissect_payload",
     "dissect",
 )
+
+
+# Wrappers that scapy opens only with these modules loaded: the labels of a
+# provider's network, traffic that a switch mirrors to a sensor, and overlay
+# networks. (Not GTP: its port is one that a client may have been given.)
+for _wrapper in ("mpls", "erspan", "geneve"):
+    try:
+        import_module(f"scapy.contrib.{_wrapper}")
+    except Exception:  # noqa: BLE001 - an older scapy
+        pass
+
+# Layers that choose what follows them by its bytes, and never an IP packet:
+# SMB, LDAP and DCE/RPC messages (checked against scapy on 800,000 packets),
+# and EtherCAT's datagrams.
+_CLOSED_MODULES = frozenset(("scapy.layers.smb", "scapy.layers.ldap", "scapy.layers.dcerpc", "scapy.contrib.ethercat"))
 
 
 def _dynamic(cls: object) -> bool:
@@ -441,6 +527,8 @@ def _terminal(cls: object, _seen: Optional[set] = None) -> bool:
     seen.add(cls)
     result = True
     if cls is Raw or cls is conf.raw_layer or cls is conf.padding_layer:
+        result = True
+    elif cls not in _TRANSPORT_SET and cls.__module__ in _CLOSED_MODULES:
         result = True
     elif cls in _TRANSPORT_SET or _dynamic(cls):
         result = False
@@ -485,7 +573,7 @@ _BINDINGS: Optional[tuple] = None
 
 def _binding_signature() -> tuple:
     classes = (
-        Packet, Ether, Dot1Q, Dot1AD, IP, IPv6, TCP, UDP, ARP,
+        Packet, Ether, Dot1Q, Dot1AD, SNAP, IP, IPv6, TCP, UDP, ARP,
         CookedLinux, CookedLinuxV2, Loopback, LoopbackOpenBSD,
     )
     sizes = tuple(len(getattr(cls, "payload_guess", ()) or ()) for cls in classes if cls is not None)
@@ -594,8 +682,8 @@ def _parse(data: bytes, linktype: int) -> tuple:
     """``(ether, l3, l4)`` for one record.
 
     * ether: None (no Ethernet layer) / UNSUPPORTED / ``(type, payload_off)``,
-      the EtherType ``_match_ethertype`` ends on and where its Raw payload
-      starts (-1: scapy dissects it further)
+      the EtherType ``_match_ethertype`` ends on and where its payload starts
+      (-1: only scapy can tell)
     * l3: None (no IP/IPv6/ARP layer) / UNSUPPORTED / ``(4|6|1, offset)``,
       IPv4/IPv6/ARP and where the source address sits
     * l4: None (no TCP/UDP) / UNSUPPORTED /
@@ -630,7 +718,7 @@ def _parse(data: bytes, linktype: int) -> tuple:
         if etype in _VLAN_TYPES:
             ether = (0 if cls is _RAW else UNSUPPORTED, -1)
         else:
-            ether = (etype, off if cls is _RAW else -1)
+            ether = (etype, off)
     elif linktype == 113:  # Linux cooked capture
         if n < 16:
             return _ALL_UNSUPPORTED
@@ -666,6 +754,14 @@ def _parse(data: bytes, linktype: int) -> tuple:
         cls, off = IP, 0
     elif linktype == 229:
         cls, off = IPv6, 0
+    elif linktype in WLAN_LINKTYPES:
+        off, n = _wlan_packet(data, linktype)
+        if off <= 0:
+            return _ALL_UNSUPPORTED if off else (None, None, None)
+        code = (data[off - 2] << 8) | data[off - 1]
+        cls = _SNAP_NEXT.get(code)
+        if cls is None:
+            cls = _SNAP_NEXT[code] = SNAP(OUI=0, code=code).guess_payload_class(b"")
     else:
         return _ALL_UNSUPPORTED
 
@@ -680,6 +776,32 @@ def _parse(data: bytes, linktype: int) -> tuple:
     else:
         l3, l4 = UNSUPPORTED, UNSUPPORTED
     return (ether, l3, l4)
+
+
+_wlan_start: Any = None  # wlan._frame_start, which that module gives when it can
+
+
+def _wlan_packet(data: bytes, linktype: int) -> tuple[int, int]:
+    """Where the packet in a Wi-Fi frame starts, behind its LLC and SNAP
+    headers, and where the frame ends. 0: there is none to see, in most of
+    them: beacons, acknowledgements, encrypted data. -1: only scapy can tell."""
+    global _wlan_start
+    if _wlan_start is None:
+        from .wlan import _frame_start as _wlan_start  # noqa: PLW0127 - it imports this module
+    start = _wlan_start(data, linktype)
+    at, n = start.at, start.end
+    if at < 0 or at + 2 > n or data[at] & 3:
+        return -1, n
+    kind, flags = data[at], data[at + 1]
+    if kind >> 2 & 3 != 2 or kind & 0x40 or flags & 0x40:
+        return 0, n
+    body = at + (30 if flags & 3 == 3 else 24)
+    if kind & 0x80:  # quality of service
+        if start.padded:
+            return -1, n
+        body += 2 + (4 if flags & 0x80 else 0)
+    # Anything else in clear: several packets in one frame, a mesh, no SNAP.
+    return (body + 8 if body + 8 <= n and data[body : body + 6] == b"\xaa\xaa\x03\0\0\0" else -1), n
 
 
 def _parse_ipv4(data: bytes, off: int, n: int) -> tuple:
@@ -819,9 +941,3 @@ def _parse_arp(data: bytes, off: int, n: int) -> object:
     if data[off + 2] != 0x08 or data[off + 3] != 0x00 or data[off + 4] != 6 or data[off + 5] != 4:
         return UNSUPPORTED
     return (1, off + 14)
-
-
-def now_tspec() -> tuple:
-    """Timestamp spec for a pcapng Simple Packet Block (no timestamp): scapy
-    leaves such packets at their creation time."""
-    return ("now", _time.time())

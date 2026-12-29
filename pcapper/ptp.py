@@ -1,447 +1,278 @@
+"""PTP, the time of substations, motion control and telecom networks (IEEE
+1588, version 2): which clock a domain follows, whether another one took its
+place, how far the time is off, and settings of clocks that were changed."""
+
 from __future__ import annotations
 
-import ipaddress
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, NamedTuple, Optional
 
+from .goose import ethernet_payload
+from .industrial_helpers import IndustrialAnomaly
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PassStats, PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from .ot_acts import Acts, OtAction, Tally
+from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
+from .utils import format_duration, memoize_analysis, plural, safe_float, some, transport_of
 
-try:
-    from scapy.layers.inet import IP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Ether = None  # type: ignore
-
-
-PTP_EVENT_PORT = 319
-PTP_GENERAL_PORT = 320
 PTP_ETHERTYPE = 0x88F7
-PTP_HEADER_LENGTH = 34
-VLAN_ETHERTYPES = {0x8100, 0x88A8, 0x9100}
+PTP_PORTS = frozenset({319, 320})
+_HEADER = 34
+MESSAGES = {
+    0x0: "Sync", 0x1: "Delay request", 0x2: "Peer delay request", 0x3: "Peer delay response", 0x8: "Follow-up", 0x9: "Delay response",
+    0xA: "Peer delay follow-up", 0xB: "Announce", 0xC: "Signaling", 0xD: "Management",
+}
+_TIME_SOURCES = {0x10: "atomic clock", 0x20: "GPS", 0x30: "radio", 0x40: "PTP", 0x50: "NTP", 0x60: "set by hand", 0x90: "other",
+                 0xA0: "internal oscillator"}
+_GET, _SET, _RESPONSE, _COMMAND, _ACKNOWLEDGE = range(5)
+_SETTINGS = {  # of a management message, by Wireshark's table
+    0x0002: "user description", 0x0003: "save settings", 0x0004: "reset settings", 0x0005: "initialize", 0x0007: "reset fault log",
+    0x2005: "priority 1", 0x2006: "priority 2", 0x2007: "domain", 0x2008: "slave only", 0x2009: "announce interval", 0x200A: "announce timeout",
+    0x200B: "sync interval", 0x200C: "version", 0x200D: "enable port", 0x200E: "disable port", 0x200F: "time", 0x2010: "clock accuracy",
+    0x2011: "UTC properties", 0x2012: "traceability", 0x2013: "timescale", 0x2014: "unicast negotiation", 0x2016: "path trace",
+    0x2018: "unicast masters", 0x201A: "acceptable masters", 0x201B: "acceptable masters enabled", 0x201D: "alternate master",
+    0x201E: "alternate time offset", 0x2021: "alternate time offset", 0x4002: "primary domain", 0x6000: "delay mechanism",
+    0x6001: "peer delay interval",
+}
+_ERRORS = {1: "answer too big", 2: "no such setting", 3: "wrong length", 4: "wrong value", 5: "cannot be set", 6: "not supported",
+           0xFFFE: "general error"}
+_APART = 1.0  # seconds between the times of two clocks that nobody would call the same
 
 
-@dataclass(frozen=True)
-class PtpSummary:
-    path: Path
-    total_packets: int
-    ptp_packets: int
-    msg_types: Counter[str]
-    domain_numbers: Counter[int]
-    sequence_ids: Counter[int]
-    src_macs: Counter[str]
-    dst_macs: Counter[str]
-    src_ips: Counter[str]
-    dst_ips: Counter[str]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
+class PtpMessage(NamedTuple):
+    kind: int
+    domain: int
+    flags: int
+    sender: str  # its clock, and the port
+    number: int
+    body: bytes  # behind the header
 
 
-def _msg_type_name(value: int) -> str:
-    return {
-        0x0: "Sync",
-        0x1: "Delay_Req",
-        0x2: "Pdelay_Req",
-        0x3: "Pdelay_Resp",
-        0x8: "Follow_Up",
-        0x9: "Delay_Resp",
-        0xA: "Pdelay_Resp_Follow_Up",
-        0xB: "Announce",
-        0xC: "Signaling",
-        0xD: "Management",
-    }.get(value, f"type_{value}")
-
-
-_PTP_TIME_SOURCES = {0x10: "atomic", 0x20: "GPS", 0x30: "radio", 0x40: "PTP", 0x50: "NTP", 0x60: "hand set",
-                     0x90: "other", 0xA0: "internal oscillator"}
-_PTP_MANAGEMENT_ACTIONS = {0: "GET", 1: "SET", 2: "RESPONSE", 3: "COMMAND", 4: "ACKNOWLEDGE"}
-
-
-def _parse_announce(payload: bytes) -> Optional[dict]:
-    """grandmasterPriority1, clockClass, clockAccuracy, priority2, identity
-    and time source of an Announce (IEEE 1588-2008 section 13.5)."""
-    if len(payload) < 64:
+def parse_ptp(payload: bytes) -> Optional[PtpMessage]:
+    """A message of version 2, None when it is none or isn't whole."""
+    size = int.from_bytes(payload[2:4], "big")
+    if len(payload) < _HEADER or payload[1] & 0x0F != 2 or not _HEADER <= size <= len(payload) or payload[0] & 0x0F not in MESSAGES:
         return None
-    return {
-        "priority1": payload[47], "clock_class": payload[48], "accuracy": payload[49],
-        "priority2": payload[52], "gm_identity": payload[53:61].hex(),
-        "time_source": _PTP_TIME_SOURCES.get(payload[63], f"0x{payload[63]:02x}"),
-    }
+    return PtpMessage(payload[0] & 0x0F, payload[4], int.from_bytes(payload[6:8], "big"), _port(payload[20:30]),
+                      int.from_bytes(payload[30:32], "big"),
+                      payload[_HEADER:size])
 
 
-def _bmc_rank(announce: dict) -> tuple:
-    """The Best Master Clock comparison order (smaller wins): Priority 1,
-    clock class, accuracy, Priority 2, identity."""
-    return (announce["priority1"], announce["clock_class"], announce["accuracy"],
-            announce["priority2"], announce["gm_identity"])
+def _port(data: bytes) -> str:
+    return f"{data[:8].hex()}-{int.from_bytes(data[8:10], 'big')}"
 
 
-def _parse_ptp_message_type(payload: bytes) -> Optional[str]:
-    if not payload:
-        return None
-    msg_type = payload[0] & 0x0F
-    return _msg_type_name(msg_type)
+@dataclass
+class PtpGrandmaster:
+    """A clock that is announced as the one to follow."""
 
-
-def _parse_ptp_domain(payload: bytes) -> Optional[int]:
-    if len(payload) < 5:
-        return None
-    return payload[4]
-
-
-def _parse_ptp_sequence(payload: bytes) -> Optional[int]:
-    if len(payload) < PTP_HEADER_LENGTH:
-        return None
-    return int.from_bytes(payload[30:32], "big")
-
-
-def _parse_ptp_header(payload: bytes) -> tuple[str, int, int, bytes] | str:
-    if len(payload) < PTP_HEADER_LENGTH:
-        return "truncated PTP common header"
-    version = payload[1] & 0x0F
-    if version != 2:
-        return f"unsupported PTP version {version}"
-    message_length = int.from_bytes(payload[2:4], "big")
-    if message_length < PTP_HEADER_LENGTH:
-        return "invalid PTP message length below common header size"
-    if message_length > len(payload):
-        return "truncated PTP message"
-    return (
-        _msg_type_name(payload[0] & 0x0F),
-        payload[4],
-        int.from_bytes(payload[30:32], "big"),
-        payload[20:30],
-    )
-
-
-def _extract_ptp_payload(eth: object) -> bytes | None:
-    ethertype = int(getattr(eth, "type", 0) or 0)
-    layer = getattr(eth, "payload", None)
-    while ethertype in VLAN_ETHERTYPES and layer is not None:
-        ethertype = int(getattr(layer, "type", 0) or 0)
-        layer = getattr(layer, "payload", None)
-    if ethertype != PTP_ETHERTYPE or layer is None:
-        return None
-    return bytes(layer)
-
-
-_PTP_PORTS = frozenset((PTP_EVENT_PORT, PTP_GENERAL_PORT))
-
-
-def _ptp_prefilter(record: LitePacket) -> bool:
-    """Only L2 PTP frames and UDP 319/320 datagrams can count; the rest count
-    toward the capture totals alone."""
-    if record.lite_ether(PTP_ETHERTYPE) is not None:
-        return True
-    l4 = record.lite_l4()
-    if l4 is UNSUPPORTED:
-        return True
-    return l4 is not None and not l4[0] and (l4[1] in _PTP_PORTS or l4[2] in _PTP_PORTS)
-
-
-@memoize_analysis
-def analyze_ptp(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> PtpSummary:
-    total_packets = 0
-    ptp_packets = 0
-    msg_types: Counter[str] = Counter()
-    domain_numbers: Counter[int] = Counter()
-    sequence_ids: Counter[int] = Counter()
-    src_macs: Counter[str] = Counter()
-    dst_macs: Counter[str] = Counter()
-    src_ips: Counter[str] = Counter()
-    dst_ips: Counter[str] = Counter()
-    src_msg_types: dict[str, set[str]] = {}
-    seq_state: dict[tuple[bytes, int, str], int] = {}
-    seq_regression_seen: set[tuple[bytes, int, str]] = set()
-    unicast_dsts: set[str] = set()
-    # Announced grandmasters per domain (identity -> quality, first seen,
-    # source) and Management SET/COMMAND messages per sender.
-    grandmasters: dict[int, dict[str, dict]] = {}
-    management_writes: Counter[tuple[str, str]] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    malformed_messages: Counter[str] = Counter()
+    domain: str
+    identity: str
+    rank: str  # "priority 128, class 6"
+    time_source: str
+    announcers: Counter[str] = field(default_factory=Counter)
+    announce_count: int = 0
+    apart: list[float] = field(default_factory=list)  # seconds from the time of the capture, one for each that was announced by
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
 
-    # Read from disk, only PTP candidates are handed over (the totals come
-    # from the pass), as lite records parsed from their bytes.
-    stats = PassStats()
-    for pkt in iter_packets(
-        path,
-        packets=packets,
-        meta=meta,
-        show_status=show_status,
-        lite=True,
-        prefilter=_ptp_prefilter,
-        stats=stats,
-    ):
-        total_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
 
-        lite_done = False
-        if type(pkt) is LitePacket:
-            l2 = pkt.lite_ether(PTP_ETHERTYPE)
-            l4 = pkt.lite_l4()
-            udp_ptp = (
-                l4 is not None
-                and l4 is not UNSUPPORTED
-                and not l4[0]  # type: ignore[index]
-                and (l4[1] in _PTP_PORTS or l4[2] in _PTP_PORTS)  # type: ignore[index]
-            )
-            if l2 is not UNSUPPORTED and l4 is not UNSUPPORTED and not (udp_ptp and l4[5] < 0):  # type: ignore[index]
-                lite_done = True
-                is_ptp = False
-                payload = b""
-                ip_src = ip_dst = None
-                source_label = "?"
-                if l2 is not None:
-                    # An outer Ethernet header (linktype 1): its source is the
-                    # packet's first ``src`` field. PTP's EtherType bytes are
-                    # left as Raw by scapy: bytes(layer) is the rest of the frame.
-                    src_mac, dst_mac, payload = l2  # type: ignore[misc]
-                    is_ptp = True
-                    source_label = src_mac
-                    src_macs[src_mac] += 1
-                    dst_macs[dst_mac] += 1
-                    try:
-                        first_octet = int(dst_mac.split(":")[0], 16)
-                        if (first_octet & 1) == 0:
-                            unicast_dsts.add(dst_mac)
-                    except Exception:
-                        pass
-                if udp_ptp:
-                    # bytes() of the only transport's Raw payload and the
-                    # padding scapy split off behind it: the rest of the record.
-                    is_ptp = True
-                    payload = pkt.original[l4[7] :]  # type: ignore[index]
-                    ip_src, ip_dst = extract_packet_endpoints(pkt, include_arp=False)
-                    source_label = ip_src  # type: ignore[assignment]
-            else:
-                pkt = pkt.materialize()
-        if not lite_done:
-            is_ptp = False
-            payload = b""
-            if Ether is not None and pkt.haslayer(Ether):  # type: ignore[truthy-bool]
-                eth = pkt[Ether]  # type: ignore[index]
-                try:
-                    l2_payload = _extract_ptp_payload(eth)
-                except Exception as exc:
-                    malformed_messages[
-                        f"could not decode Ethernet payload ({type(exc).__name__})"
-                    ] += 1
-                    l2_payload = None
-                if l2_payload is not None:
-                    payload = l2_payload
-                    is_ptp = True
-                    src_mac = str(getattr(eth, "src", "-"))
-                    dst_mac = str(getattr(eth, "dst", "-"))
-                    src_macs[src_mac] += 1
-                    dst_macs[dst_mac] += 1
-                    try:
-                        first_octet = int(dst_mac.split(":")[0], 16)
-                        if (first_octet & 1) == 0:
-                            unicast_dsts.add(dst_mac)
-                    except Exception:
-                        pass
+@dataclass
+class PtpClock:
+    """A device that speaks PTP, with what it sent."""
 
-            ip_src: str | None = None
-            ip_dst: str | None = None
-            source_label = str(getattr(pkt, "src", "?"))
-            if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                udp = pkt[UDP]  # type: ignore[index]
-                sport = int(getattr(udp, "sport", 0) or 0)
-                dport = int(getattr(udp, "dport", 0) or 0)
-                if sport in {PTP_EVENT_PORT, PTP_GENERAL_PORT} or dport in {
-                    PTP_EVENT_PORT,
-                    PTP_GENERAL_PORT,
-                }:
-                    is_ptp = True
-                    try:
-                        payload = bytes(getattr(udp, "payload", b""))
-                    except Exception as exc:
-                        malformed_messages[
-                            f"could not decode UDP payload ({type(exc).__name__})"
-                        ] += 1
-                        payload = b""
-                    if IP is not None and pkt.haslayer(IP):  # type: ignore[truthy-bool]
-                        ip_src = str(pkt[IP].src)  # type: ignore[index]
-                        ip_dst = str(pkt[IP].dst)  # type: ignore[index]
-                        source_label = ip_src
-                    elif IPv6 is not None and pkt.haslayer(IPv6):  # type: ignore[truthy-bool]
-                        ip_src = str(pkt[IPv6].src)  # type: ignore[index]
-                        ip_dst = str(pkt[IPv6].dst)  # type: ignore[index]
-                        source_label = ip_src
+    address: str
+    identity: str
+    domain: str
+    role: str
+    messages: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
-        if not is_ptp:
-            continue
 
-        ptp_packets += 1
-        # The report window spans this protocol's traffic, not every packet.
+@dataclass
+class PtpSummary:
+    path: Path
+    total_packets: int = 0
+    ptp_packets: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
+    grandmasters: list[PtpGrandmaster] = field(default_factory=list)
+    clocks: list[PtpClock] = field(default_factory=list)
+    actions: list[OtAction] = field(default_factory=list)
+    anomalies: list[IndustrialAnomaly] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+class _Master:
+    """What is known of a grandmaster."""
+
+    def __init__(self, row: PtpGrandmaster, order: tuple, packet: int, by: str) -> None:
+        self.row, self.order, self.packet, self.by = row, order, packet, by
+        self.grade = order[1]
+        self.worse: list[tuple[str, int, Optional[float]]] = []
+
+
+class _Reader:
+    def __init__(self, path: Path) -> None:
+        self.out = PtpSummary(path)
+        self.masters: dict[int, dict[str, _Master]] = {}
+        self.clocks: dict[tuple[str, str, int], PtpClock] = {}
+        self.times: dict[tuple[str, int], float] = {}  # how far a sender's time is from that of the capture
+        self.offsets: dict[tuple[str, int], int] = {}  # seconds between its time and UTC
+        self.follows: dict[tuple[str, int], str] = {}  # the grandmaster it announces
+        self.waiting: dict[tuple[str, int, int], tuple[str, str, str, tuple[int, Optional[float]]]] = {}
+        self.changes: dict[tuple[str, str], tuple[Tally, dict[str, None]]] = {}
+        self.damaged = self.old = 0
+
+    def read(self, payload: bytes, src: str, dst: str, packet: int, ts: Optional[float]) -> None:
+        said = parse_ptp(payload)
+        if said is None:
+            self.old += len(payload) > 1 and payload[1] & 0x0F == 1
+            self.damaged += len(payload) <= 1 or payload[1] & 0x0F != 1
+            return
+        out = self.out
+        out.ptp_packets += 1
+        clock = self.clocks.setdefault((src, said.sender, said.domain), PtpClock(src, said.sender, str(said.domain), "", first_seen=ts, last_seen=ts))
+        clock.messages[MESSAGES[said.kind]] += 1
+        for row in (out, clock):
+            if ts is not None:
+                row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+                row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
+        if said.kind == 0xB and len(said.body) >= 30:
+            self._announce(said, src, packet, ts)
+        elif said.kind in (0x0, 0x8) and len(said.body) >= 10 and ts is not None:
+            seconds = int.from_bytes(said.body[:6], "big") + int.from_bytes(said.body[6:10], "big") / 1e9
+            if seconds:  # zero in a Sync whose time follows
+                self.times.setdefault((said.sender, said.domain), seconds - ts)
+        elif said.kind == 0xD and len(said.body) >= 14:
+            self._manage(said, src, dst, packet, ts)
+
+    def _announce(self, said: PtpMessage, src: str, packet: int, ts: Optional[float]) -> None:
+        body = said.body
+        priority, grade, accuracy, variance, second = body[13], body[14], body[15], int.from_bytes(body[16:18], "big"), body[18]
+        identity, order = body[19:27].hex(), (priority, grade, accuracy, variance, second, body[19:27])
+        if said.flags & 0x0008:  # its time goes by atomic clocks, not by UTC
+            self.offsets[said.sender, said.domain] = int.from_bytes(body[10:12], "big", signed=True)
+        self.follows[said.sender, said.domain] = identity
+        masters = self.masters.setdefault(said.domain, {})
+        master = masters.get(identity)
+        if master is None:
+            row = PtpGrandmaster(str(said.domain), identity, f"priority {priority}, class {grade}",
+                                 _TIME_SOURCES.get(body[29], f"source 0x{body[29]:02X}"),
+                                 first_seen=ts, last_seen=ts)
+            master = masters[identity] = _Master(row, order, packet, src)
+        elif grade > master.grade:
+            master.worse.append((f"class {master.grade} -> {grade}", packet, ts))
+        master.grade = grade
+        row = master.row
+        row.announce_count += 1
+        row.announcers[src] += 1
         if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-        parsed_header = _parse_ptp_header(payload)
-        if isinstance(parsed_header, str):
-            malformed_messages[parsed_header] += 1
-            continue
-        msg_type, domain, seq_id, source_port_identity = parsed_header
-        if ip_src is not None and ip_dst is not None:
-            src_ips[ip_src] += 1
-            dst_ips[ip_dst] += 1
-            try:
-                if not ipaddress.ip_address(ip_dst).is_multicast:
-                    unicast_dsts.add(ip_dst)
-            except ValueError:
-                pass
-        msg_types[msg_type] += 1
-        domain_numbers[domain] += 1
-        sequence_ids[seq_id] += 1
-        if msg_type == "Announce":
-            announce = _parse_announce(payload)
-            if announce is not None:
-                gms = grandmasters.setdefault(domain, {})
-                if announce["gm_identity"] not in gms and len(gms) < 64:
-                    gms[announce["gm_identity"]] = dict(announce, first=ts, source=source_label)
-        elif msg_type == "Management" and len(payload) > 46:
-            action = _PTP_MANAGEMENT_ACTIONS.get(payload[46] & 0x0F, f"action {payload[46] & 0x0F}")
-            if action in ("SET", "COMMAND"):
-                management_writes[(source_label, action)] += 1
-        seq_key = (source_port_identity, domain, msg_type)
-        prev_seq = seq_state.get(seq_key)
-        if prev_seq is not None:
-            backward_step = (prev_seq - seq_id) & 0xFFFF
-            if (
-                0 < backward_step < 0x8000
-                and seq_key not in seq_regression_seen
-            ):
-                seq_regression_seen.add(seq_key)
-                detections.append(
-                    {
-                        "severity": "warning",
-                        "summary": "PTP Sequence Decrease",
-                        "details": (
-                            f"{source_port_identity.hex()} domain {domain} "
-                            f"{msg_type} seqId moved backward {prev_seq}->{seq_id}."
-                        ),
-                    }
-                )
-        seq_state[seq_key] = seq_id
-        src_msg_types.setdefault(source_label, set()).add(msg_type)
+            row.first_seen, row.last_seen = min(row.first_seen or ts, ts), max(row.last_seen or ts, ts)
 
-    if stats.active:
-        total_packets = stats.packets
-    # A domain has one grandmaster. A second one announced is a BMC contest:
-    # the takeover when the later clock claims the better rank (it wins and
-    # every slave follows its time).
-    for domain, gms in sorted(grandmasters.items()):
-        if len(gms) < 2:
-            continue
-        ordered = sorted(gms.values(), key=lambda g: (g["first"] is None, g["first"] or 0.0))
-        incumbent, later = ordered[0], ordered[1:]
-        takeover = [g for g in later if _bmc_rank(g) < _bmc_rank(incumbent)]
+    def _manage(self, said: PtpMessage, src: str, dst: str, packet: int, ts: Optional[float]) -> None:
+        body, action = said.body, said.body[12] & 0x0F
+        kind, number = (int.from_bytes(body[14:16], "big"), int.from_bytes(body[18:20], "big")) if len(body) >= 20 else (0, 0)
+        if action in (_SET, _COMMAND):
+            value = body[20:18 + int.from_bytes(body[16:18], "big")]
+            text = _SETTINGS.get(number, f"setting 0x{number:04X}") + (f": {_value(number, value)}" if value.strip(b"\0")
+                or number in (0x2005, 0x2006) else "")
+            self.waiting[said.sender, said.number, number] = text, src, dst, (packet, ts)
+        elif action in (_RESPONSE, _ACKNOWLEDGE):
+            refused = kind == 2  # an error in the place of the setting, whose number stands behind it
+            if refused:
+                reason, number = number, int.from_bytes(body[20:22], "big")
+            request = self.waiting.pop((_port(body[:10]), said.number, number), None)
+            if request is not None:
+                self._settle(request, src, _ERRORS.get(reason, f"error 0x{reason:04X}") if refused else "")
 
-        def _gm(g: dict) -> str:
-            return (f"{g['gm_identity']} from {g['source']} (priority1 {g['priority1']}, class {g['clock_class']}, "
-                    f"{g['time_source']})")
+    def _settle(self, request: tuple[str, str, str, tuple[int, Optional[float]]], device: str, refusal: Optional[str]) -> None:
+        text, src, _dst, origin = request
+        tally, texts = self.changes.setdefault((src, device), (Tally(), {}))
+        tally.add(origin, refusal)
+        texts[text] = None
 
-        detections.append(
-            {
-                "severity": "high" if takeover else "warning",
-                "summary": "PTP rogue grandmaster (Best Master Clock takeover)" if takeover
-                else "PTP domain has more than one grandmaster",
-                "details": (
-                    f"domain {domain}: first {_gm(incumbent)}; then "
-                    + "; ".join(_gm(g) for g in later[:3])
-                    + (". The later clock claims the better rank, so it wins the election and every slave "
-                       "follows its time (T0848 Rogue Master)." if takeover else
-                       ". Two clocks announcing as grandmaster: a redundancy misconfiguration or a rogue clock.")
-                ),
-                "mitre": "T0848" if takeover else "",
-                "src": str((takeover[0] if takeover else later[0])["source"]),
-            }
-        )
-    for (source, action), count in management_writes.most_common(5):
-        detections.append(
-            {
-                "severity": "high",
-                "summary": f"PTP Management {action} (time control)",
-                "details": (f"{source} sent {count} Management {action} message(s): they change clock datasets "
-                            "(priority, domain, time) directly (T0855 Unauthorized Command Message)."),
-                "mitre": "T0855",
-                "src": source,
-            }
-        )
-    errors.extend(
-        f"{count} malformed PTP message(s): {reason}."
-        for reason, count in sorted(malformed_messages.items())
-    )
+    # ---- the end ----
+
+    def finish(self) -> PtpSummary:
+        out, acts = self.out, Acts()
+        if not out.ptp_packets:  # the ports alone prove nothing
+            return out
+        for request in self.waiting.values():
+            self._settle(request, request[2], None)
+        for (src, device), (tally, texts) in self.changes.items():
+            acts.tell(src, device, tally, "HIGH", "PTP clock settings changed", "Clock settings changed", some(texts), "T0836")
+        out.actions, out.anomalies = acts.in_order(), acts.anomalies
+        for (sender, domain), identity in self.follows.items():
+            if (sender, domain) in self.times:
+                self.masters[domain][identity].row.apart.append(self.times[sender, domain] - self.offsets.get((sender, domain), 0))
+        for domain, masters in sorted(self.masters.items()):
+            self._elected(domain, sorted(masters.values(), key=lambda master: master.packet))
+        for clock in self.clocks.values():
+            sent = clock.messages
+            clock.role = "master" if sent["Announce"] or sent["Sync"] else "follows a master" if sent["Delay request"] else (
+                "asks and answers its neighbours" if sent["Peer delay request"] else "management" if sent["Management"] else "-")
+        out.grandmasters = [master.row for masters in self.masters.values() for master in masters.values()]
+        out.clocks = sorted(self.clocks.values(), key=lambda row: (row.role != "master", -sum(row.messages.values()), row.address))
+        if self.damaged:
+            out.errors.append(f"{plural(self.damaged, 'message')} on the ports of PTP not read: cut short, or not PTP.")
+        if self.old:
+            out.errors.append(f"{plural(self.old, 'message')} of PTP version 1 not read.")
+        if out.first_seen is not None and out.last_seen is not None:
+            out.duration_seconds = out.last_seen - out.first_seen
+        return out
+
+    def _elected(self, domain: int, masters: list[_Master]) -> None:
+        """A domain has one grandmaster: the best by its rank."""
+        for master in masters:
+            if master.worse:
+                text, packet, ts = master.worse[0]
+                self._note("MEDIUM", "PTP grandmaster became less accurate", f"domain {domain}: {text}", "", master.by, packet, ts)
+        for old, new in zip(masters, masters[1:]):
+            goes_on = (old.row.last_seen or 0.0) > (new.row.first_seen or 0.0)
+            apart = abs(new.row.apart[0] - old.row.apart[0]) if new.row.apart and old.row.apart else 0.0
+            wins = new.order < old.order
+            title = "PTP grandmaster replaced" if not goes_on else "PTP grandmaster taken over" if wins else "Second PTP grandmaster in a domain"
+            jumps = f"; its time is {format_duration(apart)} apart" if apart >= _APART else ""
+            self._note("HIGH" if jumps and (wins or not goes_on) else "MEDIUM", title,
+                       f"domain {domain}: {new.row.identity} ({new.row.rank}, {new.row.time_source}) after {old.row.identity} ({old.row.rank}, "
+                       f"{old.row.time_source}){jumps}", new.by, old.by if old.by != new.by else "", new.packet, new.row.first_seen,
+                       "T0848" if wins and goes_on or jumps else "")
+
+    def _note(self, severity: str, title: str, text: str, src: str, dst: str, packet: int, ts: Optional[float], attack: str = "") -> None:
+        self.out.anomalies.append(IndustrialAnomaly(severity, title, text, src, dst, ts or 0.0, attack=attack, evidence=[f"packet {packet}"]))
 
 
-    if ptp_packets:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "PTP time-sync traffic observed",
-                "details": f"{ptp_packets} PTP packets detected (UDP 319/320 or L2).",
-            }
-        )
-    for src, types in src_msg_types.items():
-        if "Management" in types and len(types) >= 4:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "PTP Management Activity",
-                    "details": f"{src} used Management messages alongside {len(types)} PTP types (potential time control).",
-                }
-            )
-    if unicast_dsts:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "PTP Unicast Destinations",
-                "details": (f"PTP unicast destinations observed: {', '.join(sorted(unicast_dsts)[:5])}: a unicast "
-                            "(telecom G.8265.1/G.8275.2) or hybrid profile; a Rockwell CIP Sync network is "
-                            "multicast-only."),
-            }
-        )
+def _value(number: int, value: bytes) -> str:
+    if number == 0x200F and len(value) >= 10:
+        from .utils import format_ts
 
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return PtpSummary(
-        path=path,
-        total_packets=total_packets,
-        ptp_packets=ptp_packets,
-        msg_types=msg_types,
-        domain_numbers=domain_numbers,
-        sequence_ids=sequence_ids,
-        src_macs=src_macs,
-        dst_macs=dst_macs,
-        src_ips=src_ips,
-        dst_ips=dst_ips,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+        return format_ts(float(int.from_bytes(value[:6], "big")))
+    return str(value[0]) if number in (0x2005, 0x2006, 0x2007, 0x2008) else f"0x{value[:8].hex().upper()}"
+
+
+def _keep(record: LitePacket) -> bool:
+    if record.lite_ether(PTP_ETHERTYPE) is not None:
+        return True
+    l4 = record.lite_l4()
+    return l4 is UNSUPPORTED or l4 is not None and not l4[0] and (l4[1] in PTP_PORTS or l4[2] in PTP_PORTS)
+
+
+@memoize_analysis
+def analyze_ptp(path: Path, show_status: bool = True, packets: Optional[list[object]] = None, meta: Optional[PcapMeta] = None) -> PtpSummary:
+    reader, stats, counted = _Reader(path), PassStats(), 0
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True, prefilter=_keep, stats=stats):
+        counted += 1
+        found: Any = ethernet_payload(pkt, PTP_ETHERTYPE)
+        if found is None:
+            segment = transport_of(pkt)
+            if segment is None or segment[0] or not PTP_PORTS & {segment[3], segment[4]}:
+                continue
+            found = segment[1], segment[2], segment[7]
+        src, dst, payload = found
+        reader.read(payload, src, dst, frame_number(pkt, stats.position(counted)), safe_float(getattr(pkt, "time", None)))
+    reader.out.total_packets = stats.packets if stats.active else counted
+    return reader.finish()

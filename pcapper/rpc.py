@@ -1,1521 +1,1017 @@
+"""DCE/RPC, by which Windows hosts are run from afar: who called what on whom, and
+what the calls did -- a service created and started (PsExec), a task scheduled,
+the directory replicated (DCSync), accounts listed, a password set, a server
+told to log on somewhere else (PrinterBug, PetitPotam).
+
+A sealed call shows nothing but the number of its operation: it is counted, and
+judged by that number alone. The calls of WMI are handed on to ``--wmic``."""
+
 from __future__ import annotations
 
-import ipaddress
+import html
 import re
 import struct
-from collections import Counter, defaultdict
+import uuid
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
+from .ndr import Ndr, sids_in, texts_in, variants_in
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .rpc_names import WMI_INTERFACES, interface, operation
+from .rpc_wire import ANSWERED, MOST_BYTES, NO_ANSWER, SMB_PORTS, Event, RpcBind, RpcCall, RpcReader, interface_id
 from .utils import (
-    extract_ascii_strings,
-    extract_packet_endpoints,
+    LATERAL_HOSTS,
+    env_int,
+    format_bytes_as_mb,
+    format_duration,
+    ip_object,
+    is_outside,
     memoize_analysis,
-    packet_length,
+    plural,
     safe_float,
+    some,
+    tcp_ack_of,
+    transport_of,
 )
-from .utils import is_public_ip as _is_public_ip
-from .utils import extract_utf16le_strings
-from .utils import beacon_score, domain_user_pairs
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Ether = None  # type: ignore
+MAX_ACTS = env_int("PCAPPER_MAX_RPC_ACTS", 5000, minimum=1)
+MAX_WMI_CALLS = env_int("PCAPPER_MAX_WMI_CALLS", 5000, minimum=1)
+_MAX_TALKS = 20_000
+_WMI_BYTES = 4096  # of the parameters of a WMI call, each way
+# PutClass, PutInstance and ExecMethod, each with its ...Async: the values, such
+# as a command or a subscription, stand at the end of what is sent.
+_WHOLE_REQUESTS = (8, 9, 14, 15, 24, 25)
+_COMMAND = 70  # characters of a command that are shown
 
+DRSUAPI_UUID = "e3514235-4b06-11d1-ab04-00c04fc2dcd2"
+LSARPC_UUID = "12345778-1234-abcd-ef00-0123456789ab"
+UNBOUND = "bind not captured"
+OBJECT = "DCOM object"
 
-RPC_PORTS = {135, 445, 593}
-
-RESPONSE_PDU_TYPES = {"response", "bind_ack", "bind_nak", "alter_context_resp"}
-
-PDU_TYPE_MAP = {
-    0x00: "request",
-    0x02: "response",
-    0x0B: "bind",
-    0x0C: "bind_ack",
-    0x0D: "bind_nak",
-    0x0E: "alter_context",
-    0x0F: "alter_context_resp",
-    0x10: "auth3",
-    0x11: "shutdown",
-    0x12: "co_cancel",
-    0x13: "orphaned",
+_NTSTATUS = frozenset({"SAMR", "LSARPC", "NETLOGON", "EVENTLOG"})
+_HRESULT = frozenset({"ITaskSchedulerService", OBJECT, "ISystemActivator", "IDispatch", "IRemUnknown", "IRemUnknown2", "IObjectExporter",
+                      "NSPI", "EMSMDB", *WMI_INTERFACES.values()})
+_CODES = {  # MS-ERREF: Win32 errors, NTSTATUS, HRESULT
+    2: "not found", 3: "not found", 5: "access denied", 87: "invalid parameter", 1056: "runs already",
+    1058: "disabled", 1060: "no such service", 1062: "not started", 1072: "marked for deletion", 1073: "exists already",
+    1722: "server unavailable", 1801: "no such printer", 0x16C9A0D6: "not registered", 0xC0000002: "not implemented",
+    0xC0000008: "unknown handle", 0xC000000D: "invalid parameter", 0xC0000022: "access denied", 0xC0000034: "not found",
+    0xC0000063: "exists already", 0xC0000064: "no such user", 0xC0000066: "no such group", 0xC0000067: "a member already",
+    0xC000006A: "wrong password", 0xC000006C: "password not allowed", 0xC0000073: "no such name", 0xC00000BB: "not supported",
+    0xC0000388: "downgrade refused", 0x80070005: "access denied", 0x80070002: "not found", 0x800706BA: "server unavailable",
 }
+_LEFT_RUNNING = 1053  # the program was started, but it is no service and says nothing: what smbexec and its like get
+_NO_INTERFACE = 0x80004002  # an object is asked which interfaces it has, and says no to most
+_NO_REFUSAL = frozenset({0, 122, 234, 259, _LEFT_RUNNING, _NO_INTERFACE})  # 122, 234: the answer needs more room; 259: no more items
 
-RPC_INTERFACES = {
-    "e1af8308-5d1f-11c9-91a4-08002b14a0fa": "EPM (Endpoint Mapper)",
-    "4b324fc8-1670-01d3-1278-5a47bf6ee188": "SRVSVC (Server Service)",
-    "12345778-1234-abcd-ef00-0123456789ab": "LSARPC (LSA)",
-    "12345778-1234-abcd-ef00-0123456789ac": "SAMR (SAM)",
-    "367abb81-9844-35f1-ad32-98f038001003": "SVCCTL (Service Control)",
-    "6bffd098-a112-3610-9833-46c3f87e345a": "WKSSVC (Workstation)",
-    "12345678-1234-abcd-ef00-01234567cffb": "NETLOGON",
-    "1ff70682-0a51-30e8-076d-740be8cee98b": "ATSVC (AT Scheduler)",
-    "338cd001-2244-31f1-aaaa-900038001003": "WINREG (Remote Registry)",
-    "86d35949-83c9-4044-b424-db363231fd0c": "TSCH (Task Scheduler)",
-    "e3514235-4b06-11d1-ab04-00c04fc2dcd2": "DRSUAPI (Directory Replication)",
-    "3919286a-b10c-11d0-9ba8-00c04fd92ef5": "DSSETUP (LSA DS)",
-    "894de0c0-0d55-461c-bb6c-5f3c6f4b4e30": "NTSVCS (PNP / RemoteRegistry)",
-    "f6beaff7-1e19-4fbb-9f8f-b89e2018337c": "EVENTLOG (Event Log Remoting)",
-    "afa8bd80-7d8a-11c9-bef4-08002b102989": "MGMT (RPC Management)",
-    "76f03f96-cdfd-44fc-a22c-64950a001209": "ITaskSchedulerService (TSCH)",
-    # Coerced-authentication (NTLM relay) vectors.
-    "c681d488-d850-11d0-8c52-00c04fd90f7e": "MS-EFSR (EFSRPC)",
-    "df1941c5-fe89-4e79-bf10-463657acf44d": "MS-EFSR (EFSRPC / lsarpc)",
-    "12345678-1234-abcd-ef00-0123456789ab": "MS-RPRN (Print Spooler)",
+_RIDS = {500: "Administrator", 501: "Guest", 502: "krbtgt", 512: "Domain Admins", 513: "Domain Users", 514: "Domain Guests", 515: "Domain Computers",
+         516: "Domain Controllers", 517: "Cert Publishers", 518: "Schema Admins", 519: "Enterprise Admins", 520: "Group Policy Creator Owners",
+         544: "Administrators", 548: "Account Operators", 549: "Server Operators", 551: "Backup Operators", 555: "Remote Desktop Users"}
+_TELLING_GROUPS = frozenset(name.lower() for number, name in _RIDS.items() if number >= 512 and number not in (513, 514)) | {"dnsadmins"}
+_PASSWORD_LEVELS = frozenset({18, 23, 24, 25, 26, 31, 32})  # of USER_INFORMATION_CLASS (MS-SAMR 2.2.6.28)
+_BOOT_KEY = frozenset({"jd", "skew1", "gbg", "data"})  # the four keys whose class names make it up
+_BACKUP_KEY = "G$BCKUPKEY".encode("utf-16le")  # how the names of DPAPI's backup keys begin
+_CLASSES = {  # COM classes whose methods run a program
+    uuid.UUID("49b2791a-b1ae-4c90-9b8e-e860ba07f889").bytes_le: "MMC20.Application",
+    uuid.UUID("9ba05972-f6a8-11cf-a442-00a0c90a8f39").bytes_le: "ShellWindows",
+    uuid.UUID("c08afd90-f2a1-11d1-8455-00a0c91f3880").bytes_le: "ShellBrowserWindow",
 }
+_PROGRAM = re.compile(r"(?i)\.(?:exe|com|bat|cmd|ps1|vbs|js|hta|dll|scr)\b|\b(?:cmd|powershell|mshta|rundll32)\b")
+_TASK = re.compile(r"(?s)<(Command|Arguments)>(.*?)</\1>")
+_FLOOR = re.compile(rb"\x13\0\x0d(.{16})..\x02\0..", re.DOTALL)  # the interface that an endpoint is for (C706 appendix L)
+_ENCODINGS = frozenset({"8a885d04-1ceb-11c9-9fe8-08002b104860", "71710533-beba-4937-8319-b5dbef9ccc36"})  # named the same way: NDR
+_WHOLE_LIST = 10  # interfaces told: a client that looks for its own asks for one
+_TCP_FLOOR = re.compile(rb"\x01\0\x07\x02\0(..)", re.DOTALL)
+_MADE_UP = 8  # unknown interfaces in one bind; Windows asks for one or two that it knows
+_RUN = 20  # consecutive account numbers
 
-# DCE/RPC interfaces abused for remote code execution, persistence, credential
-# theft and lateral movement (the named pipes PsExec/Impacket/wmiexec/secretsdump
-# bind to). DRSUAPI especially = DCSync (ATT&CK T1003.006); SVCCTL = remote
-# service create (T1021.003); ATSVC/TSCH = scheduled task (T1053); WINREG/NTSVCS
-# = remote registry (T1112); EVENTLOG = log manipulation (T1070.001).
-_RPC_HIGH_RISK_INTERFACES = {
-    "367abb81-9844-35f1-ad32-98f038001003": ("SVCCTL (remote service control)", "T1021.003"),
-    "1ff70682-0a51-30e8-076d-740be8cee98b": ("ATSVC (scheduled task)", "T1053.002"),
-    "86d35949-83c9-4044-b424-db363231fd0c": ("TSCH (scheduled task)", "T1053.005"),
-    "76f03f96-cdfd-44fc-a22c-64950a001209": ("TSCH (scheduled task)", "T1053.005"),
-    "338cd001-2244-31f1-aaaa-900038001003": ("WINREG (remote registry)", "T1112"),
-    "894de0c0-0d55-461c-bb6c-5f3c6f4b4e30": ("NTSVCS (remote registry/PnP)", "T1112"),
-    "e3514235-4b06-11d1-ab04-00c04fc2dcd2": ("DRSUAPI (DCSync credential theft)", "T1003.006"),
-    "f6beaff7-1e19-4fbb-9f8f-b89e2018337c": ("EVENTLOG (log manipulation)", "T1070.001"),
-    # EFSRPC = PetitPotam coerced authentication (NTLM relay). The interface is
-    # rarely seen benignly on the wire, so a bind is a strong signal. Both UUIDs
-    # are abused (the second is reachable over the lsarpc pipe). T1187.
-    "c681d488-d850-11d0-8c52-00c04fd90f7e": ("EFSRPC (PetitPotam coercion)", "T1187"),
-    "df1941c5-fe89-4e79-bf10-463657acf44d": ("EFSRPC (PetitPotam coercion)", "T1187"),
+# What was done: (title of the finding, severity, technique). An act that was
+# refused or that nobody answered is one grade lower.
+_RULES = {
+    "Service created": ("Service created over RPC", "high", "T1543.003"),
+    "Service created and started": ("Service created and started over RPC", "high", "T1569.002"),
+    "Service started": ("Service started over RPC", "warning", "T1569.002"),
+    "Service stopped": ("Service stopped over RPC", "warning", "T1489"),
+    "Service deleted": ("Service deleted over RPC", "warning", "T1489"),
+    "Service command changed": ("Service command changed over RPC", "high", "T1543.003"),
+    "Scheduled task created": ("Scheduled task created over RPC", "high", "T1053.005"),
+    "Scheduled task created and run": ("Scheduled task created and run over RPC", "high", "T1053.005"),
+    "Scheduled task run": ("Scheduled task run over RPC", "warning", "T1053.005"),
+    "At job created": ("Scheduled task created over RPC", "high", "T1053.002"),
+    "Registry changed": ("Registry changed over RPC", "warning", "T1112"),
+    "Autorun entry written": ("Autorun entry written over RPC", "high", "T1547.001"),
+    "Registry hive saved": ("Registry hive saved over RPC", "high", "T1003.002"),
+    "Boot key read": ("Boot key read over RPC", "high", "T1003.002"),
+    "Directory replicated": ("Directory replicated (DCSync)", "high", "T1003.006"),
+    "Domain controller added": ("Rogue domain controller (DCShadow)", "high", "T1207"),
+    "Password reset": ("Password reset over RPC", "high", "T1098"),
+    "Account created": ("Account created over RPC", "high", "T1136.002"),
+    "Computer account created": ("Computer account created over RPC", "low", ""),
+    "Account deleted": ("Account deleted over RPC", "warning", "T1531"),
+    "Group member added": ("Member added to a group over RPC", "high", "T1098.007"),
+    "Accounts listed": ("Accounts listed over RPC", "warning", "T1087.002"),
+    "Accounts tried by number": ("Accounts looked up by number over RPC", "warning", "T1087.002"),
+    "Members of an important group listed": ("Members of an important group listed", "warning", "T1069.002"),
+    "Members of a group listed": ("Members of a group listed", "low", ""),
+    "Secret read": ("LSA secret read over RPC", "high", "T1003.004"),
+    "Secret written": ("LSA secret written over RPC", "high", "T1098"),
+    "Rights granted": ("User rights granted over RPC", "high", "T1098"),
+    "Told to log on elsewhere": ("Server told to log on to another host", "high", "T1187"),
+    "Event log cleared": ("Event log cleared over RPC", "high", "T1685.005"),
+    "Event log service crashed": ("Event log service crashed over RPC", "high", "T1685.001"),
+    "Shutdown ordered": ("Shutdown ordered over RPC", "high", "T1529"),
+    "Program run": ("Program run through a DCOM object", "high", "T1021.003"),
+    "Object that runs programs started": ("DCOM object that runs programs started", "warning", "T1021.003"),
+    "Printer driver installed": ("Printer driver installed over RPC", "warning", ""),
+    "Printer driver taken from another host": ("Printer driver taken from another host", "high", "T1210"),
+    "Path that climbs above its root": ("Attack on the server service (MS08-067)", "high", "T1210"),
+    "Machine code in a DCOM request": ("Attack on DCOM activation (MS03-026)", "high", "T1210"),
+    "Users asked for": ("Logged-on users asked for over RPC", "low", ""),
+    "Services listed": ("RPC services of a host listed", "low", ""),
+    "Pop-up message": ("Pop-up message from the internet", "low", ""),
+    "Share created": ("Share created over RPC", "warning", ""),
+    "Interface hidden": ("RPC interface hidden among made-up ones", "warning", ""),
 }
-
-# The operations that do what a high-risk interface is feared for (from the
-# verified opnum map below); the others query or control. An interface
-# without a verified map is graded on its bind alone (None).
-_RPC_ACTING_OPS: dict[str, tuple[set[str], str]] = {
-    "SVCCTL (remote service control)": ({"RCreateServiceW", "RCreateServiceA", "RStartServiceW", "RStartServiceA"},
-                                        "T1569.002 Service Execution"),
-    "ATSVC (scheduled task)": ({"NetrJobAdd"}, "T1053.002 At"),
-    "TSCH (scheduled task)": ({"SchRpcRegisterTask", "SchRpcRun"}, "T1053.005 Scheduled Task"),
-    "DRSUAPI (DCSync credential theft)": ({"IDL_DRSGetNCChanges"}, "T1003.006 DCSync"),
-    "EFSRPC (PetitPotam coercion)": ({"EfsRpcOpenFileRaw", "EfsRpcEncryptFileSrv", "EfsRpcDecryptFileSrv",
-                                      "EfsRpcQueryUsersOnFile"}, "T1187 Forced Authentication"),
-}
-
-SAMR_UUID = "12345778-1234-abcd-ef00-0123456789ac"
-# MS-SAMR: SamrQueryInformationUser (opnum 36), SamrQueryInformationUser2 (opnum 47)
-SAMR_QUERY_USER_OPNUMS = {36, 47}
-
-RPC_OPNUM_MAP: dict[str, dict[int, str]] = {
-    # Operation names for the abused interfaces, so the analyst sees the actual
-    # tradecraft ("SVCCTL::RCreateServiceW") instead of a bare "opnum 12". Only
-    # opnums verified against the MS-protocol specs are mapped — a wrong mapping
-    # would be false evidence, worse than showing the raw opnum. UUIDs are
-    # lower-case, without version suffix.
-    # EPM (MS-RPCE)
-    "e1af8308-5d1f-11c9-91a4-08002b14a0fa": {
-        3: "ept_map",
-        5: "ept_map_auth",
-    },
-    # SVCCTL / MS-SCMR — remote service control (PsExec). T1543.003 / T1021.003.
-    "367abb81-9844-35f1-ad32-98f038001003": {
-        12: "RCreateServiceW",
-        19: "RStartServiceW",
-        24: "RCreateServiceA",
-        31: "RStartServiceA",
-        2: "RDeleteService",
-        1: "RControlService",
-    },
-    # TSCH / MS-TSCH ITaskSchedulerService — scheduled tasks. T1053.005.
-    "86d35949-83c9-4044-b424-db363231fd0c": {
-        1: "SchRpcRegisterTask",
-        12: "SchRpcRun",
-    },
-    # ATSVC / MS-TSCH legacy AT interface. T1053.002.
-    "1ff70682-0a51-30e8-076d-740be8cee98b": {
-        0: "NetrJobAdd",
-        1: "NetrJobDel",
-        2: "NetrJobEnum",
-    },
-    # DRSUAPI / MS-DRSR — replication; opnum 3 is the DCSync vector. T1003.006.
-    "e3514235-4b06-11d1-ab04-00c04fc2dcd2": {
-        0: "DRSBind",
-        1: "DRSUnbind",
-        2: "IDL_DRSReplicaSync",
-        3: "IDL_DRSGetNCChanges",
-        4: "IDL_DRSUpdateRefs",
-        5: "IDL_DRSReplicaAdd",
-        6: "IDL_DRSReplicaDel",
-        7: "IDL_DRSReplicaModify",
-        8: "IDL_DRSVerifyNames",
-        9: "IDL_DRSGetMemberships",
-        10: "IDL_DRSInterDomainMove",
-        11: "IDL_DRSGetNT4ChangeLog",
-        12: "IDL_DRSCrackNames",
-        13: "IDL_DRSWriteSPN",
-        14: "IDL_DRSRemoveDsServer",
-        15: "IDL_DRSRemoveDsDomain",
-        16: "IDL_DRSDomainControllerInfo",
-        17: "IDL_DRSAddEntry",
-        18: "IDL_DRSExecuteKCC",
-        19: "IDL_DRSGetReplInfo",
-        20: "IDL_DRSAddSidHistory",
-        21: "IDL_DRSGetMemberships2",
-        22: "IDL_DRSReplicaVerifyObjects",
-        23: "IDL_DRSGetObjectExistence",
-        24: "IDL_DRSQuerySitesByCost",
-        25: "IDL_DRSInitDemotion",
-        26: "IDL_DRSReplicaDemotion",
-        27: "IDL_DRSFinishDemotion",
-        28: "IDL_DRSAddCloneDC",
-        29: "IDL_DRSWriteNgcKey",
-        30: "IDL_DRSReadNgcKey",
-    },
-    # SAMR / MS-SAMR — account/group enumeration (T1087.002) + creation.
-    "12345778-1234-abcd-ef00-0123456789ac": {
-        6: "SamrEnumerateDomainsInSamServer",
-        12: "SamrCreateUserInDomain",
-        13: "SamrEnumerateUsersInDomain",
-        15: "SamrEnumerateAliasesInDomain",
-        17: "SamrLookupNamesInDomain",
-        36: "SamrQueryInformationUser",
-        47: "SamrQueryInformationUser2",
-        50: "SamrCreateUser2InDomain",
-    },
-    # MS-EFSR — PetitPotam coercion; EfsRpcOpenFileRaw (opnum 0) is the classic
-    # trigger, the others are equivalent coercion primitives. T1187.
-    "c681d488-d850-11d0-8c52-00c04fd90f7e": {
-        0: "EfsRpcOpenFileRaw",
-        4: "EfsRpcEncryptFileSrv",
-        5: "EfsRpcDecryptFileSrv",
-        6: "EfsRpcQueryUsersOnFile",
-    },
-    "df1941c5-fe89-4e79-bf10-463657acf44d": {
-        0: "EfsRpcOpenFileRaw",
-    },
-    # MS-RPRN — PrinterBug coercion opnums (RpcRemoteFindFirstPrinterChange*).
-    # Bind alone is NOT flagged high-risk (printing is benign), but naming the
-    # opnum surfaces the coercion primitive when it appears. T1187.
-    "12345678-1234-abcd-ef00-0123456789ab": {
-        62: "RpcRemoteFindFirstPrinterChangeNotification",
-        65: "RpcRemoteFindFirstPrinterChangeNotificationEx",
-    },
-}
-
-HOST_RE = re.compile(r"\b([A-Za-z0-9_.-]{2,64})\b")
-IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-IPV6_RE = re.compile(r"\b(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\b")
-MAC_RE = re.compile(r"\b([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})\b")
-# UNC / named-pipe paths on the wire use a 2-backslash prefix and single-
-# backslash separators (\\HOST\share, \\HOST\pipe\svcctl, \\.\pipe\atsvc).
-# The separators were previously double-escaped (\\\\ = two literal backslashes
-# in regex), so these never matched and admin-share / PsExec pipe attribution
-# was dead.
-UNC_SHARE_RE = re.compile(r"\\\\([A-Za-z0-9_.-]{1,64})\\([A-Za-z0-9.$_-]{1,64})")
-PIPE_REMOTE_RE = re.compile(
-    r"\\\\([A-Za-z0-9_.-]{1,64})\\pipe\\([A-Za-z0-9._$-]{1,64})", re.IGNORECASE
-)
-PIPE_LOCAL_RE = re.compile(r"\\\\\.\\pipe\\([A-Za-z0-9._$-]{1,64})", re.IGNORECASE)
-PIPE_GENERIC_RE = re.compile(r"\\pipe\\([A-Za-z0-9._$-]{1,64})", re.IGNORECASE)
-
-SAMR_FULLNAME_STOPWORDS = {
-    "administrator",
-    "administrators",
-    "admin",
-    "domain admins",
-    "domain users",
-    "enterprise admins",
-    "authenticated users",
-    "anonymous",
-    "guest",
-    "guests",
-    "default",
-    "unknown",
-}
-SAMR_NAME_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z.'-]{0,40}$")
-
-SUSPICIOUS_STRINGS = [
-    (
-        re.compile(r"powershell|cmd\.exe|wmic|winrs", re.IGNORECASE),
-        "Command execution tooling",
-    ),
-    (
-        re.compile(r"mimikatz|cobalt|beacon|meterpreter", re.IGNORECASE),
-        "Malware tooling",
-    ),
-    (
-        # `at\s+` matched the English word "at "; restrict to `at \\host`.
-        re.compile(r"rundll32|regsvr32|schtasks|\bat\s+\\\\", re.IGNORECASE),
-        "Execution/persistence tooling",
-    ),
-    (re.compile(r"nmap|masscan|sqlmap", re.IGNORECASE), "Recon tooling"),
-]
+_LOWER = {"high": "warning", "warning": "low", "low": "low"}
+_LEAVES_NO_ANSWER = frozenset({"Path that climbs above its root", "Machine code in a DCOM request", "Pop-up message"})
 
 
-@dataclass(frozen=True)
-class RpcConversation:
-    client_ip: str
-    server_ip: str
-    protocol: str
-    server_port: int
-    packets: int
-    bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
+def _shorten(call: RpcCall) -> None:
+    """Keep of a WMI call what --wmic reads."""
+    call.request = call.request[: MOST_BYTES if call.opnum in _WHOLE_REQUESTS else _WMI_BYTES]
+    call.response = call.response[:_WMI_BYTES]
 
 
-@dataclass(frozen=True)
-class RpcArtifact:
-    kind: str
+@dataclass
+class RpcTalk:
+    """What one client asked of one interface of one server."""
+
+    client: str
+    server: str
+    interface: str  # its name, its UUID where it has none, or UNBOUND
+    purpose: str = ""
+    bind_count: int = 0
+    call_count: int = 0
+    sealed_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    operations: Counter[str] = field(default_factory=Counter)
+    refusals: Counter[str] = field(default_factory=Counter)
+    ways: Counter[str] = field(default_factory=Counter)  # "port 49668", "pipe samr"
+    accounts: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class RpcAct:
+    """One thing that a call did, tried to do, or found out."""
+
+    ts: Optional[float]
+    packet: int
+    client: str
+    server: str
+    what: str
     detail: str
-    src: str
-    dst: str
+    outcome: str  # "accepted", "refused (why)", "answered (sealed)", "no answer captured"; and what followed: ", deleted"
+    account: str = ""
+
+
+@dataclass
+class EndpointQuery:
+    """A service that a client asked the endpoint mapper of a server for."""
+
+    client: str
+    server: str
+    interface: str
+    purpose: str = ""
+    query_count: int = 0
+    ports: Counter[str] = field(default_factory=Counter)  # that it was told; "not registered"
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
 @dataclass(frozen=True)
 class RpcSummary:
     path: Path
-    total_packets: int
-    rpc_packets: int
-    total_bytes: int
-    total_messages: int
-    unique_clients: int
-    unique_servers: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    server_ports: Counter[int]
-    protocol_counts: Counter[str]
-    pdu_counts: Counter[str]
-    interface_counts: Counter[str]
-    command_counts: Counter[str]
-    share_counts: Counter[str]
-    pipe_counts: Counter[str]
-    hostname_counts: Counter[str]
-    domain_user_counts: Counter[str]
-    ip_strings: Counter[str]
-    mac_strings: Counter[str]
-    plaintext_strings: Counter[str]
-    samr_fullnames: list[dict[str, object]]
-    conversations: list[RpcConversation]
-    detections: list[dict[str, object]]
-    anomalies: list[dict[str, object]]
-    artifacts: list[RpcArtifact]
-    errors: list[str]
-    deterministic_checks: dict[str, list[str]]
-    threat_hypotheses: list[dict[str, object]]
-    benign_context: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    # DRSUAPI sessions (bound, or inferred from the opnum sequence): client,
-    # server, operations, whether DRSGetNCChanges was called.
-    dcsync_sessions: list[dict[str, object]] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "dcsync_sessions": list(self.dcsync_sessions),
-            "total_packets": self.total_packets,
-            "rpc_packets": self.rpc_packets,
-            "total_bytes": self.total_bytes,
-            "total_messages": self.total_messages,
-            "unique_clients": self.unique_clients,
-            "unique_servers": self.unique_servers,
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "server_ports": dict(self.server_ports),
-            "protocol_counts": dict(self.protocol_counts),
-            "pdu_counts": dict(self.pdu_counts),
-            "interface_counts": dict(self.interface_counts),
-            "command_counts": dict(self.command_counts),
-            "share_counts": dict(self.share_counts),
-            "pipe_counts": dict(self.pipe_counts),
-            "hostname_counts": dict(self.hostname_counts),
-            "domain_user_counts": dict(self.domain_user_counts),
-            "ip_strings": dict(self.ip_strings),
-            "mac_strings": dict(self.mac_strings),
-            "plaintext_strings": dict(self.plaintext_strings),
-            "samr_fullnames": list(self.samr_fullnames),
-            "conversations": [
-                {
-                    "client_ip": conv.client_ip,
-                    "server_ip": conv.server_ip,
-                    "protocol": conv.protocol,
-                    "server_port": conv.server_port,
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                }
-                for conv in self.conversations
-            ],
-            "detections": list(self.detections),
-            "anomalies": list(self.anomalies),
-            "artifacts": [
-                {
-                    "kind": item.kind,
-                    "detail": item.detail,
-                    "src": item.src,
-                    "dst": item.dst,
-                }
-                for item in self.artifacts
-            ],
-            "errors": list(self.errors),
-            "deterministic_checks": {
-                key: list(value) for key, value in self.deterministic_checks.items()
-            },
-            "threat_hypotheses": list(self.threat_hypotheses),
-            "benign_context": list(self.benign_context),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-        }
+    total_packets: int = 0
+    message_count: int = 0
+    call_count: int = 0
+    sealed_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    client_counts: Counter[str] = field(default_factory=Counter)  # calls
+    server_counts: Counter[str] = field(default_factory=Counter)
+    talks: list[RpcTalk] = field(default_factory=list)
+    acts: list[RpcAct] = field(default_factory=list)
+    endpoints: list[EndpointQuery] = field(default_factory=list)
+    # One RpcCall (rpc_wire.py) for each call of a WMI interface (rpc_names.WMI_INTERFACES), for --wmic, in the order of the
+    # capture; its request and response are cut to 4,096 bytes and stay out of the JSON export.
+    wmi_calls: list[RpcCall] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-DRSUAPI_UUID = "e3514235-4b06-11d1-ab04-00c04fc2dcd2"
-# What secretsdump and mimikatz call on a DCSync: DRSBind, DRSUnbind,
-# DRSGetNCChanges, DRSCrackNames, DRSDomainControllerInfo.
-_DCSYNC_OPNUMS = frozenset({0, 1, 3, 12, 16})
+class _Result(NamedTuple):
+    code: int
+    words: str
 
 
-def _dcsync_opnum_shape(ops: list[int]) -> bool:
-    """A DRSUAPI DCSync seen without its bind: DRSBind first, DRSGetNCChanges
-    after it, nothing outside the DCSync working set, and a name lookup
-    (DRSCrackNames / DRSDomainControllerInfo) among the calls."""
-    if len(ops) < 3 or ops[0] != 0 or 3 not in ops[1:]:
-        return False
-    return set(ops) <= _DCSYNC_OPNUMS and bool({12, 16} & set(ops))
+def _seen(row: object, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen  # type: ignore[attr-defined]
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)  # type: ignore[attr-defined]
 
 
-def _rpc_pdu_type(payload: bytes | None) -> Optional[str]:
-    if not payload or len(payload) < 16:
-        return None
-    if payload[0] != 0x05:
-        return None
-    ptype = payload[2]
-    return PDU_TYPE_MAP.get(ptype, f"0x{ptype:02x}")
+def _result(call: RpcCall, name: str) -> _Result:
+    """What came of a call. Those of Windows' own interfaces end their answer
+    with a status."""
+    if call.outcome.startswith("fault: "):
+        return _Result(-1, f"refused ({call.outcome[7:]})")
+    if call.outcome != ANSWERED:
+        return _Result(0, call.outcome)
+    if call.sealed:
+        return _Result(0, "answered (sealed)")
+    if len(call.response) < 4 or (name != OBJECT and not interface(call.interface).operations):
+        return _Result(0, "accepted")
+    code = int.from_bytes(call.response[-4:], "little")
+    if name in _NTSTATUS:
+        refused = code >= 0xC0000000
+    else:
+        refused = code >= 0x80000000 and code != _NO_INTERFACE if name in _HRESULT else code not in _NO_REFUSAL
+    return _Result(code, f"refused ({_CODES.get(code, f'error 0x{code:x}' if code > 0xFFFF else f'error {code}')})" if refused else "accepted")
 
 
-def _find_rpc_pdu(payload: bytes | None) -> tuple[Optional[str], int]:
-    if not payload or len(payload) < 16:
-        return None, 0
-    direct = _rpc_pdu_type(payload)
-    if direct:
-        return direct, 0
-
-    idx = payload.find(b"\x05")
-    while idx != -1 and idx + 16 <= len(payload):
-        minor = payload[idx + 1]
-        if minor in (0x00, 0x01):
-            ptype = payload[idx + 2]
-            if ptype in PDU_TYPE_MAP:
-                data_rep = payload[idx + 4 : idx + 8]
-                if data_rep in {b"\x10\x00\x00\x00", b"\x00\x00\x00\x10"}:
-                    return PDU_TYPE_MAP.get(ptype, f"0x{ptype:02x}"), idx
-        idx = payload.find(b"\x05", idx + 1)
-    return None, 0
+def _cut(text: str, most: int = _COMMAND) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[: most - 1] + "…"
 
 
-def _lite_not_rpc(record: LitePacket) -> bool:
-    """True when the scapy path certainly drops the record, read from its
-    bytes: no TCP/UDP layer, or a payload that is empty or holds no DCE/RPC
-    PDU. The payload is ``bytes(transport.payload)``: everything from the
-    payload's start, Ethernet padding included."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True
-    if l4 is UNSUPPORTED or l4[5] < 0:
-        return False  # only scapy can tell (or build the payload)
-    return not _find_rpc_pdu(record.original[l4[7] :])[0]
+def _host_in(path: str) -> str:
+    """The host that a network path names: \\\\host\\share, \\\\host@80\\x, \\??\\UNC\\host."""
+    found = re.match(r"(?i)(?:\\\\|\\\?\?\\UNC\\)([^\\@/]+)", path)
+    return found.group(1).lower() if found else ""
 
 
-def _decode_uuid_le(data: bytes) -> Optional[str]:
-    if len(data) < 16:
-        return None
-    try:
-        d1, d2, d3 = struct.unpack("<IHH", data[:8])
-        d4 = data[8:10]
-        d5 = data[10:16]
-        return f"{d1:08x}-{d2:04x}-{d3:04x}-{d4.hex()}-{d5.hex()}"
-    except Exception:
-        return None
-
-
-def _parse_bind_contexts(payload: bytes | None) -> list[tuple[int, str]]:
-    if not payload or len(payload) < 32:
-        return []
-    if payload[0] != 0x05 or payload[2] not in (0x0B, 0x0E):  # bind, alter_context
-        return []
-    contexts: list[tuple[int, str]] = []
-    try:
-        idx = 16
-        if idx + 10 > len(payload):
-            return []
-        idx += 2  # max_xmit
-        idx += 2  # max_recv
-        idx += 4  # assoc_group
-        num_ctx = payload[idx]
-        idx += 4  # num_ctx + reserved
-        for _ in range(num_ctx):
-            if idx + 4 > len(payload):
-                break
-            context_id = struct.unpack_from("<H", payload, idx)[0]
-            idx += 2  # context_id
-            num_trans = payload[idx]
-            idx += 2  # num_trans + reserved
-            if idx + 20 > len(payload):
-                break
-            uuid = _decode_uuid_le(payload[idx : idx + 16])
-            idx += 16
-            vers = struct.unpack("<HH", payload[idx : idx + 4])
-            idx += 4
-            if uuid:
-                iface = f"{uuid} v{vers[0]}.{vers[1]}"
-                contexts.append((context_id, iface))
-            for _t in range(num_trans):
-                if idx + 20 > len(payload):
-                    break
-                idx += 16 + 4
-    except Exception:
-        return contexts
-    return contexts
-
-
-def _extract_utf16le_strings(payload: bytes, limit: int = 200) -> list[str]:
-    # Steps one byte after a pair that is not text: finds strings at odd offsets.
-    return extract_utf16le_strings(payload, 4, limit, aligned=False)
-
-
-def _rpc_strings(payload: bytes, limit: int = 200) -> list[str]:
-    """ASCII and UTF-16LE strings of a PDU, de-duplicated, in wire order."""
-    if not payload:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for value in extract_ascii_strings(payload, min_len=4, max_len=limit):
-        if value not in seen:
-            out.append(value)
-            seen.add(value)
-    for value in _extract_utf16le_strings(payload, limit=limit):
-        if value not in seen:
-            out.append(value)
-            seen.add(value)
-    return out
-
-
-def _rpc_is_little_endian(rpc_payload: bytes) -> bool:
-    if len(rpc_payload) < 8:
-        return True
-    data_rep = rpc_payload[4:8]
-    if data_rep == b"\x10\x00\x00\x00":
-        return True
-    if data_rep == b"\x00\x00\x00\x10":
-        return False
-    return True
-
-
-def _rpc_read_u16(payload: bytes, offset: int, le: bool) -> Optional[int]:
-    if offset + 2 > len(payload):
-        return None
-    return struct.unpack_from("<H" if le else ">H", payload, offset)[0]
-
-
-def _rpc_read_u32(payload: bytes, offset: int, le: bool) -> Optional[int]:
-    if offset + 4 > len(payload):
-        return None
-    return struct.unpack_from("<I" if le else ">I", payload, offset)[0]
-
-
-def _rpc_stub_data(rpc_payload: bytes, le: bool) -> bytes:
-    if len(rpc_payload) < 24:
-        return b""
-    frag_len = _rpc_read_u16(rpc_payload, 8, le)
-    if frag_len is None or frag_len < 24 or frag_len > len(rpc_payload):
-        return b""
-    auth_len = _rpc_read_u16(rpc_payload, 10, le) or 0
-    stub_end = frag_len
-    if auth_len:
-        auth_trailer_len = 8 + auth_len
-        if stub_end < 24 + auth_trailer_len:
-            return b""
-        stub_end -= auth_trailer_len
-    return rpc_payload[24:stub_end]
-
-
-def _looks_like_samr_fullname(value: str) -> bool:
-    cleaned = " ".join(value.strip().split())
-    if len(cleaned) < 3 or len(cleaned) > 80:
-        return False
-    lowered = cleaned.lower()
-    if lowered in SAMR_FULLNAME_STOPWORDS:
-        return False
-    if "\\" in cleaned or "@" in cleaned:
-        return False
-    if "," in cleaned:
-        parts = [part.strip() for part in cleaned.split(",") if part.strip()]
-        if len(parts) >= 2 and all(
-            SAMR_NAME_TOKEN_RE.match(part) for part in parts[:2]
-        ):
+def _climbs(path: str) -> bool:
+    """Whether a path goes up more folders than it went down."""
+    depth = 0
+    for part in path.split("\\"):
+        depth += (part != "") if part != ".." else -1
+        if depth < 0:
             return True
-    parts = [part for part in cleaned.split() if part]
-    if len(parts) < 2:
-        return False
-    if not all(SAMR_NAME_TOKEN_RE.match(part) for part in parts[:2]):
-        return False
-    return True
+    return False
 
 
-def _extract_samr_fullnames(payload: bytes) -> list[str]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for value in _extract_utf16le_strings(payload, limit=120):
-        cleaned = " ".join(value.strip().split())
-        if not cleaned or cleaned in seen:
-            continue
-        if _looks_like_samr_fullname(cleaned):
-            names.append(cleaned)
-            seen.add(cleaned)
-    return names
+class _Service:
+    """A service that calls dealt with, and the act that made it, if one did."""
+
+    def __init__(self, name: str = "", made: Optional[RpcAct] = None) -> None:
+        self.name, self.made = name, made
 
 
-def _rpc_beacon(times: list[float]):
-    """``utils.beacon_score`` with the RPC view's tighter jitter tolerance."""
-    return beacon_score(
-        times, min_interval=1.0, max_interval=3600.0, rel_jitter=0.15, abs_jitter_floor=0.0
-    )
+def _went_on(act: RpcAct, step: str, result: _Result) -> None:
+    """A thing that was just made is started, stopped or deleted: one story."""
+    done = not result.words.startswith("refused")
+    if done and step in ("started", "run"):
+        act.what = act.what if act.what.endswith(step) else f"{act.what} and {step}"
+    elif f", {step}" not in act.outcome:
+        act.outcome += f", {step}" if done else f", {step}: {result.words}"
+
+
+class _Reading:
+    """What the calls of a capture did, call by call."""
+
+    def __init__(self, reader: RpcReader) -> None:
+        self.wire = reader
+        self.talks: dict[tuple, RpcTalk] = {}
+        self.acts: list[RpcAct] = []
+        self.endpoints: dict[tuple, EndpointQuery] = {}
+        self.told: dict[tuple, tuple[Optional[RpcAct], set[str]]] = {}  # (client, server): the services that the endpoint mapper listed
+        self.wmi: list[RpcCall] = []
+        self.unbound: dict[tuple, list[RpcCall]] = defaultdict(list)
+        self.binds: dict[tuple, list[RpcBind]] = defaultdict(list)  # by packet
+        self.things: dict[tuple, object] = {}  # (client, server, handle): the service, key, account ... that it stands for
+        self.latest: dict[tuple, _Service] = {}  # connection: the service made last over it, for sealed calls
+        self.tasks: dict[tuple, Optional[RpcAct]] = {}  # (client, server, path) of the tasks made
+        self.accounts: dict[tuple[str, int], str] = {}  # (server, number): name
+        self.domains: dict[str, str] = {}  # SID: name
+        self.groups: list[tuple[RpcAct, str, list]] = []  # the members come as numbers, their names later
+        self.numbers: dict[tuple, dict[int, RpcCall]] = defaultdict(dict)  # (client, server): account numbers looked up
+        self.keys: dict[tuple, set[str]] = defaultdict(set)  # (client, server): parts of the boot key opened
+        self.own_names: dict[str, set[str]] = defaultdict(set)  # what a client calls itself
+        self.reached: dict[str, deque] = defaultdict(lambda: deque(maxlen=256))  # host: when it opened SMB connections, and where to
+        self.zero: dict[tuple, dict] = {}  # Zerologon
+        self.kerberos: set[str] = set()  # hosts that answer as a KDC
+        self.directory: set[str] = set()  # hosts that domain members use as a controller
+        self.listed: dict[str, dict[str, Counter[str]]] = {"users": defaultdict(Counter), "shares": defaultdict(Counter)}  # client: servers
+        self.full: set[str] = set()
+
+    # ---- bookkeeping ----------------------------------------------------------
+
+    def event(self, event: Event) -> None:
+        if isinstance(event, RpcBind):
+            self.binds[(event.packet, event.client, event.server)].append(event)
+            known = interface(event.interface)
+            talk = self._talk(event.client, event.server, known.name, known.purpose, event)
+            talk.bind_count += 1
+            if event.refused:
+                talk.refusals[event.refused] += 1
+        elif event.interface:
+            self.call(event)
+        else:
+            waiting = self.unbound[(event.client, event.server, event.client_port, event.server_port, event.pipe)]
+            _shorten(event)
+            if len(waiting) < 1000:
+                waiting.append(event)
+            else:
+                self._count(event, UNBOUND, "", f"operation {event.opnum}", _result(event, ""))
+
+    def _talk(self, client: str, server: str, name: str, purpose: str, seen: Event) -> RpcTalk:
+        talk = self.talks.get((client, server, name))
+        if talk is None:
+            talk = RpcTalk(client, server, name, purpose)
+            if len(self.talks) < _MAX_TALKS:
+                self.talks[(client, server, name)] = talk
+            else:
+                self.full.add("talks")
+        _seen(talk, seen.ts)
+        return talk
+
+    def _count(self, call: RpcCall, name: str, purpose: str, op: str, result: _Result) -> None:
+        talk = self._talk(call.client, call.server, name, purpose, call)
+        _seen(talk, call.answered_ts)
+        talk.call_count += 1
+        talk.sealed_count += call.sealed
+        talk.operations[op] += 1
+        talk.ways[f"pipe {call.pipe}" if call.pipe else "a pipe" if call.server_port in SMB_PORTS else f"port {call.server_port}"] += 1
+        if call.account:
+            talk.accounts[call.account] += 1
+        if result.words.startswith("refused"):
+            talk.refused_count += 1
+            talk.refusals[result.words[9:-1]] += 1
+        elif not call.outcome.startswith((ANSWERED, "sent")):
+            talk.unanswered_count += 1
+
+    def call(self, call: RpcCall, name: str = "", purpose: str = "") -> None:
+        known = interface(call.interface)
+        name, op = name or known.name, operation(call.interface, call.opnum)
+        result = _result(call, name)
+        if op == "Lookup" and result.words.endswith("(not registered)"):
+            result = _Result(0, "accepted")  # the end of the list
+        self._count(call, name, purpose or known.purpose, op, result)
+        if call.interface in WMI_INTERFACES:
+            _shorten(call)
+            self.wmi.append(call)
+        read = _READERS.get(name)
+        if read is not None:
+            try:
+                read(self, call, op, result)
+            except (IndexError, struct.error):
+                pass  # the parameters are cut short
+
+    def act(self, call: RpcCall, what: str, detail: str, result: _Result) -> Optional[RpcAct]:
+        act = RpcAct(call.ts, call.packet, call.client, call.server, what, detail, result.words, call.account)
+        if len(self.acts) >= MAX_ACTS:
+            self.full.add("acts")
+            return None
+        self.acts.append(act)
+        return act
+
+    @staticmethod
+    def _ndr(call: RpcCall, answer: bool = False) -> Ndr:
+        return Ndr(call.response if answer else call.request, call.ndr64, call.big_endian)
+
+    def _thing(self, call: RpcCall) -> object:
+        """What the handle stands for that a request opens with."""
+        return self.things.get((call.client, call.server, call.request[:20])) if len(call.request) >= 20 else None
+
+    def _opened(self, call: RpcCall, result: _Result, thing: object) -> None:
+        """An answer that ends with a handle and the status."""
+        if result.words == "accepted" and len(call.response) >= 24 and len(self.things) < 100_000:
+            self.things[(call.client, call.server, call.response[-24:-4])] = thing
+
+    # ---- programs: services, tasks, DCOM -----------------------------------------
+
+    def _services(self, call: RpcCall, op: str, result: _Result) -> None:
+        width = 1 if op.endswith("A") else 2
+        op = op.rstrip("AW")
+        link = (call.client, call.server, call.client_port, call.server_port)
+        if op in ("CreateService", "CreateServiceWOW64", "CreateWowService"):
+            name, detail = "", "its name and command are sealed"
+            if not call.sealed:
+                ndr = self._ndr(call)
+                ndr.handle()
+                name = ndr.text(width)
+                ndr.optional(width)
+                for _ in range(4):
+                    ndr.number()
+                detail = f'"{name}": {_cut(ndr.text(width))}'
+            made = self.latest[link] = _Service(name, self.act(call, "Service created", detail, result))
+            self._opened(call, result, made)
+            return
+        if op == "OpenService" and not call.sealed:
+            ndr = self._ndr(call)
+            ndr.handle()
+            name = ndr.text(width)
+            ours = self.latest.get(link)
+            self._opened(call, result, ours if ours and ours.name == name else _Service(name))
+            return
+        service = (self.latest.get(link) if call.sealed else self._thing(call)) or _Service()
+        if not isinstance(service, _Service):
+            return
+        named = f'"{service.name}"' if service.name else "its name is sealed" if call.sealed else "its name is not in the capture"
+        step = {"StartService": "started", "DeleteService": "deleted"}.get(op, "")
+        if op in ("ControlService", "ControlServiceEx") and call.request[20:24] == b"\x01\0\0\0":
+            step = "stopped"
+        if step and service.made:
+            _went_on(service.made, step, result)
+        elif step:
+            self.act(call, f"Service {step}", named, result)
+        elif op == "ChangeServiceConfig" and not call.sealed:
+            ndr = self._ndr(call)
+            ndr.handle()
+            for _ in range(3):
+                ndr.number()
+            command = ndr.optional(width)
+            if command:
+                self.act(call, "Service command changed", f"{named}: {_cut(command)}", result)
+
+    def _tasks(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op == "JobAdd":
+            texts = texts_in(call.request)
+            self.act(call, "At job created", "its command is sealed" if call.sealed else _cut(texts[-1]) if texts else "command not readable", result)
+        elif op == "SchRpcRegisterTask":
+            detail = "its name and command are sealed"
+            if not call.sealed:
+                ndr = self._ndr(call)
+                path = ndr.optional()
+                command = " ".join(html.unescape(text).strip() for _tag, text in _TASK.findall(ndr.text()))
+                detail = f'"{path}": {_cut(command) or "no program"}'
+            made = self.act(call, "Scheduled task created", detail, result)
+            if not call.sealed:
+                self.tasks[(call.client, call.server, path)] = made
+        elif op in ("SchRpcRun", "SchRpcDelete"):
+            path = "" if call.sealed else self._ndr(call).text()
+            made, step = self.tasks.get((call.client, call.server, path)), "run" if op == "SchRpcRun" else "deleted"
+            if made:
+                _went_on(made, step, result)
+            else:
+                self.act(call, f"Scheduled task {step}", f'"{path}"' if path else "its name is sealed", result)
+
+    def _objects(self, call: RpcCall, op: str, result: _Result) -> None:
+        if b"\x90" * 16 in call.request and b"\\\0\\\0" in call.request:
+            self.act(call, "Machine code in a DCOM request", f"{op} with machine code in the name of a file", result)
+        for class_id, name in _CLASSES.items():
+            if class_id in call.request:
+                self.act(call, "Object that runs programs started", name, result)
+        texts = variants_in(call.request)
+        if any(_PROGRAM.search(text) for text in texts):  # the last argument comes first
+            self.act(call, "Program run", _cut(" ".join(text for text in reversed(texts) if not text.isdigit())), result)
+
+    # ---- the registry and the secrets of a host --------------------------------------
+
+    def _registry(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op.startswith("Open") and op != "OpenKey":
+            self._opened(call, result, op[4:])
+            if op == "OpenHKU":
+                self.act(call, "Users asked for", "the subkeys of HKEY_USERS are the users logged on", result)
+            return
+        key = self._thing(call)
+        if op in ("OpenKey", "CreateKey") and not call.sealed:
+            ndr = self._ndr(call)
+            ndr.handle()
+            path = f"{key or '…'}\\{ndr.unicode()}"
+            self._opened(call, result, path)
+            parent, _slash, leaf = path.lower().rpartition("\\")
+            if parent.endswith("\\control\\lsa") and leaf in _BOOT_KEY:
+                parts = self.keys[(call.client, call.server)]
+                if not parts >= _BOOT_KEY:
+                    parts.add(leaf)
+                    if parts >= _BOOT_KEY:
+                        self.act(call, "Boot key read", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa: JD, Skew1, GBG and Data, which unlock "
+                                 "the password hashes", result)
+        elif op in ("SaveKey", "SaveKeyEx"):
+            target = "its name is sealed"
+            if not call.sealed:
+                ndr = self._ndr(call)
+                ndr.handle()
+                target = f"{key or 'a key'} to {ndr.unicode()}"
+            secret = call.sealed or str(key).lower().rpartition("\\")[2] in ("sam", "security", "system")
+            self.act(call, "Registry hive saved" if secret else "Registry changed", target if secret else f"saved: {target}", result)
+        elif op in ("SetValue", "DeleteValue", "DeleteKey", "DeleteKeyEx", "RestoreKey", "ReplaceKey"):
+            if call.sealed:
+                self.act(call, "Registry changed", f"{op}: the key is sealed", result)
+                return
+            ndr = self._ndr(call)
+            ndr.handle()
+            name = ndr.unicode()
+            if op == "SetValue" and re.search(r"(?i)\\CurrentVersion\\Run(Once)?$", str(key)):
+                kind, size = ndr.number(), ndr.size()
+                data = ndr.raw(size).decode("utf-16le", "replace").rstrip("\0") if kind in (1, 2) else ""
+                self.act(call, "Autorun entry written", f"{key}: {name}" + (f" = {_cut(data)}" if data else ""), result)
+            else:
+                verb = "" if op == "SetValue" else " deleted" if op.startswith("Delete") else " restored"
+                self.act(call, "Registry changed", f"{key or 'a key'}: {name}{verb}", result)
+        elif op.startswith("InitiateSystemShutdown"):
+            self._shutdown(call, op, result)
+
+    def _shutdown(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op != "Abort":
+            self.act(call, "Shutdown ordered", _cut(" ".join(texts_in(call.request)[-1:])) or "without a message", result)
+
+    def _policy(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op.startswith("LookupSids") and not call.sealed:
+            self._numbers(call, [int(sid.rpartition("-")[2]) for sid in sids_in(call.request) if sid.startswith("S-1-5-21-")])
+            return
+        if op in ("OpenSecret", "CreateSecret", "RetrievePrivateData", "StorePrivateData"):
+            name = "its name is sealed"
+            if not call.sealed:
+                ndr = self._ndr(call)
+                ndr.handle()
+                name = ndr.unicode()
+            if op.endswith("Secret"):
+                self._opened(call, result, name)
+            else:
+                about = " (a backup key of DPAPI: it opens the secrets of every user of the domain)" if name.startswith("G$BCKUPKEY") else ""
+                self.act(call, "Secret read" if op.startswith("R") else "Secret written", name + about, result)
+        elif op in ("SetSecret", "QuerySecret"):
+            name = str(self._thing(call) or ("its name is sealed" if call.sealed else "its name is not in the capture"))
+            self.act(call, "Secret written" if op == "SetSecret" else "Secret read", name, result)
+        elif op == "AddAccountRights":
+            self.act(call, "Rights granted", "sealed" if call.sealed else f"{some(texts_in(call.request))} to {some(sids_in(call.request))}", result)
+
+    # ---- accounts -----------------------------------------------------------------------
+
+    def _names(self, call: RpcCall) -> list[str]:
+        """The names in a request that opens with a handle and their number."""
+        count = int.from_bytes(call.request[20:24], "little")
+        return texts_in(call.request, start=24 + (24 + 16 * count if call.ndr64 else 12 + 8 * count))
+
+    def _numbers(self, call: RpcCall, numbers: Iterable[int]) -> None:
+        asked = self.numbers[(call.client, call.server)]
+        if len(asked) < 100_000:
+            asked.update(dict.fromkeys(numbers, call))
+
+    def _account(self, server: str, number: int) -> str:
+        return self.accounts.get((server, number)) or _RIDS.get(number) or f"account {number}"
+
+    def _users(self, call: RpcCall, op: str, result: _Result) -> None:
+        """SAMR (MS-SAMR)."""
+        done, server = result.words == "accepted", call.server
+        if call.sealed:
+            if op in ("EnumDomainUsers", "QueryDisplayInfo", "QueryDisplayInfo2", "QueryDisplayInfo3"):
+                self.act(call, "Accounts listed", f"{op}: the names are sealed", result)
+            elif op in ("CreateUser", "CreateUser2", "DeleteUser", "AddGroupMember", "AddAliasMember"):
+                self.act(call, {"C": "Account created", "D": "Account deleted"}.get(op[0], "Group member added"), "sealed", result)
+            return
+        ndr = self._ndr(call)
+        if op == "LookupDomain" and done:
+            self.domains.update((sid, self._ndr_name(call)) for sid in sids_in(call.response))
+        elif op == "OpenDomain":
+            self._opened(call, result, next((self.domains.get(sid, sid) for sid in sids_in(call.request)), ""))
+        elif op == "LookupNames" and done:
+            answer = self._ndr(call, answer=True)
+            count = answer.number()
+            if answer.size():
+                answer.size()
+                self.accounts.update(((server, answer.number()), name) for _n, name in zip(range(count), self._names(call)))
+        elif op == "LookupRids":
+            ndr.handle()
+            count = ndr.number()
+            ndr.size(), ndr.size(), ndr.size()
+            numbers = [ndr.number() for _ in range(count)]
+            self._numbers(call, numbers)
+            names = texts_in(call.response)
+            if done and len(names) == count:  # else some are unknown, and which is not worth the trouble
+                self.accounts.update(((server, number), name) for number, name in zip(numbers, names))
+        elif op in ("OpenUser", "OpenGroup", "OpenAlias"):
+            self._opened(call, result, self._account(server, int.from_bytes(call.request[-4:], "little")))
+        elif op == "EnumDomainUsers" and done:
+            names = texts_in(call.response)
+            if names:
+                self.act(call, "Accounts listed", f"{plural(len(names), 'account')}: {some(names)}", result)
+        elif op.startswith("QueryDisplayInfo") and done:
+            answer = self._ndr(call, answer=True)
+            answer.number(), answer.number()
+            answer.align(answer.step)
+            kind = answer.number()
+            answer.align(answer.step)
+            count = answer.number()
+            if kind in (1, 4) and count:  # users, not machines or groups
+                self.act(call, "Accounts listed", plural(count, "account"), result)
+        elif op in ("QueryGroupMember", "GetMembersInAlias"):
+            group = str(self._thing(call) or "a group")
+            answer, members = self._ndr(call, answer=True), []
+            if op == "GetMembersInAlias":
+                members = sids_in(call.response)
+            elif done and answer.size():
+                count = answer.number()
+                answer.size(), answer.size(), answer.size()
+                members = [answer.number() for _ in range(count)]
+            what = "Members of an important group listed" if group.lower() in _TELLING_GROUPS else "Members of a group listed"
+            act = self.act(call, what, group, result)
+            if act is not None:
+                self.groups.append((act, group, members))
+        elif op in ("CreateUser", "CreateUser2"):
+            ndr.handle()
+            name = ndr.unicode()
+            machine = op == "CreateUser2" and ndr.number() & 0x980  # a workstation's, a controller's or another domain's
+            self.act(call, "Computer account created" if machine else "Account created", name, result)
+            self._opened(call, result, name)
+        elif op in ("SetUserInfo", "SetUserInfo2"):
+            if int.from_bytes(call.request[20:22], "little") in _PASSWORD_LEVELS:
+                self.act(call, "Password reset", str(self._thing(call) or "an account whose name is not in the capture"), result)
+        elif op == "DeleteUser":
+            self.act(call, "Account deleted", str(self._thing(call) or "an account whose name is not in the capture"), result)
+        elif op in ("AddGroupMember", "AddAliasMember", "AddMultipleMembersToAlias"):
+            who = self._account(server, int.from_bytes(call.request[20:24], "little")) if op == "AddGroupMember" else some(sids_in(call.request))
+            self.act(call, "Group member added", f"{who} to {self._thing(call) or 'a group'}", result)
+        elif "ChangePasswordUser" in op:
+            self.act(call, "Password changed by its owner", (texts_in(call.request) or ["an account"])[-1], result)
+
+    def _ndr_name(self, call: RpcCall) -> str:
+        ndr = self._ndr(call)
+        ndr.handle()
+        return ndr.unicode()
+
+    def _logons(self, call: RpcCall, op: str, result: _Result) -> None:
+        """NETLOGON. Zerologon (CVE-2020-1472): a credential of zeros is right
+        once in 256 tries, whatever the password."""
+        ends = (call.client, call.server)
+        if result.words == "accepted" or call.sealed:
+            self.directory.add(call.server)
+        if op in ("NetrServerAuthenticate2", "NetrServerAuthenticate3") and len(call.request) >= 12 and call.request[-12:-4] == bytes(8):
+            seen = self.zero.setdefault(ends, {"tries": 0, "ok": 0, "set": 0, "ts": call.ts})
+            seen["tries"] += 1
+            seen["ok"] += result.words == "accepted"
+        elif op in ("NetrServerPasswordSet", "NetrServerPasswordSet2") and ends in self.zero:
+            self.zero[ends]["set"] += 1
+
+    def _directory(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op == "DsGetNCChanges":
+            size = f"{op} answered with {format_bytes_as_mb(call.response_size)}" if call.outcome == ANSWERED else op
+            self.act(call, "Directory replicated", size, result)
+        elif op in ("DsAddEntry", "DsReplicaAdd"):
+            self.act(call, "Domain controller added", op, result)
+        elif call.outcome == ANSWERED:
+            self.directory.add(call.server)
+
+    # ---- a server made to do something -----------------------------------------------------
+
+    def _printers(self, call: RpcCall, op: str, result: _Result) -> None:
+        if call.sealed:
+            return
+        if op in ("OpenPrinter", "OpenPrinterEx"):
+            texts = texts_in(call.request)
+            self._opened(call, result, (op, texts[0] if texts else ""))
+            self.own_names[call.client].update(_host_in(text) for text in texts[1:] if re.fullmatch(r"\\\\[^\\]+", text))
+        elif op.startswith("RemoteFindFirstPrinterChange"):
+            ndr = self._ndr(call)
+            ndr.handle(), ndr.number(), ndr.number()
+            path, opened = ndr.optional(), self._thing(call)
+            # A Windows client gives its own name here, to be told of changes, and opens the printer with OpenPrinterEx.
+            by_tool = isinstance(opened, tuple) and opened[0] == "OpenPrinter" and opened[1].count("\\") == 2
+            if path and _host_in(path) not in self.own_names[call.client] and (by_tool or ip_object(_host_in(path)) is not None):
+                self.act(call, "Told to log on elsewhere", f"{op} names {path}", result)
+        elif op in ("AddPrinterDriver", "AddPrinterDriverEx"):
+            texts = texts_in(call.request)
+            away = [text for text in texts if _host_in(text) and text.count("\\") > 2 and not self._itself(call.server, _host_in(text))]
+            what = "Printer driver taken from another host" if away else "Printer driver installed"
+            self.act(call, what, _cut(", ".join(away or texts[1:3])), result)
+
+    def _itself(self, server: str, host: str) -> bool:
+        return host in ("", ".", "localhost", "127.0.0.1", server) or host in self.wire.names_of(server)
+
+    def _paths(self, call: RpcCall, op: str, result: _Result) -> None:
+        """EFSRPC (PetitPotam), FSRVP (ShadowCoerce), NETDFS (DFSCoerce): the
+        server opens the path that it is given."""
+        texts = [] if call.sealed else texts_in(call.request)
+        host = _host_in(texts[0]) if texts else ""
+        if call.sealed and interface(call.interface).name in ("EFSRPC", "FSRVP"):
+            self.act(call, "Told to log on elsewhere", f"{op}: the path is sealed", result)
+        elif host and not self._itself(call.server, host):
+            self.act(call, "Told to log on elsewhere", f"{op} names {_cut(texts[0])}", result)
+        elif op in ("AddStdRoot", "RemoveStdRoot") and texts and not self._itself(call.server, texts[0].lower()):
+            self.act(call, "Told to log on elsewhere", f"{op} names {_cut(texts[0])}", result)
+
+    def _events(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op.startswith("OpenEventLog"):
+            self._opened(call, result, next(iter(texts_in(call.request, 1 if op.endswith("A") else 2)), ""))
+        elif op.startswith("OpenBackupEventLog"):
+            self._paths(call, op, result)
+        elif op.startswith("Clear"):
+            texts = texts_in(call.request)
+            name = str(self._thing(call) or "") if op != "ClearLog" else texts[0] if texts else ""
+            gone = "broke" in result.words
+            self.act(call, "Event log service crashed" if gone else "Event log cleared",
+                     (f'"{name}"' if name else "its name is sealed" if call.sealed else "its name is not in the capture")
+                     + (": the service went away over the order to clear it" if gone else ""), result)
+
+    # ---- what was found out ----------------------------------------------------------------------
+
+    def _shares(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op in ("NetPathCanonicalize", "NetPathCompare") and not call.sealed:
+            ndr = self._ndr(call)
+            ndr.optional()
+            path = ndr.text()
+            if len(path) >= 60 and _climbs(path):
+                self.act(call, "Path that climbs above its root", f"{op} with a path of {len(path):,} characters that climbs above its root", result)
+        elif op in ("NetSessEnum", "NetWkstaEnumUsers"):
+            told = sorted({text for text in texts_in(call.response) if not text.startswith("\\\\") and ip_object(text) is None})
+            self.act(call, "Users asked for", f"{op}: " + ("sealed" if call.sealed else some(told) or "none told"), result)
+            self.listed["users"][call.client][call.server] += 1
+        elif op == "NetShareEnumAll":
+            self.listed["shares"][call.client][call.server] += 1
+        elif op == "NetShareAdd":
+            self.act(call, "Share created", "sealed" if call.sealed else some(texts_in(call.request)[1:]), result)
+
+    def _mapper(self, call: RpcCall, op: str, result: _Result) -> None:
+        if op == "Lookup":
+            ends = (call.client, call.server)
+            if ends not in self.told:
+                self.told[ends] = self.act(call, "Services asked for", "", result), set()
+            self.told[ends][1].update({interface_id(raw) for raw in _FLOOR.findall(call.response)} - _ENCODINGS)
+        elif op == "Map":
+            asked = _FLOOR.search(call.request)
+            if asked:
+                known = interface(interface_id(asked.group(1)))
+                ports = {f"port {int.from_bytes(port, 'big')}" for port in _TCP_FLOOR.findall(call.response)}
+                ends = (call.client, call.server, known.name)
+                row = self.endpoints.setdefault(ends, EndpointQuery(*ends, known.purpose))
+                row.query_count += 1
+                _seen(row, call.ts)
+                row.ports.update(ports or {result.words[9:-1] if result.words.startswith("refused") else "no port of TCP"})
+
+    def _message(self, call: RpcCall, _op: str, result: _Result) -> None:
+        texts = texts_in(call.request, 1)
+        sender, to, text = (texts + ["", "", ""])[:3]
+        self.act(call, "Pop-up message", f'from "{_cut(sender, 30)}" to "{_cut(to, 30)}": {_cut(text)}', result)
+
+    # ---- the end ---------------------------------------------------------------------------------
+
+    def finish(self) -> list[dict[str, object]]:
+        for calls in self.unbound.values():
+            self._bind_later(calls)
+        for act, group, members in self.groups:
+            names = [self._account(act.server, member) if isinstance(member, int) else member for member in members]
+            act.detail = f"{group}: {some(names, 4) if names else 'no members told'}"
+        for (client, server), numbers in self.numbers.items():
+            self._tried_by_number(client, server, numbers)
+        for (packet, client, server), binds in self.binds.items():
+            unknown = [bind for bind in binds if bind.refused and not interface(bind.interface).purpose]
+            wanted = [interface(bind.interface).name for bind in binds if not bind.refused]
+            if len(unknown) >= _MADE_UP and wanted:
+                self.acts.append(RpcAct(binds[0].ts, packet, client, server, "Interface hidden",
+                                        f"{some(wanted)} asked for among {plural(len(unknown), 'interface')} that no server has, as Metasploit does",
+                                        "accepted"))
+        for act, told in self.told.values():
+            if act is not None:
+                names = sorted({interface(one).name for one in told}, key=_unknown_last)
+                act.detail = f"the endpoint mapper told of {plural(len(told), 'interface')}" + (f": {some(names)}" if told else "")
+                act.what = "Services listed" if len(told) >= _WHOLE_LIST else act.what
+        for act in self.acts:
+            if act.what == "Told to log on elsewhere":
+                self._followed(act)
+        self.acts.sort(key=lambda act: (act.ts or 0.0, act.packet))
+        return self._zerologon() + self._judge() + self._exposed() + self._many_hosts()
+
+    def _bind_later(self, calls: list[RpcCall]) -> None:
+        """Calls of a connection whose bind is not in the capture. What they
+        carry can tell the interface all the same."""
+        ops = [call.opnum for call in calls]
+        uuid = name = purpose = ""
+        if ops[0] == 0 and 3 in ops[1:] and {12, 16} & set(ops) and set(ops) <= {0, 1, 3, 12, 16} and all(call.sealed for call in calls):
+            uuid = DRSUAPI_UUID  # bind, look a name up, replicate, unbind: the operations of a DCSync, and of nothing else
+        elif any(call.opnum == 43 and _BACKUP_KEY in call.request for call in calls):
+            uuid = LSARPC_UUID
+            for call in calls:
+                call.ndr64 = call.request.find(_BACKUP_KEY) >= 64  # where the name stands tells the form
+        elif all(call.request.startswith(b"\x05\0\x07\0") and call.request[8:12] == bytes(4) for call in calls):  # ORPCTHIS (MS-DCOM 2.2.13.3)
+            name, purpose = OBJECT, UNBOUND
+        for call in calls:
+            if uuid or name:
+                call.interface = uuid
+                self.call(call, name, purpose)
+            else:
+                self._count(call, UNBOUND, "", f"operation {call.opnum}", _result(call, ""))
+
+    def _tried_by_number(self, client: str, server: str, numbers: dict[int, RpcCall]) -> None:
+        best = start = last = -1
+        length = 0
+        for number in sorted(numbers):
+            start = number if number != last + 1 else start
+            last = number
+            if number - start + 1 > length:
+                best, length = start, number - start + 1
+        if length >= _RUN:
+            first = min((numbers[number] for number in range(best, best + length)), key=lambda call: call.packet)
+            self.act(first, "Accounts tried by number", f"{length:,} numbers one after another, {best} to {best + length - 1}",
+                     _result(first, "LSARPC"))
+
+    def _followed(self, act: RpcAct) -> None:
+        """Whether the server did as it was told."""
+        named = _host_in(act.detail[act.detail.rfind(" names ") + 7 :]) if " names " in act.detail else ""
+        for ts, target in self.reached.get(act.server, ()):
+            if act.ts is None or not 0 <= ts - act.ts <= 30 or (ip_object(named) is not None and target != named):
+                continue
+            logon = next((one.account for one in self.wire.logons if one.client == act.server and one.server == target
+                          and one.ts is not None and 0 <= one.ts - ts <= 5), "")
+            act.detail += f", and {format_duration(ts - act.ts)} later the server connected to {target}"
+            act.detail += f" and logged on as {logon}" if logon else ""
+            act.outcome = "done" if act.outcome == "accepted" else act.outcome.replace("refused", "done", 1)
+            return
+
+    # ---- findings -----------------------------------------------------------------------------------
+
+    def _controller(self, host: str) -> bool:
+        return host in self.kerberos or host in self.directory
+
+    def _judge(self) -> list[dict[str, object]]:
+        groups: dict[tuple, list[RpcAct]] = {}
+        for act in self.acts:
+            what = act.what
+            if what == "Directory replicated" and self._controller(act.client):
+                continue
+            if what == "Domain controller added" and act.client in self.kerberos:
+                continue
+            if what == "Pop-up message" and not is_outside(act.client, act.server):
+                continue
+            if what == "Object that runs programs started" and any(
+                    other.what == "Program run" and (other.client, other.server) == (act.client, act.server) for other in self.acts):
+                continue  # told with what it ran
+            if what in _RULES:
+                state = act.outcome if act.outcome.startswith("refused") else NO_ANSWER if act.outcome.startswith(NO_ANSWER) else ""
+                groups.setdefault((what, state, act.client, act.server), []).append(act)
+        return [self._finding(what, state, acts) for (what, state, _client, _server), acts in groups.items()]
+
+    def _finding(self, what: str, state: str, acts: list[RpcAct]) -> dict[str, object]:
+        title, severity, technique = _RULES[what]
+        first = acts[0]
+        text = first.detail
+        if what == "Program run":
+            held = next((act.detail for act in self.acts if act.what == "Object that runs programs started"
+                         and (act.client, act.server) == (first.client, first.server)), "")
+            text = f"{held}: {text}" if held else text
+        elif what == "Directory replicated":
+            text += f": password hashes for {first.client}, which nothing here shows to be a domain controller"
+        elif what == "Domain controller added":
+            text += f": {first.client} takes part in the replication though it answers no logons, and can so change the directory unseen"
+            if (first.server, first.client, "DRSUAPI") in self.endpoints:
+                text += f"; {first.server} then looked for its directory service"
+        elif what == "Told to log on elsewhere" and " later the server connected to " not in text:
+            severity = _LOWER[severity]
+        distinct = len({act.detail for act in acts})
+        if distinct > 1:
+            text = f"{len(acts):,} in all, the first {text}"
+        elif len(acts) > 1:
+            text = f"{len(acts):,} times: {text}"
+        if first.account:
+            text += f" (as {first.account})"
+        if state and not (state == NO_ANSWER and what in _LEAVES_NO_ANSWER):
+            severity = _LOWER[severity]
+            title += " refused" if state != NO_ANSWER else ""
+            text += f": {state}"
+        finding: dict[str, object] = {
+            "severity": severity, "summary": title, "details": text, "src": first.client, "dst": first.server, "ts": first.ts}
+        if technique:
+            finding["attack"] = technique
+        if first.packet:
+            finding["packet"] = first.packet
+        if len(acts) > 1:
+            finding["evidence"] = [f"packet {act.packet:,}: {act.detail}: {act.outcome}" for act in acts[:20]]
+        return finding
+
+    def _zerologon(self) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for (client, server), seen in self.zero.items():
+            # One credential of zeros is a chance of 1 in 2^64 already; a
+            # scanner stops at the first success, an exploit goes on to set
+            # the password.
+            broken = seen["ok"] or seen["set"]
+            out.append({
+                "severity": "critical" if broken else "high",
+                "summary": "Zerologon exploited (CVE-2020-1472)" if broken else "Zerologon attempt (CVE-2020-1472)",
+                "details": f"{plural(seen['tries'], 'Netlogon authentication')} with a credential of zeros, "
+                + (f"{seen['ok']:,} accepted" if seen["ok"] else "none seen accepted")
+                + ("; the password of the machine account was then set: treat the domain as compromised" if seen["set"]
+                   else ": the server is not patched" if seen["ok"] else ""),
+                "src": client, "dst": server, "ts": seen["ts"], "attack": "T1210",
+            })
+        return out
+
+    def _exposed(self) -> list[dict[str, object]]:
+        pairs: dict[tuple, list[RpcTalk]] = defaultdict(list)
+        for talk in self.talks.values():
+            taken = talk.call_count > talk.refused_count + talk.unanswered_count
+            if taken and is_outside(talk.client, talk.server) and talk.interface != "MSGSVCSEND":
+                pairs[(talk.client, talk.server)].append(talk)
+        return [{
+            "severity": "warning", "summary": "RPC answers the internet", "src": client, "dst": server,
+            "ts": min((talk.first_seen or 0.0) for talk in talks),
+            "details": f"{plural(sum(talk.call_count - talk.refused_count - talk.unanswered_count for talk in talks), 'call')} answered: "
+            + some(f"{talk.interface} ({talk.call_count:,})" for talk in talks),
+        } for (client, server), talks in pairs.items()]
+
+    def _many_hosts(self) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for kind, title, technique in (
+                ("users", "Logged-on users asked for on many hosts", "T1033"), ("shares", "Shares listed on many hosts", "T1135")):
+            for client, servers in self.listed[kind].items():
+                if len(servers) >= LATERAL_HOSTS:
+                    out.append({"severity": "warning", "summary": title, "src": client, "top_destinations": servers.most_common(20),
+                                "attack": technique,
+                                "details": f"{plural(sum(servers.values()), 'question')} to {plural(len(servers), 'host')}"})
+        return out
+
+
+def _unknown_last(name: str) -> tuple[bool, str]:
+    return name.count("-") == 4, name
+
+
+_READERS: dict[str, Callable[[_Reading, RpcCall, str, _Result], None]] = {
+    "SVCCTL": _Reading._services, "ITaskSchedulerService": _Reading._tasks, "ATSVC": _Reading._tasks, "WINREG": _Reading._registry,
+    "SAMR": _Reading._users, "LSARPC": _Reading._policy, "NETLOGON": _Reading._logons, "DRSUAPI": _Reading._directory,
+    "SRVSVC": _Reading._shares, "WKSSVC": _Reading._shares, "SPOOLSS": _Reading._printers, "EFSRPC": _Reading._paths,
+    "NETDFS": _Reading._paths, "FSRVP": _Reading._paths, "EVENTLOG": _Reading._events, "IEventService": _Reading._events,
+    "INITSHUTDOWN": _Reading._shutdown, "EPM": _Reading._mapper, "MSGSVCSEND": _Reading._message,
+    "ISystemActivator": _Reading._objects, "IActivation": _Reading._objects, "IDispatch": _Reading._objects, OBJECT: _Reading._objects,
+}
+
+
+def _answers_kerberos(is_tcp: bool, data: bytes) -> bool:
+    """An answer of a KDC: an AS-REP, a TGS-REP or an error (RFC 4120 5.10)."""
+    return data[4:5] in (b"\x6b", b"\x6d", b"\x7e") if is_tcp else data[:1] in (b"\x6b", b"\x6d", b"\x7e")
 
 
 @memoize_analysis
-def analyze_rpc(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> RpcSummary:
+def analyze_rpc(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> RpcSummary:
+    reader = RpcReader()
+    read = _Reading(reader)
+    total = 0
     errors: list[str] = []
-    if TCP is None and UDP is None:
-        errors.append("Scapy IP layers unavailable; install scapy for RPC analysis.")
-        return RpcSummary(
-            path=path,
-            total_packets=0,
-            rpc_packets=0,
-            total_bytes=0,
-            total_messages=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            protocol_counts=Counter(),
-            pdu_counts=Counter(),
-            interface_counts=Counter(),
-            command_counts=Counter(),
-            share_counts=Counter(),
-            pipe_counts=Counter(),
-            hostname_counts=Counter(),
-            domain_user_counts=Counter(),
-            ip_strings=Counter(),
-            mac_strings=Counter(),
-            plaintext_strings=Counter(),
-            samr_fullnames=[],
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=errors,
-            deterministic_checks={},
-            threat_hypotheses=[],
-            benign_context=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-
-    total_packets = 0
-    rpc_packets = 0
-    total_bytes = 0
-    total_messages = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    pdu_counts: Counter[str] = Counter()
-    interface_counts: Counter[str] = Counter()
-    command_counts: Counter[str] = Counter()
-    share_counts: Counter[str] = Counter()
-    pipe_counts: Counter[str] = Counter()
-    hostname_counts: Counter[str] = Counter()
-    domain_user_counts: Counter[str] = Counter()
-    ip_strings: Counter[str] = Counter()
-    mac_strings: Counter[str] = Counter()
-    plaintext_strings: Counter[str] = Counter()
-    samr_fullnames: list[dict[str, object]] = []
-    samr_seen: set[tuple[str, str, str, int, str]] = set()
-
-    conv_map: dict[tuple[str, str, str, int], dict[str, object]] = {}
-    flow_contexts: dict[tuple[str, str, str, int], dict[int, str]] = {}
-    artifacts: list[RpcArtifact] = []
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    high_risk_iface_use: dict[tuple[str, str], set[str]] = defaultdict(set)
-    # (interface, technique) -> "client -> server" -> operations called
-    risky_ops: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-    pending_calls: dict[tuple[str, str, str, int, int], dict[str, object]] = {}
-    drs_ops: dict[tuple[str, str, str, int], list[int]] = defaultdict(list)
-    unbound_ops: dict[tuple[str, str, str, int], list[int]] = defaultdict(list)
-
-    dst_by_src: dict[str, set[str]] = defaultdict(set)
-    request_times: dict[tuple[str, str], list[float]] = defaultdict(list)
-    response_bytes: Counter[tuple[str, str]] = Counter()
-    request_bytes: Counter[tuple[str, str]] = Counter()
-    bind_failures: Counter[str] = Counter()
-
     try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            total_packets += 1
-            pkt_len = packet_length(pkt)
-            total_bytes += pkt_len
-            ts = safe_float(getattr(pkt, "time", None))
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-
-            if not src_ip or not dst_ip:
-                continue
-
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            total += 1
             if type(pkt) is LitePacket:
-                if _lite_not_rpc(pkt):
+                l4 = pkt.lite_ports()
+                if l4 is None:
                     continue
-                pkt = pkt.materialize()
-
-            proto = None
-            sport = None
-            dport = None
-            payload = None
-
-            if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                tcp_layer = pkt[TCP]  # type: ignore[index]
-                proto = "TCP"
-                sport = int(getattr(tcp_layer, "sport", 0) or 0)
-                dport = int(getattr(tcp_layer, "dport", 0) or 0)
-                try:
-                    payload = bytes(tcp_layer.payload)
-                except Exception:
-                    payload = None
-            elif UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                udp_layer = pkt[UDP]  # type: ignore[index]
-                proto = "UDP"
-                sport = int(getattr(udp_layer, "sport", 0) or 0)
-                dport = int(getattr(udp_layer, "dport", 0) or 0)
-                try:
-                    payload = bytes(udp_layer.payload)
-                except Exception:
-                    payload = None
-
-            if not proto or not payload:
+                if l4 is not UNSUPPORTED and l4[1] != 88 and not (
+                        reader.wants(l4[1], l4[2], pkt.original, l4[7]) if l4[0] else pkt.original[l4[7] : l4[7] + 1] == b"\x04"):
+                    continue
+            found = transport_of(pkt)
+            if found is None:
                 continue
-
-            pdu_type, pdu_offset = _find_rpc_pdu(payload)
-            if not pdu_type and sport not in RPC_PORTS and dport not in RPC_PORTS:
+            is_tcp, src, dst, sport, dport, seq, flags, data, lost = found
+            ts = safe_float(getattr(pkt, "time", None))
+            if sport == 88:
+                if data and _answers_kerberos(is_tcp, data):
+                    read.kerberos.add(src)
                 continue
-            if not pdu_type:
-                continue
-
-            rpc_payload = payload[pdu_offset:] if pdu_offset < len(payload) else payload
-            rpc_packets += 1
-            total_messages += 1
-            protocol_counts[proto] += 1
-            pdu_counts[pdu_type] += 1
-            le = _rpc_is_little_endian(rpc_payload)
-            call_id = (
-                _rpc_read_u32(rpc_payload, 12, le) if len(rpc_payload) >= 16 else None
-            )
-            is_response = pdu_type in RESPONSE_PDU_TYPES
-            if is_response:
-                client_ip = dst_ip
-                server_ip = src_ip
-                server_port = sport
+            if not is_tcp:
+                events = reader.feed_datagram(src, dst, sport, dport, data, packet=frame_number(pkt, total), ts=ts)
             else:
-                client_ip = src_ip
-                server_ip = dst_ip
-                server_port = dport
-            server_port = int(server_port or 0)
+                if flags & 0x12 == 0x02 and dport in SMB_PORTS and ts is not None:
+                    read.reached[src].append((ts, dst))
+                events = reader.feed(src, dst, sport, dport, seq, data, lost=lost, flags=flags, ack=tcp_ack_of(pkt),
+                                     packet=frame_number(pkt, total), ts=ts)
+            for event in events:
+                read.event(event)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    for event in reader.finish():
+        read.event(event)
+    detections = read.finish()
 
-            server_ports[server_port] += 1
-            client_counts[client_ip] += 1
-            server_counts[server_ip] += 1
-            if not is_response:
-                dst_by_src[client_ip].add(server_ip)
-                if ts is not None:
-                    request_times[(client_ip, server_ip)].append(ts)
-
-            flow_key = (client_ip, server_ip)
-            if is_response:
-                response_bytes[flow_key] += pkt_len
-            else:
-                request_bytes[flow_key] += pkt_len
-            if pdu_type == "bind_nak":
-                bind_failures[client_ip] += 1
-
-            conv_key = (client_ip, server_ip, proto, int(server_port))
-            conv = conv_map.get(conv_key)
-            if conv is None:
-                conv = {"packets": 0, "bytes": 0, "first_seen": ts, "last_seen": ts}
-                conv_map[conv_key] = conv
-            conv["packets"] = int(conv["packets"]) + 1
-            conv["bytes"] = int(conv["bytes"]) + pkt_len
-            if ts is not None:
-                if conv["first_seen"] is None or ts < conv["first_seen"]:
-                    conv["first_seen"] = ts
-                if conv["last_seen"] is None or ts > conv["last_seen"]:
-                    conv["last_seen"] = ts
-
-            if pdu_type in ("bind", "alter_context"):
-                contexts = _parse_bind_contexts(rpc_payload)
-                if contexts:
-                    context_map = flow_contexts.setdefault(conv_key, {})
-                    for context_id, iface in contexts:
-                        context_map[context_id] = iface
-                        uuid = iface.split(" ", 1)[0]
-                        label = RPC_INTERFACES.get(uuid)
-                        display = f"{label} ({iface})" if label else iface
-                        interface_counts[display] += 1
-                        if label:
-                            artifacts.append(
-                                RpcArtifact(
-                                    kind="interface",
-                                    detail=f"{label} ({iface})",
-                                    src=client_ip,
-                                    dst=server_ip,
-                                )
-                            )
-                        risk = _RPC_HIGH_RISK_INTERFACES.get(uuid.lower())
-                        if risk:
-                            high_risk_iface_use[(risk[0], risk[1])].add(
-                                f"{client_ip} -> {server_ip}"
-                            )
-
-            if pdu_type == "request" and len(rpc_payload) >= 24:
-                context_id = _rpc_read_u16(rpc_payload, 20, le) or 0
-                opnum = _rpc_read_u16(rpc_payload, 22, le) or 0
-                iface = flow_contexts.get(conv_key, {}).get(context_id)
-                iface_uuid = iface.split(" ", 1)[0] if iface else None
-                if iface_uuid == DRSUAPI_UUID:
-                    drs_ops[conv_key].append(opnum)
-                elif iface is None:
-                    unbound_ops[conv_key].append(opnum)
-                label = RPC_INTERFACES.get(iface_uuid or "", None)
-                op_map = RPC_OPNUM_MAP.get(iface_uuid or "", {})
-                op_name = op_map.get(opnum)
-                risk = _RPC_HIGH_RISK_INTERFACES.get((iface_uuid or "").lower())
-                if risk:
-                    risky_ops[(risk[0], risk[1])][f"{client_ip} -> {server_ip}"].add(op_name or f"opnum {opnum}")
-                if op_name:
-                    command = f"{label or iface_uuid or 'RPC'}::{op_name}"
-                elif iface:
-                    command = f"{label or iface} opnum {opnum}"
-                else:
-                    command = f"opnum {opnum}"
-                command_counts[command] += 1
-                if (
-                    call_id is not None
-                    and iface_uuid == SAMR_UUID
-                    and opnum in SAMR_QUERY_USER_OPNUMS
-                ):
-                    key = (client_ip, server_ip, proto, int(server_port), call_id)
-                    pending_calls[key] = {"opnum": opnum}
-                    if len(pending_calls) > 2048:
-                        pending_calls.clear()
-
-            if pdu_type == "response" and call_id is not None:
-                key = (client_ip, server_ip, proto, int(server_port), call_id)
-                pending = pending_calls.pop(key, None)
-                if pending and int(pending.get("opnum", -1)) in SAMR_QUERY_USER_OPNUMS:
-                    stub_data = _rpc_stub_data(rpc_payload, le)
-                    for full_name in _extract_samr_fullnames(stub_data):
-                        samr_key = (
-                            full_name.lower(),
-                            server_ip,
-                            client_ip,
-                            int(server_port),
-                            proto,
-                        )
-                        if samr_key in samr_seen:
-                            continue
-                        samr_seen.add(samr_key)
-                        samr_fullnames.append(
-                            {
-                                "full_name": full_name,
-                                "src_ip": server_ip,
-                                "dst_ip": client_ip,
-                                "protocol": proto,
-                                "server_port": int(server_port),
-                                "opnum": int(pending.get("opnum", -1)),
-                            }
-                        )
-
-            if pdu_offset > 0 and (sport == 445 or dport == 445):
-                artifacts.append(
-                    RpcArtifact(
-                        kind="rpc_over_smb",
-                        detail=f"DCE/RPC header at offset {pdu_offset} ({pdu_type})",
-                        src=client_ip,
-                        dst=server_ip,
-                    )
-                )
-
-            for item in _rpc_strings(payload, limit=200):
-                plaintext_strings[item] += 1
-                if HOST_RE.fullmatch(item) and len(item) <= 64:
-                    hostname_counts[item] += 1
-                for match in domain_user_pairs(item):
-                    domain_user_counts[f"{match[0]}\\{match[1]}"] += 1
-                for match in IP_RE.findall(item):
-                    ip_strings[match] += 1
-                for match in IPV6_RE.findall(item):
-                    try:
-                        ipaddress.ip_address(match)
-                    except Exception:
-                        continue
-                    ip_strings[match] += 1
-                for match in MAC_RE.findall(item):
-                    mac_strings[match] += 1
-                pipe_names: set[str] = set()
-                pipe_paths: set[str] = set()
-                for match in UNC_SHARE_RE.finditer(item):
-                    server = match.group(1)
-                    share = match.group(2)
-                    if share.lower() == "pipe":
-                        continue
-                    share_path = f"\\\\{server}\\{share}"
-                    share_counts[share_path] += 1
-                    artifacts.append(
-                        RpcArtifact(
-                            kind="share", detail=share_path, src=src_ip, dst=dst_ip
-                        )
-                    )
-                for match in PIPE_REMOTE_RE.finditer(item):
-                    pipe_path = f"\\\\{match.group(1)}\\pipe\\{match.group(2)}"
-                    if pipe_path not in pipe_paths:
-                        pipe_counts[pipe_path] += 1
-                        artifacts.append(
-                            RpcArtifact(
-                                kind="pipe", detail=pipe_path, src=src_ip, dst=dst_ip
-                            )
-                        )
-                        pipe_paths.add(pipe_path)
-                        pipe_names.add(match.group(2).lower())
-                for match in PIPE_LOCAL_RE.finditer(item):
-                    pipe_path = f"\\\\.\\pipe\\{match.group(1)}"
-                    if pipe_path not in pipe_paths:
-                        pipe_counts[pipe_path] += 1
-                        artifacts.append(
-                            RpcArtifact(
-                                kind="pipe", detail=pipe_path, src=src_ip, dst=dst_ip
-                            )
-                        )
-                        pipe_paths.add(pipe_path)
-                        pipe_names.add(match.group(1).lower())
-                for match in PIPE_GENERIC_RE.finditer(item):
-                    if match.group(1).lower() in pipe_names:
-                        continue
-                    pipe_path = f"\\pipe\\{match.group(1)}"
-                    if pipe_path not in pipe_paths:
-                        pipe_counts[pipe_path] += 1
-                        artifacts.append(
-                            RpcArtifact(
-                                kind="pipe", detail=pipe_path, src=src_ip, dst=dst_ip
-                            )
-                        )
-                        pipe_paths.add(pipe_path)
-                for pattern, reason in SUSPICIOUS_STRINGS:
-                    if pattern.search(item):
-                        detections.append(
-                            {
-                                "severity": "warning",
-                                "summary": f"Suspicious RPC content: {reason}",
-                                "details": f"{src_ip}->{dst_ip} {item[:120]}",
-                                "source": "RPC",
-                            }
-                        )
-    except Exception as exc:
-        errors.append(str(exc))
-
-    # Requests whose bind is not in the capture (it started mid-session) carry
-    # no interface; a DRSUAPI DCSync is still recognisable by its opnums,
-    # which travel in clear text even when the stubs are sealed.
-    drs_label = RPC_INTERFACES[DRSUAPI_UUID]
-    drs_names = RPC_OPNUM_MAP[DRSUAPI_UUID]
-    inferred_drs: set[tuple[str, str, str, int]] = set()
-    for conv_key, ops in unbound_ops.items():
-        if not _dcsync_opnum_shape(ops):
-            continue
-        inferred_drs.add(conv_key)
-        drs_ops[conv_key].extend(ops)
-        for op in ops:
-            generic = f"opnum {op}"
-            command_counts[generic] -= 1
-            if command_counts[generic] <= 0:
-                del command_counts[generic]
-            command_counts[f"{drs_label}::{drs_names[op]}"] += 1
-        interface_counts[f"{drs_label} (inferred from opnums; bind not captured)"] += 1
-        risk = _RPC_HIGH_RISK_INTERFACES[DRSUAPI_UUID]
-        high_risk_iface_use[(risk[0], risk[1])].add(f"{conv_key[0]} -> {conv_key[1]}")
-
-    dcsync_sessions: list[dict[str, object]] = []
-    for conv_key, ops in sorted(drs_ops.items()):
-        client, server, proto_name, port = conv_key
-        conv = conv_map.get(conv_key, {})
-        dcsync_sessions.append({
-            "client": client, "server": server, "protocol": proto_name, "server_port": port,
-            "operations": [drs_names.get(op, f"opnum {op}") for op in ops],
-            "replication": 3 in ops,
-            "inferred": conv_key in inferred_drs,
-            "first_seen": conv.get("first_seen"), "last_seen": conv.get("last_seen"),
-            "packets": int(conv.get("packets", 0) or 0), "bytes": int(conv.get("bytes", 0) or 0),
-        })
-    replicated = [d for d in dcsync_sessions if d["replication"]]
-    if replicated:
-        flows = ", ".join(f"{d['client']} -> {d['server']}:{d['server_port']}" for d in replicated[:5])
-        inferred_count = sum(1 for d in replicated if d["inferred"])
-        detections.append({
-            "severity": "high",
-            "summary": "DCSync: directory replication (DRSGetNCChanges) requested",
-            "details": (
-                f"{len(replicated)} DRSUAPI session(s) pulled replication data: {flows}"
-                + (f"; {inferred_count} identified from the DRSUAPI opnum sequence (bind not in the capture, stubs sealed)"
-                   if inferred_count else "")
-                + ". Unless the client is a domain controller this is credential theft (secretsdump / mimikatz lsadump::dcsync)."
-            ),
-            "source": "RPC",
-            "mitre": "T1003.006",
-            "src": replicated[0]["client"],
-            "dst": replicated[0]["server"],
-            "ts": replicated[0]["first_seen"],
-        })
-
-    for (iface_label, attack_id), pairs in high_risk_iface_use.items():
-        if attack_id == "T1003.006" and replicated:
-            continue  # the replication finding above says more
-        ops_by_flow = risky_ops.get((iface_label, attack_id)) or {}
-        acting, technique = _RPC_ACTING_OPS.get(iface_label, (None, ""))
-        acted = {flow: sorted(ops & acting) for flow, ops in ops_by_flow.items() if acting and ops & acting}
-        seen_ops = sorted({op for ops in ops_by_flow.values() for op in ops})
-        if acted:
-            flow, ops = sorted(acted.items())[0]
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": f"{iface_label.split(' (')[0]} {', '.join(ops)} called",
-                    "details": (
-                        f"{', '.join(ops)} over {iface_label} on {len(acted)} flow(s): "
-                        f"{', '.join(sorted(acted)[:5])}. This is what PsExec / Impacket / secretsdump-style "
-                        "tooling does -- confirm it is authorized administration."
-                    ),
-                    "source": "RPC",
-                    "mitre": technique or attack_id,
-                    "src": flow.split(" -> ")[0],
-                    "dst": flow.split(" -> ")[1],
-                }
-            )
-            continue
-        sample = ", ".join(sorted(pairs)[:5])
-        if acting is not None and seen_ops:
-            # A mapped interface whose calls were all queries or controls:
-            # bound for what domain members and admin tools do every day.
-            detections.append(
-                {
-                    "severity": "info",
-                    "summary": f"{iface_label.split(' (')[0]} bound: queries only",
-                    "details": f"{', '.join(seen_ops[:6])} over {len(pairs)} flow(s): {sample}; none of "
-                               f"{', '.join(sorted(acting))} was called.",
-                    "source": "RPC",
-                }
-            )
-            continue
-        severity = "warning"
-        detections.append(
-            {
-                "severity": severity,
-                "summary": f"High-risk DCE/RPC interface: {iface_label}",
-                "details": (
-                    f"Bind to {iface_label} ({attack_id}) over {len(pairs)} "
-                    f"flow(s): {sample}; {'no operation on it was captured' if not seen_ops else 'operations: ' + ', '.join(seen_ops[:6])}. "
-                    "This interface is used by remote-exec / lateral-movement / credential-theft tooling "
-                    "(PsExec, Impacket, secretsdump) — confirm it is authorized admin activity."
-                ),
-                "source": "RPC",
-            }
-        )
-
-    for src, dsts in dst_by_src.items():
-        if len(dsts) >= 20:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "RPC scanning/probing detected",
-                    "details": f"{src} contacted {len(dsts)} RPC endpoints.",
-                    "source": "RPC",
-                }
-            )
-
-    for src, count in bind_failures.items():
-        if count >= 10:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "RPC bind failures spike",
-                    "details": f"{src} saw {count} bind_nak responses.",
-                    "source": "RPC",
-                }
-            )
-
-    for flow, times in request_times.items():
-        score = _rpc_beacon(times)
-        if score:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "RPC beaconing suspected",
-                    "details": f"{flow[0]}->{flow[1]} avg {score['avg']:.1f}s interval.",
-                    "source": "RPC",
-                }
-            )
-
-    for flow, resp_bytes in response_bytes.items():
-        req_bytes = request_bytes.get(flow, 1)
-        if resp_bytes > 50_000 and resp_bytes > req_bytes * 5:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "RPC data exfiltration suspected",
-                    "details": f"{flow[0]}->{flow[1]} response bytes {resp_bytes}.",
-                    "source": "RPC",
-                }
-            )
-
-    deterministic_checks: dict[str, list[str]] = {
-        "rpc_scanning_fanout": [],
-        "rpc_bind_failure_burst": [],
-        "rpc_public_exposure": [],
-        "rpc_lateral_tooling": [],
-        "rpc_samr_enum_activity": [],
-        "rpc_admin_share_or_pipe_access": [],
-        "rpc_beaconing_pattern": [],
-        "rpc_data_asymmetry_exfil": [],
-    }
-    threat_hypotheses: list[dict[str, object]] = []
-    benign_context: list[str] = []
-
-    for src, dsts in dst_by_src.items():
-        if len(dsts) >= 10:
-            deterministic_checks["rpc_scanning_fanout"].append(
-                f"{src} contacted {len(dsts)} unique RPC endpoints"
-            )
-
-    for src, count in bind_failures.items():
-        if count >= 5:
-            deterministic_checks["rpc_bind_failure_burst"].append(
-                f"{src} received {count} bind_nak responses"
-            )
-
-    for server_ip, count in server_counts.items():
-        if _is_public_ip(server_ip):
-            deterministic_checks["rpc_public_exposure"].append(
-                f"Public RPC server endpoint {server_ip} traffic_count={int(count)}"
-            )
-    for client_ip, count in client_counts.items():
-        if _is_public_ip(client_ip):
-            deterministic_checks["rpc_public_exposure"].append(
-                f"Public RPC client endpoint {client_ip} traffic_count={int(count)}"
-            )
-
-    for cmd, count in command_counts.items():
-        lower = str(cmd).lower()
-        if (
-            any(
-                token in lower for token in ("svcctl", "atsvc", "opnum", "ept_map_auth")
-            )
-            and int(count) > 0
-        ):
-            deterministic_checks["rpc_lateral_tooling"].append(
-                f"RPC command/tooling indicator {cmd} count={int(count)}"
-            )
-    if samr_fullnames:
-        deterministic_checks["rpc_samr_enum_activity"].append(
-            f"SAMR fullname extraction results={len(samr_fullnames)}"
-        )
-
-    for share, count in share_counts.most_common(20):
-        if str(share).split("\\")[-1].endswith("$"):
-            deterministic_checks["rpc_admin_share_or_pipe_access"].append(
-                f"Administrative share access {share} count={int(count)}"
-            )
-    for pipe, count in pipe_counts.most_common(25):
-        if any(
-            token in str(pipe).lower()
-            for token in ("svcctl", "samr", "lsarpc", "winreg", "atsvc")
-        ):
-            deterministic_checks["rpc_admin_share_or_pipe_access"].append(
-                f"Administrative named pipe {pipe} count={int(count)}"
-            )
-
-    for flow, times in request_times.items():
-        score = _rpc_beacon(times)
-        if score:
-            deterministic_checks["rpc_beaconing_pattern"].append(
-                f"{flow[0]}->{flow[1]} periodic RPC avg={score['avg']:.1f}s stddev={score['stddev']:.1f}s"
-            )
-
-    for flow, resp_bytes in response_bytes.items():
-        req_bytes = request_bytes.get(flow, 1)
-        if resp_bytes > 100_000 and resp_bytes > req_bytes * 5:
-            deterministic_checks["rpc_data_asymmetry_exfil"].append(
-                f"{flow[0]}->{flow[1]} rpc response_bytes={int(resp_bytes)} request_bytes={int(req_bytes)}"
-            )
-
-    if (
-        deterministic_checks["rpc_scanning_fanout"]
-        and deterministic_checks["rpc_bind_failure_burst"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "RPC reconnaissance or endpoint mapper spray with failed bind negotiation",
-                "confidence": "high",
-                "evidence": len(deterministic_checks["rpc_scanning_fanout"])
-                + len(deterministic_checks["rpc_bind_failure_burst"]),
-            }
-        )
-    if (
-        deterministic_checks["rpc_admin_share_or_pipe_access"]
-        and deterministic_checks["rpc_lateral_tooling"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Lateral movement using administrative RPC shares/pipes and service-control interfaces",
-                "confidence": "high",
-                "evidence": len(deterministic_checks["rpc_admin_share_or_pipe_access"])
-                + len(deterministic_checks["rpc_lateral_tooling"]),
-            }
-        )
-    if deterministic_checks["rpc_samr_enum_activity"]:
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Identity discovery via SAMR user-information enumeration",
-                "confidence": "medium",
-                "evidence": len(deterministic_checks["rpc_samr_enum_activity"]),
-            }
-        )
-    if deterministic_checks["rpc_public_exposure"]:
-        threat_hypotheses.append(
-            {
-                "hypothesis": "RPC control surface exposed to public network paths",
-                "confidence": "medium",
-                "evidence": len(deterministic_checks["rpc_public_exposure"]),
-            }
-        )
-
-    if not deterministic_checks["rpc_scanning_fanout"]:
-        benign_context.append("No large RPC endpoint fan-out scan pattern observed")
-    if not deterministic_checks["rpc_bind_failure_burst"]:
-        benign_context.append("No substantial RPC bind_nak failure burst observed")
-    if not deterministic_checks["rpc_data_asymmetry_exfil"]:
-        benign_context.append(
-            "No strong response-heavy RPC byte asymmetry chain observed"
-        )
-
-    conversations: list[RpcConversation] = []
-    for (src, dst, proto, port), data in conv_map.items():
-        conversations.append(
-            RpcConversation(
-                client_ip=src,
-                server_ip=dst,
-                protocol=proto,
-                server_port=port,
-                packets=int(data["packets"]),
-                bytes=int(data["bytes"]),
-                first_seen=data.get("first_seen"),
-                last_seen=data.get("last_seen"),
-            )
-        )
-    conversations.sort(
-        key=lambda c: (-c.packets, c.client_ip, c.server_ip, c.server_port, c.protocol)
-    )
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
+    if reader.full:
+        errors.append("More RPC connections at a time than are followed: some calls are missing (PCAPPER_MAX_RPC_CONNECTIONS).")
+    if "talks" in read.full:
+        errors.append(f"More than {_MAX_TALKS:,} pairs of hosts and interfaces: only the first are listed.")
+    if "acts" in read.full:
+        errors.append(f"More than {MAX_ACTS:,} acts: only the first are listed (PCAPPER_MAX_RPC_ACTS).")
+    wmi = sorted(read.wmi, key=lambda call: call.packet)
+    if len(wmi) > MAX_WMI_CALLS:
+        errors.append(f"More than {MAX_WMI_CALLS:,} WMI calls: only the first are listed (PCAPPER_MAX_WMI_CALLS).")
+        del wmi[MAX_WMI_CALLS:]
+    talks = sorted(read.talks.values(), key=lambda talk: (-talk.call_count, talk.client, talk.server, talk.interface))
+    clients: Counter[str] = Counter()
+    servers: Counter[str] = Counter()
+    for talk in talks:
+        clients[talk.client] += talk.call_count
+        servers[talk.server] += talk.call_count
+    times = [ts for talk in talks for ts in (talk.first_seen, talk.last_seen) if ts is not None]
     return RpcSummary(
-        path=path,
-        total_packets=total_packets,
-        rpc_packets=rpc_packets,
-        total_bytes=total_bytes,
-        total_messages=total_messages,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        protocol_counts=protocol_counts,
-        pdu_counts=pdu_counts,
-        interface_counts=interface_counts,
-        command_counts=command_counts,
-        share_counts=share_counts,
-        pipe_counts=pipe_counts,
-        hostname_counts=hostname_counts,
-        domain_user_counts=domain_user_counts,
-        ip_strings=ip_strings,
-        mac_strings=mac_strings,
-        plaintext_strings=plaintext_strings,
-        samr_fullnames=samr_fullnames,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        deterministic_checks={k: v[:80] for k, v in deterministic_checks.items()},
-        threat_hypotheses=threat_hypotheses[:24],
-        benign_context=benign_context[:24],
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        dcsync_sessions=dcsync_sessions,
-    )
-
-
-def merge_rpc_summaries(summaries: Iterable[RpcSummary]) -> RpcSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return RpcSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            rpc_packets=0,
-            total_bytes=0,
-            total_messages=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            protocol_counts=Counter(),
-            pdu_counts=Counter(),
-            interface_counts=Counter(),
-            command_counts=Counter(),
-            share_counts=Counter(),
-            pipe_counts=Counter(),
-            hostname_counts=Counter(),
-            domain_user_counts=Counter(),
-            ip_strings=Counter(),
-            mac_strings=Counter(),
-            plaintext_strings=Counter(),
-            samr_fullnames=[],
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=[],
-            deterministic_checks={},
-            threat_hypotheses=[],
-            benign_context=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=0.0,
-        )
-
-    total_packets = 0
-    rpc_packets = 0
-    total_bytes = 0
-    total_messages = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    duration_seconds = 0.0
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    pdu_counts: Counter[str] = Counter()
-    interface_counts: Counter[str] = Counter()
-    command_counts: Counter[str] = Counter()
-    share_counts: Counter[str] = Counter()
-    pipe_counts: Counter[str] = Counter()
-    hostname_counts: Counter[str] = Counter()
-    domain_user_counts: Counter[str] = Counter()
-    ip_strings: Counter[str] = Counter()
-    mac_strings: Counter[str] = Counter()
-    plaintext_strings: Counter[str] = Counter()
-    samr_fullnames: list[dict[str, object]] = []
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    artifacts: list[RpcArtifact] = []
-    errors: list[str] = []
-    deterministic_checks: dict[str, list[str]] = defaultdict(list)
-    threat_hypotheses: list[dict[str, object]] = []
-    benign_context: list[str] = []
-
-    conv_map: dict[tuple[str, str, str, int], dict[str, object]] = {}
-    det_seen: set[tuple[str, str, str]] = set()
-    err_seen: set[str] = set()
-
-    for summary in summary_list:
-        total_packets += summary.total_packets
-        rpc_packets += summary.rpc_packets
-        total_bytes += summary.total_bytes
-        total_messages += summary.total_messages
-        if summary.first_seen is not None:
-            if first_seen is None or summary.first_seen < first_seen:
-                first_seen = summary.first_seen
-        if summary.last_seen is not None:
-            if last_seen is None or summary.last_seen > last_seen:
-                last_seen = summary.last_seen
-        if summary.duration_seconds is not None:
-            duration_seconds += summary.duration_seconds
-
-        client_counts.update(summary.client_counts)
-        server_counts.update(summary.server_counts)
-        server_ports.update(summary.server_ports)
-        protocol_counts.update(summary.protocol_counts)
-        pdu_counts.update(summary.pdu_counts)
-        interface_counts.update(summary.interface_counts)
-        command_counts.update(summary.command_counts)
-        share_counts.update(summary.share_counts)
-        pipe_counts.update(summary.pipe_counts)
-        hostname_counts.update(summary.hostname_counts)
-        domain_user_counts.update(summary.domain_user_counts)
-        ip_strings.update(summary.ip_strings)
-        mac_strings.update(summary.mac_strings)
-        plaintext_strings.update(summary.plaintext_strings)
-        samr_fullnames.extend(getattr(summary, "samr_fullnames", []) or [])
-
-        for item in summary.detections:
-            key = (
-                str(item.get("severity", "")),
-                str(item.get("summary", "")),
-                str(item.get("details", "")),
-            )
-            if key in det_seen:
-                continue
-            det_seen.add(key)
-            detections.append(item)
-        anomalies.extend(summary.anomalies)
-        artifacts.extend(summary.artifacts)
-        checks = getattr(summary, "deterministic_checks", {}) or {}
-        if isinstance(checks, dict):
-            for key, values in checks.items():
-                for value in list(values or []):
-                    text = str(value).strip()
-                    if text and text not in deterministic_checks[key]:
-                        deterministic_checks[key].append(text)
-        for item in list(getattr(summary, "threat_hypotheses", []) or []):
-            if item not in threat_hypotheses:
-                threat_hypotheses.append(item)
-        for item in list(getattr(summary, "benign_context", []) or []):
-            text = str(item).strip()
-            if text and text not in benign_context:
-                benign_context.append(text)
-        for err in summary.errors:
-            if err in err_seen:
-                continue
-            err_seen.add(err)
-            errors.append(err)
-
-        for conv in summary.conversations:
-            key = (conv.client_ip, conv.server_ip, conv.protocol, conv.server_port)
-            current = conv_map.get(key)
-            if current is None:
-                conv_map[key] = {
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                }
-                continue
-            current["packets"] = int(current["packets"]) + conv.packets
-            current["bytes"] = int(current["bytes"]) + conv.bytes
-            if conv.first_seen is not None and (
-                current["first_seen"] is None or conv.first_seen < current["first_seen"]
-            ):
-                current["first_seen"] = conv.first_seen
-            if conv.last_seen is not None and (
-                current["last_seen"] is None or conv.last_seen > current["last_seen"]
-            ):
-                current["last_seen"] = conv.last_seen
-
-    conversations = [
-        RpcConversation(
-            client_ip=key[0],
-            server_ip=key[1],
-            protocol=key[2],
-            server_port=key[3],
-            packets=int(val["packets"]),
-            bytes=int(val["bytes"]),
-            first_seen=val.get("first_seen"),
-            last_seen=val.get("last_seen"),
-        )
-        for key, val in conv_map.items()
-    ]
-    conversations.sort(
-        key=lambda c: (-c.packets, c.client_ip, c.server_ip, c.server_port, c.protocol)
-    )
-
-    # The rolled-up duration is the window the merged report spans (min
-    # first_seen to max last_seen), as the base summary does; summing the
-    # per-capture durations made one report show two different durations for
-    # the same inputs, and undercounted every rate derived from it.
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, float(last_seen) - float(first_seen))
-    return RpcSummary(
-        path=Path(f"ALL_PCAPS_{len(summary_list)}"),
-        total_packets=total_packets,
-        rpc_packets=rpc_packets,
-        total_bytes=total_bytes,
-        total_messages=total_messages,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        protocol_counts=protocol_counts,
-        pdu_counts=pdu_counts,
-        interface_counts=interface_counts,
-        command_counts=command_counts,
-        share_counts=share_counts,
-        pipe_counts=pipe_counts,
-        hostname_counts=hostname_counts,
-        domain_user_counts=domain_user_counts,
-        ip_strings=ip_strings,
-        mac_strings=mac_strings,
-        plaintext_strings=plaintext_strings,
-        samr_fullnames=samr_fullnames,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        deterministic_checks={
-            key: values[:80] for key, values in deterministic_checks.items()
-        },
-        threat_hypotheses=threat_hypotheses[:24],
-        benign_context=benign_context[:24],
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        dcsync_sessions=[d for summary in summary_list for d in (getattr(summary, "dcsync_sessions", None) or [])],
+        path=path, total_packets=total, message_count=reader.messages, call_count=sum(talk.call_count for talk in talks),
+        sealed_count=sum(talk.sealed_count for talk in talks), refused_count=sum(talk.refused_count for talk in talks),
+        unanswered_count=sum(talk.unanswered_count for talk in talks), client_counts=clients, server_counts=servers, talks=talks, acts=read.acts,
+        endpoints=sorted(read.endpoints.values(), key=lambda row: (-row.query_count, row.client, row.server, row.interface)),
+        wmi_calls=wmi, detections=detections, errors=errors, first_seen=min(times, default=None), last_seen=max(times, default=None),
+        duration_seconds=max(times) - min(times) if times else None,
     )

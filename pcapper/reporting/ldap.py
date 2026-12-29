@@ -1,172 +1,128 @@
-"""Rendered output for LDAP: who bound as whom (and in cleartext with which
-password), what was searched for (base, filter, attributes), what was
-written, and what the directory returned (accounts, computers, SPNs).
-Decoded from cleartext LDAP; SASL-sealed sessions show only their binds'
-mechanisms and result codes."""
+"""Rendered output for LDAP: attacks on the directory, who logged on to it, what
+was changed, and what was searched for."""
 
 from __future__ import annotations
 
 from collections import Counter
-from typing import TYPE_CHECKING
+from dataclasses import replace
 
-from ..services import COMMON_PORTS
+from ..ldap import CLEAR_TEXT, TLS, LdapAnalysis, LdapSearch, domain_of, leaf
 from . import _style as st
-from ._common import _redact_in_text, _redact_secret, _render_deterministic_checks
 from ._kv import counter_line, findings_for
-from ._remote import counts
 
-if TYPE_CHECKING:
-    from ..ldap import LdapAnalysis
+_SCOPES = {"base": "this entry", "one": "directly below", "sub": "everything below", "children": "everything below"}
 
 
-def render_ldap_summary(summary: "LdapAnalysis", limit: int = 25, verbose: bool = False) -> str:
-    if not summary:
-        return ""
+def _account(name: str) -> str:
+    return leaf(name) if "=" in name and not st.verbose() else name
+
+
+def _number(count: int) -> str:
+    return st.count(count) if count else "-"
+
+
+def _reasons(reasons: Counter[str], unanswered: int) -> str:
+    told = [f"{reason} ({st.count(count)})" if count > 1 or len(reasons) > 1 else reason for reason, count in reasons.most_common()]
+    return ", ".join(told + ([f"no answer captured ({st.count(unanswered)})"] if unanswered else [])) or "-"
+
+
+def _together(rows: list[LdapSearch]) -> list[LdapSearch]:
+    """The searches of the default view: one row for each question, whoever
+    asked it on a client and whatever attributes he wanted. Single entries
+    read by their names are left out: every client does that all the time."""
+    found: dict[tuple, LdapSearch] = {}
+    for row in rows:
+        if row.scope == "base":
+            continue
+        key = (row.client, row.server, row.base.lower(), row.scope, row.filter.lower())
+        first = found.get(key)
+        if first is None:
+            found[key] = replace(row, reasons=Counter(row.reasons))
+            continue
+        for name in ("asked_count", "entry_count", "failed_count", "unanswered_count"):
+            setattr(first, name, getattr(first, name) + getattr(row, name))
+        first.reasons.update(row.reasons)
+        first.account = first.account if first.account == row.account else ""
+        first.first_seen = min((ts for ts in (first.first_seen, row.first_seen) if ts is not None), default=None)
+    return sorted(found.values(), key=lambda row: (-row.asked_count, row.first_seen or 0.0))
+
+
+def _where(row: LdapSearch) -> str:
+    if st.verbose():
+        return row.base or ("(the server itself)" if row.scope == "base" else "(all)")
+    return (domain_of(row.base) or leaf(row.base)) if row.base else "(all)"
+
+
+def render_ldap_summary(summary: LdapAnalysis) -> str:
     rep = st.Report("LDAP", summary.path)
-    findings = findings_for(summary, ot=False)
-    total_ldap = summary.cleartext_packets + summary.ldaps_packets
-    if not total_ldap and not summary.conversations and not st.material(findings):
+    findings = findings_for(summary)
+    counts = summary.message_counts
+    if not counts and not summary.connections:
         return rep.absent("LDAP traffic", summary.errors)
-    severity, text = st.verdict(findings, high="LDAP credential exposure or directory abuse: investigate",
-                                medium="LDAP activity to review")
+    attacked = any(st.sev_rank(item["severity"]) >= 3 and "from" not in item for item in summary.detections)
+    severity, text = st.verdict(findings, high="directory attacked" if attacked else "passwords sent in clear text", medium="LDAP activity to review")
+    duration = (summary.last_seen or 0.0) - (summary.first_seen or 0.0)
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.cleartext_packets)} LDAP packets",
-        f"{st.count(summary.ldaps_packets)} LDAPS" if summary.ldaps_packets else "",
-        st.duration(summary.duration) if summary.duration else "",
+        st.plural(sum(count for name, count in counts.items() if not name.startswith("(")), "LDAP message"),
+        f"{st.count(counts['(sealed)'])} sealed ones" if counts["(sealed)"] else "",
+        f"{st.count(summary.malformed_count)} malformed" if summary.malformed_count else "",
+        st.duration(duration) if duration else "", st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    stats = summary.session_stats or {}
-    rep.scope(st.join([f"{st.plural(len(summary.clients), 'client')} -> {st.plural(len(summary.servers), 'server')}",
-                       st.plural(int(stats.get("total_sessions", 0) or 0), "session") if stats else ""]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    ways = ": " + ", ".join(f"{st.count(count)} {how}" for how, count in summary.connections.most_common())
+    if len(summary.connections) == 1:
+        ways = f", {next(iter(summary.connections))}"
+    searched, returned = sum(row.asked_count for row in summary.searches), sum(row.entry_count for row in summary.searches)
+    rep.scope(st.join([
+        f"{st.plural(len(summary.clients), 'client')} -> {st.plural(len(summary.servers), 'server')}" if summary.clients else "",
+        st.plural(sum(summary.connections.values()), "connection") + ways if summary.connections else "",
+        f"{st.plural(searched, 'search', 'searches')}, {st.plural(returned, 'entry', 'entries')} returned" if searched else "",
+        f"{st.plural(len(summary.changes), 'change')} asked for" if summary.changes else "",
+        f"{st.plural(summary.ping_count, 'search', 'searches')} for a domain controller (UDP)" if summary.ping_count else "",
+    ]))
+    rep.errors(summary.errors)
     rep.findings(findings)
-
-    binds = sorted(summary.bind_identities or [], key=lambda b: (-int(b.get("failed", 0) or 0), b.get("ts") or 0.0))
-
-    def _outcome(b: dict) -> str:
-        failed, ok = int(b.get("failed", 0) or 0), int(b.get("ok", 0) or 0)
-        if not failed:
-            return "ok" if ok else "-"
-        why = ", ".join(str(r) for r in (b.get("reasons") or {}))
-        return st.bad(f"{failed} failed") + (f": {why}" if why else "") + (f" · {ok} ok" if ok else "")
-
-    rep.section("Binds", st.table(
-        ["First", "Client -> server", "Identity", "Auth", "Binds", "Result"],
-        [[st.ts(b.get("ts")), st.flow(b.get("src_ip"), f"{b.get('dst_ip')}:{b.get('dst_port')}"),
-          _redact_in_text(str(b.get("identity", "-"))), str(b.get("auth") or "-").replace("sasl:", "SASL "),
-          st.count(int(b.get("binds", 0) or 0)) if "binds" in b else "-", _outcome(b)] for b in binds],
-        align="llllrl", widths=(None, None, 40, 16, None, 30), max_rows=10, noun="bind",
+    rep.section("Logons", st.table(
+        ["Account", "Client", "Server", "How", "Let in", "Refused", "Why", "First"] + (["Last"] if st.verbose() else []),
+        [[_account(row.account) or (st.dim("(anonymous)") if row.how in ("anonymous", "no password") else "-"),
+          row.client, f"{row.server}:{row.port}", st.caution(row.how) if row.how in (CLEAR_TEXT, "PLAIN") else row.how or "-",
+          _number(row.accepted_count), _number(row.refused_count),
+          _reasons(row.reasons, row.unanswered_count), st.ts(row.first_seen)] + ([st.ts(row.last_seen)] if st.verbose() else [])
+         for row in summary.logons],
+        align="llllrrlll", noun="logon", spare=("Refused", "Why"), keep=("Account",), below={"First": ()},
     ))
-    # The values are --creds' to show; -v repeats them here.
-    rep.section("Credentials", st.bullets([f"{_redact_secret(str(k))}" + (st.dim(f"  ×{v}") if v > 1 else "")
-                                           for k, v in summary.secrets.most_common()], max_items=None, noun="credential"),
-                detail=True)
-
-    searches = list(getattr(summary, "search_requests", None) or [])
-    if searches:
-        grouped: Counter = Counter((s.get("base", ""), s.get("scope", ""), s.get("filter", ""),
-                                    ", ".join(s.get("attributes") or [])) for s in searches)
-        rep.section("Searches", st.table(
-            ["Base", "Scope", "Filter", "Attributes", "Count"],
-            [[base or "(root DSE)", scope, flt, attrs or "(all)", st.count(n)] for (base, scope, flt, attrs), n in grouped.most_common()],
-            align="llllr", widths=(30, None, 44, 26), max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, noun="search",
-        ))
-    else:
-        rep.section("Queries", counts(summary.ldap_queries, "Query", width=90, max_rows=10, noun="query"))
-    writes = list(getattr(summary, "writes", None) or [])
-    rep.section("Writes", st.table(
-        ["Time", "Client", "Operation", "DN", "Attributes"],
-        [[st.ts(w.get("ts")), w.get("client", "-"), w.get("op", "-"), w.get("dn", "-"), ", ".join(w.get("changes") or []) or "-"]
-         for w in writes],
-        widths=(None, None, None, 36, 24), max_rows=10, noun="write",
+    rep.section("Changes to the directory", st.table(
+        ["Time", "Client", "Account", "What", "Entry", "Detail", "Outcome"] + (["Packet", "Server"] if st.verbose() else []),
+        [[st.ts(row.ts), row.client, _account(row.account) or "-", row.what, row.target if st.verbose() else leaf(row.target),
+          row.detail or "-", row.outcome or "-"]
+         + ([st.count(row.packet), row.server] if st.verbose() else []) for row in summary.changes],
+        align="lllllllrl", noun="change", spare=("Account", "Detail"), keep=("What",), below={"Detail": [row.detail for row in summary.changes]},
     ))
-    rep.section("Directory data", st.kv([
-        ("Entries returned", st.count(getattr(summary, "entries_returned", 0)) if getattr(summary, "entries_returned", 0) else ""),
-        ("Users", st.top(summary.ldap_users, 12, fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
-        counter_line("Computers", summary.ldap_systems, 8),
-        counter_line("SPNs", getattr(summary, "spns", None), 6),
-        counter_line("Sensitive attributes", summary.suspicious_attributes, 8),
-    ]))
-    rep.section("Protocol", st.kv([
-        counter_line("Operations", getattr(summary, "operations", None), 8),
-        counter_line("Errors", summary.ldap_error_codes, 6),
-        counter_line("Diagnostics", getattr(summary, "diagnostics", None), 3),
-        ("Transport", f"LDAP (389/3268) {summary.cleartext_packets} · LDAPS (636/3269) {summary.ldaps_packets}"
-                      if total_ldap else ""),
-    ]))
-    rep.section("Bind bursts", st.table(["Client", "Peak binds per minute"],
-                                        [[c, st.count(n)] for c, n in summary.bind_bursts.most_common()], align="lr",
-                                        noun="client"),
-                detail=max(summary.bind_bursts.values(), default=0) < 10)
-    rep.section("Public endpoints", counts(summary.public_endpoints, "Endpoint"))
+    asked = summary.searches if st.verbose() else _together(summary.searches)
+    table = st.table(
+        ["Client", "Server", "Account", "Below", "For", "Asked", "Entries", "Failed", "First"]
+        + (["How far", "Attributes", "Why"] if st.verbose() else []),
+        [[row.client, row.server, _account(row.account) or "-", _where(row), row.filter, st.count(row.asked_count),
+          st.count(row.entry_count), _number(row.failed_count + row.unanswered_count), st.ts(row.first_seen)]
+         + ([_SCOPES.get(row.scope, row.scope), row.attributes or "(all)", _reasons(row.reasons, row.unanswered_count)] if st.verbose() else [])
+         for row in asked],
+        align="lllllrrrllll", noun="search", spare=("Account", "Failed", "Why"), keep=("For",), below={"First": (), "Server": (), "Account": ()},
+    )
+    single = 0 if st.verbose() else sum(row.asked_count for row in summary.searches if row.scope == "base")
+    left_out = [st.dim(f"  … and {st.plural(single, 'read')} of single entries by their names (-v shows them)")] if single else []
+    rep.section("Searches", table + left_out)
+    rep.section("Returned by the directory", st.kv([
+        (kind, st.top(names, 8, fmt=lambda name, _count: str(name))) for kind, names in summary.entries.items()]))
+    rep.section("Messages", st.kv([counter_line("By type", counts, None)]), detail=True)
 
-    rep.section("Conversations", st.table(
-        ["Source", "Destination", "Port", "Proto", "Packets"],
-        [[c.src_ip, c.dst_ip, c.dst_port, c.proto, st.count(c.packets)] for c in summary.conversations],
-        align="llrlr", max_rows=None, noun="conversation",
-    ), detail=True)
-    rep.section("Search requests", st.table(
-        ["Time", "Client", "Base", "Scope", "Filter", "Attributes"],
-        [[st.ts(s.get("ts")), s.get("client", "-"), s.get("base") or "(root DSE)", s.get("scope", "-"), s.get("filter", "-"),
-          ", ".join(s.get("attributes") or []) or "(all)"] for s in searches],
-        max_rows=None, noun="search",
-    ), detail=True)
-    rep.section("Account evidence", st.table(
-        ["Flow", "Attribute", "Value"],
-        [[st.flow(e.get("src_ip"), e.get("dst_ip")), e.get("attr", "-"), _redact_in_text(str(e.get("value", "-")))]
-         for e in (summary.user_evidence or [])], max_rows=None, noun="value",
-    ), detail=True)
-
-    def _svc(svc: object) -> str:
-        try:
-            name = COMMON_PORTS.get(int(str(svc).split("/", 1)[1]))
-        except (IndexError, ValueError):
-            name = None
-        return f"{svc} ({name})" if name else str(svc)
-
-    rep.section("Context", st.kv([
-        counter_line("LDAP-related DNS", summary.ldap_domains, None),
-        ("Service ports", st.top(summary.service_counts, None, fmt=lambda k, v: f"{_svc(k)} ({v})")),
-        counter_line("Response codes", summary.response_codes, None),
-        counter_line("Requests", summary.request_counts, None),
-        counter_line("Filter types", summary.ldap_filter_types, None),
-        counter_line("Bind identities", summary.ldap_binds, None),
-        counter_line("HTTP methods", summary.http_methods, None),
-        counter_line("HTTP clients", summary.http_clients, None),
-        counter_line("URLs", summary.urls, None),
-        counter_line("User agents", summary.user_agents, None),
-        ("Files", ", ".join(summary.files or [])),
-    ]), detail=True)
-    rep.section("Artifacts", st.bullets([_redact_in_text(str(a)) for a in summary.artifacts], max_items=None), detail=True)
-    hyp = [f"[{h.get('confidence', '?')}] {h.get('hypothesis', '-')} (evidence={h.get('evidence', '')})"
-           for h in (summary.threat_hypotheses or [])]
-    rep.section("Threat hypotheses", st.bullets(hyp, max_items=None), detail=True)
-    rep.section("Benign context", st.bullets(summary.benign_context or [], max_items=None), detail=True)
-    rep.section("Traffic", st.kv([("Duration", f"{summary.duration:.2f}s"),
-                                  ("Packets", f"{summary.total_packets} total · {total_ldap} LDAP"),
-                                  ("Clients / servers", f"{stats.get('unique_clients', 0)} / {stats.get('unique_servers', 0)}")]),
-                detail=True)
-
-    if st.analysis_sections():
-        legacy: list[str] = []
-        _render_deterministic_checks(legacy, summary, "Deterministic LDAP Security Checks", [
-            ("cleartext_ldap_exposure", "Cleartext LDAP Exposure"),
-            ("bind_auth_risk", "Bind Authentication Risk"),
-            ("anonymous_or_guest_bind_activity", "Anonymous/Guest Bind Activity"),
-            ("credential_error_burst", "Credential Error Burst"),
-            ("enumeration_burst_activity", "Enumeration Burst Activity"),
-            ("sensitive_attribute_access", "Sensitive Attribute Access"),
-            ("secret_material_exposure", "Secret Material Exposure"),
-            ("directory_write_activity", "Directory Write Activity"),
-            ("public_ldap_endpoint_exposure", "Public LDAP Endpoint Exposure"),
-        ])
-        rep.section("Deterministic checks", legacy[2:])
-    auths = " ".join(str(b.get("auth", "")) + " " + str(b.get("identity", "")) for b in binds).lower()
-    failing = next((str(b.get("src_ip")) for b in binds if int(b.get("failed", 0) or 0)), "")
+    host = st.focus_host(findings, exclude=summary.servers) or st.focus_host(findings)
+    logged_on = {row.how for row in summary.logons}
     rep.chain(
-        ("--creds", "the cleartext bind passwords") if summary.secrets else None,
-        (f"--hostdetails -ip {failing}", "the host whose binds failed") if failing else None,
-        ("--ntlm", "the NTLM logons inside the SASL binds") if "(ntlm)" in auths else None,
-        ("--kerberos", "who the Kerberos binds were (ldap/<DC> tickets)") if "kerberos" in auths else None,
+        ("--creds", "the passwords themselves") if any(row.secret for row in summary.secrets) else None,
+        (f"--hostdetails -ip {host}", "the host behind the finding") if host else None,
+        ("--kerberos", "the tickets of these logons") if "Kerberos" in logged_on else None,
+        ("--ntlm", "the NTLM logons in detail") if "NTLM" in logged_on else None,
+        ("--tls", "the names of the servers behind TLS") if summary.connections.get(TLS) and not findings else None,
     )
     return rep.render()
+
+

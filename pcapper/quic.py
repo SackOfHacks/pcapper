@@ -1,124 +1,203 @@
+"""QUIC connections, on any port: who spoke with whom, under which name and for
+which application, with which client program, and what became of it.
+
+A connection counts from its first packet, whose seal proves that it is QUIC
+(:mod:`pcapper.quic_wire`). Of packets on port 443 without that beginning
+nobody can tell: they are only counted."""
+
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
+from . import quic_wire as wire
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .quic_initial import CryptoStream, client_initials, crypto_fragments
-from .tls import _parse_raw_client_hello
-from .utils import extract_packet_endpoints, is_public_ip, memoize_analysis, safe_float, transport_payload
-from .utils import env_int
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .tls_wire import client_hello
+from .utils import env_int, is_public_ip, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import format_bytes_as_mb as size_of
 
-try:
-    from scapy.layers.inet import UDP  # type: ignore
-except Exception:  # pragma: no cover
-    UDP = None  # type: ignore
+MAX_QUIC_CONNECTIONS = env_int("PCAPPER_MAX_QUIC_FLOWS", 50_000, minimum=1)
+_USUAL_PORTS = frozenset({80, 443, 784, 853, 8853, 4433, 4443, 8443, 9443})  # HTTP/3, DNS, and what servers in tests listen on
+_LEAST_BEGINNING = 1200  # bytes of the datagram that opens a connection (RFC 9000, 14.1)
 
 
-QUIC_PORTS = {443, 4433, 8443, 9443, 784}
-MAX_QUIC_FLOWS = env_int("PCAPPER_MAX_QUIC_FLOWS", 50000, minimum=1)
-# A packet *from* a QUIC port is a server response only when it goes back to
-# a client's ephemeral port. Without this, any flow whose ephemeral source port
-# happens to be 443/784 and whose payload passes the header check is reported
-# as a QUIC server.
-_EPHEMERAL_PORT_MIN = 1024
-# Connections whose ClientHello is still arriving (it can span several
-# Initial packets); one that never completes stops holding memory here.
-_MAX_PENDING_HELLOS = 4096
-_VERSION_NAMES = {0x00000001: "v1", 0x6B3343CF: "v2", 0x00000000: "version negotiation"}
-
-
-@dataclass(frozen=True)
+@dataclass
 class QuicSummary:
     path: Path
-    total_packets: int
-    quic_packets: int
-    clients: Counter[str]
-    servers: Counter[str]
-    versions: Counter[str]
-    flow_counts: Counter[str]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    # One record per connection whose ClientHello was read: ts, client,
-    # client_port, server, server_port, version, sni, alpn, ja4, ech.
-    connections: list[dict[str, object]] = field(default_factory=list)
+    total_packets: int = 0
+    quic_packets: int = 0
+    unproven_packets: int = 0  # on port 443, of what began before the capture
+    # One row per connection: ts, packet, client, client_port, server,
+    # server_port, version, sni, alpn (what the client offers), ja4, ech,
+    # outcome, client_packets, server_packets, client_bytes, server_bytes,
+    # first_seen, last_seen. The host names read them, too.
+    connections: list[dict[str, Any]] = field(default_factory=list)
+    clients: Counter[str] = field(default_factory=Counter)  # connections of each
+    servers: Counter[str] = field(default_factory=Counter)
+    versions: Counter[str] = field(default_factory=Counter)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-def _looks_like_quic(payload: bytes) -> bool:
-    if not payload:
-        return False
-    first = payload[0]
-    # Long header: Header-Form (0x80) AND Fixed (0x40) bits set, plus a
-    # recognized 32-bit version. Requiring the fixed bit + version rejects STUN/
-    # DTLS/other UDP on the same port whose first byte merely had 0x80 set.
-    if (first & 0xC0) == 0xC0:
-        if len(payload) < 5:
-            return False
-        version = int.from_bytes(payload[1:5], "big")
-        return (
-            version == 0x00000000  # Version Negotiation
-            or version == 0x00000001  # QUIC v1 (RFC 9000)
-            or version == 0x6B3343CF  # QUIC v2 (RFC 9369)
-            or (version >> 16) == 0xFF00  # IETF drafts ff0000xx
-            or (version & 0x0F0F0F0F) == 0x0A0A0A0A  # forced version negotiation
-        )
-    # Short header: Header-Form bit clear, Fixed bit set. Can't validate further
-    # statelessly; already gated to QUIC ports by the caller.
-    return (first & 0xC0) == 0x40
+class _Connection:
+    __slots__ = ("row", "first_id", "hello", "answered", "sent_back")
+
+    def __init__(self, row: dict[str, Any], first_id: bytes) -> None:
+        self.row, self.first_id = row, first_id
+        self.hello = wire.Handshake()
+        self.answered = False
+        self.sent_back = False  # with a retry or for another version: the client begins again, and that is still the same
 
 
-def _parse_version(payload: bytes) -> Optional[str]:
-    if len(payload) < 5:
-        return None
-    if (payload[0] & 0x80) == 0:
-        return None
-    version = int.from_bytes(payload[1:5], "big")
-    return f"0x{version:08x}"
+class _Reader:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.packets = self.unproven = self.unlisted = 0
+        self._open: dict[tuple[str, int, str, int], _Connection] = {}
+
+    def feed(self, src: str, dst: str, sport: int, dport: int, data: bytes, packet: int, ts: Optional[float]) -> None:
+        by_client = True
+        known = self._open.get((src, sport, dst, dport))
+        if known is None:
+            known = self._open.get((dst, dport, src, sport))
+            by_client = known is None
+        found = wire.packets(data) if data[0] & 0x80 else []
+        google = wire.google_version(data) if not found and 443 in (sport, dport) else 0
+        if by_client and (known is None or found and found[0].kind == wire.INITIAL and found[0].to != known.first_id and not known.sent_back):
+            begun = self._begin(src, dst, sport, dport, data, found, google, packet, ts)
+            if begun is None and known is None:
+                self.unproven += 443 in (sport, dport) and data[0] & 0x40 != 0
+                return
+            known = begun or known
+        if known is None:
+            return
+        self.packets += 1
+        row = known.row
+        side = "client" if by_client else "server"
+        row[f"{side}_packets"] += 1
+        row[f"{side}_bytes"] += len(data)
+        if ts is not None:
+            row["first_seen"], row["last_seen"] = min(row["first_seen"] or ts, ts), max(row["last_seen"] or ts, ts)
+        for one in found:
+            self._read(known, one, data, by_client)
+        if google and by_client and not row["sni"]:
+            row["sni"] = wire.google_name(data).lower()
+        if not found and not by_client and (data[0] & 0xC0 == 0x40 or not known.first_id):
+            known.answered = True  # a packet of data; Google's older versions mark none
+        if known.answered and row["outcome"] in ("no answer", "other version asked for"):
+            row["outcome"] = "answered"
+
+    def _begin(self, src: str, dst: str, sport: int, dport: int, data: bytes, found: list[wire.Packet], google: int, packet: int,
+               ts: Optional[float]) -> Optional[_Connection]:
+        """A connection that this datagram opens; None when it opens none."""
+        first = found[0] if found else None
+        if first is None and not google:
+            return None
+        if first is not None:
+            proven = first.kind == wire.INITIAL and wire.opened(data, first, first.to, True) is not None
+            # A version that no key is known for, as a client's first try with one that is made up.
+            tried = first.kind == "" and len(data) >= _LEAST_BEGINNING and dport in _USUAL_PORTS
+            if not proven and not tried:
+                return None
+        version = google or (first.version if first is not None else 0)
+        row = {
+            "ts": ts, "packet": packet, "client": src, "client_port": sport, "server": dst, "server_port": dport,
+            "version": wire.version_name(version), "sni": "", "alpn": [], "ja4": "", "ech": False, "outcome": "no answer",
+            "client_packets": 0, "server_packets": 0, "client_bytes": 0, "server_bytes": 0, "first_seen": ts, "last_seen": ts,
+        }
+        if len(self.rows) < MAX_QUIC_CONNECTIONS:
+            self.rows.append(row)
+        else:
+            self.unlisted += 1
+        connection = self._open[src, sport, dst, dport] = _Connection(row, first.to if first is not None else b"")
+        return connection
+
+    def _read(self, known: _Connection, one: wire.Packet, data: bytes, by_client: bool) -> None:
+        row = known.row
+        if not by_client and one.kind in (wire.NEGOTIATION, wire.RETRY):
+            known.sent_back = True
+            if one.kind == wire.NEGOTIATION:
+                row["outcome"] = "other version asked for"
+        elif not by_client and one.kind == wire.HANDSHAKE:
+            known.answered = True
+        if one.kind != wire.INITIAL:
+            return
+        plain = wire.opened(data, one, known.first_id, by_client)
+        if plain is None and by_client:
+            # After a retry, or in another version than it began with, the keys come from a new ID.
+            plain = wire.opened(data, one, one.to, True)
+            if plain is not None:
+                known.first_id = one.to
+                row["version"] = wire.version_name(one.version)
+        if plain is None:
+            return
+        for frame in wire.frames(plain):
+            if frame.offset < 0:
+                if not known.answered:
+                    row["outcome"] = f"ended by the {'client' if by_client else 'server'} ({frame.reason})"
+            elif not by_client:
+                known.answered = True
+            elif message := known.hello.add(frame.offset, frame.data):
+                self._hello(row, message)
+
+    @staticmethod
+    def _hello(row: dict[str, Any], message: bytes) -> None:
+        if message[:4] == b"CHLO":
+            row["sni"] = row["sni"] or wire.google_name(message).lower()
+            return
+        hello = client_hello(message[4:], "q") if message[:1] == b"\x01" else None
+        if hello is not None:
+            row.update(sni=hello.name, alpn=list(hello.alpn), ja4=hello.ja4, ech=hello.ech)
 
 
-def quic_version_name(version: object) -> str:
-    """A version as the RFCs name it: "v1", "v2", "draft-29" ..."""
-    try:
-        value = int(str(version), 16)
-    except ValueError:
-        return str(version)
-    if value in _VERSION_NAMES:
-        return _VERSION_NAMES[value]
-    if value >> 8 == 0xFF0000:
-        return f"draft-{value & 0xFF}"
-    if value & 0x0F0F0F0F == 0x0A0A0A0A:
-        return "grease"
-    return str(version)
+def application(row: dict[str, Any]) -> str:
+    """What a connection is for, by the protocols that the client offers."""
+    offered = row["alpn"]
+    if any(name == "h3" or name.startswith("h3-") for name in offered):
+        return "HTTP/3"
+    return {"doq": "DNS", "smb": "SMB"}.get(str(offered[0]).split("-")[0], str(offered[0])) if offered else ""
 
 
-def _client_hello_fields(message: bytes) -> Optional[tuple[str, tuple[str, ...], str, bool]]:
-    """(server name, ALPN, JA4, ECH offered) of a ClientHello handshake
-    message, read with the TLS analyzer's parser. JA4 opens with "q" for
-    QUIC where TLS over TCP has "t" (FoxIO JA4 spec)."""
-    if len(message) > 0x4000:
-        return None
-    hello = _parse_raw_client_hello(b"\x16\x03\x01" + len(message).to_bytes(2, "big") + message)
-    if hello is None:
-        return None
-    return hello.sni or "", tuple(hello.alpn), "q" + hello.ja4[1:], bool(hello.ech_present)
+def _finding(severity: str, title: str, text: str, group: list[dict[str, Any]], attack: str = "") -> dict[str, object]:
+    first = group[0]
+    sent, received = sum(row["client_bytes"] for row in group), sum(row["server_bytes"] for row in group)
+    out: dict[str, object] = {
+        "severity": severity, "summary": title, "src": first["client"], "dst": first["server"], "ts": first["ts"], "packet": first["packet"],
+        "details": f"{text}; {plural(len(group), 'connection')}, {size_of(sent)} out, " + (f"{size_of(received)} in" if received else "no answer"),
+        "evidence": [f"JA4 {ja4}: {plural(n, 'connection')}" for ja4, n in Counter(row["ja4"] for row in group if row["ja4"]).most_common(4)],
+    }
+    if attack:
+        out["attack"] = attack
+    return out
 
 
-def _quic_roles(
-    src_ip: str, dst_ip: str, sport: int, dport: int
-) -> Optional[tuple[str, str, int]]:
-    """(client, server, server_port) for a UDP packet, or None if the QUIC
-    port is not on the server side of the exchange."""
-    if dport in QUIC_PORTS:
-        return src_ip, dst_ip, dport
-    if sport in QUIC_PORTS and dport >= _EPHEMERAL_PORT_MIN:
-        return dst_ip, src_ip, sport
-    return None
+def _findings(rows: list[dict[str, Any]]) -> list[dict[str, object]]:
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for row in rows:
+        if is_public_ip(row["server"]) and not is_public_ip(row["client"]) and row["ja4"]:
+            groups.setdefault((row["client"], row["server"], row["server_port"], application(row), bool(row["sni"] or row["ech"])), []).append(row)
+    out = []
+    for (_client, _server, port, use, named), group in groups.items():
+        reached = any(row["server_bytes"] for row in group)
+        names = some(dict.fromkeys(row["sni"] for row in group if row["sni"]), 2)
+        if use == "SMB":
+            out.append(_finding("warning" if reached else "low", "File sharing with a public server over QUIC",
+                                f"SMB on port {port}" + (f" of {names}" if names else "") + ", sealed, so --smb sees none of it", group))
+        elif port not in _USUAL_PORTS:
+            grave = reached and not named
+            out.append(_finding("warning" if grave else "low", "QUIC on an unusual port", f"port {port}, {use or 'no protocol named'}, "
+                                + (f"asked for {names}" if names else "no name asked for"), group, "T1571" if grave else ""))
+        elif use == "HTTP/3" and not named:
+            # A client that knows the server by a name must send it (RFC 9114, 3.2), so no browser is without.
+            out.append(_finding("warning" if reached else "low", "HTTP/3 to an address instead of a name",
+                                f"port {port}: the client asks for no server name, which browsers always do", group))
+    return out
 
 
 @memoize_analysis
@@ -128,221 +207,34 @@ def analyze_quic(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> QuicSummary:
-    if UDP is None:
-        return QuicSummary(
-            path,
-            0,
-            0,
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            [],
-            ["Scapy UDP unavailable"],
-            None,
-            None,
-            None,
-        )
-
-    total_packets = 0
-    connections: list[dict[str, object]] = []
-    hello_streams: dict[tuple[object, ...], CryptoStream] = {}
-    hellos_read: set[tuple[str, int, str, int]] = set()
-    quic_packets = 0
-    clients: Counter[str] = Counter()
-    servers: Counter[str] = Counter()
-    versions: Counter[str] = Counter()
-    flow_counts: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    flow_cap_reached = False
-
-    for pkt in iter_packets(
-        path, packets=packets, meta=meta, show_status=show_status, lite=True
-    ):
-        total_packets += 1
-        if type(pkt) is LitePacket:
-            # Only UDP on a QUIC port whose payload opens like QUIC goes
-            # further: decided from the record's only UDP header and bytes.
-            l4 = pkt.lite_l4()
-            if l4 is None:
-                continue  # no UDP layer
-            if l4 is not UNSUPPORTED:
-                if l4[0] or (l4[1] not in QUIC_PORTS and l4[2] not in QUIC_PORTS):
-                    continue  # TCP only, or off the QUIC ports
-                # bytes(udp.payload): the payload and any padding behind it
-                if l4[5] >= 0 and not _looks_like_quic(pkt.original[l4[7] :]):
+    reader = _Reader()
+    total = skipped = 0
+    first_error = ""
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+        total += 1
+        try:
+            if type(pkt) is LitePacket:
+                l4 = pkt.lite_ports()
+                # Every packet of a version in use has the second bit set, and Google's older ones none of the two.
+                if l4 is None or (l4 is not UNSUPPORTED and (l4[0] or (
+                        443 not in (l4[1], l4[2]) and pkt.original[l4[7] : l4[7] + 1] < b"\x40"))):
                     continue
-            pkt = pkt.materialize()
-        udp = pkt.getlayer(UDP)  # type: ignore[arg-type]
-        if udp is None:
-            continue
-        sport = int(getattr(udp, "sport", 0) or 0)
-        dport = int(getattr(udp, "dport", 0) or 0)
-        if sport not in QUIC_PORTS and dport not in QUIC_PORTS:
-            continue
-
-        payload = bytes(getattr(udp, "payload", b""))
-        if not _looks_like_quic(payload):
-            continue
-
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-        if not src_ip or not dst_ip:
-            continue
-        roles = _quic_roles(src_ip, dst_ip, sport, dport)
-        if roles is None:
-            continue
-        client, server, server_port = roles
-
-        quic_packets += 1
-        # The report window spans QUIC traffic, not every packet in scope.
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-
-        if client in clients or len(clients) < MAX_QUIC_FLOWS:
-            clients[client] += 1
-        if server in servers or len(servers) < MAX_QUIC_FLOWS:
-            servers[server] += 1
-        version = _parse_version(payload)
-        if version:
-            versions[version] += 1
-        # One flow per client/server pair, whichever direction the packet
-        # travelled; keying on the packet's dport split every flow in two,
-        # one of them named after the client's ephemeral port.
-        flow_key = f"{client}->{server}:{server_port}"
-        if flow_key in flow_counts:
-            flow_counts[flow_key] += 1
-        elif len(flow_counts) < MAX_QUIC_FLOWS:
-            flow_counts[flow_key] = 1
-        else:
-            flow_cap_reached = True
-
-        # The ClientHello, from the client's Initial packets: their keys come
-        # from the connection ID the client picked (RFC 9001 section 5.2), so
-        # the server name, ALPN and JA4 are as readable as in TLS over TCP.
-        conn_key = (client, sport, server, server_port)
-        if src_ip == client and payload[0] & 0x80 and conn_key not in hellos_read:
-            # The bytes as captured: a dissector's rebuild could re-encode
-            # the header the packet protection is computed over.
-            for dcid, plain in client_initials(transport_payload(udp) or payload):
-                stream_key = conn_key + (dcid,)
-                stream = hello_streams.get(stream_key)
-                if stream is None:
-                    if len(hello_streams) >= _MAX_PENDING_HELLOS:
-                        continue
-                    stream = hello_streams[stream_key] = CryptoStream()
-                for offset, data in crypto_fragments(plain):
-                    stream.add(offset, data)
-                message = stream.client_hello()
-                if message is None:
-                    continue
-                del hello_streams[stream_key]
-                if len(hellos_read) < MAX_QUIC_FLOWS:
-                    hellos_read.add(conn_key)
-                fields = _client_hello_fields(message)
-                if fields is not None and len(connections) < MAX_QUIC_FLOWS:
-                    sni, alpn, ja4, ech = fields
-                    connections.append({
-                        "ts": ts, "client": client, "client_port": sport, "server": server,
-                        "server_port": server_port, "version": quic_version_name(version or ""),
-                        "sni": sni, "alpn": list(alpn), "ja4": ja4, "ech": ech,
-                    })
-                break
-
-    if flow_cap_reached:
-        errors.append(
-            f"QUIC flow tracking capped at {MAX_QUIC_FLOWS}; additional flows "
-            "were omitted from flow counts."
-        )
-
-    # A browser names the site in every QUIC handshake: HTTP/3 is only tried
-    # after that name advertised it (Alt-Svc or an HTTPS record). A client
-    # that dials a bare IP over QUIC -- Merlin's HTTP/3 agent, a custom
-    # implant -- names nothing.
-    unnamed: dict[tuple[str, str, int], list[dict[str, object]]] = {}
-    for conn in connections:
-        if not conn["sni"] and is_public_ip(str(conn["server"])):
-            key = (str(conn["client"]), str(conn["server"]), int(conn["server_port"]))  # type: ignore[call-overload]
-            unnamed.setdefault(key, []).append(conn)
-    if unnamed:
-        ranked = sorted(unnamed.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-        (client, server, port), conns = ranked[0]
-        total = sum(len(v) for v in unnamed.values())
-        ja4s = sorted({str(c["ja4"]) for c in conns})
-        more = len(ranked) - 1
-        # The title names the pair; the JA4 is the pivot, so it comes before
-        # anything a narrow terminal could cut.
-        # The evidence and ranked peers are what --threats keeps a finding by.
-        client_counts: Counter[str] = Counter()
-        server_counts: Counter[str] = Counter()
-        for (c_ip, s_ip, _port), items in ranked:
-            client_counts[c_ip] += len(items)
-            server_counts[s_ip] += len(items)
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "QUIC to a bare IP, no server name: C2 or tunnel tooling",
-                # The JA4 first: --threats prefixes the source and confidence,
-                # and a fingerprint cut short pivots nowhere.
-                "details": (
-                    f"JA4 {ja4s[0]}" + (f" +{len(ja4s) - 1}" if len(ja4s) > 1 else "")
-                    + f"; {len(conns)} handshake{'s' if len(conns) != 1 else ''} to :{port} named no site"
-                    + " (browsers always do)"
-                    + (f"; {more} more pair{'s' if more != 1 else ''}, {total} handshakes in all" if more else "")
-                ),
-                "src": client,
-                "dst": server,
-                "evidence": [f"{c_ip} -> {s_ip}:{s_port} handshakes={len(items)} ja4={items[0]['ja4']}"
-                             for (c_ip, s_ip, s_port), items in ranked[:5]],
-                "top_clients": client_counts.most_common(8),
-                "top_servers": server_counts.most_common(8),
-            }
-        )
-
-    # SMB over QUIC (ALPN "smb") is Windows file sharing on UDP 443, sealed
-    # end to end: --smb sees none of it, and an internet server is a file
-    # transfer out of the network to review.
-    smb_out = [c for c in connections if "smb" in (c["alpn"] or []) and is_public_ip(str(c["server"]))]
-    if smb_out:
-        first = smb_out[0]
-        servers_named = sorted({f"{c['server']} ({c['sni'] or 'no SNI'})" for c in smb_out})
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "SMB over QUIC to an internet server",
-                "details": (
-                    f"{len(smb_out)} SMB-over-QUIC connection(s) to {', '.join(servers_named[:2])}"
-                    + (f" +{len(servers_named) - 2}" if len(servers_named) > 2 else "")
-                    + "; the file traffic is sealed, so --smb cannot see it."
-                ),
-                "src": first["client"],
-                "dst": first["server"],
-            }
-        )
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
+            found = transport_of(pkt)
+            if found is not None and not found[0] and found[7]:
+                reader.feed(*found[1:5], found[7], frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+        except Exception as exc:  # noqa: BLE001 — one malformed packet must not end the pass
+            skipped += 1
+            first_error = first_error or f"{type(exc).__name__}: {exc}"
+    errors = []
+    if skipped:
+        errors.append(f"{plural(skipped, 'packet')} skipped after a parse error (first: {first_error}); counts are lower bounds.")
+    if reader.unlisted:
+        errors.append(f"Only the first {MAX_QUIC_CONNECTIONS:,} connections are listed, {reader.unlisted:,} more were seen (PCAPPER_MAX_QUIC_FLOWS).")
+    rows = reader.rows
+    first, last = (pick((row[key] for row in rows if row[key] is not None), default=None) for pick, key in ((min, "first_seen"), (max, "last_seen")))
     return QuicSummary(
-        path=path,
-        total_packets=total_packets,
-        quic_packets=quic_packets,
-        clients=clients,
-        servers=servers,
-        versions=versions,
-        flow_counts=flow_counts,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-        connections=connections,
+        path=path, total_packets=total, quic_packets=reader.packets, unproven_packets=reader.unproven, connections=rows,
+        clients=Counter(row["client"] for row in rows), servers=Counter(row["server"] for row in rows),
+        versions=Counter(row["version"] for row in rows), detections=_findings(rows), errors=errors, first_seen=first, last_seen=last,
+        duration_seconds=last - first if first is not None and last is not None else None,
     )

@@ -9,7 +9,6 @@ as the file, one read for pcapper and them together.
 
 from __future__ import annotations
 
-import atexit
 import errno
 import os
 import shutil
@@ -202,13 +201,3 @@ class FeedRegistry:
 
 
 _REGISTRIES: list[FeedRegistry] = []
-
-
-@atexit.register
-def _discard_all() -> None:
-    pid = os.getpid()
-    for registry in _REGISTRIES:
-        for key, feed in list(registry._feeds.items()):
-            if feed.owner == pid:
-                registry._feeds.pop(key)
-                feed.close()

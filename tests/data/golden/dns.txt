@@ -2,24 +2,25 @@
 DNS · dns.pcap
 ════════════════════════════════════════════════════════════════════════════════
   OK        no findings
-            6 DNS packets (3 queries / 3 responses) · 591 B · 0.05s · 2021-01-01T00:00:00Z
-            1 client -> 1 server · 3 unique names
+            6 messages · 50.0 ms · 2021-01-01T00:00:00Z
+            1 client -> 1 name server · 3 lookups of 3 names
 
-Queries ────────────────────────────────────────────────────────────────────────
-  Types:      A (6)
-  Responses:  NOERROR (6)
+Name servers ───────────────────────────────────────────────────────────────────
+  SERVER         RUN BY          CLIENTS  QUERIES  ANSWERED  TYPICAL WAIT
+  192.168.10.10  in the network        1        3         3       10.0 ms
+
+Clients ────────────────────────────────────────────────────────────────────────
+  CLIENT         QUERIES  NAMES  NAME SERVER
+  192.168.10.50        3      3  192.168.10.10
 
 Domains ────────────────────────────────────────────────────────────────────────
-  BASE DOMAIN   QUERIES
-  corp.example        2
-  example.net         2
-  example.org         2
-
-Resolvers and clients ──────────────────────────────────────────────────────────
-  Clients:  192.168.10.50 (6)
-  Servers:  192.168.10.10 (6)
+  DOMAIN        QUERIES  NAMES  LEADS TO
+  corp.example        1      1  192.168.10.20
+  example.net         1      1  203.0.113.80
+  example.org         1      1  203.0.113.90
 
 Next ───────────────────────────────────────────────────────────────────────────
-  pcapper <capture> --dnsqueries  every lookup, with its answers
+  pcapper <capture> --dnsqueries     the lookups one by one, with their answers
+  pcapper <capture> --encrypted-dns  lookups that are encrypted, and so missing here
 
-  -v adds  assessment · traffic · flags and sizes · all names · tlds · false-positive context · packet lengths
+  -v adds  names · counters

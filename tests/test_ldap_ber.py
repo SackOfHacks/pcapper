@@ -1,118 +1,119 @@
-"""BER decoding of cleartext LDAP (pcapper.ldap_ber) and what the LDAP
-analyzer derives from it. Messages are built with a tiny encoder so each
-test states exactly the bytes on the wire."""
+"""LDAP messages are read as RFC 4511 lays them out, also those that Windows
+signs; what does not fit is none."""
 
 from __future__ import annotations
 
-from scapy.all import IP, TCP, Ether, Raw, wrpcap
+import pytest
+from auth_talk import (
+    add, bind, bound, contains, der, done, entry, equal, every, flagged, ldap, modify, number, octets, present, refused, sasl_bind, search, seq,
+)
 
-from pcapper.ldap import analyze_ldap
-from pcapper.ldap_ber import iter_ldap_messages
+from pcapper import ldap_ber as ber
+from pcapper.ldap_ber import Edit, LdapMessage, iter_ldap_messages
 
-
-def tlv(tag: int, value: bytes) -> bytes:
-    n = len(value)
-    if n < 0x80:
-        return bytes([tag, n]) + value
-    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
-    return bytes([tag, 0x80 | len(raw)]) + raw + value
+BASE = "DC=corp,DC=example"
 
 
-def octets(text: str, tag: int = 0x04) -> bytes:
-    return tlv(tag, text.encode())
+def _one(data: bytes) -> LdapMessage:
+    (message,) = iter_ldap_messages(data)
+    return message
 
 
-def message(msg_id: int, op: bytes) -> bytes:
-    return tlv(0x30, tlv(0x02, bytes([msg_id])) + op)
+def test_bind_search_and_modify_in_one_segment() -> None:
+    looked_for = every(equal("objectCategory", "person"), present("servicePrincipalName"))
+    messages = list(iter_ldap_messages(bind(1, "CORP\\alice", "made-up") + search(2, BASE, looked_for, ["sAMAccountName"]) + modify(3, f"CN=SRV01,{BASE}", (0, "member", ["x"]))))
+    assert [message.op for message in messages] == ["BindRequest", "SearchRequest", "ModifyRequest"]
+    assert (messages[0].dn, messages[0].auth, messages[0].password) == ("CORP\\alice", "simple", "made-up")
+    assert (messages[1].dn, messages[1].scope, messages[1].filter, messages[1].attributes) == (BASE, "sub", "(&(objectCategory=person)(servicePrincipalName=*))", ("sAMAccountName",))
+    assert messages[2].edits == (Edit("add", "member", (b"x",)),)
 
 
-def simple_bind(msg_id: int, name: str, password: str) -> bytes:
-    return message(msg_id, tlv(0x60, tlv(0x02, b"\x03") + octets(name) + octets(password, 0x80)))
+@pytest.mark.parametrize("looked_for, text", [
+    (contains("name", "PAY"), "(name=*PAY*)"),
+    (flagged("userAccountControl", 4194304), "(userAccountControl:1.2.840.113556.1.4.803:=4194304)"),
+    (der(0xA1, equal("a", "1"), der(0xA2, equal("b", "2"))), "(|(a=1)(!(b=2)))"),
+    (equal("objectSid", "a(b)c"), "(objectSid=a\\28b\\29c)"),
+])
+def test_filters_are_written_as_rfc_4515_does(looked_for: bytes, text: str) -> None:
+    assert _one(search(1, BASE, looked_for)).filter == text
 
 
-def search(msg_id: int, base: str, flt: bytes, attrs: list[str]) -> bytes:
-    body = (octets(base) + tlv(0x0A, b"\x02") + tlv(0x0A, b"\x00") + tlv(0x02, b"\x00") + tlv(0x02, b"\x00")
-            + tlv(0x01, b"\x00") + flt + tlv(0x30, b"".join(octets(a) for a in attrs)))
-    return message(msg_id, tlv(0x63, body))
+def test_entries_keep_their_bytes() -> None:
+    message = _one(entry(7, f"CN=bob,{BASE}", sAMAccountName=["bob"], objectSid=[b"\x01\x05\x00\xff"]))
+    assert (message.dn, message.values) == (f"CN=bob,{BASE}", {"sAMAccountName": [b"bob"], "objectSid": [b"\x01\x05\x00\xff"]})
+    message = _one(add(8, f"CN=eve,{BASE}", objectClass=["top", "user"]))
+    assert message.op == "AddRequest" and message.edits == (Edit("add", "objectClass", (b"top", b"user")),)
 
 
-def eq(attr: str, value: str) -> bytes:
-    return tlv(0xA3, octets(attr) + octets(value))
+def test_a_segment_that_starts_in_the_middle_of_an_entry() -> None:
+    message = _one(b"\x04\x03abc\x31\x00" + entry(7, f"CN=bob,{BASE}", sAMAccountName=["bob"]))
+    assert (message.op, message.dn) == ("SearchResultEntry", f"CN=bob,{BASE}")
 
 
-def present(attr: str) -> bytes:
-    return tlv(0x87, attr.encode())
-
-
-def modify(msg_id: int, dn: str, op: int, attr: str, values: list[str]) -> bytes:
-    change = tlv(0x30, tlv(0x0A, bytes([op])) + tlv(0x30, octets(attr) + tlv(0x31, b"".join(octets(v) for v in values))))
-    return message(msg_id, tlv(0x66, octets(dn) + tlv(0x30, change)))
-
-
-def entry(msg_id: int, dn: str, attrs: dict[str, list[str]]) -> bytes:
-    parts = b"".join(tlv(0x30, octets(k) + tlv(0x31, b"".join(octets(v) for v in vals))) for k, vals in attrs.items())
-    return message(msg_id, tlv(0x64, octets(dn) + tlv(0x30, parts)))
-
-
-def result(msg_id: int, op_tag: int, code: int, diag: str = "") -> bytes:
-    return message(msg_id, tlv(op_tag, tlv(0x0A, bytes([code])) + octets("") + octets(diag)))
-
-
-def test_decodes_bind_search_filter_and_modify() -> None:
-    flt = tlv(0xA0, eq("objectCategory", "person") + present("servicePrincipalName"))
-    data = (simple_bind(1, "CORP\\alice", "Winter2024!") + search(2, "DC=corp,DC=local", flt, ["sAMAccountName"])
-            + modify(3, "CN=SRV01,DC=corp,DC=local", 0, "msDS-AllowedToActOnBehalfOfOtherIdentity", ["x"]))
-    msgs = list(iter_ldap_messages(data))
-    assert [m.op for m in msgs] == ["BindRequest", "SearchRequest", "ModifyRequest"]
-    assert (msgs[0].dn, msgs[0].auth, msgs[0].password) == ("CORP\\alice", "simple", "Winter2024!")
-    assert msgs[1].filter == "(&(objectCategory=person)(servicePrincipalName=*))"
-    assert (msgs[1].dn, msgs[1].scope, msgs[1].attributes) == ("DC=corp,DC=local", "sub", ("sAMAccountName",))
-    assert msgs[2].changes == ("add:msDS-AllowedToActOnBehalfOfOtherIdentity",)
-
-
-def test_resyncs_on_a_message_that_starts_mid_segment() -> None:
-    tail = b"\x04\x03abc\x31\x00"  # the end of a previous, larger message
-    data = tail + entry(7, "CN=bob,CN=Users,DC=corp,DC=local", {"sAMAccountName": ["bob"], "objectClass": ["user"]})
-    msgs = list(iter_ldap_messages(data))
-    assert [(m.op, m.dn) for m in msgs] == [("SearchResultEntry", "CN=bob,CN=Users,DC=corp,DC=local")]
-    assert msgs[0].values["sAMAccountName"] == ["bob"]
-
-
-def test_sealed_or_random_payload_yields_nothing() -> None:
+def test_other_bytes_are_no_messages() -> None:
     assert list(iter_ldap_messages(b"\x00\x00\x01\x02" + bytes(range(256)))) == []
+    assert list(iter_ldap_messages(b"0123456789" * 20)) == []
+    assert ber.read_message(seq(number(1), der(0x63, octets(BASE), octets("no scope"))))[0] is None
 
 
-def test_analyzer_counts_decoded_operations_not_substrings(tmp_path) -> None:
-    capture = tmp_path / "ldap.pcap"
+def test_every_cut_and_every_changed_byte_is_survived() -> None:
+    whole = search(1, BASE, every(contains("name", "PAY"), present("cn")), ["cn"]) + modify(2, BASE, (2, "member", ["x", "y"])) + refused(3)
+    for at in range(len(whole)):
+        list(iter_ldap_messages(whole[:at]))
+        list(iter_ldap_messages(whole[:at] + bytes((whole[at] ^ 0xFF,)) + whole[at + 1 :]))
 
-    def pkt(ts: float, payload: bytes, to_server: bool = True):
-        ip = IP(src="10.0.0.5", dst="10.0.0.1") if to_server else IP(src="10.0.0.1", dst="10.0.0.5")
-        tcp = TCP(sport=50000, dport=389, flags="PA") if to_server else TCP(sport=389, dport=50000, flags="PA")
-        p = Ether() / ip / tcp / Raw(load=payload)
-        p.time = ts
-        return p
 
-    flt = present("ms-Mcs-AdmPwd")
-    wrpcap(str(capture), [
-        pkt(1, simple_bind(1, "CORP\\alice", "Winter2024!")),
-        pkt(2, result(1, 0x61, 0), to_server=False),
-        pkt(3, search(2, "DC=corp,DC=local", flt, ["ms-Mcs-AdmPwd"])),
-        # An entry whose DN names "Deleted Objects" was once counted as a
-        # Delete operation.
-        pkt(4, entry(2, "CN=Deleted Objects,DC=corp,DC=local", {"objectClass": ["container"]}), to_server=False),
-        pkt(5, entry(2, "CN=WS01,OU=PCs,DC=corp,DC=local", {"sAMAccountName": ["WS01$"], "objectClass": ["computer"]}),
-            to_server=False),
-        pkt(6, result(2, 0x65, 0), to_server=False),
-    ])
+@pytest.mark.parametrize("mechanism, credentials, account, password", [
+    ("PLAIN", b"\0ann\0made-up", "ann", "made-up"), ("PLAIN", b"\0ann", "", ""), ("SCRAM-SHA-256", b"n,,n=a=2Cb,r=made-up", "a,b", ""),
+    ("DIGEST-MD5", b'username="ann",realm="corp"', "ann", ""), ("CRAM-MD5", b"ann " + b"0" * 32, "ann", ""), ("GSSAPI", b"\x60\x10", "", ""),
+])
+def test_accounts_that_a_sasl_mechanism_names(mechanism: str, credentials: bytes, account: str, password: str) -> None:
+    message = _one(sasl_bind(1, mechanism, credentials))
+    assert (message.auth, message.sasl_user, message.password) == (f"sasl:{mechanism}", account, password)
 
-    result_summary = analyze_ldap(capture, show_status=False)
 
-    assert result_summary.request_counts["Bind"] == 1
-    assert result_summary.request_counts["Search"] == 1
-    assert "Delete" not in result_summary.request_counts
-    assert result_summary.entries_returned == 2
-    assert result_summary.ldap_systems["WS01$"] == 1
-    assert "simple bind CORP\\alice: Winter2024!" in result_summary.secrets
-    assert result_summary.search_requests[0]["filter"] == "(ms-Mcs-AdmPwd=*)"
-    titles = {d["summary"] for d in result_summary.detections}
-    assert "LDAP queries for password attributes" in titles
+def test_a_bind_that_the_segment_cuts_still_tells_its_mechanism() -> None:
+    """A ticket with the groups of its owner runs into the next segment."""
+    message = _one(sasl_bind(7, "GSS-SPNEGO", b"\x60\x82" + bytes(2000))[:80])
+    assert (message.op, message.auth, message.message_id, message.truncated) == ("BindRequest", "sasl:GSS-SPNEGO", 7, True)
+
+
+@pytest.mark.parametrize("data, reason", [("52e", "wrong password"), ("525", "no such account"), ("775", "account locked"), ("533", "account disabled"), ("999", "invalid credentials")])
+def test_why_active_directory_refuses_a_logon(data: str, reason: str) -> None:
+    message = _one(refused(1, data))
+    assert ber.bind_refusal(message.result_code or 0, message.diagnostic) == reason
+    assert ber.bind_refusal(0, message.diagnostic) == "" and ber.bind_refusal(53, "") == "unwilling to perform"
+
+
+def test_the_length_of_what_a_stream_opens_with() -> None:
+    message = search(1, BASE, present("cn"))
+    assert ber.message_size(message + message) == len(message) and ber.message_size(message[:1]) is None
+    assert ber.message_size(b"\0\0\x01\x00\x05\x04\x05\xff") == 260  # a buffer that SASL wraps around some
+    assert ber.message_size(b"GET / HTTP/1.1\r\n") == 0
+
+
+def test_signed_messages_stand_readable_behind_a_header() -> None:
+    inside = done(9)
+    aes = b"\x05\x04\x05\xff\0\x0c\0\0" + bytes(8)
+    assert ber.unwrapped(aes + inside + bytes(12)) == (inside, "signed")
+    turned = inside + bytes(12)
+    assert ber.unwrapped(aes[:6] + b"\0\x05" + bytes(8) + turned[-5:] + turned[:-5]) == (inside, "signed")  # rotated, as Windows sends it
+    assert ber.unwrapped(b"\x05\x04\x07\xff\0\x0c\0\0" + bytes(8) + inside) == (b"", "sealed")
+    ntlm = b"\x01\0\0\0" + bytes(12)
+    assert ber.unwrapped(ntlm + inside) == (inside, "signed") and ber.unwrapped(ntlm + b"\x9c" * 40) == (b"", "sealed")
+
+
+def test_the_next_part_of_a_paged_answer_is_the_same_search() -> None:
+    def paged(cookie: bytes) -> bytes:
+        control = der(0xA0, seq(octets("1.2.840.113556.1.4.319"), octets(seq(number(1000), octets(cookie)))))
+        return ldap(4, 0x63, octets(BASE), number(2, 0x0A), number(0, 0x0A), number(0), number(0), der(0x01, b"\0"), present("cn"), seq(), controls=control)
+
+    assert not _one(paged(b"")).goes_on and _one(paged(b"\x01\x02")).goes_on
+
+
+def test_a_new_password_by_the_extended_operation() -> None:
+    """RFC 3062."""
+    value = seq(octets("uid=ann", 0x80), octets("made-up", 0x82))
+    message = _one(ldap(5, 0x77, octets("1.3.6.1.4.1.4203.1.11.1", 0x80), octets(value, 0x81)))
+    assert (message.op, message.name, message.dn, message.password) == ("ExtendedRequest", "PasswordModify", "uid=ann", "made-up")
+    assert _one(bound(1)).result_code == 0

@@ -1,143 +1,127 @@
-"""Rendered output for --health: findings, TCP vitals (handshakes,
-resets, windows, retransmissions, TTL), hosts at risk, degradation chains,
-OT cycle safety, SNMP exposure and certificate hygiene; throughput, QoS,
-talkers, flow-duration buckets, outlier windows and OT cycle timing are
--v detail."""
+"""Rendered output for --health: where segments get lost, how long servers take,
+whether control traffic keeps its cycle, and when it went wrong."""
 
 from __future__ import annotations
 
-from collections import Counter
-
+from ..cycles import Cycle
 from ..health import HealthSummary
-from ..utils import (
-    format_duration,
-    format_speed_bps,
-    format_ts,
-)
+from ..tcp_quality import ServiceTimes, TcpWay
+from ..transport import size_stats
+from ..utils import format_speed_bps
 from . import _style as st
-from ._common import _redact_in_text, _redact_secret, _render_deterministic_checks
-from ._kv import counter_line
+from ._kv import findings_for
+from ._transport import outcome_text
+
+
+def _waited(micros: float) -> str:
+    return st.duration(micros / 1_000_000)
+
+
+def _ends(way: TcpWay) -> tuple[str, str]:
+    """Sender and receiver, with the port of the service at its end."""
+    return (f"{way.sender}:{way.port}", way.receiver) if way.by_server else (way.sender, f"{way.receiver}:{way.port}")
+
+
+def _losses(rep: st.Report, ways: list[TcpWay]) -> None:
+    rows = [way for way in ways if way.again_count or way.missing_count or way.full_count or way.reordered_count or way.deserted_count]
+    rep.section("Losses", st.table(
+        ["Sender", "Receiver", "Segments", "Again", "Share", "Lost before", "Lost after", "Needless", "Overtaken", "Holes", "Fell silent",
+         "Buffer full", "Stalled"],
+        [[*_ends(way), st.count(way.segments), st.count(way.again_count), st.share(way.again_count, way.segments) if way.again_count else "-",
+          st.count(way.unseen_count) if way.unseen_count else "-",
+          st.count(way.again_count - way.unseen_count - way.needless_count) if way.again_count > way.unseen_count + way.needless_count else "-",
+          st.count(way.needless_count) if way.needless_count else "-", st.count(way.reordered_count) if way.reordered_count else "-",
+          st.count(way.missing_count) if way.missing_count else "-",
+          st.count(way.deserted_count) if way.deserted_count else "-", st.count(way.full_count) if way.full_count else "-",
+          st.duration(way.stalled) if way.stalled else "-"] for way in rows],
+        align="llrrrrrrrrrrr", noun="direction",
+        spare=("Again", "Share", "Lost before", "Lost after", "Needless", "Overtaken", "Holes", "Fell silent", "Buffer full", "Stalled"),
+        below={"Overtaken": (), "Fell silent": ()},
+    ))
+
+
+def _waits(rep: st.Report, services: list[ServiceTimes]) -> None:
+    rows = []
+    for row in services:
+        answers, opened = size_stats(row.replies), size_stats(row.handshakes)
+        silent = row.requests - sum(row.replies.values()) if row.transport == "UDP" else row.silent_count + row.refused_count
+        if not (row.replies or row.handshakes or silent or row.cut_count):
+            continue
+        rows.append([f"{row.server}:{row.port}", row.service or row.transport, st.count(len(row.clients)),
+                     st.count(row.connections) if row.transport == "TCP" else "-", _waited(opened["p50"]) if row.handshakes else "-",
+                     st.count(answers["count"]), _waited(answers["p50"]) if row.replies else "-", _waited(answers["p95"]) if row.replies else "-",
+                     _waited(answers["max"]) if row.replies else "-", st.count(silent) if silent else "-",
+                     st.count(row.cut_count) if row.cut_count else "-"])
+    rep.section("Waiting times", st.table(
+        ["Server", "Service", "Clients", "Connections", "Handshake", "Answers", "Median", "95% in", "Longest", "No answer", "Cut off"], rows,
+        align="llrrrrrrrrr", noun="service", spare=("Connections", "Handshake", "No answer", "Cut off"), below={"Clients": ()},
+    ))
+
+
+def _cycles(rep: st.Report, cycles: list[Cycle]) -> None:
+    rep.section("Control cycles", st.table(
+        ["Protocol", "From", "To", "What", "Every", "95% within", "Longest", "At", "Late", "Turns"],
+        [[row.protocol, row.sender, row.receiver, row.what, st.duration(row.every), "±" + st.duration(row.jitter),
+          st.duration(row.longest[0][0]) if row.longest else "-", st.ts(row.longest[0][1]) if row.longest else "-",
+          st.count(row.later_than(2)) if row.later_than(2) else "-", st.count(row.frames)] for row in cycles],
+        align="llllrrrlrr", noun="cycle", spare=("Late",), below={"At": ()},
+    ))
+
+
+def _course(rep: st.Report, summary: HealthSummary) -> None:
+    slices = summary.slices
+    if len(slices) < 2:
+        return
+    lines = []
+    for name, field, noun in (("Packets", "packets", "packet"), ("Sent again", "again_count", "segment"), ("Resets", "reset_count", "reset"),
+                              ("Full buffers", "full_count", "time")):
+        values = [getattr(one, field) for one in slices]
+        if any(values):
+            most = max(values)
+            lines.append((name, f"{st.sparkline_of(values)}  up to {st.plural(most, noun)}, from {st.ts(slices[values.index(most)].start)}"))
+    rep.section(f"Over time, by {st.duration(slices[0].seconds)}", st.kv(lines))
 
 
 def render_health_summary(summary: HealthSummary) -> str:
-    """Traffic health: findings first, then the TCP vitals (handshakes,
-    resets, zero windows, retransmissions), TTL problems and per-host risk;
-    throughput, QoS, SNMP, certificate counts, flow-duration buckets and OT
-    cycle timing follow (timing and outlier windows are -v)."""
     rep = st.Report("Health", summary.path)
-    findings = [st.finding(f) for f in (summary.findings or [])]
-    if not summary.total_packets and not st.material(findings):
-        return rep.absent("traffic", summary.errors)
-    severity, text = st.verdict(findings, high="network health problems that affect evidence or operations",
-                                medium="health issues to review", clean="no health problems")
-    dur = summary.duration_seconds
-    # A rollup's first..last spans unrelated captures: no duration or rate.
-    single = not st.is_rollup(summary)
+    findings = findings_for(summary)
+    if not summary.total_packets:
+        return rep.absent("packets", summary.errors)
+    segments, again = sum(way.segments for way in summary.ways), sum(way.again_count for way in summary.ways)
+    severity, text = st.verdict(findings, high="somebody interferes with connections", medium="the network or a host on it has trouble",
+                                clean="little gets lost, nothing is stuck" if again else "nothing gets lost or stuck", low="small trouble")
+    seconds = summary.duration_seconds
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.total_packets)} packets ({summary.tcp_packets} TCP, {summary.udp_packets} UDP)",
-        st.size(summary.total_bytes), st.duration(dur) if dur and single else "",
-        f"{format_speed_bps(int(summary.total_bytes * 8 / dur))}" if dur and single else "",
+        st.plural(summary.total_packets, "packet"), st.size(summary.total_bytes), st.duration(seconds) if seconds else "",
+        format_speed_bps(round(summary.total_bytes * 8 / seconds)) if seconds and summary.slices else "",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.scope(st.join([
+        f"{st.plural(summary.connections, 'TCP connection')}{': ' if len(summary.outcomes) > 1 else ', '}{outcome_text(summary.outcomes)}"
+        if summary.connections else "no TCP",
+        (f"{st.count(again)} of {st.plural(segments, 'segment')} sent again ({st.share(again, segments)})" if again else
+         f"{st.plural(segments, 'segment')}, none sent again") if segments else "",
+        st.plural(summary.reset_count, "reset") if summary.reset_count else "",
+    ]))
+    rep.errors(summary.errors)
     rep.findings(findings)
-
-    syn_only = max(0, summary.tcp_syn - summary.tcp_syn_ack)
-    rst_ratio = summary.tcp_rst / summary.tcp_syn if summary.tcp_syn else 0.0
-    rep.section("TCP", st.kv([
-        ("Handshakes", f"SYN {summary.tcp_syn} · SYN-ACK {summary.tcp_syn_ack} · unanswered {syn_only}"),
-        ("Resets", f"{summary.tcp_rst} ({rst_ratio:{'.2%' if st.verbose() else '.0%'}} of SYN)"
-                   + (f" · from {st.top(summary.tcp_rst_sources, 4)}" if summary.tcp_rst_sources else "")),
-        ("Windows", f"zero {summary.tcp_zero_window} · small {summary.tcp_small_window}"
-                    + (f" · zero from {st.top(summary.tcp_zero_window_sources, 4)}" if summary.tcp_zero_window_sources else "")),
-        ("Retransmissions", f"{summary.retransmissions} ({summary.retransmission_rate:.2%})"),
-        ("TTL / hop limit", f"expired {summary.ttl_expired} · low (<=5) {summary.ttl_low}"),
-        ("UDP amplification", f"{len(summary.udp_amp_candidates)}: " + ", ".join(summary.udp_amp_candidates[:5]) if summary.udp_amp_candidates else ""),
-    ]))
-    hosts = list(getattr(summary, "host_risk_profiles", None) or [])
-    rep.section("Hosts at risk", st.table(
-        ["Host", "Score", "Severity", "Confidence", "SYN", "RST", "Zero win", "Targets", "Reasons"],
-        [[i.get("host", "-"), i.get("score", "-"), str(i.get("severity", "-")).upper(), str(i.get("confidence", "-")).upper(),
-          i.get("syn", "-"), i.get("rst", "-"), i.get("zero_window", "-"), i.get("targets", "-"),
-          " | ".join(str(r) for r in (i.get("reasons") or []))] for i in hosts],
-        align="lrllrrrrl", widths=(None, None, None, None, None, None, None, None, 72), max_rows=10, noun="host",
-    ))
-    rep.section("Degradation", st.table(
-        ["Sequence", "Confidence", "Details"],
-        [[i.get("sequence", "-"), str(i.get("confidence", "-")).upper(), i.get("details", "-")] for i in (getattr(summary, "sequence_findings", None) or [])],
-        widths=(None, None, 90), max_rows=10,
-    ))
-    rep.section("OT safety", st.table(
-        ["Family", "Session", "Avg (s)", "Std (s)", "CV", "Samples", "Severity"],
-        [[i.get("family", "-"), i.get("session", "-"), f"{float(i.get('avg', 0.0)):.3f}", f"{float(i.get('std', 0.0)):.3f}",
-          f"{float(i.get('cv', 0.0)):.2f}", i.get("count", "-"), str(i.get("severity", "-")).upper()]
-         for i in (getattr(summary, "ot_risk_profiles", None) or [])], align="llrrrrl", max_rows=10,
-    ))
-    rep.section("SNMP", st.kv([
-        ("Packets", str(summary.snmp_packets) if summary.snmp_packets else ""),
-        counter_line("Versions", summary.snmp_versions, 5),
-        ("Communities", st.top(summary.snmp_communities, 5, fmt=lambda k, v: f"{_redact_secret(str(k))} ({v})")),
-    ]) + st.table(["Risk", "Details"], [[i.get("risk", "-"), i.get("details", "-")] for i in (getattr(summary, "snmp_risks", None) or [])],
-                  widths=(None, 96), max_rows=10))
-    rep.section("Certificates", st.kv([("Expired / invalid", str(summary.expired_certs) if summary.expired_certs else ""),
-                                       ("Self-signed", str(summary.self_signed_certs) if summary.self_signed_certs else "")]))
-
-    rep.section("Assessment", st.kv([
-        ("Verdict", summary.analyst_verdict or "NO STRONG SIGNAL from the current heuristics"),
-        ("Confidence", (summary.analyst_confidence or "low").strip().lower()),
-    ]) + st.bullets([_redact_in_text(str(r)) for r in (summary.analyst_reasons or [])], max_items=None), detail=True)
-    rep.section("Throughput", st.kv([
-        ("Window", f"{format_ts(summary.first_seen)} / {format_ts(summary.last_seen)}"),
-        ("Duration", format_duration(dur)),
-        ("Packets/s · bits/s", f"{summary.total_packets / dur:.2f} · {format_speed_bps(int(summary.total_bytes * 8 / dur))}"
-         if dur and single else ""),
-        counter_line("DSCP", summary.dscp_counts, None),
-        counter_line("ECN", summary.ecn_counts, None),
-        counter_line("SYN sources", getattr(summary, "tcp_syn_sources", None), None),
-    ]), detail=True)
-    endpoint_packets = summary.endpoint_packets if isinstance(summary.endpoint_packets, Counter) else Counter()
-    endpoint_bytes = summary.endpoint_bytes if isinstance(summary.endpoint_bytes, Counter) else Counter()
-    rep.section("Top talkers", st.table(
-        ["Endpoint", "Packets", "Bytes"], [[ip, st.count(endpoint_packets.get(ip, 0)), st.size(b)] for ip, b in endpoint_bytes.most_common()],
-        align="lrr", max_rows=None,
-    ), detail=True)
-    order = ["<=1s", "1-10s", "10-60s", "1-5m", "5-30m", ">30m"]
-    rep.section("Flow durations", st.kv([
-        (label_text, f"{st.sparkline_of([int(b.get(k, 0)) for k in order])}  " + ", ".join(f"{k} {int(b.get(k, 0))}" for k in order))
-        for key, label_text in (("all", "All"), ("tcp", "TCP"), ("udp", "UDP"))
-        for b in [summary.flow_duration_buckets.get(key, Counter())] if b
-    ]), detail=True)
-    rep.section("Outlier windows", st.table(
-        ["Metric", "Start", "End", "Value", "Baseline", "Threshold", "Sample"],
-        [[i.get("metric", "-"), st.ts(i.get("window_start")), st.ts(i.get("window_end")), i.get("value", "-"), i.get("baseline", "-"),
-          i.get("threshold", "-"), i.get("sample", "-")] for i in (getattr(summary, "outlier_windows", None) or [])], max_rows=None,
-    ), detail=True)
-    timing: list[str] = []
-    for key, label_text in (("profinet_rt", "Profinet RT"), ("enip_io", "ENIP IO"), ("s7_rosctr", "S7 COTP/ROSCTR")):
-        entries = (summary.ot_timing or {}).get(key, [])
-        if entries:
-            timing.append(f"  {st.strong(label_text)}")
-            timing += st.table(["Session", "Avg (s)", "Std (s)", "CV", "Min", "Max", "Samples"],
-                               [[e.get("session", "-"), f"{float(e.get('avg', 0.0)):.3f}", f"{float(e.get('std', 0.0)):.3f}",
-                                 f"{float(e.get('cv', 0.0)):.2f}", f"{float(e.get('min', 0.0)):.3f}", f"{float(e.get('max', 0.0)):.3f}",
-                                 e.get("count", 0)] for e in entries], align="lrrrrrr", max_rows=None)
-    rep.section("OT cycle timing", timing, detail=True)
-    rep.section("Zoning", st.bullets([_redact_in_text(str(z)) for z in (summary.zone_anomalies or [])], max_items=None), detail=True)
-    rep.section("Evidence anchors", st.table(
-        ["Packet", "Signal", "Details"], [[i.get("packet", "-"), i.get("signal", "-"), i.get("details", "-")]
-                                          for i in (getattr(summary, "evidence_anchors", None) or [])], max_rows=None,
-    ), detail=True)
-    rep.section("False-positive context", st.bullets([_redact_in_text(str(b)) for b in (getattr(summary, "benign_context", None) or [])],
-                                                     max_items=None), detail=True)
-    if st.analysis_sections():
-        legacy: list[str] = []
-        _render_deterministic_checks(legacy, summary, "Deterministic Health Security Checks", [
-            ("syn_scan_or_exhaustion", "SYN Scan or Service Exhaustion"), ("tcp_reset_storm", "TCP Reset Storm"),
-            ("persistent_zero_window", "Persistent Zero-Window"), ("udp_reflection_amplification", "UDP Reflection/Amplification"),
-            ("qos_marking_anomaly", "QoS Marking Anomaly"), ("snmp_exposure_risk", "SNMP Exposure Risk"),
-            ("ot_cycle_instability", "OT Cycle-Time Instability"), ("certificate_hygiene_risk", "Certificate Hygiene Risk"),
-            ("sequence_degradation_chain", "Sequence Degradation Chain"), ("zone_policy_drift", "Peer Trust Zoning Drift"),
-            ("evidence_provenance", "Evidence Provenance"),
-        ])
-        rep.section("Deterministic checks", legacy[2:])
+    _losses(rep, summary.ways)
+    _waits(rep, summary.services)
+    _cycles(rep, summary.cycles)
+    _course(rep, summary)
+    changing = [way for way in summary.ways if len(way.distances) > 1]
+    rep.section("Changing distances", st.table(
+        ["Sender", "Receiver", "TTL (packets)"], [[*_ends(way), st.top(way.distances, 6)] for way in changing], max_rows=None), detail=True)
+    rep.section("Packets captured twice", st.kv([("Between", st.top(summary.copied_pairs, None))]) if summary.copied_pairs else [], detail=True)
+    host = st.focus_host(findings)
+    rep.chain(
+        (f"--timeline -ip {host}", "what the host in the findings did") if host else None,
+        ("--certificates", f"{st.plural(summary.expired_certificates, 'certificate')} had expired when it was used") if summary.expired_certificates
+        else None,
+        ("--tcp", "who talks to whom, and which services are closed") if summary.connections else None,
+        ("--icmp", "what routers say about packets they could not deliver") if summary.ip_packets else None,
+        ("--qos", "which traffic goes first, and whether the network keeps to it") if summary.ip_packets else None,
+        ("--ethercat", "which slaves miss their data") if any(row.protocol == "EtherCAT" for row in summary.cycles) else None,
+        ("--profinet", "whose data they are") if any(row.protocol == "PROFINET" for row in summary.cycles) else None,
+    )
     return rep.render()

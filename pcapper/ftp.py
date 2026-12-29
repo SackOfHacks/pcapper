@@ -1,1491 +1,634 @@
+"""FTP: who logged on where and how that went, the files that moved with their
+size and outcome, what the listings showed, what was changed on the servers, and
+what was tried against them: guessed passwords, a server told to connect to a
+third host, paths that climb out of its directory, backdoors.
+
+The dialog is read by :mod:`ftp_control`. ``--creds`` lists the passwords,
+``--files`` has the files themselves."""
+
 from __future__ import annotations
 
-from .textscan import SuffixedRun
-from .utils import is_public_ip as _is_public_ip, packet_length
-import ipaddress
-import os
+import posixpath
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, List, Optional, Sequence
 
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .utils import (
-    counter_inc,
-    decode_payload,
-    extract_packet_endpoints,
-    memoize_analysis,
-    safe_float,
-    setdict_add,
-    tcp_segment_length,
+from .ftp_control import (
+    CONTROL_PORTS, TRANSFERS, DataConnections, FtpCommand, FtpDataCommand, FtpSession, FtpSessions, eprt_argument, pasv_reply, port_argument,
 )
+from .logon_tries import Try, guessing_findings
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .tcp_order import SEQ, InOrder
+from .utils import env_int, ip_object, is_outside, is_public_ip, memoize_analysis, plural, safe_float, some, tcp_ack_of
+from .utils import text_of, transport_of
+from .utils import format_bytes_as_mb as size_of
 
-try:
-    from scapy.layers.inet import IP, TCP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    Ether = None  # type: ignore
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Raw = None  # type: ignore
+GUESTS = frozenset({"anonymous", "ftp", "guest"})
+_MAX_CONNECTIONS = env_int("PCAPPER_MAX_FTP_DATA_CONNECTIONS", 100_000, minimum=1)
+_LISTING_BYTES = 1 << 16  # kept of what a data connection carried, for the listings
+_LISTED = 500  # entries kept of a listing
+_LONGEST = 500  # characters; attacks on a server's buffers need more, paths and names do not
+_BACKDOOR_PORT = 6200
+_LARGE_UPLOAD = 10_000_000
 
+# How malware names what it stole. Agent Tesla: the kind, the user, the computer
+# and the time (Fortinet, "New Agent Tesla Campaign Targeting Spanish-Speaking
+# People"; malware-traffic-analysis.net, 2023-11-22). Qbot: a random name and the
+# seconds since 1970 (Talos, "The Resurgence of Qbot").
+_LOOT = (
+    ("Agent Tesla", re.compile(r"(PW|KL|SC|CO)_[^/\\]*?_?\d{4}_\d\d_\d\d_\d\d_\d\d_\d\d[^/\\]*\.(?:html?|jpe?g|zip|txt)$")),
+    ("Qbot", re.compile(r"(article|seclog)_[a-z]{6}\d{6}_\d{10}\.(?:zip|kcb)$")),
+)
+_LOOT_KINDS = {"PW": "passwords", "KL": "keystrokes", "SC": "screenshots", "CO": "cookies"}
+_WEB_SCRIPT = re.compile(r"\.(?:php\d?|phtml|jspx?|aspx?|ashx|asmx|cfm)$", re.IGNORECASE)
 
-FTP_CONTROL_PORTS = {21, 2100, 2121, 8021}
-FTP_DATA_PORTS = {20}
-
-FTP_COMMANDS = {
-    "USER",
-    "PASS",
-    "ACCT",
-    "CWD",
-    "CDUP",
-    "PWD",
-    "XPWD",
-    "LIST",
-    "NLST",
-    "MLSD",
-    "MLST",
-    "RETR",
-    "STOR",
-    "APPE",
-    "DELE",
-    "RMD",
-    "MKD",
-    "RNFR",
-    "RNTO",
-    "TYPE",
-    "SYST",
-    "FEAT",
-    "STAT",
-    "NOOP",
-    "QUIT",
-    "PASV",
-    "EPSV",
-    "PORT",
-    "EPRT",
-    "AUTH",
-    "PBSZ",
-    "PROT",
-    "SITE",
-    "OPTS",
-    "HOST",
+_CHANGES = {
+    "DELE": "File deleted", "RMD": "Directory deleted", "XRMD": "Directory deleted", "MKD": "Directory created",
+    "XMKD": "Directory created", "RNTO": "File renamed", "MFMT": "File time changed",
 }
-
-FTP_DATA_COMMANDS = {"LIST", "NLST", "MLSD", "MLST", "RETR", "STOR", "APPE"}
-
-# Evidence that a flow on a NON-control port really is FTP. Every line-oriented
-# "NNN text" protocol (SMTP, NNTP) and every USER/PASS protocol (POP3) shares
-# the ambiguous part of the FTP grammar: "220 mail.example ESMTP", "250 OK",
-# "530 Authentication required", "AUTH LOGIN", "USER bob"/"PASS x", "QUIT".
-# Only the commands and reply codes below are FTP-specific, so a flow that is
-# not on an FTP control port is held back until one of them is seen.
-_FTP_DISTINCTIVE_COMMANDS = {
-    "PASV", "EPSV", "PORT", "EPRT", "CWD", "CDUP", "PWD", "XPWD", "NLST",
-    "MLSD", "MLST", "STOR", "APPE", "RMD", "MKD", "RNFR", "RNTO", "TYPE",
-    "SYST", "FEAT", "PBSZ", "PROT", "SITE", "OPTS",
-}
-_FTP_DISTINCTIVE_CODES = {"125", "150", "213", "226", "227", "229", "257", "331", "332", "350"}
-_MAX_DEFERRED_LINES = 64
-
-# Executable / script / installer extensions whose transfer over cleartext FTP
-# is a malware-staging or tool-drop indicator.
-_FTP_RISKY_EXTS = {
-    "exe", "dll", "scr", "com", "pif", "cpl", "msi", "msp", "bat", "cmd",
-    "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "hta", "jar", "py",
-    "sh", "elf", "bin", "apk", "lnk", "sys", "ko", "o",
-}
-
-SUSPICIOUS_SITE_SUBCMDS = {"EXEC", "SYSTEM", "CHMOD", "CPFR", "CPTO"}
-
-FTP_RESPONSE_RE = re.compile(r"^(?P<code>\d{3})(?P<sep>[ -])(?P<msg>.*)$")
-HOSTNAME_RE = SuffixedRun(r"[A-Za-z0-9.-]+", r"\.[A-Za-z]{2,}")
-
-MAX_FTP_UNIQUE = int(os.getenv("PCAPPER_MAX_FTP_UNIQUE", "50000"))
+_LOGGED_ON = frozenset({"PASV", "EPSV", "PORT", "EPRT", "TYPE", "PWD"})  # said after the logon
+_WITH_PATH = TRANSFERS | {"CWD", "DELE", "MDTM", "MKD", "MLST", "RMD", "RNFR", "RNTO", "SIZE", "XCWD", "XMKD", "XRMD"}
+_SITE_CHANGES = {"CHMOD": "Permissions changed", "CPTO": "File copied", "RMDIR": "Directory deleted", "MKDIR": "Directory created"}
 
 
 @dataclass
-class _FlowState:
-    """Per-FTP-flow control-channel state.
+class FtpLogon:
+    """The sessions of one client at one server under one account."""
 
-    This class was referenced throughout the analyzer but never defined, so
-    analyze_ftp raised NameError on the first FTP payload of every capture and
-    aborted after a handful of packets — no FTP detection (cleartext creds,
-    brute force, anonymous login, transfers) ever ran.
-    """
-
-    client_ip: str
-    server_ip: str
-    client_port: int
+    client: str
+    server: str
     server_port: int
-    banner_active: bool = False
-    banner_lines: list = field(default_factory=list)
-    feat_active: bool = False
-    feat_lines: list = field(default_factory=list)
-    last_user: Optional[str] = None
-    last_pass: Optional[str] = None
-    pending_data_cmd: Optional[str] = None
-    pending_filename: Optional[str] = None
-    pending_pasv: bool = False
-    last_data_host: Optional[str] = None
-    last_data_port: Optional[int] = None
-    noop_times: list = field(default_factory=list)
-    cleartext_reported: bool = False
-    # True once the flow is known to be FTP: immediately for a control port,
-    # otherwise on the first FTP-distinctive command or reply code. Lines seen
-    # before that are parked in ``deferred`` and replayed on confirmation.
-    confirmed: bool = False
-    deferred: list = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class FtpCredential:
-    client_ip: str
-    server_ip: str
-    username: Optional[str]
-    password: Optional[str]
-    packet_number: int
-    ts: Optional[float]
-
-
-@dataclass(frozen=True)
-class FtpTransfer:
-    client_ip: str
-    server_ip: str
-    direction: str
-    filename: Optional[str]
-    bytes: int
-    data_host: Optional[str]
-    data_port: Optional[int]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    command: Optional[str]
-
-
-@dataclass(frozen=True)
-class FtpSummary:
-    path: Path
-    total_packets: int
-    ftp_packets: int
-    total_bytes: int
-    ftp_bytes: int
-    unique_clients: int
-    unique_servers: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    server_ports: Counter[int]
-    command_counts: Counter[str]
-    response_counts: Counter[str]
-    user_counts: Counter[str]
-    password_counts: Counter[str]
-    host_counts: Counter[str]
-    banner_counts: Counter[str]
-    server_software: Counter[str]
-    system_types: Counter[str]
-    feature_counts: Counter[str]
-    suspicious_commands: Counter[str]
-    mac_addresses: dict[str, set[str]]
-    credential_hits: list[FtpCredential]
-    transfers: list[FtpTransfer]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    deterministic_checks: dict[str, list[str]] = None
-    sequence_violations: list[dict[str, object]] = None
-    control_data_integrity: list[dict[str, object]] = None
-    auth_abuse_profiles: list[dict[str, object]] = None
-    exfil_profiles: list[dict[str, object]] = None
-    lateral_clusters: list[dict[str, object]] = None
-    host_attack_paths: list[dict[str, object]] = None
-    incident_clusters: list[dict[str, object]] = None
-    campaign_indicators: list[dict[str, object]] = None
-    benign_context: list[str] = None
-
-    def __post_init__(self) -> None:
-        if self.deterministic_checks is None:
-            object.__setattr__(self, "deterministic_checks", {})
-        if self.sequence_violations is None:
-            object.__setattr__(self, "sequence_violations", [])
-        if self.control_data_integrity is None:
-            object.__setattr__(self, "control_data_integrity", [])
-        if self.auth_abuse_profiles is None:
-            object.__setattr__(self, "auth_abuse_profiles", [])
-        if self.exfil_profiles is None:
-            object.__setattr__(self, "exfil_profiles", [])
-        if self.lateral_clusters is None:
-            object.__setattr__(self, "lateral_clusters", [])
-        if self.host_attack_paths is None:
-            object.__setattr__(self, "host_attack_paths", [])
-        if self.incident_clusters is None:
-            object.__setattr__(self, "incident_clusters", [])
-        if self.campaign_indicators is None:
-            object.__setattr__(self, "campaign_indicators", [])
-        if self.benign_context is None:
-            object.__setattr__(self, "benign_context", [])
-
-
-def merge_ftp_summaries(
-    summaries: list[FtpSummary] | tuple[FtpSummary, ...] | set[FtpSummary],
-) -> FtpSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return FtpSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            ftp_packets=0,
-            total_bytes=0,
-            ftp_bytes=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            command_counts=Counter(),
-            response_counts=Counter(),
-            user_counts=Counter(),
-            password_counts=Counter(),
-            host_counts=Counter(),
-            banner_counts=Counter(),
-            server_software=Counter(),
-            system_types=Counter(),
-            feature_counts=Counter(),
-            suspicious_commands=Counter(),
-            mac_addresses={},
-            credential_hits=[],
-            transfers=[],
-            detections=[],
-            errors=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = 0
-    ftp_packets = 0
-    total_bytes = 0
-    ftp_bytes = 0
+    account: str  # empty: nobody logged on, or the capture lacks it
+    logon: str  # accepted, refused, no answer, none, before the capture, encrypted
+    session_count: int = 0
+    attempt_count: int = 0
+    listing_count: int = 0
+    download_count: int = 0
+    download_bytes: int = 0
+    upload_count: int = 0
+    upload_bytes: int = 0
+    programs: Counter[str] = field(default_factory=Counter)  # by its own word (CLNT)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
 
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    command_counts: Counter[str] = Counter()
-    response_counts: Counter[str] = Counter()
-    user_counts: Counter[str] = Counter()
-    password_counts: Counter[str] = Counter()
-    host_counts: Counter[str] = Counter()
-    banner_counts: Counter[str] = Counter()
-    server_software: Counter[str] = Counter()
-    system_types: Counter[str] = Counter()
-    feature_counts: Counter[str] = Counter()
-    suspicious_commands: Counter[str] = Counter()
-    mac_addresses: dict[str, set[str]] = defaultdict(set)
 
-    credential_hits: list[FtpCredential] = []
-    transfers: list[FtpTransfer] = []
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    deterministic_checks: dict[str, list[str]] = defaultdict(list)
-    sequence_violations: list[dict[str, object]] = []
-    control_data_integrity: list[dict[str, object]] = []
-    auth_abuse_profiles: list[dict[str, object]] = []
-    exfil_profiles: list[dict[str, object]] = []
-    lateral_clusters: list[dict[str, object]] = []
-    host_attack_paths: list[dict[str, object]] = []
-    incident_clusters: list[dict[str, object]] = []
-    campaign_indicators: list[dict[str, object]] = []
-    benign_context: list[str] = []
+@dataclass
+class FtpMove:
+    """A file that moved, or was meant to."""
 
-    for summary in summary_list:
-        total_packets += summary.total_packets
-        ftp_packets += summary.ftp_packets
-        total_bytes += summary.total_bytes
-        ftp_bytes += summary.ftp_bytes
-
-        if summary.first_seen is not None:
-            first_seen = (
-                summary.first_seen
-                if first_seen is None
-                else min(first_seen, summary.first_seen)
-            )
-        if summary.last_seen is not None:
-            last_seen = (
-                summary.last_seen
-                if last_seen is None
-                else max(last_seen, summary.last_seen)
-            )
-
-        client_counts.update(summary.client_counts)
-        server_counts.update(summary.server_counts)
-        server_ports.update(summary.server_ports)
-        command_counts.update(summary.command_counts)
-        response_counts.update(summary.response_counts)
-        user_counts.update(summary.user_counts)
-        password_counts.update(summary.password_counts)
-        host_counts.update(summary.host_counts)
-        banner_counts.update(summary.banner_counts)
-        server_software.update(summary.server_software)
-        system_types.update(summary.system_types)
-        feature_counts.update(summary.feature_counts)
-        suspicious_commands.update(summary.suspicious_commands)
-        for ip_value, macs in summary.mac_addresses.items():
-            mac_addresses[ip_value].update(macs)
-
-        credential_hits.extend(summary.credential_hits)
-        transfers.extend(summary.transfers)
-        detections.extend(summary.detections)
-        errors.extend(summary.errors)
-        checks = getattr(summary, "deterministic_checks", {}) or {}
-        for key, values in checks.items():
-            for value in values or []:
-                deterministic_checks[str(key)].append(str(value))
-        sequence_violations.extend(
-            list(getattr(summary, "sequence_violations", []) or [])
-        )
-        control_data_integrity.extend(
-            list(getattr(summary, "control_data_integrity", []) or [])
-        )
-        auth_abuse_profiles.extend(
-            list(getattr(summary, "auth_abuse_profiles", []) or [])
-        )
-        exfil_profiles.extend(list(getattr(summary, "exfil_profiles", []) or []))
-        lateral_clusters.extend(list(getattr(summary, "lateral_clusters", []) or []))
-        host_attack_paths.extend(list(getattr(summary, "host_attack_paths", []) or []))
-        incident_clusters.extend(list(getattr(summary, "incident_clusters", []) or []))
-        campaign_indicators.extend(
-            list(getattr(summary, "campaign_indicators", []) or [])
-        )
-        benign_context.extend(list(getattr(summary, "benign_context", []) or []))
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    return FtpSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        ftp_packets=ftp_packets,
-        total_bytes=total_bytes,
-        ftp_bytes=ftp_bytes,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        command_counts=command_counts,
-        response_counts=response_counts,
-        user_counts=user_counts,
-        password_counts=password_counts,
-        host_counts=host_counts,
-        banner_counts=banner_counts,
-        server_software=server_software,
-        system_types=system_types,
-        feature_counts=feature_counts,
-        suspicious_commands=suspicious_commands,
-        mac_addresses={key: set(value) for key, value in mac_addresses.items()},
-        credential_hits=credential_hits,
-        transfers=transfers,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        deterministic_checks={
-            k: list(dict.fromkeys(v)) for k, v in deterministic_checks.items()
-        },
-        sequence_violations=sequence_violations,
-        control_data_integrity=control_data_integrity,
-        auth_abuse_profiles=auth_abuse_profiles,
-        exfil_profiles=exfil_profiles,
-        lateral_clusters=lateral_clusters,
-        host_attack_paths=host_attack_paths,
-        incident_clusters=incident_clusters,
-        campaign_indicators=campaign_indicators,
-        benign_context=list(dict.fromkeys(benign_context)),
-    )
+    packet: int  # of the command
+    ts: Optional[float]
+    client: str
+    server: str
+    direction: str  # upload, download
+    path: str  # on the server; without a leading slash it is seen from the directory of the logon
+    result: str  # complete, refused, aborted; empty: the capture has no answer
+    reply: str
+    size: Optional[int]  # of what moved, as the server says it or the data connection shows it
+    captured: int  # bytes of it in the capture
+    account: str = ""
+    data_port: int = 0
+    first_seen: Optional[float] = None  # of the data
+    last_seen: Optional[float] = None
 
 
-def _build_ftp_enrichment(
-    *,
-    transfers: list[FtpTransfer],
-    detections: list[dict[str, object]],
-    login_attempts: dict[tuple[str, str], dict[str, object]],
-    client_servers_seen: dict[str, set[str]],
-    username_servers: dict[str, set[str]],
-    data_expectations: list[dict[str, object]],
-) -> dict[str, object]:
-    _ = (client_servers_seen, username_servers)
-    checks: dict[str, list[str]] = defaultdict(list)
-    auth_abuse_profiles: list[dict[str, object]] = []
-    exfil_profiles: list[dict[str, object]] = []
-    control_data_integrity: list[dict[str, object]] = []
-    benign_context: list[str] = []
-
-    # --- Auth abuse (brute force / password spray) ---
-    # Reuse the per-(client,server) login tallies the parser already collected.
-    for (client, server), info in (login_attempts or {}).items():
-        fails = int(info.get("fails", 0) or 0)
-        success = int(info.get("success", 0) or 0)
-        users = info.get("users") or set()
-        user_count = len(users) if hasattr(users, "__len__") else 0
-        if fails >= 5 or user_count >= 5:
-            kind = "password spray" if user_count >= 5 else "brute force"
-            ev = (
-                f"{client} -> {server}: {fails} failed login(s), "
-                f"{user_count} distinct user(s), {success} success(es)"
-            )
-            checks["bruteforce_or_spray"].append(ev)
-            auth_abuse_profiles.append(
-                {
-                    "client": client,
-                    "server": server,
-                    "failures": fails,
-                    "distinct_users": user_count,
-                    "successes": success,
-                    "pattern": kind,
-                }
-            )
-
-    # --- Exfiltration signal: uploads to a public/Internet FTP server ---
-    upload_bytes: dict[tuple[str, str], int] = defaultdict(int)
-    for tr in transfers or []:
-        if str(getattr(tr, "direction", "")).lower() == "upload":
-            try:
-                if _is_public_ip(tr.server_ip):
-                    upload_bytes[(tr.client_ip, tr.server_ip)] += int(tr.bytes or 0)
-            except Exception:
-                pass
-    for (client, server), nbytes in upload_bytes.items():
-        if nbytes >= 1_000_000:  # >= 1 MB uploaded to a public host
-            ev = f"{client} -> {server}: {nbytes / (1024 * 1024):.1f} MB uploaded to public FTP server"
-            checks["ftp_exfiltration_signal"].append(ev)
-            exfil_profiles.append(
-                {
-                    "client": client,
-                    "server": server,
-                    "bytes": nbytes,
-                    "channel": "ftp-upload-to-public",
-                }
-            )
-
-    # --- Control/data-channel integrity (PASV mismatch, PORT/EPRT bounce/FXP) ---
-    for det in detections or []:
-        summary_text = str(det.get("summary", ""))
-        low = summary_text.lower()
-        if (
-            "pasv host mismatch" in low
-            or "bounce" in low
-            or "fxp" in low
-            or ("data" in low and "mismatch" in low)
-        ):
-            ev = summary_text + (
-                f" — {det.get('details', '')}" if det.get("details") else ""
-            )
-            checks["data_channel_integrity"].append(ev)
-            control_data_integrity.append(
-                {"summary": summary_text, "details": str(det.get("details", ""))}
-            )
-    # A declared PASV/PORT data host that differs from the control server is a
-    # split-channel / bounce indicator even without an explicit detection.
-    for exp in data_expectations or []:
-        data_host = exp.get("data_host")
-        server = exp.get("server_ip")
-        if data_host and server and data_host != server:
-            ev = (
-                f"{exp.get('client_ip', '?')} -> {server}: data channel redirected "
-                f"to {data_host}:{exp.get('data_port', '?')} ({exp.get('direction', '?')})"
-            )
-            checks["data_channel_integrity"].append(ev)
-
-    # FTP is a cleartext protocol: surface observed credential exposure and
-    # anonymous/guest logins as deterministic checks (the parser already emits
-    # these as detections). These are core FTP hunt signals.
-    for det in detections:
-        summ = str(det.get("summary", "") or "").lower()
-        evidence = str(det.get("details", "") or det.get("summary", "") or "")
-        if "cleartext credential" in summ or "plaintext credential" in summ:
-            checks["cleartext_credential_exposure"].append(evidence)
-        elif "anonymous ftp login" in summ or (
-            "anonymous" in summ and "ftp" in summ
-        ):
-            checks["anonymous_or_guest_abuse"].append(evidence)
-
-    if not checks.get("bruteforce_or_spray"):
-        benign_context.append("No FTP brute-force / password-spray pattern observed")
-    if not checks.get("ftp_exfiltration_signal"):
-        benign_context.append("No large FTP upload to a public server observed")
-    if not checks.get("cleartext_credential_exposure"):
-        benign_context.append("No FTP cleartext credentials captured")
-
-    return {
-        "deterministic_checks": {k: list(dict.fromkeys(v)) for k, v in checks.items()},
-        "sequence_violations": [],
-        "control_data_integrity": control_data_integrity,
-        "auth_abuse_profiles": auth_abuse_profiles,
-        "exfil_profiles": exfil_profiles,
-        "lateral_clusters": [],
-        "host_attack_paths": [],
-        "incident_clusters": [],
-        "campaign_indicators": [],
-        "benign_context": benign_context,
-    }
-
-def _tcp_payload_bytes(ip_layer: object, tcp_layer: object) -> bytes:
-    """TCP application data without scapy's trailing Ethernet ``Padding``.
-
-    ``bytes(tcp.payload)`` on a short frame includes the pad bytes, which a
-    line parser then reads as a NUL "command".
-    """
-    try:
-        raw = bytes(getattr(tcp_layer, "payload", b"") or b"")
-    except Exception:
-        return b""
-    if not raw:
-        return b""
-    length = tcp_segment_length(tcp_layer, ip_layer)
-    if length is None:
-        return raw
-    return raw[:length]
+@dataclass
+class FtpListing:
+    packet: int
+    ts: Optional[float]
+    client: str
+    server: str
+    directory: str
+    result: str  # as of a transfer
+    entry_count: Optional[int]  # None: the capture doesn't hold it
+    entries: List[str] = field(default_factory=list)  # name, a directory's with a slash, a file's with its size
 
 
-def _lite_no_tcp_payload(record: LitePacket) -> bool:
-    """True when ``analyze_ftp`` drops ``record`` before reading a payload,
-    read from its bytes: no TCP layer, or a segment whose ``Raw`` load is
-    empty. Then :func:`_tcp_payload_bytes` is empty too: ``bytes(tcp.payload)``
-    is nothing but padding and the IP length leaves no data (or there are no
-    bytes at all), so the scapy path's ``if not payload: continue`` drops it."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True
-    if l4 is UNSUPPORTED:
+@dataclass
+class FtpChange:
+    packet: int
+    ts: Optional[float]
+    client: str
+    server: str
+    action: str
+    detail: str
+    outcome: str
+
+
+@dataclass
+class FtpRefusal:
+    """A command that a server didn't carry out."""
+
+    client: str
+    server: str
+    command: str
+    reply: str
+    count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class FtpServer:
+    address: str
+    port: int
+    greeting: str = ""
+    system: str = ""
+    tls: str = ""  # used, offered, refused
+    session_count: int = 0
+    clients: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class FtpSummary:
+    path: Path
+    total_packets: int = 0
+    ftp_packets: int = 0  # of the control connections, with something in them
+    ftp_bytes: int = 0
+    data_bytes: int = 0  # captured on the data connections
+    session_count: int = 0
+    logons: List[FtpLogon] = field(default_factory=list)
+    transfers: List[FtpMove] = field(default_factory=list)
+    listings: List[FtpListing] = field(default_factory=list)
+    changes: List[FtpChange] = field(default_factory=list)
+    refusals: List[FtpRefusal] = field(default_factory=list)
+    servers: List[FtpServer] = field(default_factory=list)
+    client_counts: Counter[str] = field(default_factory=Counter)  # sessions
+    command_counts: Counter[str] = field(default_factory=Counter)
+    reply_counts: Counter[str] = field(default_factory=Counter)
+    detections: List[dict] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+class _Carried(InOrder):
+    """What one direction of a data connection carried."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.size = self.missing = self.packet = 0
+        self.head = bytearray()
+        self.begun: Optional[float] = None
+        self.ended: Optional[float] = None
+
+    def take(self, data: bytes, origin: Any) -> list:
+        if not self.size:
+            self.packet = origin[0]
+        self.size += len(data)
+        self.head += data[: max(0, _LISTING_BYTES - len(self.head))]
+        if origin[1] is not None:
+            self.begun = origin[1] if self.begun is None else min(self.begun, origin[1])
+            self.ended = origin[1] if self.ended is None else max(self.ended, origin[1])
+        return []
+
+    def skip(self, missing: int, origin: Any) -> list:
+        self.missing += missing
+        return []
+
+
+class _DataFlows:
+    """The connections on the ports that FTP named for its data."""
+
+    def __init__(self) -> None:
+        self.flows: dict[tuple, _Carried] = {}  # (source, destination, their ports, n)
+        self._last: dict[tuple, int] = {}
+        self.answering: dict[tuple[str, str, int], int] = {}  # (server, client, port): first packet that accepts a connection
+        self.full = False
+
+    def feed(self, ends: tuple, seq: int, flags: int, data: bytes, lost: int, origin: tuple) -> None:
+        known = self.flows.get((*ends, self._last.get(ends, 0)))
+        if flags & 0x02:
+            seq = (seq + 1) % SEQ
+            if flags & 0x10:
+                self.answering.setdefault((ends[0], ends[1], ends[2]), origin[0])
+            if known is None or known.first != seq:
+                self._last[ends] = self._last.get(ends, -1) + 1
+                known = self._begin(ends)
+                if known is not None:
+                    known.first = known.expected = seq
+        elif known is None and (data or lost):
+            self._last.setdefault(ends, 0)
+            known = self._begin(ends)
+        if known is None or not (data or lost):
+            return
+        known.feed(seq, data, lost, origin)
+
+    def _begin(self, ends: tuple) -> Optional[_Carried]:
+        if len(self.flows) >= _MAX_CONNECTIONS:
+            self.full = True
+            return None
+        self.flows[(*ends, self._last[ends])] = carried = _Carried()
+        return carried
+
+    def finish(self) -> None:
+        for carried in self.flows.values():
+            carried.finish()
+
+
+class _Directory:
+    """Where in the server's tree a session stands, by the server's answers:
+    from its directory at the logon on where nobody asked for the whole path."""
+
+    _TOLD = re.compile(r'"((?:[^"]|"")*)"')
+    _DEEPEST = 1_000  # characters that are kept of a path; no session gets that deep
+
+    def __init__(self) -> None:
+        self.at = ""
+
+    def of(self, path: str) -> str:
+        if not path:
+            return self.at or "start directory"
+        path = path.replace("\\", "/") if "/" not in path else path
+        if path.startswith("/") or path[1:2] == ":":
+            return posixpath.normpath(path)
+        return posixpath.normpath(posixpath.join(self.at, path))
+
+    def above_root(self, path: str) -> bool:
+        """Whether a path climbs higher than the tree goes. Nobody knows how
+        deep the directory of the logon is: three levels are let pass there."""
+        path = path.replace("\\", "/")
+        depth = 0 if path.startswith("/") else sum(1 for part in self.at.split("/") if part) + (0 if self.at.startswith("/") else 3)
+        for part in path.split("/"):
+            depth += -1 if part == ".." else 1 if part not in ("", ".") else 0
+            if depth < 0:
+                return True
         return False
-    if not l4[0]:
-        return True  # UDP only: getlayer(TCP) finds nothing
-    return 0 <= l4[5] == l4[6]
+
+    def note(self, command: FtpCommand) -> None:
+        if command.code[:1] != "2":
+            return
+        told = self._TOLD.search(command.reply)
+        if told and told[1].startswith("/") and (command.verb in ("PWD", "XPWD") or " is current directory" in command.reply):
+            self.at = told[1].replace('""', '"')
+        elif command.verb in ("CWD", "XCWD"):
+            self.at = self.of(command.argument)
+        elif command.verb in ("CDUP", "XCUP"):
+            self.at = self.of("..")
+        self.at = self.at[-self._DEEPEST:]
 
 
-def _lite_macs(
-    record: LitePacket, src_ip: str, dst_ip: str
-) -> Optional[tuple[tuple[str, str], ...]]:
-    """The (IP, MAC) pairs ``_record_mac`` adds for ``record``, read from its
-    bytes: the first Ethernet layer's source and destination MAC beside the
-    first IPv4 layer's addresses (``src_ip``/``dst_ip``, which
-    extract_packet_endpoints read from that IPv4 header). None when only
-    scapy can tell."""
-    try:
-        ether = record.lite_first_ether()
-    except Exception:  # noqa: BLE001 - any surprise means "ask scapy"
-        return None
-    if ether is UNSUPPORTED:
-        return None
-    if ether is None:
-        return ()  # Ether not in pkt
-    l3 = record.headers()[1]
-    if l3 is UNSUPPORTED:
-        return None
-    if l3 is None or l3[0] != 4:
-        return ()  # IP not in pkt: an IPv6 or ARP record parsed here has none below
-    return ((src_ip, ether[1]), (dst_ip, ether[2]))
+_UNIX_ENTRY = re.compile(r"([-dlbcps])[-rwxsStT]{9}\S*\s+\d+\s+\S+(?:\s+\S+)?\s+(\d+)\s+\w{3}\s+\d+\s+[\d:]+\s(.+)$")
+_DOS_ENTRY = re.compile(r"\d\d-\d\d-\d\d(?:\d\d)?\s+\d\d:\d\d(?:[AP]M)?\s+(?:(<DIR>)|([\d,]+))\s+(.+)$")
+_FACTS_ENTRY = re.compile(r"((?:[\w.\-]+=[^;]*;)+) (.+)$")
 
 
-def _confirms_ftp(is_response: bool, response: Optional[tuple[str, str, str]], command: str) -> bool:
-    """Is this line FTP-specific enough to confirm a flow on a non-FTP port?"""
-    if is_response and response is not None:
-        code, _sep, msg = response
-        if code in _FTP_DISTINCTIVE_CODES:
-            return True
-        return code == "220" and "ftp" in msg.lower()
-    return command in _FTP_DISTINCTIVE_COMMANDS
+def listed_entries(text: str) -> List[str]:
+    """The names in a listing, a directory's with a slash behind it, a file's
+    with its size: the forms of ls, of IIS, of MLSD, or names alone."""
+    out = []
+    for line in text.splitlines():
+        line = line.rstrip()
+        if not line or re.match(r"total \d+$", line):
+            continue
+        unix, dos, facts = _UNIX_ENTRY.match(line), _DOS_ENTRY.match(line), _FACTS_ENTRY.match(line)
+        if unix:
+            kind, size, name = unix.groups()
+            out.append(f"{name}/" if kind == "d" else name.partition(" -> ")[0] if kind == "l" else f"{name} ({size_of(int(size))})")
+        elif dos:
+            out.append(f"{dos[3]}/" if dos[1] else f"{dos[3]} ({size_of(int(dos[2].replace(',', '')))})")
+        elif facts:
+            told = dict(fact.lower().split("=", 1) for fact in facts[1].split(";") if "=" in fact)
+            if told.get("type") not in ("cdir", "pdir"):
+                size = told.get("size", "")
+                out.append(f"{facts[2]}/" if told.get("type") == "dir" else f"{facts[2]} ({size_of(int(size))})" if size.isdecimal() else facts[2])
+        else:
+            out.append(line)
+    return [name for name in out if name not in ("./", "../", ".", "..")]
 
 
-def _parse_ftp_response(line: str) -> Optional[tuple[str, str, str]]:
-    match = FTP_RESPONSE_RE.match(line)
-    if not match:
-        return None
-    return match.group("code"), match.group("sep"), match.group("msg")
+def _seen(row: Any, *times: Optional[float]) -> None:
+    for ts in times:
+        if ts is not None:
+            row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+            row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
 
 
-def _parse_port_command(arg: str) -> Optional[tuple[str, int]]:
-    parts = [p.strip() for p in arg.split(",")]
-    if len(parts) != 6:
-        return None
-    try:
-        values = [int(part, 10) for part in parts]
-        if any(not 0 <= value <= 255 for value in values):
-            return None
-        host = str(ipaddress.IPv4Address(bytes(values[:4])))
-        port = (values[4] * 256) + values[5]
-        if port == 0:
-            return None
-        return host, port
-    except Exception:
-        return None
+def _outcome(command: FtpCommand) -> str:
+    if not command.code:
+        return "no answer captured"
+    return f"refused ({command.code} {command.reply[:60]})" if command.refused else "accepted"
 
 
-def _parse_eprt_command(arg: str) -> Optional[tuple[str, int]]:
-    if not arg:
-        return None
-    try:
-        delimiter = arg[0]
-        if (
-            not 33 <= ord(delimiter) <= 126
-            or delimiter.isdigit()
-            or delimiter in "+-"
-        ):
-            return None
-        parts = arg.split(delimiter)
-        if len(parts) != 5 or parts[0] or parts[-1]:
-            return None
-        address_family, address_text, port_text = parts[1:4]
-        if address_family not in {"1", "2"}:
-            return None
-        address = ipaddress.ip_address(address_text)
-        port = int(port_text, 10)
-        expected_version = 4 if address_family == "1" else 6
-        if address.version != expected_version or not 1 <= port <= 65535:
-            return None
-        return str(address), port
-    except Exception:
-        return None
+def _technique(client: str, server: str) -> str:
+    """Of an attack on the server's software."""
+    return "T1190" if is_outside(client, server) or is_outside(server, client) else "T1210"
 
 
-def _parse_pasv_response(msg: str) -> Optional[tuple[str, int]]:
-    match = re.search(r"\((\d+,\d+,\d+,\d+,\d+,\d+)\)", msg)
-    if not match:
-        return None
-    return _parse_port_command(match.group(1))
+class _Judge:
+    """What the sessions show, as rows and findings."""
 
+    def __init__(self, summary: FtpSummary, flows: _DataFlows) -> None:
+        self.out, self.flows = summary, flows
+        self.found: List[dict] = []
+        self.logons: dict[tuple, FtpLogon] = {}
+        self.servers: dict[tuple, FtpServer] = {}
+        self.refusals: dict[tuple, FtpRefusal] = {}
+        self.tries: List[Try] = []
+        self.data = DataConnections((flow, carried.packet) for flow, carried in flows.flows.items() if carried.size)
 
-def _parse_epsv_response(msg: str) -> Optional[int]:
-    match = re.search(r"\(\|\|\|(\d+)\|\)", msg)
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except Exception:
-        return None
+    def _tell(self, severity: str, title: str, session: FtpSession, command: FtpCommand, details: str, attack: str = "",
+              evidence: Iterable[str] = ()) -> None:
+        item = {"severity": severity, "summary": title, "details": details, "src": session.client, "dst": session.server, "ts": command.ts,
+                "packet": command.packet, "evidence": [f"first in packet {command.packet:,}", *evidence]}
+        self.found.append({**item, "attack": attack} if attack else item)
 
+    # ---- one session after the other --------------------------------------
 
-def _infer_flow_key(
-    src: str,
-    dst: str,
-    sport: int,
-    dport: int,
-    is_response: bool,
-) -> tuple[str, str, int, int]:
-    if dport in FTP_CONTROL_PORTS:
-        return src, dst, sport, dport
-    if sport in FTP_CONTROL_PORTS:
-        return dst, src, dport, sport
-    if is_response:
-        return dst, src, dport, sport
-    return src, dst, sport, dport
+    def read(self, session: FtpSession) -> None:
+        directory, renamed = _Directory(), ""
+        logins = {login.packet: login for login in session.logins}
+        account, row = "", self._logon(session)
+        climbs: List[FtpCommand] = []
+        for command in session.commands:
+            self.out.command_counts[command.verb] += 1
+            login = logins.get(command.packet)
+            if login is not None and login.accepted:
+                account = login.user or ""
+            verb, argument = command.verb, command.argument
+            if verb == "SITE":
+                verb, _, argument = argument.partition(" ")
+                verb = verb.upper()
+            if command.verb in _WITH_PATH and directory.above_root(argument):
+                climbs.append(command)
+            if command.about is not None and command.verb != "PASS":
+                self._move(session, command.about, directory, account, row)
+            action = (_SITE_CHANGES if command.verb == "SITE" else _CHANGES).get(verb)
+            if action:
+                place = argument.split(" ", 1)[1] if verb in ("CHMOD", "MFMT") and " " in argument else argument
+                detail = directory.of(place) + (f" to {argument.split(' ', 1)[0]}" if place != argument and verb == "CHMOD" else "")
+                self.out.changes.append(FtpChange(
+                    command.packet, command.ts, session.client, session.server, action,
+                    f"{renamed or '?'} -> {detail}" if verb in ("RNTO", "CPTO") else detail, _outcome(command)))
+            if verb in ("RNFR", "CPFR"):
+                renamed = directory.of(argument)
+            elif verb == "CLNT" and argument:
+                row.programs[argument[:80]] += 1
+            if command.refused and command.verb not in ("USER", "PASS"):
+                self._refusal(session, command)
+            directory.note(command)
+        self._misuse(session, climbs)
 
+    def _logon(self, session: FtpSession) -> FtpLogon:
+        login = next((one for one in reversed(session.logins) if one.accepted), session.logins[-1] if session.logins else None)
+        asked = next((command for command in reversed(session.commands) if command.verb == "USER"), None)
+        account = (login.user if login else asked.argument if asked else "") or ""
+        if session.encrypted:
+            logon = "encrypted"
+        elif login is not None:
+            logon = {True: "accepted", False: "refused", None: "no answer"}[login.accepted]
+        else:
+            logon = "none" if asked or not any(command.verb in _WITH_PATH or command.verb in _LOGGED_ON for command in session.commands) else "before the capture"
+        key = (session.client, session.server, session.server_port, account, logon)
+        row = self.logons.setdefault(key, FtpLogon(*key))
+        row.session_count += 1
+        row.attempt_count += len(session.logins)
+        _seen(row, session.first, session.last)
+        self.out.client_counts[session.client] += 1
+        server = self.servers.setdefault((session.server, session.server_port), FtpServer(session.server, session.server_port))
+        server.session_count += 1
+        server.clients[session.client] += 1
+        server.greeting = server.greeting or session.greeting[:200]
+        server.system = server.system or session.system[:80]
+        asks = [command for command in session.commands if command.verb == "AUTH"]
+        if session.encrypted:
+            server.tls = "used"
+        elif not server.tls and asks and all(command.refused for command in asks):
+            server.tls = "refused"
+        elif server.tls in ("", "refused") and any("AUTH TLS" in name.upper() or "PROT" in name.upper().split() for name in session.features):
+            server.tls = "offered"
+        _seen(server, session.first, session.last)
+        for one in session.logins:
+            if (one.user or "").lower() not in GUESTS:
+                self.tries.append(Try(session.client, session.server, one.accepted, one.user, one.password, one.packet, one.ts))
+        return row
 
-def _extract_filename(arg: str) -> Optional[str]:
-    if not arg:
-        return None
-    token = arg.strip().strip('"').strip("'")
-    if not token:
-        return None
-    return token
+    def _refusal(self, session: FtpSession, command: FtpCommand) -> None:
+        said = f"{command.verb} {command.argument}".strip()[:120]
+        key = (session.client, session.server, said, f"{command.code} {command.reply}"[:120].strip())
+        row = self.refusals.setdefault(key, FtpRefusal(*key))
+        row.count += 1
+        _seen(row, command.ts)
+
+    def _move(self, session: FtpSession, move: FtpDataCommand, directory: _Directory, account: str, row: FtpLogon) -> None:
+        command, flow = move.command, self.data.of(session, move)
+        carried = self.flows.flows[flow] if flow else None  # type: ignore[index]
+        captured = carried.size if carried else 0
+        if move.kind == "listing":
+            row.listing_count += 1
+            # "LIST -la /pub": the options are not part of the path.
+            where = " ".join(word for word in move.path.split(" ") if not re.fullmatch(r"-\w+", word))
+            entries = listed_entries(text_of(bytes(carried.head))) if carried else []
+            if carried and carried.size > len(carried.head) and entries:
+                entries.pop()  # cut short
+            self.out.listings.append(FtpListing(
+                command.packet, command.ts, session.client, session.server, directory.of(where), move.result, len(entries) if carried else None,
+                entries[:_LISTED]))
+            return
+        size = max(0, move.size - move.start) if move.size is not None else None
+        if carried:
+            size = max(size or 0, carried.size + carried.missing)
+        if move.result == "refused":
+            size = None
+        elif move.kind == "upload":
+            row.upload_count += 1
+            row.upload_bytes += size or 0
+        else:
+            row.download_count += 1
+            row.download_bytes += size or 0
+        self.out.transfers.append(FtpMove(
+            command.packet, command.ts, session.client, session.server, move.kind, directory.of(move.path), move.result,
+            command.reply[:120], size, captured, account, move.port, carried.begun if carried else None, carried.ended if carried else None))
+
+    def _misuse(self, session: FtpSession, climbs: Sequence[FtpCommand]) -> None:
+        technique = _technique(session.client, session.server)
+        if climbs:
+            done = [command for command in climbs if command.code[:1] == "2" and command.verb not in ("CWD", "XCWD", "CDUP")]
+            first = (done or climbs)[0]
+            self._tell("high" if done else "warning", "Path traversal over FTP", session, first,
+                       f"{first.verb} {first.argument[:70]} leads out of the server's directory: {_outcome(first)}"
+                       + (f"; {plural(len(climbs), 'such command')}" if len(climbs) > 1 else ""), technique)
+        logged_on = any(login.accepted for login in session.logins)
+        copies = [command for command in session.commands if command.verb == "SITE" and command.argument.upper().startswith("CPTO ")]
+        for title, commands, why, attack in (
+                ("Files copied on the server without a logon", [] if logged_on else copies, " (CVE-2015-3306, mod_copy of ProFTPD)", technique),
+                ("SITE EXEC on an FTP server", [command for command in session.commands if command.verb == "SITE"
+                                               and command.argument.upper().startswith("EXEC ")], " runs a program there", "T1059")):
+            if commands:
+                done = [command for command in commands if command.code[:1] == "2"]
+                first = (done or commands)[0]
+                self._tell("high" if done else "warning", title, session, first,
+                           f"SITE {first.argument[:70]}{why}: {_outcome(first)}", attack)
+        long = max((command for command in session.commands if command.verb != "STAT"), key=lambda one: len(one.argument), default=None)
+        if long is not None and len(long.argument) >= _LONGEST:
+            self._tell("high", "Overlong FTP command", session, long,
+                       f"{long.verb} with {len(long.argument):,} characters, as attacks on a server's buffers have: {_outcome(long)}", technique)
+        self._backdoors(session, technique)
+
+    def _backdoors(self, session: FtpSession, technique: str) -> None:
+        smile = next((command for command in session.commands if command.verb == "USER" and ":)" in command.argument), None)
+        if smile is not None:
+            ends = (session.server, session.client, _BACKDOOR_PORT)
+            opened = self.flows.answering.get(ends, 0)
+            talk = [carried for (src, dst, sport, dport, _n), carried in self.flows.flows.items()
+                    if (src, dst, sport) == ends or (dst, src, dport) == ends]
+            worked = opened > smile.packet or any(carried.size and carried.packet > smile.packet for carried in talk)
+            volume = sum(carried.size for carried in talk)
+            self._tell("critical" if worked else "high", f"Backdoor of vsftpd 2.3.4 {'opened' if worked else 'tried'}", session, smile,
+                       "a user name with a smiley opens port 6200 of that version (CVE-2011-2523): "
+                       + (f"it answered, {size_of(volume)} went over it" if worked else "nothing answered there"), technique)
+        word = next((command for command in session.commands if command.verb == "HELP" and command.argument.startswith("ACIDB")), None)
+        if word is not None:
+            self._tell("high", "Backdoor of ProFTPD 1.3.3c tried", session, word,
+                       f"the HELP command with the word that gives a root shell in that version: {_outcome(word)}", technique)
+
+    # ---- over all sessions ------------------------------------------------
+
+    def _group(self, sessions: Iterable[tuple[FtpSession, FtpCommand, Any]]) -> dict[tuple[str, str], list]:
+        out: dict[tuple[str, str], list] = {}
+        for session, command, what in sessions:
+            out.setdefault((session.client, session.server), []).append((session, command, what))
+        return out
+
+    def _addresses(self, sessions: Sequence[FtpSession]) -> None:
+        """Addresses in PORT and PASV that are neither side's."""
+        passive = {pasv_reply(command.reply) for session in sessions for command in session.commands if command.verb == "PASV"}
+        bounces, elsewhere = [], []
+        for session in sessions:
+            for at, command in enumerate(session.commands):
+                if command.verb == "PASV":
+                    named = pasv_reply(command.reply) if command.code == "227" else None
+                    if named and named[0] != session.server:
+                        elsewhere.append((session, command, named[0]))
+                    continue
+                named = {"PORT": port_argument, "EPRT": eprt_argument}.get(command.verb, lambda _text: None)(command.argument)
+                if not named or named[0] == session.client or named in passive:  # the last: a transfer between two servers
+                    continue
+                host = ip_object(named[0])
+                translated = is_public_ip(session.client) and not is_public_ip(named[0]) or is_outside(session.server, session.client) and named[1] >= 1024
+                if translated and not (host is not None and host.is_loopback):
+                    continue  # the client's address on the other side of a router
+                after = next((one.about for one in session.commands[at + 1:at + 3] if isinstance(one.about, FtpDataCommand)), None)
+                bounces.append((session, command, (f"{named[0]}:{named[1]}", after.result if after else "")))
+        for group in self._group(bounces).values():
+            done = [row for row in group if row[1].code[:1] == "2"]
+            session, command, (target, _result) = (done or group)[0]
+            targets = list(dict.fromkeys(row[2][0] for row in group))
+            reached = [row[2][0] for row in done if row[2][1] == "complete"]
+            self._tell("high" if done else "warning", "FTP bounce to a third host", session, command,
+                       f"the server is to connect to {some(targets)}: {_outcome(command)}"
+                       + (f"; it reached {some(reached)}" if reached else ""), "T1046", [f"{command.verb} {command.argument}"])
+        for group in self._group(elsewhere).values():
+            session, command, host = group[0]
+            self._tell("low", "Data connections sent to another address", session, command,
+                       f"the server names {host} for them, {plural(len(group), 'time')}")
+
+    def _guests(self, sessions: Sequence[FtpSession]) -> None:
+        """Whoever asks is let in; on a public server that is what it is for."""
+        servers: dict[str, List[tuple[FtpSession, FtpCommand]]] = {}
+        for session in sessions:
+            login = next((one for one in session.logins if one.accepted and (one.user or "").lower() in GUESTS), None)
+            if login and not is_outside(session.server, session.client):
+                command = next((one for one in session.commands if one.packet == login.packet), FtpCommand("USER", "", login.packet, login.ts))
+                servers.setdefault(session.server, []).append((session, command))
+        for server, group in servers.items():
+            session, command = group[0]
+            clients = Counter(one.client for one, _command in group)
+            moves = [move for move in self.out.transfers if move.server == server and move.account.lower() in GUESTS and move.result != "refused"]
+            up = sum(1 for move in moves if move.direction == "upload")
+            did = [text for text in (f"{plural(len(moves) - up, 'file')} read" if len(moves) > up else "", f"{plural(up, 'file')} written" if up else "") if text]
+            self._tell("warning", "Anonymous FTP logon accepted", session, command,
+                       f"whoever reaches the server gets in: {plural(len(group), 'session')}" + (f", {' and '.join(did)}" if did else ""))
+            if len(clients) > 1:
+                self.found[-1]["top_sources"] = clients.most_common(8)
+
+    def _uploads(self) -> None:
+        groups: dict[tuple, List[FtpMove]] = {}
+        for move in self.out.transfers:
+            if move.direction == "upload" and move.result != "refused" and (move.result or move.captured):
+                name = move.path.replace("\\", "/").rpartition("/")[2]
+                if is_outside(move.server, move.client):
+                    family = next((family for family, form in _LOOT if form.match(name)), "")
+                    groups.setdefault((move.client, move.server, "loot" if family else "out", family), []).append(move)
+                elif _WEB_SCRIPT.search(name):
+                    groups.setdefault((move.client, move.server, "script", ""), []).append(move)
+        for (client, server, kind, family), moves in groups.items():
+            volume = sum(move.size or 0 for move in moves)
+            names = [move.path.rpartition("/")[2] for move in moves]
+            text = f"{plural(len(moves), 'file')}, {size_of(volume)}: {some(names, 2)}"
+            severity, title, attack = {
+                "loot": ("high", "Stolen data uploaded over FTP", "T1048.003"),
+                "out": ("high" if volume >= _LARGE_UPLOAD else "warning", "Files uploaded to a public FTP server", "T1048.003"),
+                "script": ("high" if moves[0].account.lower() in GUESTS else "warning", "Web script uploaded over FTP", "T1505.003"),
+            }[kind]
+            if family:
+                stolen = sorted({_LOOT_KINDS[name[:2]] for name in names if name[:2] in _LOOT_KINDS})
+                text = f"named as {family} names {' and '.join(stolen) or 'what it stole'}; {text}"
+            self.found.append({
+                "severity": severity, "summary": title, "details": text, "src": client, "dst": server, "attack": attack, "ts": moves[0].ts,
+                "packet": moves[0].packet,
+                "evidence": [f"{move.path}: {size_of(move.size or 0)}, {move.result or 'no answer captured'}, packet {move.packet:,}" for move in moves[:8]],
+            })
+
+    def finish(self, sessions: Sequence[FtpSession]) -> None:
+        for session in sessions:
+            self.read(session)
+        self._addresses(sessions)
+        self._guests(sessions)
+        self._uploads()
+        out = self.out
+        out.logons = sorted(self.logons.values(), key=lambda row: (row.first_seen or 0.0, row.client, row.server))
+        out.servers = sorted(self.servers.values(), key=lambda row: (-row.session_count, row.address))
+        out.refusals = sorted(self.refusals.values(), key=lambda row: (-row.count, row.first_seen or 0.0))
+        out.detections = guessing_findings("FTP", self.tries) + self.found
+        left = [(flow, self.flows.flows[flow]) for flow in self.data.unnamed()]  # type: ignore[index]
+        for (src, dst, _sport, _dport, _n), carried in left[:5]:
+            out.notes.append(f"Port 20 carried {size_of(carried.size)} from {src} to {dst} (packet {carried.packet:,}); no command for it is in the capture.")
+        if len(left) > 5:
+            out.notes.append(f"{plural(len(left) - 5, 'more connection')} on port 20 without a command in the capture.")
 
 
 @memoize_analysis
-def analyze_ftp(
-    path: Path,
-    *,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> FtpSummary:
-    if TCP is None:
-        return FtpSummary(
-            path=path,
-            total_packets=0,
-            ftp_packets=0,
-            total_bytes=0,
-            ftp_bytes=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            command_counts=Counter(),
-            response_counts=Counter(),
-            user_counts=Counter(),
-            password_counts=Counter(),
-            host_counts=Counter(),
-            banner_counts=Counter(),
-            server_software=Counter(),
-            system_types=Counter(),
-            feature_counts=Counter(),
-            suspicious_commands=Counter(),
-            mac_addresses={},
-            credential_hits=[],
-            transfers=[],
-            detections=[],
-            errors=["Scapy not available"],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = 0
-    ftp_packets = 0
-    total_bytes = 0
-    ftp_bytes = 0
-    # The report window spans FTP control traffic, not every packet in scope.
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    command_counts: Counter[str] = Counter()
-    response_counts: Counter[str] = Counter()
-    user_counts: Counter[str] = Counter()
-    password_counts: Counter[str] = Counter()
-    host_counts: Counter[str] = Counter()
-    banner_counts: Counter[str] = Counter()
-    server_software: Counter[str] = Counter()
-    system_types: Counter[str] = Counter()
-    feature_counts: Counter[str] = Counter()
-    suspicious_commands: Counter[str] = Counter()
-    mac_addresses: dict[str, set[str]] = defaultdict(set)
-
-    credential_hits: list[FtpCredential] = []
-    cleartext_cred_seen: set[tuple[str, str]] = set()
-    cleartext_logins: list[tuple[str, str, str]] = []  # (client, server, user), one per flow
-    transfers: list[FtpTransfer] = []
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-
-    flow_states: dict[tuple[str, str, int, int], _FlowState] = {}
-    login_attempts: dict[tuple[str, str], dict[str, object]] = defaultdict(
-        lambda: {"attempts": 0, "fails": 0, "users": set(), "success": 0}
-    )
-    client_server_commands: dict[tuple[str, str], int] = Counter()
-    client_server_failures: dict[tuple[str, str], int] = Counter()
-    client_servers_seen: dict[str, set[str]] = defaultdict(set)
-    username_servers: dict[str, set[str]] = defaultdict(set)
-    data_expectations: list[dict[str, object]] = []
-    tcp_flow_bytes: dict[tuple[str, str, int, int], int] = Counter()
-    tcp_flow_first: dict[tuple[str, str, int, int], float] = {}
-    tcp_flow_last: dict[tuple[str, str, int, int], float] = {}
-    flow_state_limit_reported = False
-    flow_tracking_limit_reported = False
-
-    def _register_flow_state(key: tuple[str, str, int, int]) -> _FlowState:
-        if key in flow_states:
-            return flow_states[key]
-        client_ip, server_ip, client_port, server_port = key
-        state = _FlowState(
-            client_ip=client_ip,
-            server_ip=server_ip,
-            client_port=client_port,
-            server_port=server_port,
-        )
-        flow_states[key] = state
-        return state
-
-    def _record_banner(state: _FlowState, text: str) -> None:
-        banner = text.strip()
-        if banner:
-            counter_inc(banner_counts, banner)
-            for match in HOSTNAME_RE.findall(banner):
-                counter_inc(host_counts, match.lower())
-            tokens = re.split(r"[;()]", banner)
-            for token in tokens:
-                token = token.strip()
-                if not token:
-                    continue
-                if re.search(
-                    r"ftp|ftpd|proftpd|vsftpd|filezilla|serv-u|pure-ftpd",
-                    token,
-                    re.IGNORECASE,
-                ):
-                    counter_inc(server_software, token)
-
-    def _record_mac(pkt) -> None:
-        if Ether is None:
-            return
-        try:
-            if Ether in pkt:
-                src_mac = getattr(pkt[Ether], "src", None)
-                dst_mac = getattr(pkt[Ether], "dst", None)
-                if src_mac and IP is not None and IP in pkt:
-                    setdict_add(
-                        mac_addresses,
-                        str(pkt[IP].src),
-                        str(src_mac),
-                        max_values=MAX_FTP_UNIQUE,
-                    )
-                if dst_mac and IP is not None and IP in pkt:
-                    setdict_add(
-                        mac_addresses,
-                        str(pkt[IP].dst),
-                        str(dst_mac),
-                        max_values=MAX_FTP_UNIQUE,
-                    )
-        except Exception:
-            return
-
-    def _handle_response(
-        state: _FlowState, response: tuple[str, str, str], ts: Optional[float]
-    ) -> None:
-        code, sep, msg = response
-        counter_inc(response_counts, code)
-        counter_inc(server_counts, state.server_ip)
-        counter_inc(server_ports, state.server_port)
-        setdict_add(
-            client_servers_seen,
-            state.client_ip,
-            state.server_ip,
-            max_values=MAX_FTP_UNIQUE,
-        )
-        counter_inc(client_server_commands, (state.client_ip, state.server_ip), 0)
-
-        if code == "220":
-            if sep == "-":
-                state.banner_active = True
-                state.banner_lines.append(msg)
-            else:
-                if state.banner_active:
-                    state.banner_lines.append(msg)
-                    banner_text = " ".join(state.banner_lines)
-                    _record_banner(state, banner_text)
-                    state.banner_lines = []
-                    state.banner_active = False
-                else:
-                    _record_banner(state, msg)
-
-        if code == "215" and msg:
-            counter_inc(system_types, msg.strip())
-
-        if code == "211":
-            if sep == "-":
-                state.feat_active = True
-                if msg:
-                    state.feat_lines.append(msg)
-            else:
-                if state.feat_active:
-                    if msg:
-                        state.feat_lines.append(msg)
-                    for feat in state.feat_lines:
-                        feat = feat.strip()
-                        if feat:
-                            counter_inc(feature_counts, feat)
-                    state.feat_lines = []
-                    state.feat_active = False
-                elif msg:
-                    counter_inc(feature_counts, msg.strip())
-
-        pair = (state.client_ip, state.server_ip)
-        if code in {"530", "430", "421"}:
-            counter_inc(client_server_failures, pair)
-            login_attempts[pair]["fails"] = int(login_attempts[pair]["fails"]) + 1
-
-        if code in {"230"}:
-            login_attempts[pair]["success"] = int(login_attempts[pair]["success"]) + 1
-
-        if state.pending_pasv and code == "227":
-            parsed = _parse_pasv_response(msg)
-            if parsed:
-                host, port = parsed
-                state.last_data_host = host
-                state.last_data_port = port
-                state.pending_pasv = False
-                if host and host != state.server_ip:
-                    detections.append(
-                        {
-                            "severity": "medium",
-                            "summary": "FTP PASV host mismatch",
-                            "details": f"Server {state.server_ip} offered PASV host {host}:{port}",
-                            "source": "FTP",
-                        }
-                    )
-
-        if state.pending_pasv and code == "229":
-            port = _parse_epsv_response(msg)
-            if port:
-                state.last_data_host = state.server_ip
-                state.last_data_port = port
-                state.pending_pasv = False
-
-        if code in {"150", "125"} and state.pending_data_cmd:
-            data_expectations.append(
-                {
-                    "client_ip": state.client_ip,
-                    "server_ip": state.server_ip,
-                    "data_host": state.last_data_host,
-                    "data_port": state.last_data_port,
-                    "direction": "upload"
-                    if state.pending_data_cmd in {"STOR", "APPE"}
-                    else "download",
-                    "filename": state.pending_filename,
-                    "command": state.pending_data_cmd,
-                    "ts": ts,
-                }
-            )
-            state.pending_data_cmd = None
-            state.pending_filename = None
-
-    def _handle_command(
-        state: _FlowState, line: str, ts: Optional[float], packet_number: int
-    ) -> None:
-        command = line.split(" ", 1)[0].upper()
-        arg = line[len(command) :].strip() if len(line) > len(command) else ""
-        counter_inc(command_counts, command)
-        counter_inc(client_counts, state.client_ip)
-        setdict_add(
-            client_servers_seen,
-            state.client_ip,
-            state.server_ip,
-            max_values=MAX_FTP_UNIQUE,
-        )
-        counter_inc(client_server_commands, (state.client_ip, state.server_ip))
-        pair = (state.client_ip, state.server_ip)
-
-        if command == "NOOP" and ts is not None:
-            state.noop_times.append(ts)
-            if len(state.noop_times) > 30:
-                state.noop_times = state.noop_times[-30:]
-
-        if command == "USER":
-            user = arg.strip()
-            if user:
-                state.last_user = user
-                counter_inc(user_counts, user)
-                login_attempts[pair]["attempts"] = int(login_attempts[pair]["attempts"]) + 1
-                login_attempts[pair]["users"].add(user)
-                setdict_add(
-                    username_servers,
-                    user,
-                    state.server_ip,
-                    max_values=MAX_FTP_UNIQUE,
-                )
-                if user.lower() in {"anonymous", "ftp"}:
-                    detections.append(
-                        {
-                            "severity": "medium",
-                            "summary": "Anonymous FTP login observed",
-                            "details": f"{state.client_ip} -> {state.server_ip} USER {user}",
-                            "source": "FTP",
-                        }
-                    )
-
-        if command == "PASS":
-            password = arg.strip()
-            if password:
-                state.last_pass = password
-                counter_inc(password_counts, password)
-                credential_hits.append(
-                    FtpCredential(
-                        client_ip=state.client_ip,
-                        server_ip=state.server_ip,
-                        username=state.last_user,
-                        password=password,
-                        packet_number=packet_number,
-                        ts=ts,
-                    )
-                )
-                # Every credential pair is captured in credential_hits;
-                # emit the detection once per flow so a brute-force run
-                # (e.g. 1,400 PASS attempts) doesn't produce one HIGH
-                # finding per attempt. Attempt volume surfaces via
-                # password_counts and the auth-failure heuristics.
-                if pair not in cleartext_cred_seen:
-                    cleartext_cred_seen.add(pair)
-                    cleartext_logins.append((state.client_ip, state.server_ip, state.last_user or "-"))
-
-        if command == "HOST" and arg:
-            counter_inc(host_counts, arg.lower())
-
-        if command == "AUTH" and arg.upper().startswith("TLS"):
-            detections.append(
-                {
-                    "severity": "info",
-                    "summary": "FTP TLS upgrade requested",
-                    "details": f"{state.client_ip} -> {state.server_ip} AUTH {arg}",
-                    "source": "FTP",
-                }
-            )
-
-        if command in {"PASV", "EPSV"}:
-            state.pending_pasv = True
-
-        if command == "PORT" and arg:
-            parsed = _parse_port_command(arg)
-            if parsed:
-                host, port = parsed
-                state.last_data_host = host
-                state.last_data_port = port
-                if host and host != state.client_ip:
-                    detections.append(
-                        {
-                            "severity": "high",
-                            "summary": "FTP PORT bounce/FXP attempt",
-                            "details": f"{state.client_ip} requested PORT {host}:{port} (server {state.server_ip})",
-                            "source": "FTP",
-                        }
-                    )
-
-        if command == "EPRT" and arg:
-            parsed = _parse_eprt_command(arg)
-            if parsed:
-                host, port = parsed
-                state.last_data_host = host
-                state.last_data_port = port
-                if host and host != state.client_ip:
-                    detections.append(
-                        {
-                            "severity": "high",
-                            "summary": "FTP EPRT bounce/FXP attempt",
-                            "details": f"{state.client_ip} requested EPRT {host}:{port} (server {state.server_ip})",
-                            "source": "FTP",
-                        }
-                    )
-
-        if command in FTP_DATA_COMMANDS:
-            state.pending_data_cmd = command
-            state.pending_filename = _extract_filename(arg)
-            if state.pending_filename and (
-                "../" in state.pending_filename or "..\\" in state.pending_filename
-            ):
-                detections.append(
-                    {
-                        "severity": "high",
-                        "summary": "FTP directory traversal attempt",
-                        "details": f"{state.client_ip} -> {state.server_ip} {command} {state.pending_filename}",
-                        "source": "FTP",
-                    }
-                )
-            # Executable/script transfers over cleartext FTP are a common
-            # malware-staging / tool-drop pattern (RETR = pull to victim,
-            # STOR = push to a drop server). Flag the dangerous types.
-            if state.pending_filename and command in {"RETR", "STOR", "APPE"}:
-                ext = state.pending_filename.rsplit(".", 1)[-1].lower()
-                if "." in state.pending_filename and ext in _FTP_RISKY_EXTS:
-                    direction = "download" if command == "RETR" else "upload"
-                    detections.append(
-                        {
-                            "severity": "warning",
-                            "summary": "Executable/script transfer over FTP",
-                            "details": (
-                                f"{state.client_ip} -> {state.server_ip} "
-                                f"{command} {state.pending_filename} "
-                                f"({direction} of .{ext}) — possible "
-                                "malware staging / tool drop over cleartext."
-                            ),
-                            "source": "FTP",
-                        }
-                    )
-
-        if command == "SITE":
-            subcmd = arg.split(" ", 1)[0].upper() if arg else ""
-            if subcmd in SUSPICIOUS_SITE_SUBCMDS:
-                counter_inc(suspicious_commands, subcmd)
-                detections.append(
-                    {
-                        "severity": "high",
-                        "summary": "Suspicious FTP SITE command",
-                        "details": f"{state.client_ip} -> {state.server_ip} SITE {arg}",
-                        "source": "FTP",
-                    }
-                )
-
-    def _mark_window(ts: Optional[float]) -> None:
-        nonlocal first_seen, last_seen
-        if ts is None:
-            return
-        if first_seen is None or ts < first_seen:
-            first_seen = ts
-        if last_seen is None or ts > last_seen:
-            last_seen = ts
-
+def analyze_ftp(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> FtpSummary:
+    summary = FtpSummary(path)
+    reader, flows = FtpSessions(), _DataFlows()
+    reader.data_ports.add(_BACKDOOR_PORT)
     try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            total_packets += 1
-            pkt_len = packet_length(pkt)
-            total_bytes += pkt_len
-            ts = safe_float(getattr(pkt, "time", None))
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            summary.total_packets += 1
+            segment = transport_of(pkt)
+            if segment is None or not segment[0] or not (segment[7] or segment[8] or segment[6] & 0x02):
                 continue
-
-            if type(pkt) is LitePacket:
-                # A record without a TCP payload is dropped from its bytes,
-                # after the MAC bookkeeping _record_mac does for every packet.
-                macs = _lite_macs(pkt, src_ip, dst_ip)
-                if macs is not None and _lite_no_tcp_payload(pkt):
-                    for ip_value, mac in macs:
-                        setdict_add(mac_addresses, ip_value, mac, max_values=MAX_FTP_UNIQUE)
+            _is_tcp, src, dst, sport, dport, seq, flags, data, lost = segment
+            number, ts = frame_number(pkt, summary.total_packets), safe_float(getattr(pkt, "time", None))
+            if (sport in reader.data_ports or dport in reader.data_ports) and not reader.knows(src, dst, sport, dport):
+                flows.feed((src, dst, sport, dport), seq, flags, data, lost, (number, ts))
+                if not {sport, dport} & CONTROL_PORTS:
                     continue
-                pkt = pkt.materialize()
+            if reader.waiting and flags & 0x10:
+                reader.acknowledged(src, dst, sport, dport, tcp_ack_of(pkt) or 0)
+            reader.feed(src, dst, sport, dport, seq, data, lost=lost, flags=flags, packet=number, ts=ts)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        summary.errors.append(f"{type(exc).__name__}: {exc}")
+    sessions = reader.finish()
+    flows.finish()
+    _Judge(summary, flows).finish(sessions)
+    summary.session_count = len(sessions)
+    for session in sessions:
+        summary.ftp_packets += session.packets
+        summary.ftp_bytes += session.size
+        summary.reply_counts.update(session.codes)
+        _seen(summary, session.first, session.last)
+    for (_src, _dst, sport, dport, _n), carried in flows.flows.items():
+        summary.data_bytes += carried.size if _BACKDOOR_PORT not in (sport, dport) else 0
+    if reader.full:
+        summary.errors.append("More FTP sessions than are read: the later ones are missing.")
+    if flows.full:
+        summary.errors.append(f"Only the first {_MAX_CONNECTIONS:,} data connections are read (PCAPPER_MAX_FTP_DATA_CONNECTIONS).")
+    return summary
 
-            _record_mac(pkt)
-
-            tcp = pkt.getlayer(TCP)
-            if tcp is None:
-                continue
-            try:
-                sport = int(tcp.sport)
-                dport = int(tcp.dport)
-            except Exception:
-                continue
-
-            flow_key = (src_ip, dst_ip, sport, dport)
-
-            ip_layer = pkt.getlayer(IP) if IP is not None else None
-            if ip_layer is None and IPv6 is not None:
-                ip_layer = pkt.getlayer(IPv6)
-            payload = _tcp_payload_bytes(ip_layer, tcp)
-            if not payload:
-                continue
-            if flow_key in tcp_flow_bytes or len(tcp_flow_bytes) < MAX_FTP_UNIQUE:
-                tcp_flow_bytes[flow_key] += len(payload)
-                if ts is not None:
-                    if flow_key not in tcp_flow_first:
-                        tcp_flow_first[flow_key] = ts
-                    tcp_flow_last[flow_key] = ts
-            elif not flow_tracking_limit_reported:
-                errors.append(
-                    "FTP data-flow tracking limit reached; additional flows "
-                    "are excluded from transfer accounting."
-                )
-                flow_tracking_limit_reported = True
-
-            text = decode_payload(payload, encoding="latin-1")
-            if not text:
-                continue
-
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            if not lines:
-                continue
-
-            on_control_port = sport in FTP_CONTROL_PORTS or dport in FTP_CONTROL_PORTS
-            ftp_seen = False
-            for line in lines:
-                response = _parse_ftp_response(line)
-                is_response = response is not None
-                command = "" if is_response else line.split(" ", 1)[0].upper()
-                if not is_response and command not in FTP_COMMANDS:
-                    # Continuation of a multi-line banner / FEAT block, on a
-                    # flow already known to be FTP.
-                    state = flow_states.get(_infer_flow_key(src_ip, dst_ip, sport, dport, True))
-                    if state is not None and state.confirmed:
-                        if state.banner_active:
-                            state.banner_lines.append(line)
-                        if state.feat_active:
-                            state.feat_lines.append(line)
-                    continue
-
-                key = _infer_flow_key(src_ip, dst_ip, sport, dport, is_response)
-                if key not in flow_states and len(flow_states) >= MAX_FTP_UNIQUE:
-                    if not flow_state_limit_reported:
-                        errors.append(
-                            "FTP control-flow state limit reached; additional "
-                            "sessions are not decoded."
-                        )
-                        flow_state_limit_reported = True
-                    continue
-                state = _register_flow_state(key)
-
-                if not state.confirmed:
-                    if on_control_port or _confirms_ftp(is_response, response, command):
-                        state.confirmed = True
-                        replayed_packets: set[int] = set()
-                        for d_response, d_line, d_ts, d_pkt_no, d_len in state.deferred:
-                            if d_pkt_no not in replayed_packets:
-                                replayed_packets.add(d_pkt_no)
-                                ftp_packets += 1
-                                ftp_bytes += d_len
-                                _mark_window(d_ts)
-                            if d_response is not None:
-                                _handle_response(state, d_response, d_ts)
-                            else:
-                                _handle_command(state, d_line, d_ts, d_pkt_no)
-                        state.deferred = []
-                    else:
-                        if len(state.deferred) < _MAX_DEFERRED_LINES:
-                            state.deferred.append(
-                                (response, line, ts, total_packets, len(payload))
-                            )
-                        continue
-
-                if not ftp_seen:
-                    ftp_packets += 1
-                    ftp_bytes += len(payload)
-                    ftp_seen = True
-                    _mark_window(ts)
-
-                if is_response:
-                    _handle_response(state, response, ts)
-                else:
-                    _handle_command(state, line, ts, total_packets)
-
-    except Exception as exc:
-        errors.append(f"{type(exc).__name__}: {exc}")
-
-    used_data_flows: set[tuple[str, str, int, int]] = set()
-    for expected in data_expectations:
-        client_ip = expected.get("client_ip")
-        server_ip = expected.get("server_ip")
-        data_host = expected.get("data_host") or server_ip
-        data_port = expected.get("data_port")
-        if not data_port:
-            continue
-        matched_bytes = 0
-        matched_first = None
-        matched_last = None
-        for flow_key, bytes_count in tcp_flow_bytes.items():
-            src, dst, sport, dport = flow_key
-            if flow_key in used_data_flows:
-                continue
-            if data_port not in (sport, dport):
-                continue
-            if data_host and data_host not in (src, dst):
-                continue
-            if client_ip and client_ip not in (src, dst):
-                continue
-            if server_ip and server_ip not in (src, dst):
-                continue
-            matched_bytes += bytes_count
-            matched_first = tcp_flow_first.get(flow_key, matched_first)
-            matched_last = tcp_flow_last.get(flow_key, matched_last)
-            used_data_flows.add(flow_key)
-
-        if matched_bytes > 0:
-            transfers.append(
-                FtpTransfer(
-                    client_ip=client_ip or "-",
-                    server_ip=server_ip or "-",
-                    direction=expected.get("direction", "unknown"),
-                    filename=expected.get("filename"),
-                    bytes=matched_bytes,
-                    data_host=data_host,
-                    data_port=data_port,
-                    first_seen=matched_first,
-                    last_seen=matched_last,
-                    command=expected.get("command"),
-                )
-            )
-
-    for flow_key, bytes_count in tcp_flow_bytes.items():
-        src, dst, sport, dport = flow_key
-        if flow_key in used_data_flows:
-            continue
-        if sport in FTP_DATA_PORTS or dport in FTP_DATA_PORTS:
-            transfers.append(
-                FtpTransfer(
-                    client_ip=src,
-                    server_ip=dst,
-                    direction="data",
-                    filename=None,
-                    bytes=bytes_count,
-                    data_host=dst if dport in FTP_DATA_PORTS else src,
-                    data_port=dport if dport in FTP_DATA_PORTS else sport,
-                    first_seen=tcp_flow_first.get(flow_key),
-                    last_seen=tcp_flow_last.get(flow_key),
-                    command=None,
-                )
-            )
-
-    # A cleartext login per flow, graded by what the server said: a guess
-    # that failed is exposure (the attempted password may be real elsewhere);
-    # one it accepted is a live credential.
-    for client_ip, server_ip, user in cleartext_logins:
-        stats = login_attempts.get((client_ip, server_ip)) or {}
-        worked = int(stats.get("success", 0) or 0)
-        detections.append(
-            {
-                "severity": "high" if worked else "warning",
-                "summary": "FTP cleartext credentials observed",
-                "details": (
-                    f"{client_ip} -> {server_ip} USER {user}: "
-                    + (f"{worked} login(s) accepted -- a live password in the clear"
-                       if worked else "the server refused it")
-                    + " (--creds lists every pair)."
-                ),
-                "source": "FTP",
-                # An accepted login is a valid account in use; a refused one is
-                # the exposure of what was typed.
-                "mitre": "T1078" if worked else "T1040",
-                "src": client_ip,
-                "dst": server_ip,
-            }
-        )
-
-    for (client_ip, server_ip), stats in login_attempts.items():
-        fails = int(stats["fails"])
-        success = int(stats["success"])
-        user_count = len(stats["users"])
-        if fails >= 10 and user_count >= 5:
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "FTP password spraying suspected",
-                    "details": f"{client_ip} -> {server_ip} failed logins: {fails} (distinct users: {user_count})"
-                    + (f", {success} succeeded" if success else ""),
-                    "source": "FTP",
-                    "mitre": "T1110.003",
-                    "src": client_ip,
-                    "dst": server_ip,
-                }
-            )
-        elif fails >= 10:
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "FTP brute-force suspected",
-                    "details": f"{client_ip} -> {server_ip} failed logins: {fails} (users: {user_count})"
-                    + (f", then {success} succeeded: the guess that worked is in the credential list" if success
-                       else ", none succeeded"),
-                    "source": "FTP",
-                    "mitre": "T1110.001",
-                    "src": client_ip,
-                    "dst": server_ip,
-                }
-            )
-
-    for client_ip, servers in client_servers_seen.items():
-        if len(servers) >= 20:
-            detections.append(
-                {
-                    "severity": "medium",
-                    "summary": "FTP scanning/probing suspected",
-                    "details": f"{client_ip} touched {len(servers)} FTP servers",
-                    "source": "FTP",
-                }
-            )
-
-    for user, servers in username_servers.items():
-        if len(servers) >= 10:
-            detections.append(
-                {
-                    "severity": "medium",
-                    "summary": "FTP credential reuse across servers",
-                    "details": f"Username {user} observed on {len(servers)} servers",
-                    "source": "FTP",
-                }
-            )
-
-    for state in flow_states.values():
-        times = state.noop_times
-        if len(times) >= 6:
-            intervals = [b - a for a, b in zip(times, times[1:]) if b > a]
-            if intervals:
-                mean = sum(intervals) / len(intervals)
-                if mean > 0:
-                    variance = sum((i - mean) ** 2 for i in intervals) / len(intervals)
-                    std = variance**0.5
-                    if mean > 5 and (std / mean) < 0.2:
-                        detections.append(
-                            {
-                                "severity": "medium",
-                                "summary": "FTP beaconing-like keepalive pattern",
-                                "details": f"{state.client_ip} -> {state.server_ip} NOOP interval ~{mean:.1f}s",
-                                "source": "FTP",
-                            }
-                        )
-
-    for transfer in transfers:
-        if (
-            transfer.direction == "upload"
-            and transfer.bytes >= 10_000_000
-            and _is_public_ip(transfer.server_ip)
-        ):
-            detections.append(
-                {
-                    "severity": "high",
-                    "summary": "FTP possible data exfiltration",
-                    "details": f"{transfer.client_ip} uploaded {transfer.bytes} bytes to {transfer.server_ip}",
-                    "source": "FTP",
-                }
-            )
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    enriched = _build_ftp_enrichment(
-        transfers=transfers,
-        detections=detections,
-        login_attempts=login_attempts,
-        client_servers_seen=client_servers_seen,
-        username_servers=username_servers,
-        data_expectations=data_expectations,
-    )
-
-    checks = enriched["deterministic_checks"]
-    if checks.get("ftp_exfiltration_signal"):
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "Deterministic FTP exfiltration signals",
-                "details": "; ".join(checks.get("ftp_exfiltration_signal", [])[:3]),
-                "source": "FTP",
-            }
-        )
-    if checks.get("data_channel_integrity"):
-        detections.append(
-            {
-                "severity": "medium",
-                "summary": "FTP control/data integrity anomalies",
-                "details": "; ".join(checks.get("data_channel_integrity", [])[:3]),
-                "source": "FTP",
-            }
-        )
-    # (The deterministic brute-force/spray check restated the finding above.)
-
-    return FtpSummary(
-        path=path,
-        total_packets=total_packets,
-        ftp_packets=ftp_packets,
-        total_bytes=total_bytes,
-        ftp_bytes=ftp_bytes,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        command_counts=command_counts,
-        response_counts=response_counts,
-        user_counts=user_counts,
-        password_counts=password_counts,
-        host_counts=host_counts,
-        banner_counts=banner_counts,
-        server_software=server_software,
-        system_types=system_types,
-        feature_counts=feature_counts,
-        suspicious_commands=suspicious_commands,
-        mac_addresses={key: set(value) for key, value in mac_addresses.items()},
-        credential_hits=credential_hits,
-        transfers=sorted(transfers, key=lambda item: item.bytes, reverse=True),
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        deterministic_checks=enriched["deterministic_checks"],
-        sequence_violations=enriched["sequence_violations"],
-        control_data_integrity=enriched["control_data_integrity"],
-        auth_abuse_profiles=enriched["auth_abuse_profiles"],
-        exfil_profiles=enriched["exfil_profiles"],
-        lateral_clusters=enriched["lateral_clusters"],
-        host_attack_paths=enriched["host_attack_paths"],
-        incident_clusters=enriched["incident_clusters"],
-        campaign_indicators=enriched["campaign_indicators"],
-        benign_context=enriched["benign_context"],
-    )

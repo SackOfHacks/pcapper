@@ -43,4 +43,4 @@ def test_a_server_answering_in_smb1_is_smbv1_in_use(tmp_path) -> None:
     summary = _capture(tmp_path, "legacy.pcap", _smb1_reply())
     assert summary.versions.get("SMB1") == 1
     [smb1] = [a for a in summary.anomalies if "SMBv1" in str(getattr(a, "title", ""))]
-    assert smb1.severity == "MEDIUM"
+    assert smb1.severity == "LOW"

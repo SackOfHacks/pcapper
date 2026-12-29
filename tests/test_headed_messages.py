@@ -1,0 +1,66 @@
+"""Messages with a first line, headers and a body, as winrm.py and voip.py
+read them from connections."""
+
+from __future__ import annotations
+
+import re
+
+from pcapper.headed_messages import HeadedMessages, read_message
+from pcapper.tcp_order import Directions
+
+_OPENS = re.compile(rb"HTTP/1\.1 |POST ").match
+_HEAD = b"POST /a HTTP/1.1\r\nHost: one\r\n"
+
+
+def _read(*segments: tuple[int, bytes], acknowledged: int = 0) -> list:
+    streams = Directions(lambda: HeadedMessages(_OPENS))
+    out = []
+    for number, (seq, data) in enumerate(segments):
+        out += streams.feed("a", seq, data, 0, number)
+    return out + (list(streams.acknowledged("a", acknowledged)) if acknowledged else []) + list(streams.finish())
+
+
+def test_a_datagram_is_one_message() -> None:
+    message = read_message(b"\r\nPOST /a HTTP/1.1\r\nSubject: a very\r\n  long one\r\nVia: x\r\nVia: y\r\n\r\nbody", 7)
+    assert message.first_line == "POST /a HTTP/1.1" and message.get("subject") == "a very long one"
+    assert message.all("via") == ["x", "y"] and message.get("none", "via") == "x" and message.body == b"body" and message.origin == 7
+
+
+def test_messages_are_put_together_from_segments() -> None:
+    whole = _HEAD + b"Content-Length: 5\r\n\r\nfirst" + _HEAD + b"\r\n" + b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n"
+    for size in (1, 7, 64, len(whole)):
+        found = _read(*((at, whole[at : at + size]) for at in range(0, len(whole), size)))
+        assert [(m.first_line.split()[0], m.body, m.whole) for m in found] == [("POST", b"first", True), ("POST", b"", True),
+            ("HTTP/1.1", b"abcde", True)]
+    assert found[0].origin == 0
+
+
+def test_the_order_of_the_packets_does_not_matter() -> None:
+    whole = _HEAD + b"Content-Length: 6\r\n\r\nabcdef"
+    parts = [(at, whole[at : at + 20]) for at in range(0, len(whole), 20)]
+    assert [m.body for m in _read(parts[0], *reversed(parts[1:]))] == [b"abcdef"]
+
+
+def test_a_gap_leaves_the_message_marked_as_not_whole() -> None:
+    whole = _HEAD + b"Content-Length: 30\r\n\r\n" + b"x" * 30
+    body_at = len(whole) - 30
+    found = _read((0, whole[: body_at + 10]), (body_at + 20, whole[body_at + 20 :]), acknowledged=len(whole))
+    assert [(m.first_line, len(m.body), m.whole) for m in found] == [("POST /a HTTP/1.1", 20, False)]
+
+
+def test_what_is_no_message_is_left_out() -> None:
+    assert _read((0, b"\x16\x03\x01 not a message"), (18, b"nor this")) == []
+
+
+def test_a_message_after_bytes_of_another_kind_is_found() -> None:
+    assert [m.first_line for m in _read((0, b"end of a body"), (13, _HEAD + b"\r\n"))] == ["POST /a HTTP/1.1"]
+
+
+def test_messages_that_have_no_body_in_spite_of_their_headers() -> None:
+    size = b"Content-Length: 9\r\n\r\n"
+    after = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"
+    for code in (b"204 No Content", b"304 Not Modified", b"100 Continue"):
+        assert [m.body for m in _read((0, b"HTTP/1.1 " + code + b"\r\n" + size + after))] == [b"", b"ab"]
+    asked = iter([True, False])
+    streams = Directions(lambda: HeadedMessages(_OPENS, lambda _message: next(asked)))
+    assert [m.body for m in streams.feed("a", 0, b"HTTP/1.1 200 OK\r\n" + size + after, 0, 0)] == [b"", b"ab"]

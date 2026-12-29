@@ -1,739 +1,402 @@
+"""Syslog: the devices that send their logs, what kinds of messages they send,
+and what those prove: logons taken and refused, commands given on the devices,
+connections that a firewall stopped, logs that were cleared."""
+
 from __future__ import annotations
 
-from .textscan import SuffixedRun
-from .utils import is_public_ip as _is_public_ip, packet_length, extract_ascii_strings as _extract_ascii_strings
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
+from . import syslog_text
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .syslog_text import LEVELS, LogLine, Saying
+from .tcp_order import SEQ, Directions, Messages, Piece
+from .utils import env_int, is_outside, is_valid_ip, memoize_analysis, plural, safe_float, some, text_of, transport_of
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Raw = None  # type: ignore
-
-
-SYSLOG_UDP_PORTS = {514, 5514}
-SYSLOG_TCP_PORTS = {514, 601, 6514}
-SYSLOG_PORTS = SYSLOG_UDP_PORTS | SYSLOG_TCP_PORTS
-MAX_MESSAGES = 2000
-MAX_MESSAGE_CHARS = 1024
-_PRI_RE = re.compile(rb"^<\d{1,3}>")
-
-SYSLOG_PRI_RE = re.compile(r"^<(\d{1,3})>")
-SYSLOG_5424_RE = re.compile(
-    r"^<(\d{1,3})>(\d)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$"
-)
-SYSLOG_3164_RE = re.compile(
-    r"^<(\d{1,3})>([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s*(.*)$"
-)
-# rsyslog's high-precision template: an RFC 3339 timestamp in the RFC 3164
-# layout (no version field).
-SYSLOG_3339_RE = re.compile(r"^<(\d{1,3})>(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s*(.*)$")
-# The RFC 3164 TAG that starts the MSG part: "sshd[1234]: text", "su: text".
-SYSLOG_TAG_RE = re.compile(r"^([A-Za-z0-9_./@-]{1,48})(?:\[([^\]\s]{1,16})\])?:\s*(.*)$", re.DOTALL)
-
-FACILITY_NAMES = {
-    0: "kernel",
-    1: "user",
-    2: "mail",
-    3: "daemon",
-    4: "auth",
-    5: "syslog",
-    6: "lpr",
-    7: "news",
-    8: "uucp",
-    9: "clock",
-    10: "authpriv",
-    11: "ftp",
-    12: "ntp",
-    13: "audit",
-    14: "alert",
-    15: "clock2",
-    16: "local0",
-    17: "local1",
-    18: "local2",
-    19: "local3",
-    20: "local4",
-    21: "local5",
-    22: "local6",
-    23: "local7",
-}
-
-SEVERITY_NAMES = {
-    0: "Emergency",
-    1: "Alert",
-    2: "Critical",
-    3: "Error",
-    4: "Warning",
-    5: "Notice",
-    6: "Informational",
-    7: "Debug",
-}
-
-SUSPICIOUS_PATTERNS = [
-    (re.compile(r"failed\s+password", re.IGNORECASE), "Authentication failure"),
-    (re.compile(r"invalid\s+user", re.IGNORECASE), "Invalid user attempts"),
-    (re.compile(r"authentication\s+failure", re.IGNORECASE), "Authentication failure"),
-    (
-        re.compile(r"sudo:\s+authentication\s+failure", re.IGNORECASE),
-        "Privileged auth failure",
-    ),
-    (
-        re.compile(r"session\s+opened|session\s+closed", re.IGNORECASE),
-        "Auth session activity",
-    ),
-    (re.compile(r"accepted\s+password", re.IGNORECASE), "Password login accepted"),
-    (re.compile(r"root\s+login|root\s+user", re.IGNORECASE), "Root login activity"),
-    (re.compile(r"useradd|usermod|passwd\s+", re.IGNORECASE), "Account management"),
-    (re.compile(r"\bnmap\b|\bmasscan\b|\bsqlmap\b", re.IGNORECASE), "Recon tooling"),
-    (re.compile(r"wget\s+http|curl\s+http", re.IGNORECASE), "Download tooling"),
-    (
-        re.compile(r"powershell|cmd\.exe|/bin/(sh|bash)", re.IGNORECASE),
-        "Command execution",
-    ),
-    # Word-boundaried: bare "SSH-2.0" banners, "MalwareBytes" / "anti-ransomware
-    # service" / "beacon frame" log lines were firing as malware indicators.
-    (
-        re.compile(r"\bransomware?\b|\bmalware\b|\bc2\b|\bbeacon(?:ing)?\b", re.IGNORECASE),
-        "Malware indicator",
-    ),
-    # Anti-forensics / log tampering (ATT&CK T1070 Indicator Removal) — clearing
-    # audit logs or stopping the logging daemon is a high-value IR signal.
-    (
-        re.compile(
-            r"(audit\s+log|event\s+log|security\s+log|the\s+audit\s+log)\s+(was\s+)?cleared",
-            re.IGNORECASE,
-        ),
-        "Log cleared (anti-forensics)",
-    ),
-    (
-        re.compile(r"\beventid[=:\s]+1102\b|\b1102\b.*log\s+cleared", re.IGNORECASE),
-        "Windows Security log cleared (EventID 1102)",
-    ),
-    (
-        re.compile(
-            r"auditd.{0,256}(halt|stopp|exiting)|stopping\s+(rsyslog|systemd-journald|auditd)|"
-            r"audit.{0,256}daemon.{0,256}(stop|disabl)",
-            re.IGNORECASE,
-        ),
-        "Logging daemon stopped (anti-forensics)",
-    ),
-    (
-        re.compile(r"history\s+-c|unset\s+HISTFILE|HISTSIZE=0", re.IGNORECASE),
-        "Shell history cleared (anti-forensics)",
-    ),
-]
-
-FILE_NAME_RE = SuffixedRun(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
-    r"\.(?:exe|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
-    re.IGNORECASE,
-)
+MAX_MESSAGES = env_int("PCAPPER_MAX_SYSLOG_MESSAGES", 5_000, minimum=100)
+MAX_ROWS = env_int("PCAPPER_MAX_SYSLOG_ROWS", 20_000, minimum=100)
+_COLLECTORS = frozenset({514, 5514})  # UDP ports where every text counts; elsewhere a message needs a header
+_STREAMS = frozenset({514, 601, 1468, 5514})
+_LONGEST = 1_024  # characters that are kept of a message
+_GUESSES, _SPRAYED = 10, 5  # as for the passwords that travel in clear
+_NUMBERS = re.compile(r"0x[0-9a-fA-F]+|\b(?=[0-9a-f]*\d)[0-9a-f]{6,}\b|\d+")
+_COUNTED = re.compile(rb"(\d{1,5}) (?=<\d{1,3}>)")
+_OPENS = re.compile(rb"<\d{1,3}>")
+_BEGUN = re.compile(rb"\d{1,5}(?: (?:<\d{0,3})?)?")
 
 
-@dataclass(frozen=True)
-class SyslogConversation:
-    client_ip: str
-    server_ip: str
-    protocol: str
-    server_port: int
-    packets: int
-    bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-
-
-@dataclass(frozen=True)
-class SyslogArtifact:
-    kind: str
-    detail: str
-    src: str
-    dst: str
-
-
-@dataclass(frozen=True)
-class SyslogAnomaly:
-    title: str
-    details: str
-    severity: str
-
-
-@dataclass(frozen=True)
-class SyslogSummary:
-    path: Path
-    total_packets: int
-    syslog_packets: int
-    total_bytes: int
-    total_messages: int
-    unique_clients: int
-    unique_servers: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    server_ports: Counter[int]
-    protocol_counts: Counter[str]
-    hostname_counts: Counter[str]
-    appname_counts: Counter[str]
-    procid_counts: Counter[str]
-    msgid_counts: Counter[str]
-    facility_counts: Counter[str]
-    severity_counts: Counter[str]
-    version_counts: Counter[str]
-    request_counts: Counter[str]
-    response_codes: Counter[str]
-    plaintext_strings: Counter[str]
-    file_artifacts: Counter[str]
-    conversations: list[SyslogConversation]
-    detections: list[dict[str, object]]
-    anomalies: list[SyslogAnomaly]
-    artifacts: list[SyslogArtifact]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    # The parsed messages in capture order (the first MAX_MESSAGES): time,
-    # sender, receiver, facility, severity, host, app and text.
-    messages: list[dict[str, object]] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "total_packets": self.total_packets,
-            "syslog_packets": self.syslog_packets,
-            "total_bytes": self.total_bytes,
-            "total_messages": self.total_messages,
-            "unique_clients": self.unique_clients,
-            "unique_servers": self.unique_servers,
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "server_ports": dict(self.server_ports),
-            "protocol_counts": dict(self.protocol_counts),
-            "hostname_counts": dict(self.hostname_counts),
-            "appname_counts": dict(self.appname_counts),
-            "procid_counts": dict(self.procid_counts),
-            "msgid_counts": dict(self.msgid_counts),
-            "facility_counts": dict(self.facility_counts),
-            "severity_counts": dict(self.severity_counts),
-            "version_counts": dict(self.version_counts),
-            "request_counts": dict(self.request_counts),
-            "response_codes": dict(self.response_codes),
-            "plaintext_strings": dict(self.plaintext_strings),
-            "file_artifacts": dict(self.file_artifacts),
-            "conversations": [
-                {
-                    "client_ip": conv.client_ip,
-                    "server_ip": conv.server_ip,
-                    "protocol": conv.protocol,
-                    "server_port": conv.server_port,
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                }
-                for conv in self.conversations
-            ],
-            "detections": list(self.detections),
-            "anomalies": [
-                {
-                    "title": item.title,
-                    "details": item.details,
-                    "severity": item.severity,
-                }
-                for item in self.anomalies
-            ],
-            "artifacts": [
-                {
-                    "kind": item.kind,
-                    "detail": item.detail,
-                    "src": item.src,
-                    "dst": item.dst,
-                }
-                for item in self.artifacts
-            ],
-            "errors": list(self.errors),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-            "messages": list(self.messages),
-        }
-
-
-def _lite_not_syslog(record: LitePacket) -> bool:
-    """True when the packet loop certainly drops the record, read from its
-    bytes: no TCP/UDP layer, or one off the syslog ports whose payload does
-    not open with a PRI. That payload -- ``bytes(pkt[Raw])``, else
-    ``bytes(transport.payload)`` -- runs from the payload's start on into any
-    Ethernet padding either way. Anything else is decided by the scapy path."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True
-    if l4 is UNSUPPORTED:
-        return False
-    sport, dport = l4[1], l4[2]
-    if dport in SYSLOG_PORTS or (sport in SYSLOG_PORTS and dport >= 1024):
-        return False
-    if l4[5] < 0:
-        return False  # scapy dissects the payload further: let it decide
-    return not _PRI_RE.match(record.original[l4[5] :])
-
-
-def is_text_message(message: str) -> bool:
-    """True when ``message`` reads as text: at least 85% printable ASCII
-    (tabs and line breaks included, trailing NULs ignored)."""
-    body = (message or "").rstrip("\x00\r\n ")
-    if not body:
-        return False
-    printable = sum(1 for ch in body if (" " <= ch < "\x7f") or ch in "\t\r\n")
-    return printable >= 0.85 * len(body)
-
-
-def _parse_syslog(text: str) -> dict[str, Optional[str]]:
-    match_5424 = SYSLOG_5424_RE.match(text)
-    if match_5424:
-        pri, version, timestamp, hostname, appname, procid, msgid, message = (
-            match_5424.groups()
-        )
-        return {
-            "pri": pri,
-            "version": version,
-            "timestamp": timestamp,
-            "hostname": hostname,
-            "appname": appname,
-            "procid": procid,
-            "msgid": msgid,
-            "message": message or "",
-        }
-
-    match_3164 = SYSLOG_3164_RE.match(text) or SYSLOG_3339_RE.match(text)
-    if match_3164:
-        pri, timestamp, hostname, message = match_3164.groups()
-        rest: str = message or ""
-        # RFC 3164 lets a sender omit HOSTNAME: then the token after the
-        # timestamp is already the TAG ("robin: Hello" or "sshd[42]: ...").
-        if SYSLOG_TAG_RE.match(hostname + (" " + rest if rest else "")) and (hostname.endswith(":") or "[" in hostname):
-            rest, hostname = f"{hostname} {rest}".strip(), None
-        appname = procid = None
-        tag = SYSLOG_TAG_RE.match(rest)
-        if tag:
-            appname, procid = tag.group(1), tag.group(2)
-        return {
-            "pri": pri,
-            "version": None,
-            "timestamp": timestamp,
-            "hostname": hostname,
-            "appname": appname,
-            "procid": procid,
-            "msgid": None,
-            "message": rest,
-        }
-
-    match_pri = SYSLOG_PRI_RE.match(text)
-    if match_pri:
-        return {
-            "pri": match_pri.group(1),
-            "version": None,
-            "timestamp": None,
-            "hostname": None,
-            "appname": None,
-            "procid": None,
-            "msgid": None,
-            "message": text,
-        }
-
-    return {
-        "pri": None,
-        "version": None,
-        "timestamp": None,
-        "hostname": None,
-        "appname": None,
-        "procid": None,
-        "msgid": None,
-        "message": text,
-    }
-
-
-@memoize_analysis
-def analyze_syslog(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> SyslogSummary:
-    errors: list[str] = []
-    if TCP is None and UDP is None:
-        errors.append(
-            "Scapy TCP/UDP layers unavailable; install scapy for syslog analysis."
-        )
-        return SyslogSummary(
-            path=path,
-            total_packets=0,
-            syslog_packets=0,
-            total_bytes=0,
-            total_messages=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            server_ports=Counter(),
-            protocol_counts=Counter(),
-            hostname_counts=Counter(),
-            appname_counts=Counter(),
-            procid_counts=Counter(),
-            msgid_counts=Counter(),
-            facility_counts=Counter(),
-            severity_counts=Counter(),
-            version_counts=Counter(),
-            request_counts=Counter(),
-            response_codes=Counter(),
-            plaintext_strings=Counter(),
-            file_artifacts=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=errors,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-
-    total_packets = 0
-    syslog_packets = 0
-    total_bytes = 0
-    total_messages = 0
-    messages: list[dict[str, object]] = []
+@dataclass
+class SyslogDevice:
+    sender: str
+    collector: str
+    names: Counter[str] = field(default_factory=Counter)  # that its messages give
+    programs: Counter[str] = field(default_factory=Counter)
+    levels: Counter[str] = field(default_factory=Counter)
+    message_count: int = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
 
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    server_ports: Counter[int] = Counter()
-    protocol_counts: Counter[str] = Counter()
 
-    hostname_counts: Counter[str] = Counter()
-    appname_counts: Counter[str] = Counter()
-    procid_counts: Counter[str] = Counter()
-    msgid_counts: Counter[str] = Counter()
-    facility_counts: Counter[str] = Counter()
-    severity_counts: Counter[str] = Counter()
-    version_counts: Counter[str] = Counter()
+@dataclass
+class SyslogMessage:
+    ts: Optional[float]
+    packet: int
+    sender: str
+    device: str
+    program: str
+    level: str
+    facility: str
+    logged: str  # the time by the device's clock
+    text: str
 
-    request_counts: Counter[str] = Counter()
-    response_codes: Counter[str] = Counter()
 
-    plaintext_strings: Counter[str] = Counter()
-    file_artifacts: Counter[str] = Counter()
-    artifacts: list[SyslogArtifact] = []
-    anomalies: list[SyslogAnomaly] = []
-    detections: list[dict[str, object]] = []
+@dataclass
+class SyslogKind:
+    """Messages that differ in their numbers only."""
 
-    conversations: dict[tuple[str, str, str, int], SyslogConversation] = {}
-    suspicious_counter: Counter[str] = Counter()
-    message_cache: set[str] = set()
+    sender: str
+    device: str
+    program: str
+    level: str
+    example: str
+    message_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class SyslogLogon:
+    sender: str
+    device: str
+    user: str
+    source: str
+    way: str
+    result: str  # accepted, refused
+    logon_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class SyslogAct:
+    """What somebody did on a device, by its own account."""
+
+    ts: Optional[float]
+    packet: int
+    sender: str
+    device: str
+    user: str
+    source: str
+    what: str
+    outcome: str = ""
+
+
+@dataclass
+class SyslogBlock:
+    sender: str
+    device: str
+    source: str
+    target: str
+    service: str
+    block_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class SyslogSummary:
+    path: Path
+    total_packets: int = 0
+    message_count: int = 0
+    other_count: int = 0  # packets for a collector that hold no text
+    levels: Counter[str] = field(default_factory=Counter)
+    facilities: Counter[str] = field(default_factory=Counter)
+    devices: list[SyslogDevice] = field(default_factory=list)
+    kinds: dict[str, SyslogKind] = field(default_factory=dict)
+    logons: list[SyslogLogon] = field(default_factory=list)
+    acts: list[SyslogAct] = field(default_factory=list)
+    blocks: list[SyslogBlock] = field(default_factory=list)
+    messages: list[SyslogMessage] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
+
+
+def is_text(data: bytes) -> bool:
+    """Whether a payload is a text: 85 of 100 characters printable, where only
+    those of ASCII count unless the whole is UTF-8."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return sum(32 <= byte < 127 or byte in b"\t\r\n" for byte in data) >= 0.85 * len(data)
+    return bool(text) and sum(char.isprintable() or char in "\t\r\n" for char in text) >= 0.85 * len(text)
+
+
+def _seen(row: Any, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)
+
+
+@dataclass
+class _Origin:
+    sender: str
+    collector: str
+    packet: int
+    ts: Optional[float]
+
+
+@dataclass
+class _Tries:
+    """The logons from one address at one device, in the order they came."""
+
+    device: str
+    refused: Counter[str] = field(default_factory=Counter)
+    accepted: list[tuple[str, _Origin]] = field(default_factory=list)  # after a refusal
+    first: Optional[_Origin] = None
+    ways: Counter[str] = field(default_factory=Counter)
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.devices: dict[tuple[str, str], SyslogDevice] = {}
+        self.kinds: dict[str, SyslogKind] = {}
+        self.logons: dict[tuple, SyslogLogon] = {}
+        self.blocks: dict[tuple, SyslogBlock] = {}
+        self.acts: list[SyslogAct] = []
+        self.messages: list[SyslogMessage] = []
+        self.levels: Counter[str] = Counter()
+        self.facilities: Counter[str] = Counter()
+        self.tries: dict[tuple[str, str, str], _Tries] = {}
+        self.told: list[tuple[str, Saying, _Origin, str]] = []  # what is a finding by itself
+        self.outside: dict[tuple[str, str], list] = {}
+        self.count = self.others = 0
+        self.full = False
+
+    def _row(self, rows: dict, key: Any, kind: type, *start: Any) -> Any:
+        row = rows.get(key)
+        if row is None:
+            row = kind(*start)
+            if len(rows) < MAX_ROWS:
+                rows[key] = row
+            else:
+                self.full = True
+        return row
+
+    def message(self, data: bytes, origin: _Origin, *, asked_for: bool) -> None:
+        """``asked_for`` when it went to a collector's port, where a message needs no header."""
+        data = data[:4 * _LONGEST].rstrip(b"\0\r\n ")
+        if not is_text(data):
+            self.others += asked_for
+            return
+        line = syslog_text.read(text_of(data))
+        if not asked_for and (line.level is None or not line.formal):
+            return
+        self.count += 1
+        level = LEVELS[line.level] if line.level is not None else "none given"
+        self.levels[level] += 1
+        if line.facility:
+            self.facilities[line.facility] += 1
+        device = self._row(self.devices, (origin.sender, origin.collector), SyslogDevice, origin.sender, origin.collector)
+        device.message_count += 1
+        device.levels[level] += 1
+        if line.host:
+            device.names[line.host[:80]] += 1
+        if line.program:
+            device.programs[line.program] += 1
+        _seen(device, origin.ts)
+        name = line.host[:80] or origin.sender
+        kept = " ".join(line.text[:_LONGEST].split())
+        shape = _NUMBERS.sub("#", kept[:200])
+        alike = "|".join((origin.sender, name, line.program, level, shape))
+        kind = self._row(self.kinds, alike, SyslogKind, origin.sender, name, line.program, level, kept)
+        kind.message_count += 1
+        _seen(kind, origin.ts)
+        if len(self.messages) < MAX_MESSAGES:
+            self.messages.append(SyslogMessage(origin.ts, origin.packet, origin.sender, name, line.program, level, line.facility, line.logged, kept))
+        if is_outside(origin.collector, origin.sender):
+            self.outside.setdefault((origin.sender, origin.collector), [0, origin])[0] += 1
+        said = syslog_text.meaning(line._replace(text=line.text[:_LONGEST].strip()))
+        if said is not None:
+            self._proves(said, line, name, origin)
+
+    def _proves(self, said: Saying, line: LogLine, device: str, origin: _Origin) -> None:
+        if said.what in ("logon refused", "logon accepted"):
+            self._logon(said, device, origin)
+        elif said.what == "blocked":
+            row = self._row(self.blocks, (origin.sender, device, said.source, said.target, said.way), SyslogBlock, origin.sender, device, said.source,
+                            said.target, said.way)
+            row.block_count += said.times
+            _seen(row, origin.ts)
+        else:
+            what = {
+                "command": said.detail, "configured": f"configured from {said.detail}", "account": f"account {said.user or said.detail} created",
+                "service": f"service {said.detail} installed", "log cleared": f"{said.detail or 'event'} log cleared",
+            }[said.what]
+            if len(self.acts) < MAX_ROWS:
+                user = "" if said.what == "account" else said.user
+                self.acts.append(SyslogAct(origin.ts, origin.packet, origin.sender, device, user, said.source, what, said.outcome))
+            else:
+                self.full = True
+            if said.what in ("account", "service", "log cleared"):
+                self.told.append((what, said, origin, device))
+
+    def _logon(self, said: Saying, device: str, origin: _Origin) -> None:
+        result = said.what.rpartition(" ")[2]
+        row = self._row(self.logons, (origin.sender, device, said.user, said.source, said.way, result), SyslogLogon, origin.sender, device, said.user,
+                        said.source, said.way, result)
+        row.logon_count += said.times
+        _seen(row, origin.ts)
+        key = (origin.sender, device, said.source)
+        if result == "refused":
+            tries = self._row(self.tries, key, _Tries, device)
+            tries.first = tries.first or origin
+            tries.refused[said.user] += said.times
+            tries.ways[said.way] += said.times
+        elif key in self.tries:
+            self.tries[key].accepted.append((said.user, origin))
+
+    # --- what of it is a finding
+
+    def finish(self) -> Iterable[dict[str, object]]:
+        for (sender, _device, source), tries in self.tries.items():
+            yield self._refusals(sender, source, tries)
+        for what, said, origin, device in self.told:
+            title, severity, attack = {
+                "account": ("Account created on a device", "warning", "T1136.001"),
+                "service": ("Service installed on a device", "warning", "T1543.003"),
+                "log cleared": ("Event log cleared on a device", "high", "T1685.005"),
+            }[said.what]
+            if said.what == "account" and said.detail == "0":  # another root
+                severity, what = "high", f"{what} with the rights of root"
+            yield _finding(severity, title, f"{device} logs: {what}" + (f" by {said.user}" if said.user and said.what != "account" else ""),
+                           origin.sender, "", origin, attack)
+        for (sender, collector), (count, origin) in self.outside.items():
+            yield _finding("warning", "Syslog sent to the internet", f"{plural(count, 'log message')} of {sender} in clear text to {collector}",
+                           sender, collector, origin)
+
+    def _refusals(self, sender: str, source: str, tries: _Tries) -> dict[str, object]:
+        count, users = sum(tries.refused.values()), [user or "(no name)" for user, _count in tries.refused.most_common()]
+        most = max(tries.refused.values())
+        won = [(user, origin) for user, origin in tries.accepted if user in tries.refused]
+        first = tries.first or _Origin(sender, "", 0, None)
+        ways = [way for way in tries.ways if way]
+        text = f"{tries.device} refused {plural(count, 'logon')} for {some(users, 3)}" + (f" by {some(ways, 2)}" if ways else "")
+        spray = len(users) >= _SPRAYED and most < _GUESSES
+        src = source if is_valid_ip(source) else ""
+        if not spray and most < _GUESSES:
+            return _finding("low", "Logon refused, by a device's log", text, src, sender, first)
+        if won:
+            text += f", then took {won[0][0]}"
+        title = f"Password {'spraying' if spray else 'guessing'}, by a device's log" + (", one accepted" if won else "")
+        return _finding("critical" if won else "high", title, text, src, sender, first, "T1110.003" if spray else "T1110.001",
+                        [f"{user}: refused {times:,} times" for user, times in tries.refused.most_common(20)])
+
+
+def _finding(severity: str, title: str, details: str, src: str, dst: str, origin: _Origin, attack: str = "",
+             evidence: Iterable[str] = ()) -> dict[str, object]:
+    out: dict[str, object] = {"severity": severity, "summary": title, "details": details, "src": src, "dst": dst, "ts": origin.ts}
+    if origin.packet:
+        out["packet"] = origin.packet
+    if attack:
+        out["attack"] = attack
+    if evidence:
+        out["evidence"] = list(evidence)
+    return out
+
+
+def _size(data: bytes) -> Optional[int]:
+    """How long the message is that a stream goes on with: led by its length or
+    ended by a line feed (RFC 6587)."""
+    blank = len(data) - len(data.lstrip(b"\r\n\0 "))
+    if blank:
+        return blank
+    counted = _COUNTED.match(data)
+    if counted:
+        return counted.end() + int(counted[1])
+    if data[:1] == b"<":
+        end = data.find(b"\n")
+        return end + 1 if end >= 0 else None if len(data) < 8 * _LONGEST else 0
+    return None if _BEGUN.fullmatch(data) else 0
+
+
+class _Stream(Messages):
+    """The messages of one connection, the last one also without its line feed."""
+
+    def flush(self) -> list:
+        rest = [Piece(bytes(self.buffer), False, self.key, self.origin)] if self.buffer else []
+        self.buffer.clear()
+        return rest
+
+
+@memoize_analysis
+def analyze_syslog(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> SyslogSummary:
+    """The log messages on the ports of collectors, and elsewhere those with a header of a known form."""
+    read = _Reader()
+    streams = Directions(lambda: _Stream(_size))
+    begun: set[tuple[int, int]] = set()  # the ports of connections that messages were seen on
+    total = 0
+    errors: list[str] = []
+
+    def told(pieces: Iterable[Piece]) -> None:
+        for piece in pieces:
+            if piece.data:
+                read.message(_COUNTED.sub(b"", piece.data, count=1), piece.origin, asked_for=False)
 
     try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            total_packets += 1
-            pkt_len = packet_length(pkt)
-            total_bytes += pkt_len
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            total += 1
             if type(pkt) is LitePacket:
-                if _lite_not_syslog(pkt):
+                l4 = pkt.lite_ports()
+                if l4 is None:
                     continue
-                pkt = pkt.materialize()
-
-            proto = None
-            sport = 0
-            dport = 0
-            payload = b""
-
-            if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                tcp = pkt[TCP]  # type: ignore[index]
-                sport = int(getattr(tcp, "sport", 0) or 0)
-                dport = int(getattr(tcp, "dport", 0) or 0)
-                proto = "TCP"
-                try:
-                    payload = bytes(tcp.payload)
-                except Exception:
-                    payload = b""
-            elif UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                udp = pkt[UDP]  # type: ignore[index]
-                sport = int(getattr(udp, "sport", 0) or 0)
-                dport = int(getattr(udp, "dport", 0) or 0)
-                proto = "UDP"
-                try:
-                    payload = bytes(udp.payload)
-                except Exception:
-                    payload = b""
-            else:
+                if l4 is not UNSUPPORTED and pkt.original[l4[7] : l4[7] + 1] != b"<" and (
+                        l4[2] not in _STREAMS and (l4[1], l4[2]) not in begun if l4[0] else l4[2] not in _COLLECTORS):
+                    continue
+            found = transport_of(pkt)
+            if found is None:
                 continue
-
-            if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-                try:
-                    payload = bytes(pkt[Raw])  # type: ignore[index]
-                except Exception:
-                    pass
-
-            if not payload:
+            is_tcp, src, dst, sport, dport, seq, flags, data, lost = found
+            opens = _OPENS.match(data) is not None
+            if not opens and (dport not in _STREAMS and (sport, dport) not in begun if is_tcp else dport not in _COLLECTORS):
                 continue
-
-            # Off the syslog ports the message must open with a PRI ("<13>");
-            # a bare "<" matched every HTML/XML segment on port 80/443 and
-            # counted it as a syslog message.
-            is_syslog = dport in SYSLOG_PORTS or (sport in SYSLOG_PORTS and dport >= 1024)
-            if not is_syslog and not _PRI_RE.match(payload):
+            origin = _Origin(src, dst, frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+            if not is_tcp:
+                if data:
+                    read.message(data, origin, asked_for=dport in _COLLECTORS)
                 continue
-
-            text = payload.decode("latin-1", errors="ignore").strip()
-            if not text:
-                continue
-
-            syslog_packets += 1
-            total_messages += 1
-
-            ts = safe_float(getattr(pkt, "time", None))
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
-
-            if dport in SYSLOG_PORTS:
-                client_ip = src_ip
-                server_ip = dst_ip
-                server_port = dport
-            elif sport in SYSLOG_PORTS and dport >= 1024:
-                client_ip = dst_ip
-                server_ip = src_ip
-                server_port = sport
-            else:
-                client_ip = src_ip
-                server_ip = dst_ip
-                server_port = dport
-
-            client_counts[client_ip] += 1
-            server_counts[server_ip] += 1
-            server_ports[server_port] += 1
-            protocol_counts[proto or "-"] += 1
-
-            conv_key = (client_ip, server_ip, proto or "-", server_port)
-            existing = conversations.get(conv_key)
-            if existing is None:
-                conversations[conv_key] = SyslogConversation(
-                    client_ip=client_ip,
-                    server_ip=server_ip,
-                    protocol=proto or "-",
-                    server_port=server_port,
-                    packets=1,
-                    bytes=pkt_len,
-                    first_seen=ts,
-                    last_seen=ts,
-                )
-            else:
-                first_seen = existing.first_seen
-                last_seen = existing.last_seen
-                if ts is not None:
-                    if first_seen is None or ts < first_seen:
-                        first_seen = ts
-                    if last_seen is None or ts > last_seen:
-                        last_seen = ts
-                conversations[conv_key] = SyslogConversation(
-                    client_ip=existing.client_ip,
-                    server_ip=existing.server_ip,
-                    protocol=existing.protocol,
-                    server_port=existing.server_port,
-                    packets=existing.packets + 1,
-                    bytes=existing.bytes + pkt_len,
-                    first_seen=first_seen,
-                    last_seen=last_seen,
-                )
-
-            parsed = _parse_syslog(text)
-            pri_text = parsed.get("pri")
-            facility = severity = None
-            if pri_text and pri_text.isdigit() and int(pri_text) <= 191:
-                pri_val = int(pri_text)
-                facility = FACILITY_NAMES.get(pri_val // 8, f"facility_{pri_val // 8}")
-                severity = SEVERITY_NAMES.get(pri_val % 8, f"severity_{pri_val % 8}")
-                facility_counts[facility] += 1
-                severity_counts[severity] += 1
-                response_codes[severity] += 1
-            if len(messages) < MAX_MESSAGES:
-                messages.append({
-                    "ts": ts, "src": client_ip, "dst": server_ip, "facility": facility,
-                    "severity": severity, "pri": int(pri_text) % 8 if pri_text and pri_text.isdigit() and int(pri_text) <= 191 else None,
-                    "hostname": parsed.get("hostname"), "appname": parsed.get("appname"),
-                    "logged": parsed.get("timestamp"),
-                    "message": (parsed.get("message") or text)[:MAX_MESSAGE_CHARS],
-                })
-
-            version = parsed.get("version")
-            if version:
-                version_counts[str(version)] += 1
-
-            hostname = parsed.get("hostname")
-            if hostname:
-                hostname_counts[hostname] += 1
-
-            appname = parsed.get("appname")
-            if appname:
-                appname_counts[appname] += 1
-                request_counts[appname] += 1
-
-            procid = parsed.get("procid")
-            if procid:
-                procid_counts[procid] += 1
-
-            msgid = parsed.get("msgid")
-            if msgid:
-                msgid_counts[msgid] += 1
-
-            message = parsed.get("message") or text
-            # Binary payloads on a syslog port (fuzzing, padding, another
-            # protocol) are not log messages: random bytes matched \bc2\b and
-            # raised "Malware indicator" on 1,000 such packets.
-            if message and is_text_message(message):
-                if len(plaintext_strings) < 2000 or message in plaintext_strings:
-                    plaintext_strings[message] += 1
-                for match in FILE_NAME_RE.findall(message):
-                    file_artifacts[match] += 1
-                    if len(artifacts) < 200:
-                        artifacts.append(
-                            SyslogArtifact("file", match, client_ip, server_ip)
-                        )
-
-                for pattern, summary in SUSPICIOUS_PATTERNS:
-                    if pattern.search(message):
-                        suspicious_counter[summary] += 1
-
-            for value in _extract_ascii_strings(payload):
-                if len(plaintext_strings) < 2000 or value in plaintext_strings:
-                    plaintext_strings[value] += 1
-
-    except Exception as exc:
-        errors.append(str(exc))
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    conversation_rows = sorted(
-        conversations.values(),
-        key=lambda item: (item.packets, item.bytes),
-        reverse=True,
-    )
-
-    if suspicious_counter:
-        for summary, count in suspicious_counter.most_common(10):
-            # Log-tampering / anti-forensics is a high-confidence IR signal.
-            severity = "high" if "anti-forensics" in summary or "cleared" in summary.lower() else "warning"
-            detections.append(
-                {
-                    "severity": severity,
-                    "summary": summary,
-                    "details": f"Observed {count} occurrences in syslog messages.",
-                }
-            )
-
-    for server_ip, count in server_counts.most_common(10):
-        if _is_public_ip(server_ip) and count > 10:
-            anomalies.append(
-                SyslogAnomaly(
-                    title="Syslog to public endpoint",
-                    details=f"{server_ip} received {count} syslog messages.",
-                    severity="MEDIUM",
-                )
-            )
-
-    for client_ip, count in client_counts.most_common(5):
-        if count >= 5000:
-            anomalies.append(
-                SyslogAnomaly(
-                    title="High-volume syslog source",
-                    details=f"{client_ip} sent {count} messages.",
-                    severity="LOW",
-                )
-            )
-
-    _high_sev = (
-        int(severity_counts.get("Emergency", 0) or 0)
-        + int(severity_counts.get("Alert", 0) or 0)
-        + int(severity_counts.get("Critical", 0) or 0)
-    )
-    if _high_sev:
-        # Routine infrastructure (link flaps, daemon restarts) legitimately
-        # emits Critical/Alert/Emergency, so this is context (LOW), not a HIGH
-        # alert on its own -- the real high-value syslog signals are the
-        # log-cleared / anti-forensics patterns handled separately at HIGH.
-        anomalies.append(
-            SyslogAnomaly(
-                title="Critical/Alert/Emergency syslog events",
-                details=(
-                    f"{_high_sev} Critical/Alert/Emergency event(s) observed "
-                    f"(Emergency={int(severity_counts.get('Emergency', 0) or 0)}, "
-                    f"Alert={int(severity_counts.get('Alert', 0) or 0)}, "
-                    f"Critical={int(severity_counts.get('Critical', 0) or 0)}); "
-                    "review against expected device health."
-                ),
-                severity="LOW",
-            )
-        )
-
-    for value in list(file_artifacts.keys())[:30]:
-        if len(artifacts) >= 200:
-            break
-        if value not in message_cache:
-            message_cache.add(value)
-            artifacts.append(SyslogArtifact("file", value, "-", "-"))
-
+            key = (src, dst, sport, dport)
+            if opens and dport not in _STREAMS:
+                begun.add((sport, dport))
+            if flags & 0x02 and streams.opens(key, seq):
+                told(streams.restart(key))
+                streams.begins(key, (seq + 1) % SEQ)
+            if data:
+                told(streams.feed(key, seq, data, lost, origin))
+            if flags & 0x05:
+                told(streams.restart(key))
+        told(streams.finish())
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    detections = list(read.finish())
+    if read.full:
+        errors.append(f"More than {MAX_ROWS:,} devices, kinds of messages, logons or acts: only the first are listed (PCAPPER_MAX_SYSLOG_ROWS).")
+    if read.count > len(read.messages):
+        errors.append(f"Only the first {len(read.messages):,} of {plural(read.count, 'log message')} are kept whole (PCAPPER_MAX_SYSLOG_MESSAGES); "
+                      "all are counted and judged.")
+    times = [ts for row in read.devices.values() for ts in (row.first_seen, row.last_seen) if ts is not None]
     return SyslogSummary(
-        path=path,
-        total_packets=total_packets,
-        syslog_packets=syslog_packets,
-        total_bytes=total_bytes,
-        total_messages=total_messages,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        server_ports=server_ports,
-        protocol_counts=protocol_counts,
-        hostname_counts=hostname_counts,
-        appname_counts=appname_counts,
-        procid_counts=procid_counts,
-        msgid_counts=msgid_counts,
-        facility_counts=facility_counts,
-        severity_counts=severity_counts,
-        version_counts=version_counts,
-        request_counts=request_counts,
-        response_codes=response_codes,
-        plaintext_strings=plaintext_strings,
-        file_artifacts=file_artifacts,
-        conversations=conversation_rows,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        messages=messages,
+        path=path, total_packets=total, message_count=read.count, other_count=read.others, levels=read.levels, facilities=read.facilities,
+        devices=sorted(read.devices.values(), key=lambda row: (-row.message_count, row.sender, row.collector)), kinds=read.kinds,
+        logons=list(read.logons.values()), acts=read.acts, messages=read.messages,
+        blocks=sorted(read.blocks.values(), key=lambda row: (-row.block_count, row.source, row.target)), detections=detections, errors=errors,
+        first_seen=min(times, default=None), last_seen=max(times, default=None),
+        duration_seconds=max(times) - min(times) if times else None,
     )

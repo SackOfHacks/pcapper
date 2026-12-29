@@ -36,7 +36,7 @@ def test_modbus_reply_to_ephemeral_3671_is_not_knx(tmp_path) -> None:
 
 def test_modbus_reply_to_ephemeral_20000_is_not_dnp3(tmp_path) -> None:
     summary = analyze_dnp3(_reply_to(20000, tmp_path, "dnp3.pcap"), show_status=False)
-    assert summary.dnp3_packets == 0 and not summary.errors
+    assert summary.protocol_packets == 0 and not summary.errors
 
 
 def test_modbus_write_is_one_command_not_two(tmp_path) -> None:
@@ -49,5 +49,4 @@ def test_modbus_write_is_one_command_not_two(tmp_path) -> None:
     echo = _tcp("192.168.1.101", "192.168.1.100", 502, 50000, write)
     echo.time = T0 + 0.01
     summary = analyze_modbus(_write(tmp_path, "modbus_write.pcap", [request, echo]), show_status=False)
-    assert summary.func_counts["Write Single Coil"] == 2
-    assert summary.request_func_counts["Write Single Coil"] == 1
+    assert [(row.name, row.request_count) for row in summary.operations] == [("Write Single Coil", 1)]

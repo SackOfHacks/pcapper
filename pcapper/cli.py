@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import argparse
 import atexit
-import dataclasses
+import contextlib
+import errno
 import functools
 import difflib
 import gc
@@ -13,7 +14,10 @@ import json
 import os
 import re
 import sys
+import textwrap
 import tempfile
+import traceback
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,12 +26,13 @@ from typing import Any
 from . import __version__
 from . import pcap_cache
 from . import sharedpass
-from .aim import analyze_aim, merge_aim_summaries
+from .aim import analyze_aim
 from .analyzer import analyze_pcap, merge_pcap_summaries
 from .packet_at import analyze_packet_at
 from .arp import analyze_arp, merge_arp_summaries
 from .bacnet import analyze_bacnet
 from .baseline import (
+    BaselineDelta,
     CaptureParts,
     baseline_file_name,
     build_baseline_from_parts,
@@ -38,10 +43,10 @@ from .baseline import (
     write_baseline,
 )
 from .baseline_profile import analyze_baseline_profile
-from .beacon import analyze_beacons
+from .beacon import analyze_beacons, merge_beacon_summaries, set_strict
 from .carving import analyze_carving, merge_carve_summaries
 from .certificates import analyze_certificates
-from .cip import analyze_cip, merge_cip_summaries
+from .cip import analyze_cip
 from .coap import analyze_coap
 from .coloring import (
     ANSI_BOLD,
@@ -56,7 +61,7 @@ from .coloring import (
 from .compromised import analyze_compromised, merge_compromised_summaries
 from .config import EGRESS_KEYS, find_config, load_config
 from .control_loop import analyze_control_loop, merge_control_loop_summaries
-from .correlation import correlate
+from .correlation import Appearance, appearance, correlate
 from .creds import analyze_creds, merge_creds_summaries
 from .crimson import analyze_crimson
 from .bsap import analyze_bsap
@@ -69,6 +74,7 @@ from .decryption import (
     DecryptSummary,
     decrypt_capture,
     discard_decrypt_feeds,
+    merge_decrypt_summaries,
     start_decrypt_feeds,
 )
 from .df1 import analyze_df1
@@ -76,22 +82,21 @@ from .dhcp import analyze_dhcp, merge_dhcp_summaries
 from .capture_parts import capture_size, group_split_captures
 from .ot_extra import BY_STEP as OT_EXTRA_BY_STEP, OT_EXTRA
 from .port_heuristics import auto_decode, set_auto_decode_enabled
-from .reporting.ot_extra import render_ot_extra_summary
 from .port_overrides import DecodeAsError, register_spec as register_decode_as
 from .discovery import find_pcaps, is_supported_pcap
 from .dnp3 import analyze_dnp3
 from .dns import analyze_dns
 from .dnsqueries import analyze_dns_queries
 from .domain import analyze_domain
-from .email import analyze_email, merge_email_summaries
+from .email import analyze_email
 from .encrypted_dns import analyze_encrypted_dns
-from .enip import analyze_enip, merge_enip_summaries
+from .enip import analyze_enip
 from .ethercat import analyze_ethercat
 from .exfil import analyze_exfil
 from .exporting import ExportBundle, export_csv, export_json, export_sqlite
 from .files import analyze_files, merge_files_summaries
 from .fins import analyze_fins
-from .ftp import analyze_ftp, merge_ftp_summaries
+from .ftp import analyze_ftp
 from .goose import analyze_goose
 from .hart import analyze_hart
 from .health import analyze_health, merge_health_summaries
@@ -100,6 +105,7 @@ from .hostdetails import analyze_hostdetails, merge_hostdetails_summaries
 from .hosts import analyze_hosts
 from .hostname import analyze_hostname, merge_hostname_summaries
 from .http import analyze_http
+from .hypothesis import set_active_lens
 from .http2 import analyze_http2
 from .iccp import analyze_iccp
 from .icmp import analyze_icmp
@@ -128,7 +134,7 @@ from .nfs import analyze_nfs
 from .niagara import analyze_niagara
 from .ntlm import analyze_ntlm
 from .ntp import analyze_ntp
-from .obfuscation import analyze_obfuscation, merge_obfuscation_summaries
+from .obfuscation import analyze_obfuscation
 from .codesys import analyze_codesys
 from .opc import analyze_opc
 from .opc_classic import analyze_opc_classic
@@ -141,6 +147,7 @@ from .pcap_cache import (
     clear_forced_packet_view,
     estimated_packets,
     fits_in_memory,
+    frame_number,
     get_cache_config,
     is_scapy_available,
     load_filtered_packets,
@@ -162,16 +169,16 @@ from .pcapmeta import analyze_pcapmeta
 from .pccc import analyze_pccc
 from .pcworx import analyze_pcworx
 from .plugins import PluginSpec, load_plugins, plugin_map
-from .powershell import analyze_powershell, merge_powershell_summaries
+from .powershell import analyze_powershell
 from .prconos import analyze_prconos
 from .profinet import analyze_profinet
 from .protocols import analyze_protocols, merge_protocols_summaries
-from .provenance import build_case_metadata
+from .provenance import RECORD, add_run, files_in, run_record
 from .ptp import analyze_ptp
 from .synchrophasor import analyze_synchrophasor
 from .qos import analyze_qos, merge_qos_summaries
 from .quic import analyze_quic
-from .rdp import analyze_rdp, merge_rdp_summaries
+from .rdp import analyze_rdp
 from .reporting import (
     render_aim_summary,
     render_arp_summary,
@@ -196,7 +203,6 @@ from .reporting import (
     render_decrypt_summary,
     render_df1_summary,
     render_dhcp_summary,
-    render_dnp3_rollup,
     render_dnp3_summary,
     render_dns_summary,
     render_dnsqueries_summary,
@@ -209,7 +215,7 @@ from .reporting import (
     render_files_summary,
     render_fins_summary,
     render_ftp_summary,
-    render_generic_rollup,
+    render_generic,
     render_goose_summary,
     render_hart_summary,
     render_health_summary,
@@ -233,7 +239,6 @@ from .reporting import (
     render_mitre_summary,
     render_mac_lookup_summary,
     render_mms_summary,
-    render_modbus_rollup,
     render_modbus_summary,
     render_modicon_summary,
     render_mqtt_summary,
@@ -247,7 +252,9 @@ from .reporting import (
     render_opc_classic_summary,
     render_opc_summary,
     render_overview_summary,
+    render_packet,
     render_ot_commands_summary,
+    render_ot_extra_summary,
     render_pcapmeta_summary,
     render_pccc_summary,
     render_pcworx_summary,
@@ -277,6 +284,7 @@ from .reporting import (
     render_srtp_summary,
     render_ssdp_summary,
     render_ssh_summary,
+    render_suricata_summary,
     render_streams_summary,
     render_strings_summary,
     render_summary,
@@ -288,9 +296,7 @@ from .reporting import (
     render_threats_summary,
     render_timeline_summary,
     render_tls_summary,
-    render_udp_rollup,
     render_udp_summary,
-    render_vlan_rollup,
     render_vlan_summary,
     render_vnc_summary,
     render_voip_summary,
@@ -300,12 +306,12 @@ from .reporting import (
     render_wlan_summary,
     render_wmic_summary,
     render_yokogawa_summary,
-    set_oui_annotation,
     set_quiet_mode,
+    set_report_limit,
     set_verbose_output,
 )
-from .routing import analyze_routing, merge_routing_summaries
-from .rpc import analyze_rpc, merge_rpc_summaries
+from .routing import analyze_routing
+from .rpc import analyze_rpc
 from .rules import (
     Rule,
     apply_rules,
@@ -314,63 +320,59 @@ from .rules import (
     merge_rules_summaries,
 )
 from .s7 import analyze_s7
-from .safety import analyze_safety, merge_safety_summaries
-from .scan import analyze_scan, merge_scan_summaries
+from .safety import analyze_safety
+from .scan import analyze_scan
 from .search import analyze_search
 from .secrets import analyze_secrets, merge_secrets_summaries
 from .services import analyze_services, merge_services_summaries
 from .sizes import analyze_sizes
 from .smb import analyze_smb
-from .snmp import analyze_snmp, merge_snmp_summaries
-from .socks import analyze_socks, merge_socks_summaries
+from .snmp import analyze_snmp
+from .socks import analyze_socks
 from .srtp import analyze_srtp
 from .ssdp import analyze_ssdp
-from .ssh import analyze_ssh, merge_ssh_summaries
-from .streams import analyze_streams
+from .ssh import analyze_ssh
+from .streams import analyze_streams, merge_streams_summaries
 from .strings import analyze_strings, merge_strings_summaries
+from .suricata import analyze_suricata, discard_suricata_feeds, start_suricata_feed
 from .sv import analyze_sv
 from .syslog import analyze_syslog
 from .tcp import analyze_tcp
-from .teamviewer import analyze_teamviewer, merge_teamviewer_summaries
-from .telnet import analyze_telnet, merge_telnet_summaries
-from .threats import (
-    analyze_suricata,
-    analyze_threats,
-    discard_suricata_feeds,
-    merge_threats_summaries,
-    start_suricata_feed,
-)
+from .teamviewer import analyze_teamviewer
+from .telnet import analyze_telnet
+from .threats import analyze_threats, merge_threats_summaries
 from .timeline import (
-    NON_OT_CATEGORIES,
-    OT_CATEGORIES,
-    TIMELINE_CATEGORIES,
+    EVENT_CATEGORIES,
     analyze_timeline,
+    categories_named,
     merge_timeline_summaries,
+    timeline_categories as known_timeline_categories,
 )
 from .tls import analyze_tls
 from .udp import analyze_udp
 from .utils import (
-    format_bytes_as_mb,
     detect_file_type,
-    display_safe,
-    hexdump,
+    format_bytes_as_mb,
+    format_ts,
+    is_valid_ip,
     open_private,
-    output_redaction_enabled,
     output_path_warnings,
+    output_redaction_enabled,
     parse_time_arg,
+    plural,
     redact_sensitive_text,
     restrict_dir_permissions,
-    safe_write_text,
     set_output_redaction,
+    why_not_a_capture,
 )
 from .vlan import analyze_vlans
-from .vnc import analyze_vnc, merge_vnc_summaries
-from .voip import analyze_voip, merge_voip_summaries
-from .vpn import analyze_vpn, merge_vpn_summaries
+from .vnc import analyze_vnc
+from .voip import analyze_voip
+from .vpn import analyze_vpn
 from .webrequests import analyze_webrequests, merge_webrequests_summaries
-from .winrm import analyze_winrm, merge_winrm_summaries
-from .wlan import analyze_wlan, merge_wlan_summaries
-from .wmic import analyze_wmic, merge_wmic_summaries
+from .winrm import analyze_winrm
+from .wlan import analyze_wlan
+from .wmic import analyze_wmic
 from .yokogawa import analyze_yokogawa
 
 _PLUGIN_SPECS: list[PluginSpec] | None = None
@@ -536,10 +538,10 @@ def _filtered_plugins(
     filtered: list[PluginSpec] = []
     for spec in plugins:
         if spec.flag in seen_flags:
-            errors.append(f"plugin flag collision: {spec.flag}")
+            errors.append(f"{spec.name}: {spec.flag} is a flag already")
             continue
         if spec.name in seen_steps:
-            errors.append(f"plugin name collision: {spec.name}")
+            errors.append(f"{spec.name}: {spec.flag} has the name of another report")
             continue
         filtered.append(spec)
         seen_flags.add(spec.flag)
@@ -641,7 +643,7 @@ _SIMPLE_STEP_ANALYZERS: dict[str, tuple[str, ...]] = {
     "scan": ("analyze_scan",),
     "secrets": ("analyze_secrets",),
     "sizes": ("analyze_sizes",),
-    "smb": ("analyze_quic", "analyze_smb",),
+    "smb": ("analyze_smb",),
     "snmp": ("analyze_snmp",),
     "socks": ("analyze_socks",),
     "srtp": ("analyze_srtp",),
@@ -669,7 +671,7 @@ _SIMPLE_STEP_ANALYZERS: dict[str, tuple[str, ...]] = {
 # reported on its own (exactly what splitting it with editcap -c and running
 # pcapper on every part gives, in parallel). Steps tied to packet positions or
 # written files, and outputs that combine captures, need the whole capture.
-_SPLIT_UNSAFE_STEPS = frozenset({"packet", "streams", "carve", "suricata"})
+_SPLIT_UNSAFE_STEPS = frozenset({"packet", "streams", "carve", "suricata", "pcapmeta"})
 _MIN_WINDOW_PACKETS = 20_000
 _SPLIT_JOB: tuple | None = None  # (call args, path, windows): inherited by forked workers
 
@@ -700,7 +702,7 @@ def _split_windows(
     if reason is None:
         estimate = estimated_packets(path)
         if estimate is not None and estimate < 2 * _MIN_WINDOW_PACKETS:
-            reason = f"it holds only ~{estimate:,} packets"
+            reason = f"it holds only ~{plural(estimate, 'packet')}"
         else:
             try:
                 from .rawcap import plan_windows
@@ -720,9 +722,8 @@ def _split_windows(
     return None
 
 
-def _split_worker(index: int) -> tuple[str, str, tuple]:
-    """Report one window in a forked worker: (stdout, stderr, time span)."""
-    import contextlib
+def _split_worker(index: int) -> tuple[str, str, tuple, int]:
+    """Report one window in a forked worker: (stdout, stderr, time span, exit code)."""
     import io
 
     from . import pcap_cache, utils
@@ -732,7 +733,6 @@ def _split_worker(index: int) -> tuple[str, str, tuple]:
     pcap_cache._PACKET_CACHE.clear()
     pcap_cache._FORCED_PACKET_VIEWS.clear()
     pcap_cache._FORCED_VIEW_SERIALS.clear()
-    pcap_cache._COMPLETE_VIEWS.clear()
     pcap_cache.forget_primed()  # the parent's reader shares its file offset
     pcap_cache.forget_tees()
     utils.clear_analysis_memo()
@@ -745,7 +745,7 @@ def _split_worker(index: int) -> tuple[str, str, tuple]:
     args.update(paths=[path], jobs=1, split=1, show_status=False, _window=window)
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        _analyze_paths(**args)
+        code = _analyze_paths(**args)
     span: tuple = ()
     try:
         from .rawcap import LiteStream, window_span
@@ -767,11 +767,12 @@ def _split_worker(index: int) -> tuple[str, str, tuple]:
                 span = (float(first.time), float(last.time))
     except Exception:
         span = ()
-    return out.getvalue(), err.getvalue(), span
+    return out.getvalue(), err.getvalue(), span, code
 
 
-def _run_split(path: Path, windows: list, call_args: dict) -> bool:
-    """Analyse every window in parallel and print their reports in order."""
+def _run_split(path: Path, windows: list, call_args: dict, failed: list[str]) -> bool:
+    """Analyse every window in parallel and print their reports in order.
+    A window in which a report failed goes into ``failed``."""
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
@@ -812,7 +813,9 @@ def _run_split(path: Path, windows: list, call_args: dict) -> bool:
         status.finish()
         _SPLIT_JOB = None
     notes: list[str] = []
-    for index, (text, errors, span) in enumerate(results):
+    for index, (text, errors, span, code) in enumerate(results):
+        if code:
+            failed.append(f"window {index + 1}")
         window = windows[index]
         first = window.first_packet + 1
         last = window.first_packet + window.packets
@@ -975,7 +978,7 @@ def _note_large_capture(
     memory = ""
     if multi_analyzer and not fits_in_memory(path):
         memory = (
-            f" Too large to keep in memory (limit {max_cache_packets():,} packets, "
+            f" Too large to keep in memory (limit {plural(max_cache_packets(), 'packet')}, "
             "PCAPPER_CACHE_MAX_PACKETS): analyzers share streaming reads instead."
         )
     tips = []
@@ -1017,7 +1020,7 @@ _DRY_RUN_STEP_ROOTS: dict[str, tuple[str, ...]] = {
     "services": ("analyze_services",),
     "threats": ("analyze_threats",),
     "timeline": ("analyze_timeline",),
-    "tls": ("analyze_tls", "analyze_quic"),
+    "tls": ("analyze_tls",),
     "voip": ("analyze_voip",),
 }
 # Costs on the capture bar, in units of one OT protocol analysis (port
@@ -1105,98 +1108,11 @@ _AUTO_DECODE_STEPS = {
 }
 
 
-_FILTER_COMPATIBLE_STEPS = {
-    "dnsqueries",
-    "search",
-    "packet",
-    "dns",
-    "http",
-    "webrequests",
-    "ftp",
-    "aim",
-    "tls",
-    "ssh",
-    "rdp",
-    "telnet",
-    "vnc",
-    "voip",
-    "teamviewer",
-    "winrm",
-    "wmic",
-    "powershell",
-    "malware",
-    "arp",
-    "syslog",
-    "snmp",
-    "email",
-    "rpc",
-    "tcp",
-    "udp",
-    "exfil",
-    "ip_lookup",
-    "mac_lookup",
-    "services",
-    "creds",
-    "secrets",
-    "kerberos",
-    "streams",
-    "scan",
-    "qos",
-    "wlan",
-    "ssdp",
-}
-
-
-_IP_TARGET_FILTER_STEPS = {
-    "dnsqueries",
-    "aim",
-    "beacon",
-    "compromised",
-    "creds",
-    "ctf",
-    "domain",
-    "email",
-    "exfil",
-    "files",
-    "ftp",
-    "http",
-    "webrequests",
-    "http2",
-    "ioc",
-    "ips",
-    "kerberos",
-    "ldap",
-    "netbios",
-    "nfs",
-    "ntlm",
-    "ntp",
-    "obfuscation",
-    "protocols",
-    "quic",
-    "qos",
-    "rdp",
-    "routing",
-    "rpc",
-    "secrets",
-    "services",
-    "scan",
-    "smb",
-    "ssh",
-    "streams",
-    "strings",
-    "syslog",
-    "tcp",
-    "udp",
-    "teamviewer",
-    "telnet",
-    "threats",
-    "tls",
-    "vlan",
-    "vnc",
-    "voip",
-    "winrm",
-    "wmic",
-}
+# -ip, --bpf and a window of time limit every report, save these: the file
+# itself, and a program of its own that reads it ...
+_WHOLE_FILE_STEPS = frozenset({"pcapmeta", "suricata"})
+# ... and those for which -ip is a question instead, about the whole capture.
+_OWN_IP_STEPS = frozenset({"timeline", "hostdetails", "hostnames", "ip_lookup", "mac_lookup", "packet", "decode"})
 
 
 def _primary_flag_for_step(step: str) -> str:
@@ -1231,9 +1147,14 @@ def _collect_filter_incompatibilities(
             if not _plugin_supports_packet_filters(spec):
                 unsupported.append(spec.flag)
             continue
-        if step not in _FILTER_COMPATIBLE_STEPS:
-            unsupported.append(_primary_flag_for_step(step))
     return list(dict.fromkeys(unsupported))
+
+
+def _limit_text(address: str | None, bpf: str | None, time_start: float | None, time_end: float | None) -> str:
+    """What a report is limited to, for its title."""
+    window = f"{format_ts(time_start)} to {format_ts(time_end)}" if time_start is not None and time_end is not None else \
+        f"from {format_ts(time_start)}" if time_start is not None else f"until {format_ts(time_end)}" if time_end is not None else ""
+    return ", ".join(text for text in (f"only {address}" if address else "", f"filter {bpf}" if bpf else "", window) if text)
 
 
 _OT_ICS_QUOTES = [
@@ -1439,6 +1360,32 @@ def _print_error(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+def _reader_gone(exc: BaseException) -> bool:
+    """Whether the program that read our output has ended, as ``head`` does:
+    then a print fails, on Windows with an "invalid argument", which a date
+    before 1970 gives as well, but not from here."""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if not isinstance(exc, OSError) or exc.errno != errno.EINVAL:
+        return False
+    package = Path(__file__).parent
+    ours = [Path(frame.filename) for frame in traceback.extract_tb(exc.__traceback__) if package in Path(frame.filename).parents]
+    return bool(ours) and ours[-1].name in ("cli.py", "progress.py")  # below them, wrappers of stdout such as colorama's
+
+
+@contextlib.contextmanager
+def _contained(step: str, name: str, failed: list[str]) -> Iterator[None]:
+    """A report that crashes is named, with the place in the code, and costs no other report."""
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - whatever it is, the other reports are worth having
+        if _reader_gone(exc):
+            raise
+        place = traceback.extract_tb(exc.__traceback__)[-1]
+        _print_error(f"{_primary_flag_for_step(step)} failed on {name}: {type(exc).__name__}: {exc} ({Path(place.filename).name}, line {place.lineno})")
+        failed.append(step)
+
+
 def _print_notice(message: str) -> None:
     """Guidance and information on stderr (large-capture tips, auto
     decode-as): detail, shown with -v. Errors stay on _print_error."""
@@ -1489,74 +1436,13 @@ def _dump_profile_private(profiler: Any, out_path: Path) -> None:
             pass
 
 
-def _run_self_check(
-    plugins: list[PluginSpec],
-    plugin_errors: list[str],
-    config_path: Path | None,
-) -> int:
-    from .reporting import _style as st
+def _run_self_check(plugins: list[PluginSpec], plugin_errors: list[str], config_path: Path | None) -> int:
+    from .reporting.self_check import render_self_check
+    from .self_check import parts
 
-    print("\n".join(st.title("Self-check", "pcapper")))
-    if config_path:
-        print(f"Config: {config_path}")
-    else:
-        print("Config: (none)")
-
-    checks: list[tuple[str, str, str]] = []
-
-    def _check_import(name: str, required: bool = True) -> None:
-        try:
-            __import__(name)
-            checks.append((name, "OK", "imported"))
-        except Exception as exc:
-            status = "FAIL" if required else "WARN"
-            checks.append((name, status, f"{type(exc).__name__}: {exc}"))
-
-    _check_import("dpkt", required=True)
-    _check_import("scapy", required=True)
-    _check_import("geoip2", required=False)
-    _check_import("cryptography", required=False)
-    _check_import("pydicom", required=False)
-
-    try:
-        from importlib import resources as importlib_resources
-
-        required_files = [
-            "enip_mappings.json",
-            "siemens_mappings.json",
-            "niagara_opcodes.json",
-            "codesys_opcodes.json",
-        ]
-        for filename in required_files:
-            exists = (importlib_resources.files("pcapper") / filename).is_file()
-            checks.append((filename, "OK" if exists else "WARN", "package data"))
-    except Exception as exc:
-        checks.append(("package-data", "WARN", f"{type(exc).__name__}: {exc}"))
-
-    try:
-        from scapy.all import conf  # type: ignore
-
-        use_pcap = bool(getattr(conf, "use_pcap", False))
-        checks.append(("libpcap", "OK" if use_pcap else "WARN", "scapy.conf.use_pcap"))
-    except Exception as exc:
-        checks.append(("libpcap", "WARN", f"{type(exc).__name__}: {exc}"))
-
-    if plugin_errors:
-        for err in plugin_errors:
-            checks.append(("plugins", "WARN", err))
-    elif plugins:
-        checks.append(("plugins", "OK", f"{len(plugins)} loaded"))
-    else:
-        checks.append(("plugins", "OK", "none"))
-
-    max_label = max(len(item[0]) for item in checks) if checks else 0
-    failures = 0
-    for name, status, detail in checks:
-        if status == "FAIL":
-            failures += 1
-        print(f"{name:<{max_label}}  [{status}]  {detail}")
-
-    return 1 if failures else 0
+    found = parts()
+    print(render_self_check(found, __version__, str(config_path or ""), [f"{spec.flag}  {spec.help}" for spec in plugins], plugin_errors))
+    return 1 if any(part.needed and part.fault for part in found) else 0
 
 
 def _build_log_config(args: argparse.Namespace) -> LogConfig | None:
@@ -1576,15 +1462,14 @@ def _render_plugin_summary(
             return spec.render(summary, verbose=verbose)  # type: ignore[arg-type]
         except TypeError:
             return spec.render(summary)
-    title = spec.title or spec.name.upper()
-    return render_generic_rollup(title, [summary])
+    return render_generic(spec.title or spec.name, summary)
 
 
 def _has_glob_wildcards(value: str) -> bool:
     return any(ch in value for ch in "*?[]")
 
 
-_CASE_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.()\\[\\]-]")
+_CASE_NAME_SAFE_RE = re.compile(r"[^\w.()\[\]-]+")
 _WINDOWS_RESERVED_NAMES = {
     "CON",
     "PRN",
@@ -1596,24 +1481,10 @@ _WINDOWS_RESERVED_NAMES = {
 
 
 def _sanitize_case_name(value: str) -> str:
-    raw = str(value).strip()
-    if not raw:
-        return "case"
-    base = Path(raw).name
-    base = base.replace(" ", "_")
-    base = _CASE_NAME_SAFE_RE.sub("_", base)
-    base = base.strip(" .")
-    if not base:
-        base = "case"
-    stem = Path(base).stem
-    if stem.upper() in _WINDOWS_RESERVED_NAMES:
-        suffix = Path(base).suffix
-        base = f"{stem}_"
-        if suffix:
-            base = f"{base}{suffix}"
-    if len(base) > 80:
-        base = base[:80]
-    return base
+    """The name of a case as that of a folder, on any system."""
+    name = _CASE_NAME_SAFE_RE.sub("_", value.strip())[:80].strip("_. ") or "case"
+    stem, dot, rest = name.partition(".")
+    return f"{stem}_{dot}{rest}" if stem.upper() in _WINDOWS_RESERVED_NAMES else name
 
 
 def _expand_target_wildcard(pattern: Path, recursive: bool) -> list[Path]:
@@ -1651,48 +1522,34 @@ def _has_packet_filters(
 
 
 def _print_timeline_categories() -> None:
+    known = known_timeline_categories()
     print("Supported timeline categories:")
-    print("Non-OT:")
-    for name in sorted(NON_OT_CATEGORIES, key=str.casefold):
+    print("Events:")
+    for name in EVENT_CATEGORIES:
         print(f"  - {name}")
-    print("OT/ICS:")
-    for name in sorted(OT_CATEGORIES, key=str.casefold):
-        print(f"  - {name}")
+    print("Findings, and what was asked of devices, by report:")
+    for name in known:
+        if name not in EVENT_CATEGORIES:
+            print(f"  - {name}")
 
 
 def _parse_timeline_categories(
     raw: str | None,
 ) -> tuple[set[str] | None, bool, list[str]]:
+    """The kinds of events that ``-categories`` names, whether it asks for the
+    list of them, and the words that name none."""
     if raw is None:
         return None, False, []
-
-    tokens = [token.strip() for token in raw.split(",")]
-    if not tokens:
+    words = [word for word in raw.split(",") if word.strip()]
+    if not words or any(_normalize_timeline_category(word) in {"false", "no", "none", "0"} for word in words):
         return None, True, []
-
-    for token in tokens:
-        normalized = _normalize_timeline_category(token)
-        if not normalized or normalized in {"false", "no", "none", "0"}:
-            return None, True, []
-
-    supported = {
-        _normalize_timeline_category(name): name for name in TIMELINE_CATEGORIES
-    }
     categories: set[str] = set()
     invalid: list[str] = []
-    for token in tokens:
-        normalized = _normalize_timeline_category(token)
-        if not normalized:
-            continue
-        match = supported.get(normalized)
-        if match:
-            categories.add(match)
-        else:
-            invalid.append(token)
-
-    if not categories:
-        return None, True, []
-
+    for word in words:
+        named = categories_named(_normalize_timeline_category(word))
+        categories.update(named)
+        if not named:
+            invalid.append(word.strip())
     return categories, False, invalid
 
 
@@ -1719,6 +1576,10 @@ class ColorHelpFormatter(argparse.RawTextHelpFormatter):
     argparse's column alignment intact, because ANSI escapes are zero-width in
     the terminal. Section headings -> bold cyan, option flags -> bold green,
     the usage prefix/metavar hints -> dim/bold."""
+
+    def _split_lines(self, text: str, width: int) -> list[str]:
+        """A flag's help wrapped to the terminal; its own line breaks stay."""
+        return [part for line in text.splitlines() for part in textwrap.wrap(line, width) or [""]]
 
     def format_help(self) -> str:  # type: ignore[override]
         text = super().format_help()
@@ -1755,80 +1616,102 @@ class ColorHelpFormatter(argparse.RawTextHelpFormatter):
         return "\n".join(out_lines)
 
 
+_MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
+# The options that another one belongs to, as its help names them.
+_BELONGS_TO_RE = re.compile(r"\bWith (--?[\w-]+)(?: and (--?[\w-]+))?[:,]|\bfor (--decrypt|--ioc)(?: and (--mitre))?\.")
+
+
 class PcapperArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # type: ignore[override]
         if "unrecognized arguments:" in message:
             unknown = message.split("unrecognized arguments:", 1)[1].strip().split()
-            options = list(getattr(self, "_option_string_actions", {}).keys())
+            options = list(self._option_string_actions)
             hints: list[str] = []
             for token in unknown:
-                matches = difflib.get_close_matches(token, options, n=1, cutoff=0.7)
-                if matches:
+                if matches := difflib.get_close_matches(token, options, n=1, cutoff=0.7):
                     hints.append(f"{token} -> {matches[0]}")
             if hints:
                 message = f"{message}\nDid you mean:\n  " + "\n  ".join(hints)
-        super().error(message)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {message}\nAll options: {self.prog} --help\n")
+
+    def given(self, args: argparse.Namespace) -> set[str]:
+        """The options that ``args`` has other values of than the usual ones."""
+        return {action.dest for action in self._actions
+                if (value := getattr(args, action.dest, None)) not in (None, False) and value != self.get_default(action.dest)}
+
+    def in_vain(self, asked: set[str], given: set[str]) -> list[str]:
+        """What to say about those of the options ``asked`` for that do nothing
+        without another one, where none of those is ``given``."""
+        told = []
+        for action in self._actions:
+            wanted = [name for found in _BELONGS_TO_RE.findall(" ".join((action.help or "").split())) for name in found if name]
+            if action.dest in asked and wanted and not any(self._option_string_actions[name].dest in given for name in wanted):
+                told.append(f"{action.option_strings[0]} requires {' or '.join(wanted)}.")
+        return told
 
 
 # The OT/ICS/INDUSTRIAL FUNCTIONS flags (help group, and the progress bar's
 # cost classes).
 _ICS_FLAGS: list[tuple[str, str]] = [
-    ("--bacnet", "Include BACnet analysis (BVLC functions, endpoints, anomalies)."),
-    ("--cip", "Include CIP analysis (object operations)."),
-    ("--coap", "Include CoAP analysis (RESTful IoT/ICS)."),
+    ("--bacnet", "BACnet (building automation): devices, values written, devices restarted or silenced, programs and files."),
+    ("--cip", "CIP (Rockwell and others): tags written, programs loaded, mode changes and restarts, with the controller's answer."),
+    ("--coap", "CoAP: devices with their resources, who read, wrote or observed them, with values and refusals."),
     (
         "--control-loop",
-        "Analyze control-loop value changes (rate-of-change, oscillation, outliers).",
+        "How the values of the process moved: who wrote which, where each stood before, writes far outside its range.",
     ),
-    ("--crimson", "Include Crimson V3 analysis (HMI/tag traffic)."),
-    ("--csp", "Include CSP analysis (Allen-Bradley AB/Ethernet on TCP 2222, carrying PCCC)."),
-    ("--df1", "Include Allen-Bradley DF1 analysis (serial framing)."),
-    ("--dnp3", "Include DNP3 protocol analysis (Functions, Restarts, File Ops)."),
-    ("--enip", "Include EtherNet/IP analysis (encapsulation, sessions, I/O)."),
-    ("--ethercat", "Include EtherCAT analysis (datagrams, operations)."),
-    ("--fins", "Include Omron FINS analysis (commands, endpoints)."),
-    ("--hart", "Include HART-IP analysis (field device communications)."),
-    ("--honeywell", "Include Honeywell CDA analysis (DCS traffic)."),
-    ("--iccp", "Include ICCP/TASE.2 analysis (inter-control center)."),
+    ("--crimson", "Red Lion Crimson V3: devices with their model, who asked for it, and who sent them data."),
+    ("--csp", "Allen-Bradley CSP (AB/Ethernet, TCP 2222): who talks to whom; its messages are not public."),
+    ("--df1", "Allen-Bradley DF1 frames: PCCC commands to older controllers."),
+    ("--dnp3", "DNP3: commands to outstations with their answer, restarts, files, clocks, reports turned off."),
+    ("--enip", "EtherNet/IP: devices and what they say they are, sessions, connections, I/O data."),
+    ("--ethercat", "EtherCAT: the slaves, what their master had them do (states, settings, files), and whether they took it."),
+    ("--fins", "Omron FINS: memory read and written, controllers stopped, programs, files, access rights."),
+    ("--hart", "HART-IP: field devices with tag and type, commands that change them, with the answer."),
+    ("--honeywell", "Honeywell CDA: which hosts use its port; its messages are not public."),
+    ("--iccp", "ICCP/TASE.2 between control centres: commands to each other's points, tags, transfer sets, what each end says it is."),
     (
         "--iec104",
-        "Include IEC-104 analysis (APCI/ASDU, control events, anomalies).",
+        "IEC 60870-5-104: commands and setpoints with the station's answer, interrogations, resets.",
     ),
-    ("--melsec", "Include MELSEC-Q analysis (MC protocol)."),
-    ("--mms", "Include IEC 61850 MMS analysis (substation automation)."),
+    ("--melsec", "Mitsubishi MELSEC (MC protocol, MELSOFT): devices read and written, controllers started and stopped."),
+    ("--mms", "MMS, spoken by IEC 61850 substations: commands, settings and files with the device's answer, its reports, what it says it is."),
     (
         "--modbus",
-        "Include Modbus/TCP status and security analysis (Functions, Units, Anomalies).",
+        "Modbus/TCP: registers and coils read and written by unit, with the answer; ranges polled, response times.",
     ),
-    ("--modicon", "Include Schneider Modicon UMAS analysis (Unity / EcoStruxure engineering traffic, Modbus function 0x5A)."),
-    ("--mqtt", "Include MQTT analysis (publish/subscribe IoT/ICS)."),
-    ("--niagara", "Include Niagara Fox analysis (building automation)."),
-    ("--codesys", "Include CODESYS (CoDeSys) programming-traffic analysis."),
-    ("--opc", "Include OPC UA analysis (secure channel, messages)."),
-    ("--pccc", "Include PCCC analysis (AB/DF1 over IP)."),
-    ("--pcworx", "Include PCWorx analysis (PLC operations)."),
-    ("--prconos", "Include ProConOS analysis (the KW-Software/Phoenix Contact PLC runtime, TCP 20547)."),
-    ("--profinet", "Include Profinet analysis (RT/PNIO, endpoints, anomalies)."),
-    ("--s7", "Include Siemens S7 analysis (TPKT/COTP, jobs, anomalies)."),
+    ("--modicon", "Schneider UMAS (Modbus function 0x5A): programs, start and stop, reservations, values written."),
+    ("--mqtt", "MQTT: clients with their accounts, topics with who published and who received them, Sparkplug commands, what the broker refused."),
+    ("--niagara", "Niagara Fox (building automation): who speaks to which station, what each station is, what was changed."),
+    ("--codesys", "CODESYS controllers: logons, programs loaded, start, stop and reset, values written, with the answer."),
+    ("--opc-classic", "OPC Classic (DCOM): client programs and their servers, items read and written, with the server's answer."),
+    ("--opc", "OPC UA: servers with endpoints and security, sessions, values written, methods called."),
+    ("--pccc", "PCCC, the commands of older Allen-Bradley controllers, over CIP or DF1: values written, mode changes."),
+    ("--pcworx", "Phoenix Contact PC WORX: controllers with type, firmware and project, started and stopped."),
+    ("--prconos", "ProConOS (KW-Software, Phoenix Contact): controllers with type and project, started, stopped or loaded."),
+    ("--profinet", "PROFINET: controllers and devices, names and addresses set, records written, alarms, cyclic data."),
+    ("--s7", "Siemens S7 (S7comm and S7comm-plus): what was read, written, started, stopped and loaded, and what the controllers answered."),
     (
         "--safety",
-        "Include safety PLC/SIS protocol detection (Triconex/TriStation).",
+        "Triconex safety controllers (TriStation, TSAA): what was read, written, started, stopped and loaded, what they "
+        "answered, code of the TRITON malware.",
     ),
-    ("--srtp", "Include GE SRTP analysis (PLC communications)."),
-    ("--goose", "Include IEC 61850 GOOSE analysis (L2 events)."),
-    ("--sv", "Include IEC 61850 Sampled Values analysis (L2)."),
-    ("--lldp", "Include LLDP/Profinet DCP asset discovery analysis."),
-    ("--ptp", "Include IEEE 1588 PTP time-sync analysis."),
-    ("--synchrophasor", "Include IEEE C37.118 synchrophasor (PMU/PDC) analysis."),
-    ("--bsap", "Include BSAP-IP analysis (Bristol/Emerson gas/oil SCADA)."),
-    ("--genisys", "Include Genisys analysis (rail/substation SCADA)."),
-    ("--ot-commands", "Include normalized OT control/write command analysis."),
+    ("--srtp", "GE SRTP: memory read and written, programs loaded, modes changed, with the controller's answer."),
+    ("--goose", "IEC 61850 GOOSE: publishers and their messages, changes of state, two senders for one message."),
+    ("--sv", "IEC 61850 Sampled Values: streams with their rate, lost samples, samples that the merging unit didn't send."),
+    ("--lldp", "LLDP, CDP and PROFINET DCP: devices with name, model, address and the port they are at."),
+    ("--ptp", "IEEE 1588 (PTP) time: clocks with their rank, who is master, masters that take over, jumps of the time."),
+    ("--synchrophasor", "Synchrophasors (IEEE C37.118): measuring devices, who receives their data, who turns it off."),
+    ("--bsap", "BSAP (Bristol, Emerson): signals read and written, programs loaded, with the answers."),
+    ("--genisys", "Genisys (rail signalling): controls sent to stations and what they indicate."),
+    ("--ot-commands", "What changed a device, over all OT protocols: who, which device, what, and whether it was accepted."),
     (
         "--ot-commands-fast",
-        "Fast OT command scan (port heuristics + cached packets).",
+        "Like --ot-commands, but only for the most common control protocols.",
     ),
-    ("--iec101-103", "Include IEC 60870-5-101/103 heuristic analysis."),
-    ("--yokogawa", "Include Yokogawa Vnet/IP analysis."),
+    ("--iec101-103", "IEC 60870-5-101/103 over IP: commands, setpoints and clock settings, by station."),
+    ("--yokogawa", "Yokogawa Vnet/IP: which hosts use its port; its messages are not public."),
     *((spec.flag, spec.help) for spec in OT_EXTRA),
 ]
 
@@ -1837,25 +1720,27 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
     banner = _build_banner()
     epilog = (
         "EXAMPLES:\n"
-        "  pcapper capture.pcap --overview              Triage briefing: what to look at first\n"
-        "  pcapper capture.pcap --threats --ips --mitre Cross-protocol threats + IP intel + ATT&CK\n"
-        "  pcapper capture.pcap --malware               Is malware present? (verdict + evidence)\n"
-        "  pcapper capture.pcap --ips --ip-geo          IP inventory with geolocation/ASN enrichment\n"
-        "  pcapper capture.pcap --timeline -ip 10.0.0.5 Per-host forensic timeline\n"
-        "  pcapper capture.pcap --files -hash app.exe   Carve files; hash a specific one\n"
-        "  pcapper capture.pcap --dns --http --tls -vt  Web/DNS/TLS hunt with VirusTotal lookups\n"
-        "  pcapper capture.pcap --kerberos --ldap --ntlm Identity abuse: roasting, binds, Net-NTLM hashes\n"
-        "  pcapper capture.pcap --voip --voip-out calls/ Phone calls: signalling, digits, creds, audio\n"
-        "  pcapper plant.pcap --modbus --dnp3 --ot-commands  OT/ICS: who wrote what to which controller\n"
-        "  pcapper *.pcap -summarize --threats          Roll up many captures into one view\n\n"
-        "Run a function flag (e.g. --dns) for that analysis; combine flags freely. "
-        "Use -v for full detail, --no-color to disable color, --config FILE to load defaults. "
-        "Only public hostnames and routable addresses are ever sent to a reputation service, "
-        "and only when -vt/--ip-geo is given."
+        "  pcapper capture.pcap --overview                what it is, who is in it, what to look at first\n"
+        "  pcapper capture.pcap --threats                 the findings of every report, worst first\n"
+        "  pcapper capture.pcap --compromised             which hosts look infected or attacked, and why\n"
+        "  pcapper capture.pcap --timeline -ip 10.0.0.5   what one host did, in time order\n"
+        "  pcapper capture.pcap --files -hash app.exe     the files carried, and the hashes of one\n"
+        "  pcapper capture.pcap --kerberos --ldap --ntlm  logons in a Windows domain\n"
+        "  pcapper capture.pcap --dns --http --tls -vt    names and links, looked up at VirusTotal\n"
+        "  pcapper capture.pcap --voip --voip-out calls/  phone calls, with their sound as WAV\n"
+        "  pcapper plant.pcap --ot-commands               who changed what at which controller\n"
+        "  pcapper '*.pcap' -summarize --threats          one report over many captures\n"
+        "\n"
+        "Flags can be combined; each adds its report. -v shows everything a report has,\n"
+        "--config FILE loads your defaults. pcapper sends nothing anywhere unless you ask\n"
+        "it to look things up: -vt sends public domains, addresses and links to VirusTotal,\n"
+        "--ip-geo sends public addresses to ip-api.com, and with PCAPPER_INTEL_OPT_IN=1\n"
+        "--ips sends them to AbuseIPDB, OTX and VirusTotal, as far as you gave it their keys."
     )
     parser = PcapperArgumentParser(
         prog="pcapper",
         description=f"{banner}\n\nModular PCAP analyzer for fast triage and reporting across IT + OT/ICS traffic.",
+        usage="%(prog)s [options] [--report ...] capture [capture ...]",
         epilog=epilog,
         formatter_class=ColorHelpFormatter,
         allow_abbrev=False,
@@ -1864,30 +1749,29 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         "target",
         type=Path,
         nargs="*",
-        help="Path(s) to pcap/pcapng file(s), wildcard pattern(s), or director(ies) of captures.",
+        help="Capture file(s), pcap or pcapng (.gz too), wildcard pattern(s), or director(ies) of captures.",
     )
     general = parser.add_argument_group("GENERAL FLAGS")
     general.add_argument(
         "--config",
         metavar="PATH",
-        help="Path to pcapper TOML config file (default search: ~/.pcapper.toml, ~/.config/pcapper/config.toml; current directory is not auto-loaded).",
+        help="TOML configuration file (default: ~/.pcapper.toml, then ~/.config/pcapper/config.toml; never one of the current directory).",
     )
     general.add_argument(
         "--self-check",
         action="store_true",
-        help="Run dependency and environment self-checks and exit.",
+        help="Check the dependencies and the environment, then exit.",
     )
     general.add_argument(
         "--list-plugins",
         action="store_true",
-        help="List discovered plugins and exit.",
+        help="List the plugins found, then exit.",
     )
     general.add_argument(
         "--enable-plugins",
         action="store_true",
         help=(
-            "Enable third-party pcapper.plugins entry points. Plugin code runs in "
-            "this Python process, so it is opt-in for evidence handling."
+            "Load third-party plugins (pcapper.plugins entry points). Their code runs in this process, so it is off unless asked for."
         ),
     )
     general.add_argument(
@@ -1895,210 +1779,197 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         choices=("enrichment", "offline", "off"),
         default=None,
         help=(
-            "Network egress policy for reputation/enrichment lookups. 'enrichment' "
-            "allows explicitly requested online lookups; 'offline'/'off' block them."
+            "Which lookups may leave this machine: 'enrichment' allows those asked for by another flag, 'offline' and 'off' none."
         ),
     )
     general.add_argument(
         "--redact",
         action="store_true",
-        help="Redact recovered secrets/tokens in terminal output and exports.",
+        help="Mask passwords, tokens and keys in reports and exports.",
     )
     general.add_argument(
         "--full-secrets",
         action="store_true",
-        help="Force full-fidelity secret display/export even if PCAPPER_REDACT is set.",
+        help="Show and export secrets in full, even where PCAPPER_REDACT is set.",
     )
     general.add_argument(
         "--log-file",
         metavar="PATH",
-        help="Write structured log events to PATH.",
+        help="Write a log of the run to PATH.",
     )
     general.add_argument(
         "--log-json",
         action="store_true",
-        help="Emit logs as JSON lines (default is key=value).",
+        help="Write that log as JSON lines instead of key=value.",
     )
     general.add_argument(
         "--base",
         action="store_true",
-        help="Include the standard base capture summary even when other analysis flags are used.",
+        help="Print the summary of the capture before the reports asked for.",
     )
     general.add_argument(
         "-extract",
         metavar="FILENAME",
-        help="Extract a discovered file artifact by name into ./files (use with --files; supports IT and OT/ICS transfers).",
+        help="With --files: write the file of this name into ./files.",
     )
     general.add_argument(
         "-ip",
         dest="timeline_ip",
-        help="Target IP scope for supported analyzers (e.g., --services/--ips/--http/--threats/--streams); required for --timeline and optional for --hostdetails and --hostnames (scopes output to hostnames discovered for that IP). Also used as query input for --mac.",
+        help="Only the traffic of this address, in most reports. --timeline needs it, --hostnames shows the names of that address, "
+             "--mac looks it up.",
     )
     general.add_argument(
         "-mac",
         dest="lookup_mac",
-        help="Target MAC query used with --ip (example: -mac aa:bb:cc:dd:ee:ff).",
+        help="With --ip: the MAC address to look up (aa:bb:cc:dd:ee:ff).",
     )
     general.add_argument(
         "-post",
         dest="webrequests_post_only",
         action="store_true",
-        help="Optional filter for --webrequests: include only HTTP POST requests and print full request details.",
+        help="With --webrequests: only POST requests, each in full.",
     )
     general.add_argument(
         "-high",
         dest="webrequests_high_only",
         action="store_true",
-        help="Optional filter for --webrequests: include only non-low risk requests.",
+        help="With --webrequests: only the requests with something to look at (an attack, a scanner, a password in clear, a program, a bare address), "
+        "each in full.",
     )
     general.add_argument(
         "-host",
         dest="webrequests_host_view",
         action="store_true",
-        help="Optional output mode for --webrequests: show full request details (Request Line, headers, body).",
+        help="With --webrequests: each request in full, with headers and body.",
     )
     general.add_argument(
         "-port",
         dest="stream_port",
         type=int,
-        help="Optional port filter for --streams, --hostnames, --hostdetails, --http, --tls/--tlsm, and --files (matches src or dst port; service port where available). Can be combined with -ip.",
+        help="Only this port, of either side, in --streams, --hostnames, --hostdetails, --http, --tls and --files; goes together with -ip.",
     )
     general.add_argument(
         "-established",
         dest="streams_established",
         action="store_true",
-        help="Optional filter for --streams: only include TCP streams with a completed 3-way handshake.",
+        help="With --streams: only connections whose handshake is complete.",
     )
     general.add_argument(
         "-search",
         dest="stream_search",
         metavar="TERM",
-        help="Optional filter for --streams, --webrequests, --hostnames, --hostdetails, --http, --tls/--tlsm, and --files. For --webrequests, search runs across all HTTP requests (ignores -ip/-post/-high scope filters).",
+        help="Only what contains this text, in --streams, --webrequests (all requests, whatever -ip, -post and -high say), "
+             "--hostnames, --hostdetails, --http, --tls and --files.",
     )
     general.add_argument(
         "-name",
         dest="hostname_name",
         metavar="HOSTNAME",
-        help="Optional hostname selector/filter for --hostnames, --hostdetails, --http, --tls/--tlsm, and --files.",
+        help="Only this host name, in --hostnames, --hostdetails, --http, --tls and --files.",
     )
     general.add_argument(
         "-exe",
         dest="files_executable_only",
         action="store_true",
-        help="Optional filter for --files: show only executable-like file artifacts and force full output detail.",
+        help="With --files: only programs, in full detail.",
     )
     general.add_argument(
         "-l",
         "--limit-protocols",
         type=int,
         default=15,
-        help="Number of protocols to show in the summary.",
+        help="How many protocols the summary of the capture lists.",
     )
     general.add_argument(
         "--no-color",
         action="store_true",
-        help="Disable ANSI color output.",
+        help="No colors.",
     )
     general.add_argument(
         "--no-status",
         action="store_true",
-        help="Disable the progress bar (and with -v the status lines).",
+        help="No progress bar, and with -v no status lines.",
     )
     general.add_argument(
         "--quiet",
         "-q",
         action="store_true",
         help=(
-            "Programmatic-friendly output: suppress the startup ASCII banner, "
-            "the trailing 'Output is summarized/truncated' footers, and the "
-            "scapy module-loading warnings on stderr. Designed for downstream "
-            "consumers (e.g. /threathunt review -pcapper). Implies --no-color, "
-            "--no-status, and --oui. Data accuracy and truncation thresholds "
-            "are unaffected — use --verbose if you also want full untruncated "
-            "data."
+            (
+        "For other programs that read the output: no banner, no footers, no warnings of libraries. Implies --no-color and --no-"
+        "status; the reports hold the same facts, -v still shows them whole."
+    )
         ),
     )
     general.add_argument(
         "--oui",
         action="store_true",
-        help=(
-            "Annotate MAC addresses in 'Observed MACs' tables with the OUI "
-            "vendor name from scapy's manufdb (e.g. '70:70:8b:67:c1:f2 "
-            "(Honeywell)'). Useful for OT/ICS asset attestation — distinguishes "
-            "Honeywell DCS hosts from Rockwell PLCs, VMware-virtualised IT "
-            "hosts, etc. Default off (preserves existing output format). "
-            "Implied by --quiet."
-        ),
+        help="Has no effect any more: the maker of a network card stands beside every MAC address.",
     )
     general.add_argument(
         "--cache-mb",
         type=int,
         metavar="MB",
         help=(
-            "In-memory packet cache budget in megabytes (per run). Raises both "
-            "the total cache size and the per-file limit so large pcaps are "
-            "parsed once and shared across chained analysis steps instead of "
-            "being re-read per step. Defaults: 256 total / 64 per file "
-            "(override via PCAPPER_CACHE_MAX_BYTES / "
-            "PCAPPER_CACHE_FILE_MAX_BYTES; PCAPPER_CACHE_ENABLED=0 disables). "
-            "Use 0 to disable caching."
+            "Memory for captures held between analyses, in megabytes, in all and per file. Default 256 and 64 "
+            "(PCAPPER_CACHE_MAX_BYTES, PCAPPER_CACHE_FILE_MAX_BYTES); 0 or PCAPPER_CACHE_ENABLED=0 holds none."
         ),
     )
     general.add_argument(
         "--profile",
         action="store_true",
-        help="Enable cProfile and print a performance summary to stderr.",
+        help="Measure pcapper itself and print where the time went to stderr.",
     )
     general.add_argument(
         "--profile-out",
         metavar="PATH",
-        help="Write cProfile stats to PATH (use with --profile).",
+        help="With --profile: write the measurements (cProfile) to PATH.",
     )
     general.add_argument(
         "--search",
         metavar="STRING",
-        help="Search packet payloads for a string (case-insensitive) and list matches.",
+        help="List the packets whose payload contains a text, in upper or lower case.",
     )
     general.add_argument(
         "--decode",
         metavar="INPUT",
-        help="Decode a supplied input string across common decoding/decryption formats (40+ built-ins; no target required).",
+        help="Decode a text of yours: the usual encodings, several of them deep, simple ciphers and XOR with one byte; needs no capture.",
     )
     general.add_argument(
         "-xor",
         dest="decode_xor_key",
         metavar="KEY",
-        help="Optional key for --decode to run repeating-key XOR decode on the supplied input.",
+        help="With --decode: also try repeating-key XOR with this key.",
     )
     general.add_argument(
         "-aes",
         dest="decode_aes_key",
         metavar="KEY",
-        help="Optional key for --decode to attempt AES decryption (accepts text/hex/base64 key forms).",
+        help="With --decode: also try AES with this key (text, hex or base64).",
     )
     general.add_argument(
         "-rsa",
         dest="decode_rsa_key",
         metavar="KEY_OR_@PATH",
-        help="Optional private key for --decode to attempt RSA decryption (PEM/DER text, hex/base64, or @path).",
+        help="With --decode: also try RSA with this private key (PEM or DER as text, hex or base64, or @path).",
     )
     general.add_argument(
         "--packet",
         metavar="N",
         type=int,
-        help="Show packet N in ASCII/HEX format (1-based index).",
+        help="Show packet N, counted from 1, in hex and ASCII.",
     )
     general.add_argument(
         "-case",
         dest="search_case",
         action="store_true",
-        help="Make --search case-sensitive.",
+        help="With --search: upper and lower case differ.",
     )
     general.add_argument(
         "-r",
         "--recursive",
         action="store_true",
-        help="Recursively search for pcaps when target is a directory.",
+        help="Look for captures in the folders below, too.",
     )
     general.add_argument(
         "--decode-as",
@@ -2106,11 +1977,9 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         action="append",
         metavar="SPEC",
         help=(
-            "Analyse a protocol on a non-standard port, like tshark -d. "
-            "SPEC is tcp/PORT=PROTO (e.g. tcp/10203=s7), tcp.port==PORT,PROTO "
-            "or PORT=PROTO for both transports. PROTO is a pcapper protocol "
-            "flag name or tshark dissector name (s7, tpkt, modbus, dnp3, iec104, "
-            "enip, mms, opcua, knx, xgt, roc, ads ...). Repeatable."
+            "Read a port as a protocol, like tshark -d: tcp/PORT=PROTO (tcp/10203=s7), tcp.port==PORT,PROTO, or PORT=PROTO for TCP "
+            "and UDP. PROTO is a protocol flag of pcapper or a dissector name of tshark (s7, tpkt, modbus, dnp3, iec104, enip, mms, "
+            "opcua, knx, xgt, roc, ads ...). Repeatable."
         ),
     )
     general.add_argument(
@@ -2118,11 +1987,9 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         dest="no_auto_decode",
         action="store_true",
         help=(
-            "Do not auto-detect OT protocols on non-standard ports. By default "
-            "the first 50,000 packets are checked: a port is analysed as a "
-            "protocol only when >= 60%% of its payload packets frame exactly as "
-            "that protocol (its own length fields) and >= 3 carry protocol "
-            "content. Each detection is printed and scoped to its capture."
+            "Don't look for OT protocols on other ports than their own. By default the first 50,000 packets are checked, and a port "
+            "is read as a protocol when at least 60%% of its payloads frame exactly as that protocol does and three or more carry "
+            "content of it. Each such port is named, for its capture only."
         ),
     )
     general.add_argument(
@@ -2130,10 +1997,8 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         dest="no_join_parts",
         action="store_true",
         help=(
-            "Analyse split-capture parts (X.pcap.part000.pcap, X.pcap.part001.pcap, ...) "
-            "one by one. By default sibling parts found together are joined and analysed "
-            "as one capture: one timeline, one conversation table, nothing cut at a part "
-            "boundary. A single part named on its own is always analysed alone."
+            "Read the parts of a split capture (X.pcap.part000.pcap, X.pcap.part001.pcap ...) one by one. By default parts found "
+            "together are read as one capture, so nothing is cut at a border; a part named alone is always read alone."
         ),
     )
     general.add_argument(
@@ -2143,16 +2008,10 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         default=None,
         metavar="N",
         help=(
-            "Run the analyses of a capture in N processes (0 = one per CPU, 1 = a single "
-            "process). Every analysis still sees the whole capture, so the report is "
-            "identical to a single-process run; what parallelises is the work of a "
-            "multi-flag or fan-out run (--threats, --overview, --ot-commands ...). The capture "
-            "is still read once: held in memory it is shared with the processes, read from disk "
-            "the main process's read is copied to them. Each process computes a share of the "
-            "analyses, dependent ones included, and passes its results to the others. Default: "
-            "one per usable CPU, at most 16, when the run is big enough to gain (packets x "
-            "analyses 500,000+), and for a capture in memory no more than half the free memory "
-            "allows."
+            "Run the analyses of a capture in N processes (0 = one per CPU, 1 = a single one). The report stays the same, since "
+            "every analysis sees the whole capture, which is still read once; what gets faster is a run of many reports (--threats, "
+            "--overview, --ot-commands ...). Default: one per usable CPU, at most 16, when the run is large enough to gain, and no "
+            "more than half the free memory allows. Where processes can't fork (Windows), a single one."
         ),
     )
     general.add_argument(
@@ -2161,27 +2020,22 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         default=1,
         metavar="N",
         help=(
-            "Analyse a large capture as N contiguous windows in parallel and report each "
-            "window on its own (0 = one per CPU): what splitting it with editcap -c and "
-            "running pcapper on every part gives. Each window's report is exact for that "
-            "window; conversations and detections spanning windows are seen in parts. "
-            "Packet filters, exports, -summarize and --packet/--streams/--carve/--extract "
-            "analyse the capture whole."
+            "Read a large capture as N windows of time side by side, each with a report of its own (0 = one per CPU), as after "
+            "editcap -c. What crosses the border of a window is seen in parts. Packet filters, exports, -summarize, --packet, "
+            "--streams, --carve and -extract read the capture whole."
         ),
     )
     general.add_argument(
         "-summarize",
         action="store_true",
-        help="Summarize supported analysis across all pcaps (e.g., --modbus, --dnp3). Use single-dash -summarize.",
+        help="One report over all captures given, instead of one for each (a single dash: -summarize).",
     )
     general.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         help=(
-            "Show every report section and row, and the processing detail: read-pass "
-            "percentages, per-analysis timing, library warnings and notices (without it: "
-            "one progress bar per capture)."
+            "Every section and every row, with evidence, exact times and the state of the work."
         ),
     )
     general.add_argument(
@@ -2189,13 +2043,16 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         "--vt",
         dest="vt",
         action="store_true",
-        help="Enable VirusTotal lookups/enrichment for --dns, --dnsqueries, --http, --tls/--tlsm, --threats, --webrequests, --timeline, and --compromised (requires VT_API_KEY). Sends observed domains, IPs and full URLs - query strings included, which can carry credentials - to VirusTotal.",
+        help="Ask VirusTotal about what --dns, --dnsqueries, --http, --tls, --threats, --webrequests, --timeline and --compromised "
+             "find (needs VT_API_KEY). This sends domains, addresses and whole URLs, with whatever a query string holds, to "
+             "VirusTotal.",
     )
     general.add_argument(
         "--ip-geo",
         dest="ip_geo",
         action="store_true",
-        help="Enrich public IPs in --ips with geolocation/ASN/org. Online ip-api.com lookup is plaintext HTTP and requires PCAPPER_ALLOW_PLAINTEXT_EGRESS=1.",
+        help="With --ips: country, network and owner of public addresses. Asks ip-api.com over plain HTTP, so it needs "
+             "PCAPPER_ALLOW_PLAINTEXT_EGRESS=1.",
     )
     general.add_argument(
         "-view",
@@ -2203,7 +2060,7 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         const="",
         default=None,
         metavar="FILENAME",
-        help="With --files: view discovered file artifact content matching FILENAME in ASCII/HEX. With --streams: bare -view renders the reassembled HEX/ASCII content of the displayed streams (combine with -ip/-port/-search/-id to scope).",
+        help="With --files: show the file of this name in hex and ASCII. With --streams, without a name: the content of the streams shown.",
     )
     general.add_argument(
         "-hash",
@@ -2212,52 +2069,52 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         const="",
         default=None,
         metavar="FILENAME",
-        help="Show the File Hashes section (use with --files). Bare -hash lists MD5/SHA-256 for all discovered files; -hash FILENAME also adds SHA256/MD5/IMPHASH for file(s) matching FILENAME.",
+        help="With --files: MD5 and SHA-256 of every file; with a name also the import hash of that program.",
     )
     general.add_argument(
         "-raw",
         dest="view_raw",
         action="store_true",
-        help="Show -view/--packet output as raw text (no ASCII/HEX framing).",
+        help="With -view and --packet: as plain text, without hex.",
     )
     general.add_argument(
         "--bpf",
         metavar="EXPR",
-        help="Apply a BPF filter (requires libpcap support via scapy).",
+        help="Only packets that match this capture filter (BPF, as in tcpdump).",
     )
     general.add_argument(
         "--timeline-bins",
         type=int,
         default=24,
-        help="Number of time buckets to use for timeline OT activity sparklines.",
+        help="With --timeline: how many bars its line of activity has (default: 24).",
     )
     general.add_argument(
         "--timeline-storyline-off",
         action="store_true",
-        help="Disable the OT attack storyline block in timeline output.",
+        help="Has no effect any more; accepted so that older scripts go on working.",
     )
     general.add_argument(
         "-categories",
         "--timeline-categories",
         dest="timeline_categories",
         metavar="LIST",
-        help="Comma-separated timeline event categories to include (use -categories false or empty to list supported categories).",
+        help="With --timeline: only these kinds of events and findings, separated by commas (-categories false lists them).",
     )
     general.add_argument(
         "-not",
         dest="timeline_categories_invert",
         action="store_true",
-        help="Invert -categories/--timeline-categories selection for --timeline (exclude listed categories).",
+        help="With -categories: all kinds but these.",
     )
     general.add_argument(
         "--time-start",
         metavar="TIME",
-        help="Only include packets at/after this time (epoch or ISO 8601).",
+        help="Only packets from this time on (epoch seconds or ISO 8601).",
     )
     general.add_argument(
         "--time-end",
         metavar="TIME",
-        help="Only include packets at/before this time (epoch or ISO 8601).",
+        help="Only packets up to this time (epoch seconds or ISO 8601).",
     )
     general.add_argument(
         "--baseline",
@@ -2265,395 +2122,394 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         nargs="?",
         const="",
         help=(
-            "Record a baseline profile of the traffic (hosts, services, OT/ICS/IoT "
-            "conversations and polling cadence, commands per pair, L2 streams, "
-            "IP-MAC bindings) as JSON. Default name: X.pcap -> X.baseline.json "
-            "next to the capture; with -summarize one merged baseline named after "
-            "the captures' common prefix. PATH names the file (or a directory)."
+            "Write what is normal here (hosts, services, conversations with their rhythm, commands and values of plant protocols, layer-2 "
+            "streams, MAC addresses) as JSON: X.pcap -> X.baseline.json beside the capture, or PATH; with -summarize one for all "
+            "captures."
         ),
     )
     general.add_argument(
         "--baseline-diff",
         metavar="REF",
         help=(
-            "Compare each capture (or, with -summarize, all of them merged) to REF: "
-            "a saved .baseline.json or a second capture, and report deviations as findings."
+            "Compare each capture, or with -summarize all together, with REF (a .baseline.json or another capture) and report what differs."
         ),
     )
     general.add_argument(
         "--baseline-save",
         metavar="PATH",
-        help="Alias of --baseline PATH.",
+        help="Same as --baseline PATH.",
     )
     general.add_argument(
         "--baseline-compare",
         metavar="REF",
-        help="Alias of --baseline-diff REF.",
+        help="Same as --baseline-diff REF.",
     )
     general.add_argument(
         "--baseline-fast",
         action="store_true",
-        help="Use fast OT command scanning (TCP/UDP control ports only) when building a baseline.",
+        help="Read only the most common control protocols for the baseline, as --ot-commands-fast does.",
     )
     general.add_argument(
         "--rules",
         metavar="PATH",
-        help="Apply rule pack (JSON/YAML) to detections.",
+        help="Apply your own rules (JSON or YAML) to the findings of the reports in this run, such as --threats.",
     )
     general.add_argument(
         "--tls-keylog",
         metavar="PATH",
-        help="TLS key log file (NSS SSLKEYLOGFILE) for decryption workflows.",
+        help="Keys of TLS sessions (SSLKEYLOGFILE) for --decrypt.",
     )
     general.add_argument(
         "--ssh-keylog",
         metavar="PATH",
-        help="SSH key log file for decryption workflows (tshark required).",
+        help="Keys of SSH sessions for --decrypt.",
     )
     general.add_argument(
         "--decrypt",
         action="store_true",
-        help="Attempt TLS/SSH decryption with tshark and write decrypted streams.",
+        help="Decrypt TLS and SSH with those keys through tshark: each stream as text, and what TLS held as a capture for the other reports.",
     )
     general.add_argument(
         "--decrypt-out",
         metavar="DIR",
-        help="Output directory for decrypted streams (default: ./decrypted or case dir).",
+        help="Folder for decrypted streams (default: ./decrypted or the case folder).",
     )
     general.add_argument(
         "--decrypt-limit",
         type=int,
         default=50,
-        help="Max decrypted streams per protocol (default: 50).",
+        help="Decrypted streams per protocol, at most (default: 50).",
     )
     general.add_argument(
         "--strict",
         action="store_true",
         help=(
-            "Disable the skeptical filter — raw un-filtered verdicts, "
-            "including FP-prone flags (SYN-flood-to-CDN as blocked-egress, "
-            "vendor-polling as periodic-C2, HTTP fan-out to single host, "
-            "blocked TLS tunnel as SNI suppression). Default off = filter "
-            "applied and each match annotated with a `[skeptical: rule]` "
-            "tag + downgraded severity. See `pcapper.skeptical`."
+            "Judge regular check-ins on the pages of plant management products (Rockwell AssetCentre, aspenONE, PI Web API ...) "
+            "like any others; without it they are LOW."
         ),
     )
     general.add_argument(
         "--hypothesis",
         metavar="REGEX",
         help=(
-            "Case-insensitive regex — every detection is tagged "
-            "`hypothesis_relevance` = relevant / adjacent / unrelated based "
-            "on whether the pattern matches its summary + details + "
-            "MITRE technique ids. Handy on a big capture: `--hypothesis "
-            "'referrer|host header|SNI|T1071|T1090'` labels every finding "
-            "that touches HTTP-Referrer or C2 comms. Adjacent = same "
-            "ATT&CK tactic family but not a direct match. Renderers show "
-            "a `[relevant]` tag next to matching findings."
+            "Mark the findings that bear on your hypothesis, in every report: "
+            "[relevant] when this case-insensitive regular expression matches a "
+            "finding's title, detail, evidence, hosts or ATT&CK technique (id or "
+            "name), [adjacent] when it shows a technique of the same tactic as "
+            "one named here by id. Marked findings come first within their "
+            "severity; none is hidden. JSON exports carry it as "
+            "hypothesis_relevance. Example: --hypothesis 'referrer|SNI|T1071'"
         ),
     )
     general.add_argument(
         "--json",
         metavar="PATH",
-        help="Write JSON export of results to PATH.",
+        help="Write the results to PATH as JSON.",
     )
     general.add_argument(
         "--csv",
         metavar="PATH",
-        help="Write CSV export of results to PATH.",
+        help="Write the results to PATH as CSV.",
     )
     general.add_argument(
         "--sqlite",
         metavar="PATH",
-        help="Write SQLite export of results to PATH.",
+        help="Write the results to PATH as an SQLite database.",
     )
     general.add_argument(
         "--case-dir",
         metavar="DIR",
-        help="Write exports/extracted files to a case directory.",
+        help="Write exports and extracted files into this case folder.",
     )
     general.add_argument(
         "--case-name",
         metavar="NAME",
-        help="Optional name for the case package directory.",
+        help="Name of the case's folder.",
     )
     general.add_argument(
         "--case-id",
         metavar="ID",
-        help="Optional case identifier for provenance metadata.",
+        help="Number of the case, for its record.",
     )
     general.add_argument(
         "--case-analyst",
         metavar="NAME",
-        help="Analyst name for provenance metadata (or set PCAPPER_ANALYST).",
+        help="Who worked on the case, for its record (or PCAPPER_ANALYST).",
     )
     general.add_argument(
         "--case-notes",
         metavar="TEXT",
-        help="Freeform notes stored in case metadata.",
+        help="Notes for the case's record.",
     )
     general.add_argument(
         "-id",
         dest="stream_id",
-        metavar="STREAM_ID",
-        help="Select a TCP stream by stream ID and display full stream packet details (use with --streams).",
+        metavar="N",
+        help="With --streams: the stream with this number (Wireshark's tcp.stream), packet by packet, and what both sides said.",
     )
     general.add_argument(
         "--streams-full",
         action="store_true",
-        help="Dump every stream line in stream analysis (not just top 10).",
+        help="With --streams: every stream, not only the largest.",
     )
     general.add_argument(
         "--carve",
         action="store_true",
-        help="Enable generic TCP stream reassembly + file signature carving.",
+        help="Carve files out of the TCP streams by their signatures, whatever protocol carried them, and write them to --carve-out.",
     )
     general.add_argument(
         "--voip-out",
         metavar="DIR",
         help=(
-            "Output directory for VoIP artifacts. Decodes G.711 (PCMU/PCMA) RTP "
-            "streams to WAV; other codecs are reported but not decoded. Written "
-            "owner-only -- recovered call audio is evidence."
+            "With --voip: write the sound of calls (G.711) into this folder as WAV, readable by you only; other codecs are named, "
+            "not decoded."
         ),
     )
     general.add_argument(
         "--carve-out",
         metavar="DIR",
-        help="Output directory for carved files (default: ./carved or case dir).",
+        help="Folder for carved files (default: ./carved or the case folder).",
     )
     general.add_argument(
         "--carve-limit",
         type=int,
         default=100,
-        help="Max carved files per run (default: 100).",
+        help="Carved files per run, at most (default: 100).",
     )
     general.add_argument(
         "--carve-max-bytes",
         type=int,
         default=2 * 1024 * 1024,
-        help="Max bytes per carved file (default: 2097152).",
+        help="Bytes per carved file, at most (default: 2097152).",
     )
     general.add_argument(
         "--carve-stream-bytes",
         type=int,
         default=8 * 1024 * 1024,
-        help="Max bytes reassembled per TCP stream (default: 8388608).",
+        help="Bytes put together per TCP stream, at most (default: 8388608).",
     )
     general.add_argument(
         "--ioc-file",
         metavar="PATH",
-        help="Path to IOC list file (use with --ioc).",
+        help="The list of indicators for --ioc and --mitre.",
     )
     general.add_argument(
         "--correlate",
         action="store_true",
-        help="Correlate hosts/services across multiple pcaps (auto-enables --services).",
+        help="Which outside addresses, hosts and services several captures have in common, and which machines have another address in another.",
     )
     general.add_argument(
         "--correlate-min",
         type=int,
         default=2,
-        help="Minimum pcaps for correlation inclusion (default: 2).",
+        help="With --correlate: in how many captures at least (default: 2).",
     )
 
     it_group = parser.add_argument_group("IT/ENTERPRISE FUNCTIONS")
     it_flags = [
         (
             "--obfuscation",
-            "Detect high-entropy or encoded payloads (tunneling/obfuscation heuristics).",
+            "Encoded and hidden data: what was decoded out of which message, and payloads that are no known protocol.",
         ),
         (
             "--overview",
-            "Generate a strategic OT/ICS + threat-hunting overview by auto-detecting protocols/services and running targeted deep-dive analyzers.",
+            "The capture at a glance: what it is, its hosts and their roles, the gravest findings, where to look next.",
         ),
         (
             "--arp",
-            "Include ARP analysis (conversations, poisoning signals, anomalies, artifacts).",
+            "ARP: which card answers for which address, poisoning, sweeps, addresses that nobody has.",
         ),
-        ("--beacon", "Include beaconing analysis in the output."),
-        ("--certificates", "Include TLS certificate extraction and analysis."),
-        ("--creds", "Scan for credential exposure (HTTP, FTP, SMTP, CIP/ENIP, etc.)."),
+        ("--beacon", "Beacons: regular check-ins with hosts outside, by HTTP, TLS, DNS or any port, with their rhythm."),
+        ("--certificates", "TLS certificates: who showed which to whom, and what is wrong with them."),
+        ("--creds", "Credentials in clear text or open to guessing, from every protocol pcapper reads, with the server's answer to them."),
         (
             "--compromised",
-            "Assess likely compromised hosts (multi-signal correlation).",
+            "Hosts that look compromised and what speaks for it, in order of time, with the servers behind it, file hashes and accounts.",
         ),
         (
             "--secrets",
-            "Discover reversible encoded/obfuscated secrets (base64, hex, url-encoded, JWT).",
+            "Web tokens, forged ones among them, private keys, and texts behind Base64, hex or URL encoding.",
         ),
         (
             "--dhcp",
-            "Include DHCP analysis (leases, options, clients/servers, attacks, anomalies).",
+            "DHCP: who got which address, name and settings from which server, and what abuses it.",
         ),
-        ("--dns", "Include DNS analysis in the output."),
+        ("--dns", "DNS: who asked whom for what, answers and failures, zone transfers, tunnels, poisoned answers."),
         (
             "--dnsqueries",
-            "List every DNS lookup (DNS, LLMNR, mDNS) with the response observed for it: client, resolver, name, "
-            "type, answers or error. Each distinct lookup once with its count; -v every query with packet number, "
-            "transaction ID and round-trip time. Works with -ip (that host's lookups), -summarize, -vt and the exports.",
+            "Every DNS lookup (DNS, LLMNR, mDNS) with its answer: client, server, name, type, answers or error, each once with its "
+            "count; -v lists every query with packet number, ID and response time. Works with -ip, -summarize, -vt and the exports.",
         ),
         (
             "--domain",
-            "Include MS AD and domain analysis (services, users, DCs, artifacts).",
+            "Active Directory: domains, controllers, computers, accounts and their logons, policies fetched.",
         ),
-        ("--exfil", "Include exfiltration heuristics and anomaly analysis."),
+        ("--exfil", "Data that left: large transfers to hosts outside, over what, how fast, and what they carried."),
         (
             "--files",
-            "Include file transfer discovery in the output (supports filters: -ip, -name, -port, -search, -exe and actions: -extract, -view, -hash, -raw).",
+            "Files carried by HTTP, SMB, FTP, TFTP, mail, NFS and OT protocols, with type, size and hash (filters: -ip, -name, "
+            "-port, -search, -exe; actions: -extract, -view, -hash, -raw).",
         ),
-        ("--ftp", "Include FTP analysis (credentials, transfers, threats, anomalies)."),
+        ("--ftp", "FTP: sessions with account and outcome, transfers, commands and what the server made of them."),
         (
             "--health",
-            "Include overall traffic health assessment (retransmissions, TTL, QoS, SNMP, certs).",
+            (
+        "Health of the network: segments lost and on which side, waiting times of the servers, full buffers, cycles of plant "
+        "traffic, forged segments."
+    ),
         ),
         (
             "--hostdetails",
-            "Deep host-centric threat hunting/forensics (identity, network, detections, scan results, services reached with peer names, uploads, CTF flags, JA3/JA4, indicators) filtered by -ip, -name, -port, and/or -search.",
+            "All about one host (-ip or -name): identity, addresses, what it serves and uses, findings, files, fingerprints; filters "
+            "-port and -search.",
         ),
         (
             "--hostnames",
-            "Find hostnames across DNS/DHCP/DHCPv6/LLMNR/mDNS/HTTP/HTTP2/TLS/SMB/FTP/SMTP/SSH/SNMP/SSDP/LLDP/CDP/OT protocol clues (optional -ip target scope and optional -name/-port/-search filters).",
+            "Host names and their addresses, from DNS, DHCP, NetBIOS, TLS, HTTP, SMB, OT protocols and others (filters: -ip, -name, "
+            "-port, -search).",
         ),
         (
             "--http",
-            "Include HTTP analysis in the output (supports filters: -ip, -name, -port, -search).",
+            "HTTP: sites, programs, answers, uploads and downloads, attacks on web servers (filters: -ip, -name, -port, -search).",
         ),
         (
             "--webrequests",
-            "Show web requests. Modes: default quick overview, -ip full request details for scoped traffic, -host full request details (Request Line/Headers/Body). Optional filters: -post, -high, -search.",
+            "Web requests with their answers: an overview, or with -ip those of one host in full (-host: headers and body; filters: "
+            "-post, -high, -search).",
         ),
         (
             "--aim",
-            "Include AIM (AOL Instant Messenger) forensic analysis (messages, creds, files, client/server stats).",
+            "AIM and ICQ: who wrote what to whom, logons, files sent.",
         ),
-        ("--icmp", "Include ICMP analysis in the output."),
+        ("--icmp", "ICMP: pings, routes traced, errors by cause, redirects, sweeps, tunnels."),
         (
             "--ip",
-            "Lookup IP addresses associated with a MAC address (optional -mac filter; without it, list all MAC->IP pairs).",
+            "The IP addresses seen with a MAC address (-mac; without it, every pair).",
         ),
-        ("--ips", "Include IP address intelligence and conversation analysis."),
+        ("--ips", "IP addresses: roles, names, systems, who talks to whom and how much (--ip-geo adds country and network)."),
         (
             "--mac",
-            "Lookup MAC addresses associated with an IP address (optional -ip filter; without it, list all IP->MAC pairs).",
+            "The MAC addresses seen with an IP address (-ip; without it, every pair).",
         ),
         (
             "--kerberos",
-            "Include Kerberos analysis (requests, errors, principals, attacks).",
+            "Kerberos: which account asked which controller for which ticket and got it, failures, encryption, roasting, guessing.",
         ),
         (
             "--ldap",
-            "Include LDAP analysis (queries, users, servers, anomalies, secrets).",
+            "LDAP: logons with their outcome, what was searched for in the directory and what was changed.",
         ),
-        ("--netbios", "Include NetBIOS name service analysis (Names, Groups, Roles)."),
+        ("--netbios", "NetBIOS: names, groups and roles of Windows hosts, name conflicts, answers for names of others."),
         (
             "--nfs",
-            "Include NFS protocol analysis (RPC, Clients, Servers, Files, Anomalies).",
+            "NFS: exports, mounts and files with the server's answer, and who claims to be whom.",
         ),
-        ("--ntlm", "Include NTLM authentication analysis (Users, Domains, Versions)."),
-        ("--protocols", "Protocol hierarchy, conversations and anomaly analysis (scans, ARP spoofing, cleartext creds, floods/tunneling) with insecure-protocol surfacing and MITRE ATT&CK mapping."),
+        ("--ntlm", "NTLM: who logged on where, with which account, version and outcome."),
+        ("--protocols", "Protocols by packets, bytes and hosts, who speaks which to whom, and the report that reads each."),
         (
             "--routing",
-            "Include routing protocol analysis (OSPF, IS-IS, BGP, RIP, EIGRP, VRRP, HSRP).",
+            "Routing protocols (OSPF, IS-IS, BGP, RIP, EIGRP, VRRP, HSRP): routers, neighbours, routes, who is the gateway.",
         ),
-        ("--rdp", "Include RDP analysis (sessions, hostnames, anomalies, threats)."),
-        ("--services", "Service discovery and exposure triage: handshake-confirmed services/banners, internet-exposed attack surface, exposed databases/datastores, EOL/vulnerable software, cleartext/admin/OT exposure, with MITRE ATT&CK mapping."),
-        ("--sizes", "Include packet size distribution analysis."),
-        ("--smb", "Include SMB protocol analysis (Versioning, Shares, Anomalies)."),
-        ("--ssh", "Include SSH analysis (sessions, versions, plaintext, anomalies)."),
-        ("--strings", "Include cleartext strings extraction and anomaly analysis."),
+        ("--rdp", "Remote Desktop: sessions with client, account, security and outcome."),
+        ("--services", "Services: which ports answered, with product and clients, and which are open to the internet."),
+        ("--sizes", "Packet sizes: their distribution by direction and protocol."),
+        ("--smb", "SMB: sessions, shares and files with the server's answer, signing, old versions, exploits."),
+        ("--ssh", "SSH: sessions with versions, algorithms and host keys, logon attempts, volume."),
+        ("--strings", "Readable text in the traffic, by conversation: names, links, paths, addresses, messages."),
         (
             "--syslog",
-            "Include syslog analysis (messages, clients, severity, anomalies).",
+            "Syslog: devices, their messages by severity and program, logons they report.",
         ),
         (
             "--snmp",
-            "Include SNMP analysis (versions, communities, OIDs, host details, threats).",
+            "SNMP: agents and what they say they are, what was read and set by whom, traps, versions.",
         ),
         (
             "--email",
-            "Email threat-hunt/forensics across SMTP/POP3/IMAP/webmail: commands, senders/recipients, cleartext credentials, attachments (with SHA-256), SPF/DKIM/DMARC auth failures, sender/display-name spoofing (BEC), phishing URLs, originating IPs, X-Mailer, VRFY/EXPN recon, beaconing/exfil, MITRE ATT&CK mapping and an IOC summary. Add --timeline for the interaction timeline.",
+            "Mail over SMTP, POP3 and IMAP: messages and whether the server took them, files with hashes, links, logons, forged senders.",
         ),
         (
             "--scan",
-            "Review network scanning activity (offenders, discovered hosts/ports, banners, brute-force hints).",
+            "Scans: who looked for hosts, ports or systems, how, and what was found open.",
         ),
-        ("--rpc", "Include RPC analysis (binds, interfaces, commands, threats)."),
-        ("--tcp", "Include TCP analysis in the output."),
+        ("--rpc", "DCE/RPC: who called which interface, services and tasks created, replication, forced logons."),
+        ("--tcp", "TCP: who connects to whom on which port, refused and unanswered connections."),
         (
             "--teamviewer",
-            "Include TeamViewer analysis (sessions, hints, anomalies, threats).",
+            "TeamViewer: hosts that run it, its servers, sessions.",
         ),
         (
             "--telnet",
-            "Include Telnet analysis (sessions, credentials, anomalies, threats).",
+            "Telnet: sessions with logon and outcome, commands typed, banners.",
         ),
-        ("--threats", "Include consolidated threat detections in the output."),
+        ("--threats", "The findings of all reports in one list, worst first."),
         (
             "--mitre",
-            "Map detections to MITRE ATT&CK (Enterprise + ICS) with TTP attack-path visualization.",
+            "The findings of all reports by ATT&CK tactic and technique (Enterprise and ICS), with who did it and to whom.",
         ),
         (
             "--suricata",
-            "Run local Suricata IDS against the capture and include Suricata detections.",
+            "Run a local Suricata over the capture and show its alerts among the findings.",
         ),
-        ("--quic", "Include QUIC (HTTP/3) analysis in the output."),
+        ("--quic", "QUIC: connections with version, server name and application."),
         (
             "--qos",
-            "Include QoS analysis (DSCP/ECN/PCP/WMM stats, deterministic checks, threats, plaintext/secrets).",
+            "QoS: which DSCP, VLAN and Wi-Fi priorities are in use, by whom, and whether the network changes them.",
         ),
         (
             "--wlan",
-            "Include WLAN/802.11 analysis (WEP/WPA1/2/3 artifacts, handshakes, deauth floods, evil twin clues).",
+            "Wi-Fi: networks and their protection, stations, handshakes, refused logons, deauthentication, twins of an access point.",
         ),
-        ("--http2", "Include HTTP/2 analysis (cleartext/upgrade indicators)."),
-        ("--encrypted-dns", "Include encrypted DNS analysis (DoH/DoT/DoQ)."),
-        ("--ntp", "Include NTP analysis (versions, modes, anomalies)."),
+        ("--http2", "HTTP/2 in clear text: connections, upgrades, requests."),
+        ("--encrypted-dns", "DNS over HTTPS, TLS and QUIC: who asks which server past the network's own."),
+        ("--ntp", "NTP: time servers with stratum and source, clocks that are off, monlist and other abuse."),
         (
             "--ssdp",
-            "Include SSDP/UPnP analysis (discovery artifacts, deterministic checks, threats, anomalies).",
+            "SSDP/UPnP: devices and what they are, who searches for what, and its abuse.",
         ),
         (
             "--socks",
-            "Include SOCKS proxy/tunnel detection (SOCKS4/4a/5: targets, auth, reverse proxies, pivots).",
+            "SOCKS: proxies and their clients, each connection with its target and outcome, hosts that dialled out to serve as a proxy.",
         ),
         (
             "--vpn",
-            "Include VPN/tunnel detection (IKE, IPsec, OpenVPN, WireGuard, etc).",
+            "VPNs and tunnels: IPsec, OpenVPN, WireGuard, PPTP, L2TP, GRE and others; who to whom, encrypted or not.",
         ),
         (
             "--timeline",
-            "Include a threat-hunting timeline for a specific IP (use with -ip).",
+            "What one host did and what was done to it, in time order, with the findings that name it (needs -ip).",
         ),
         (
             "--tls",
-            "Include TLS/HTTPS analysis in the output (alias: --tlsm; supports filters: -ip, -name, -port, -search).",
+            "TLS: server names, versions, ciphers, fingerprints, sessions refused (also --tlsm; filters: -ip, -name, -port, -search).",
         ),
-        ("--udp", "Include UDP analysis in the output."),
-        ("--vlan", "Include VLAN analysis in the output."),
-        ("--vnc", "Include VNC analysis (sessions, banners, anomalies, threats)."),
-        ("--sip", "Alias for --voip."),
+        ("--udp", "UDP: who sends what to whom on which port, services without an answer, amplification."),
+        ("--vlan", "VLANs: who sends in which, trunks, tags within tags."),
+        ("--vnc", "VNC: sessions with security type, outcome, desktop name; repeaters."),
+        ("--sip", "Same as --voip."),
         (
             "--voip",
-            "Include phone-over-IP analysis (alias: --sip): SIP/SDP, SCCP, MGCP, MEGACO, IAX2, H.323, RTP/RTCP/SRTP, T.38 fax, STUN/TURN, DTMF digits, credentials, phone provisioning.",
+            (
+        "Calls over IP (SIP, Skinny, MGCP, MEGACO, IAX2, H.323; also --sip): who called whom and how it ended, registrations, "
+        "sound, keys pressed, guessed extensions and passwords."
+    ),
         ),
-        ("--winrm", "Include WinRM analysis (HTTP/HTTPS, anomalies, threats)."),
-        ("--wmic", "Include WMIC/WMI analysis (commands, hosts, anomalies, threats)."),
-        ("--powershell", "Include PowerShell analysis (commands, artifacts, threats)."),
+        ("--winrm", "WinRM: sessions with account, client, server and outcome, and commands where they are in clear."),
+        ("--wmic", "WMI: processes started on other computers with their command and result, what else was called, written or asked for."),
+        ("--powershell", "PowerShell: scripts and command lines the traffic carried, and remoting sessions."),
         (
             "--malware",
-            "Include malware hunting analysis (deterministic checks, discoveries, beacon/exfil/download/c2 findings).",
+            "Malware: programs and scripts that came in, hidden ones among them, commands, gates of exploit kits.",
         ),
-        ("--opc-classic", "Include OPC Classic (DCOM) analysis."),
         (
             "--streams",
-            "Include TCP stream summary (use -id STREAM_ID for full packet metadata/details; add -established to only show completed handshakes).",
+            "TCP streams: ends, state, duration, volume (-id N: one packet by packet; -established, -view, -port, -search).",
         ),
-        ("--ctf", "Include CTF flag finder and decoder analysis."),
-        ("--ioc", "Include IOC matching analysis (use with --ioc-file)."),
+        ("--ctf", "CTF flags: candidates in payloads and files, decoded through the usual encodings."),
+        ("--ioc", "Your own indicators (--ioc-file) in the capture: addresses, names, links, hashes; who, when, how often."),
         (
             "--pcapmeta",
-            "Include pcap metadata analysis (linktype, snaplen, interfaces).",
+            "The capture file itself: hashes, damage, drops, cut packets, times, how it was made, interfaces, session keys.",
         ),
     ]
     it_entries: list[tuple[str, dict[str, object]]] = [
@@ -2679,42 +2535,42 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
                 "--suricata-config",
                 {
                     "metavar": "PATH",
-                    "help": "Path to suricata.yaml config file (used with --suricata).",
+                    "help": "With --suricata: path of suricata.yaml.",
                 },
             ),
             (
                 "--suricata-eve-types",
                 {
                     "metavar": "LIST",
-                    "help": "Comma-separated eve event types to parse (e.g., alert,dns,http,tls,fileinfo,anomaly).",
+                    "help": "With --suricata: which kinds of eve events to read, separated by commas (alert,dns,http,tls,fileinfo,anomaly).",
                 },
             ),
             (
                 "--suricata-only-sid",
                 {
                     "metavar": "LIST",
-                    "help": "Comma-separated Suricata SIDs to include exclusively.",
+                    "help": "With --suricata: only these signature numbers, separated by commas.",
                 },
             ),
             (
                 "--suricata-rules",
                 {
                     "metavar": "PATH",
-                    "help": "Path to Suricata rules file (used with --suricata).",
+                    "help": "With --suricata: path of a rules file.",
                 },
             ),
             (
                 "--suricata-strict",
                 {
                     "action": "store_true",
-                    "help": "Treat Suricata scan/engine errors as fatal (non-zero exit code).",
+                    "help": "With --suricata: end with an error when Suricata does.",
                 },
             ),
             (
                 "--suricata-suppress-sid",
                 {
                     "metavar": "LIST",
-                    "help": "Comma-separated Suricata SIDs to suppress from output.",
+                    "help": "With --suricata: without these signature numbers, separated by commas.",
                 },
             ),
         ]
@@ -2725,7 +2581,7 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         "--tlsm",
         dest="tls",
         action="store_true",
-        help="Alias for --tls.",
+        help="Same as --tls.",
     )
 
     ics_group = parser.add_argument_group("OT/ICS/INDUSTRIAL FUNCTIONS")
@@ -2739,7 +2595,7 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
             (
                 "--ot-commands-config",
                 {
-                    "help": "Path to OT command control map config (JSON/YAML).",
+                    "help": "With --ot-commands: JSON or YAML file with words of your own that make a request a change.",
                 },
             ),
             (
@@ -2747,7 +2603,7 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
                 {
                     "type": int,
                     "default": 10,
-                    "help": "Limit rows in OT command sessions table (default: 10).",
+                    "help": "With --ot-commands: how many pairs of client and device are listed (default: 10).",
                 },
             ),
         ]
@@ -2847,7 +2703,7 @@ def _print_contextual_function_help(
     print(bar)
     print(_hc("PCAPPER FUNCTION HELP MODE", ANSI_BOLD, ANSI_CYAN))
     print(bar)
-    print("Showing focused help for requested function flag(s).")
+    print("Showing focused help for the requested flags.")
     print(f"Use `{_hc('pcapper -h', ANSI_BOLD, ANSI_GREEN)}` for full global help.")
     for idx, flag in enumerate(target_flags, start=1):
         action = option_actions.get(flag)
@@ -2940,9 +2796,11 @@ def _finish_baselines(
     fast: bool,
     config: object,
     filtered: bool,
-) -> None:
-    """Write and/or compare the run's baselines: one per capture, or one for
-    all of them merged with -summarize."""
+) -> tuple[list[str], list[BaselineDelta]]:
+    """Writes and compares the run's baselines: one of each capture, or with
+    -summarize one of all together. Returns the reports and the differences."""
+    reports: list[str] = []
+    deltas: list[BaselineDelta] = []
     groups = [parts] if (summarize and len(parts) > 1) else [[p] for p in parts]
 
     reference = None
@@ -2950,35 +2808,26 @@ def _finish_baselines(
         ref_path = resolve(Path(baseline_ref).expanduser())
         try:
             if not ref_path.exists():
-                raise ValueError(f"no such file: {ref_path}")
+                raise ValueError(f"there is no file {ref_path}")
             if is_baseline_file(ref_path):
                 reference = load_baseline(ref_path)
             else:
                 ref_parts = collect_capture_parts(ref_path, fast=fast, config=config)
                 reference = build_baseline_from_parts(__version__, [ref_parts])
                 if filtered:
-                    reference.notes.append(
-                        f"The reference capture {ref_path.name} was profiled whole; "
-                        "--bpf/--time-start/--time-end applied to the current capture only."
-                    )
+                    reference.notes.append(f"{ref_path.name} was read whole; --bpf, --time-start and --time-end limit the other capture only.")
         except Exception as exc:  # noqa: BLE001 - reported, the run stands
-            _print_error(f"Baseline diff error: {exc}")
-            reference = None
+            _print_error(f"--baseline-diff: {exc}.")
             if baseline_out is None:
-                return
+                return reports, deltas
 
     explicit = Path(baseline_out).expanduser() if baseline_out else None
     if explicit is not None and len(groups) > 1 and explicit.suffix.lower() == ".json":
-        _print_error(
-            f"--baseline {baseline_out}: {len(groups)} captures make {len(groups)} baselines; "
-            "give a directory, or add -summarize for one merged baseline."
-        )
-        explicit = None
+        _print_error(f"--baseline {baseline_out} is one file for {len(groups)} captures: name a directory, or add -summarize for one baseline of all.")
         baseline_out = None
 
     for group in groups:
         snapshot = build_baseline_from_parts(__version__, group)
-        saved_to = None
         if baseline_out is not None:
             name = baseline_file_name([p.path for p in group])
             if explicit is None:
@@ -2991,12 +2840,14 @@ def _finish_baselines(
                 restrict_dir_permissions(target.parent)
                 _warn_output_path(target.parent)
                 write_baseline(snapshot, target)
-                saved_to = target
             except Exception as exc:  # noqa: BLE001
-                _print_error(f"Baseline save error: {exc}")
-            print(render_baseline_profile(snapshot, saved_to=saved_to))
+                _print_error(f"--baseline: {target} can't be written: {exc}")
+                target = None
+            reports.append(render_baseline_profile(snapshot, saved_to=target))
         if reference is not None:
-            print(render_baseline_delta(compare_baseline(snapshot, reference)))
+            deltas.append(compare_baseline(snapshot, reference))
+            reports.append(render_baseline_delta(deltas[-1]))
+    return reports, deltas
 
 
 def _analyze_paths(
@@ -3072,7 +2923,6 @@ def _analyze_paths(
     timeline_ip: str | None,
     lookup_mac: str | None,
     timeline_bins: int,
-    timeline_storyline_off: bool,
     timeline_categories: set[str] | None,
     timeline_categories_invert: bool,
     show_ntlm: bool,
@@ -3194,19 +3044,17 @@ def _analyze_paths(
     if summarize_rollups:
         starts = {str(p): capture_start_time(p) for p in paths}
         paths = sorted(paths, key=lambda p: (starts[str(p)] is None, starts[str(p)] or 0.0, Path(p).name))
-    # --baseline / --baseline-diff alone print their own report, not the
-    # capture summary a bare run falls back to.
+    # --baseline, --baseline-diff and --correlate alone print their own report,
+    # not the capture summary a bare run falls back to.
     baseline_requested = baseline_out is not None or bool(baseline_ref)
-    render_base_summary = show_base or (len(ordered_steps) == 0 and not baseline_requested)
+    render_base_summary = show_base or (len(ordered_steps) == 0 and not baseline_requested and not correlate_requested)
     base_rollups = []
-    modbus_rollups = []
-    dnp3_rollups = []
     rollups: dict[str, list[object]] = {}
     baseline_parts: list[CaptureParts] = []
-    correlate_service_summaries: list[object] = []
-    correlate_host_summaries: list[object] = []
+    exported: dict[Path, dict[str, object]] = {}
+    appearances: list[Appearance] = []
     rules_rollups: list[object] = []
-    decrypt_rollups: list[object] = []
+    decrypt_rollups: list[DecryptSummary] = []
     # Steps that internally fan out into many other analyzers; preloading the
     # packet list once avoids dozens of redundant pcap re-reads even when only
     # a single such step is requested.
@@ -3230,6 +3078,7 @@ def _analyze_paths(
     multi_export = len(paths) > 1 and not summarize
     plugin_lookup = plugin_map(plugins or [])
     suricata_strict_failures = 0
+    failed_steps: list[str] = []
     suricata_scans = 0
 
     if case_dir:
@@ -3243,10 +3092,10 @@ def _analyze_paths(
 
         pkt = None
         if packets is not None:
-            if index - 1 < len(packets):
-                pkt = packets[index - 1]
-            else:
-                _print_error(f"Packet {index} not found in loaded packet list.")
+            pkt = next((item for position, item in enumerate(packets, 1) if frame_number(item, position) == index), None)
+            if pkt is None:
+                filtered = _has_packet_filters(bpf, time_start, time_end)
+                _print_error(f"Packet {index} is not {'among those the filter lets through' if filtered else 'in the capture'}.")
                 return
         else:
             # Planned with the run's other analyses: from disk, taken from
@@ -3256,31 +3105,7 @@ def _analyze_paths(
                 _print_error(f"Packet {index} not found in capture.")
                 return
 
-        raw = None
-        try:
-            raw = bytes(pkt)
-        except Exception:
-            original = getattr(pkt, "original", None)
-            if isinstance(original, (bytes, bytearray)):
-                raw = bytes(original)
-
-        from .reporting import _style as st
-
-        print("\n".join(st.title(f"Packet #{index}", path.name)))
-        try:
-            summary = pkt.summary()  # type: ignore[attr-defined]
-        except Exception:
-            summary = None
-        if summary:
-            print(summary)
-        if raw:
-            if view_raw:
-                text = raw.decode("latin-1", errors="ignore")
-                print(display_safe(text) if text else "<no printable text>")
-            else:
-                print(hexdump(raw))
-        else:
-            print("<packet bytes unavailable>")
+        print(render_packet(pkt, index, path.name, as_text=view_raw))
         print()
 
     def _resolve_export_path(base: Path, pcap_path: Path, suffix: str) -> Path:
@@ -3298,6 +3123,12 @@ def _analyze_paths(
         restrict_dir_permissions(out_dir)
         _warn_output_path(out_dir)
         return out_dir / f"{pcap_path.stem}.{suffix}"
+
+    def _export(summaries: dict[str, object], path: Path) -> None:
+        bundle = ExportBundle(path=path, summaries=summaries, limited_to=limited_to)
+        for target, write, suffix in ((export_json_path, export_json, "json"), (export_csv_path, export_csv, "csv"), (export_sqlite_path, export_sqlite, "sqlite")):
+            if target:
+                write(bundle, _resolve_export_path(target, path, suffix))
 
     def _resolve_misc_path(path: Path) -> Path:
         if case_dir and not path.is_absolute():
@@ -3336,7 +3167,6 @@ def _analyze_paths(
                 pcap_path,
                 None,
                 show_status=False,
-                include_related=False,
                 hostname_query=hostname_value,
                 port_filter=port_value,
                 search_query=search_value,
@@ -3363,85 +3193,21 @@ def _analyze_paths(
 
     requested_steps = set(ordered_steps)
     ip_scope_requested = bool(
-        timeline_ip and any(step in _IP_TARGET_FILTER_STEPS for step in ordered_steps)
+        timeline_ip and (requested_steps - _OWN_IP_STEPS - _WHOLE_FILE_STEPS or render_base_summary or baseline_requested or correlate_requested)
     )
 
-    def _ip_preview(ips: set[str]) -> str:
-        if not ips:
-            return "-"
-        items = sorted(ips)
-        if len(items) > 3:
-            return ", ".join(items[:3]) + f" (+{len(items) - 3} more)"
-        return ", ".join(items)
+    def _set_limit(step: str = "") -> None:
+        """Have the titles to come say what the reports are limited to."""
+        address = timeline_ip if ip_scope_requested and step not in _OWN_IP_STEPS else None
+        set_report_limit("" if step in _WHOLE_FILE_STEPS else _limit_text(address, bpf, time_start, time_end))
 
-    def _with_quic_note(
-        summary,
-        quic_summary,
-        *,
-        servers: set[str],
-        clients: set[str],
-        label: str,
-        overlap_text: str,
-        no_overlap_text: str,
-    ):
-        """Return ``summary`` with a QUIC cross-reference appended to its
-        ``analysis_notes`` — as a *new* object. Analyzer results are shared
-        through the memo cache, so they are never edited in place."""
-        if not quic_summary or not getattr(quic_summary, "quic_packets", 0):
-            return summary
-        quic_servers = set(getattr(quic_summary, "servers", {}).keys())
-        quic_clients = set(getattr(quic_summary, "clients", {}).keys())
-        overlap_servers = servers & quic_servers
-        overlap_clients = clients & quic_clients
-        if overlap_servers or overlap_clients:
-            note = (
-                f"QUIC traffic observed involving {label} endpoints "
-                f"(servers: {_ip_preview(overlap_servers)}; "
-                f"clients: {_ip_preview(overlap_clients)}). {overlap_text}"
-            )
-        else:
-            note = f"QUIC traffic observed; {no_overlap_text}"
-        notes = list(getattr(summary, "analysis_notes", None) or [])
-        if note in notes:
-            return summary
-        notes.append(note)
-        return dataclasses.replace(summary, analysis_notes=notes)
-
-    def _annotate_smb_with_quic(smb_summary, quic_summary):
-        return _with_quic_note(
-            smb_summary,
-            quic_summary,
-            servers={
-                srv.ip for srv in getattr(smb_summary, "servers", []) if getattr(srv, "ip", None)
-            },
-            clients={
-                cli.ip for cli in getattr(smb_summary, "clients", []) if getattr(cli, "ip", None)
-            },
-            label="SMB",
-            overlap_text=(
-                "If SMB-over-QUIC is enabled, SMB activity may be encapsulated in QUIC "
-                "and not visible in TCP SMB parsing."
-            ),
-            no_overlap_text=(
-                "SMB-over-QUIC (UDP/443) can encapsulate SMB and will not appear in "
-                "TCP-based SMB parsing. Confirm SMB-over-QUIC policy or endpoint logs "
-                "if suspected."
-            ),
-        )
-
-    def _annotate_tls_with_quic(tls_summary, quic_summary):
-        return _with_quic_note(
-            tls_summary,
-            quic_summary,
-            servers=set(getattr(tls_summary, "server_counts", {}).keys()),
-            clients=set(getattr(tls_summary, "client_counts", {}).keys()),
-            label="TLS",
-            overlap_text="HTTP/3/TLS over QUIC will not appear in TCP TLS parsing.",
-            no_overlap_text=(
-                "HTTP/3/TLS over QUIC uses UDP/443 and is not visible in TCP TLS "
-                "parsing. Use --quic for QUIC metadata."
-            ),
-        )
+    _set_limit()
+    limited_to = _limit_text(timeline_ip if ip_scope_requested else None, bpf, time_start, time_end)
+    unlimited = [_primary_flag_for_step(step) for step in ordered_steps if step in _WHOLE_FILE_STEPS] + (["--decrypt"] if decrypt_config else [])
+    if unlimited and limited_to:
+        names = list(dict.fromkeys(unlimited))
+        print(f"[pcapper] NOTE: {' and '.join(names)} {'reads' if len(names) == 1 else 'read'} the whole file; -ip, --bpf and a window of time "
+              "don't change that.", file=sys.stderr)
 
     plan_shapes: dict[str, tuple[int, bool, bool]] = {}
     # What an analysis costs (bar weights; --jobs balances workers by it).
@@ -3499,7 +3265,7 @@ def _analyze_paths(
             elif step == "http":
                 roots.append((analyze_http, (), {"vt_lookup": dns_vt, **filters}))
             elif step == "tls":
-                roots += [(analyze_quic, (), {}), (analyze_tls, (), {"vt_lookup": dns_vt, **filters})]
+                roots.append((analyze_tls, (), {"vt_lookup": dns_vt, **filters}))
             elif step == "webrequests":
                 roots.append((analyze_webrequests, (timeline_ip if timeline_ip else None,), {
                     "post_only": webrequests_post_only, "high_only": webrequests_high_only,
@@ -3512,16 +3278,13 @@ def _analyze_paths(
                 roots.append((analyze_qos, (), {"filter_ip": timeline_ip}))
             elif step == "hostnames":
                 roots.append((analyze_hostname, (timeline_ip,), {
-                    "include_related": False, "hostname_query": hostname_name, "port_filter": stream_port,
-                    "search_query": stream_search,
-                    "apply_filters": bool(timeline_ip or hostname_name or stream_port or stream_search)}))
+                    "hostname_query": hostname_name, "port_filter": stream_port, "search_query": stream_search}))
             elif step == "threats":
                 roots.append((analyze_threats, (), {"vt_lookup": dns_vt}))
             elif step == "compromised":
                 roots.append((analyze_compromised, (), {"vt_lookup": dns_vt}))
             elif step == "overview":
-                roots.append((analyze_overview, (), {"vt_lookup": dns_vt, "ot_commands_fast": show_ot_commands_fast,
-                                                      "ot_commands_config": ot_commands_config}))
+                roots.append((analyze_overview, (), {"vt_lookup": dns_vt}))
             elif step == "ot_commands":
                 roots.append((analyze_ot_commands, (), {"fast": show_ot_commands_fast, "config": ot_commands_config}))
             elif step == "mitre":
@@ -3539,7 +3302,7 @@ def _analyze_paths(
                     "search_query": stream_search, "executable_only": files_executable_only}))
             elif step == "timeline" and timeline_ip:
                 roots.append((analyze_timeline, (timeline_ip,), {
-                    "timeline_bins": timeline_bins, "timeline_storyline_off": timeline_storyline_off,
+                    "timeline_bins": timeline_bins,
                     "categories": timeline_categories, "invert_categories": timeline_categories_invert,
                     "vt_lookup": dns_vt}))
             elif step == "hostdetails" and timeline_ip:
@@ -3580,6 +3343,8 @@ def _analyze_paths(
             roots.append((analyze_services, (), {}))
             roots.append((analyze_ot_commands, (), {"fast": baseline_fast, "config": ot_commands_config}))
             roots.append((analyze_baseline_profile, (), {}))
+            if not baseline_fast:
+                roots.append((analyze_control_loop, (), {}))
         return roots
 
     for idx, path in enumerate(paths, start=1):
@@ -3612,7 +3377,7 @@ def _analyze_paths(
                         or summarize_rollups or export_json_path or export_csv_path or export_sqlite_path
                     ),
                 )
-                if windows and _run_split(path, windows, _call_args):
+                if windows and _run_split(path, windows, _call_args, failed_steps):
                     pcap_cache.discard_primed(path)
                     if idx < len(paths):
                         print()
@@ -3624,14 +3389,8 @@ def _analyze_paths(
         _log_event(
             log_config, "pcap_start", path=str(path), index=idx, total=len(paths)
         )
-        ip_scope_enabled_for_path = False
-        effective_bpf = bpf
-        if ip_scope_requested and timeline_ip:
-            ip_bpf = f"host {timeline_ip}"
-            if effective_bpf:
-                effective_bpf = f"({effective_bpf}) and ({ip_bpf})"
-            else:
-                effective_bpf = ip_bpf
+        address = timeline_ip if ip_scope_requested else None
+        filtered = bool(address) or _has_packet_filters(bpf, time_start, time_end)
 
         # Read once: a run that starts more than one analysis -- several steps,
         # a fan-out step, or one step that nests others (--http the file
@@ -3641,7 +3400,7 @@ def _analyze_paths(
         # run reports come from that same read.
         plan_roots: list[tuple[object, tuple, dict]] = []
         multi = use_packets
-        if not _has_packet_filters(effective_bpf, time_start, time_end):
+        if not filtered:
             plan_roots = _run_plan_roots(ordered_steps)
             if render_base_summary:
                 plan_roots.insert(0, (analyze_pcap, (), {}))
@@ -3663,29 +3422,28 @@ def _analyze_paths(
         if progress.bar_active():
             weights, expected = _progress_plan(
                 path, ordered_steps,
-                read=bool(multi or read_ahead or _has_packet_filters(effective_bpf, time_start, time_end)),
+                read=bool(multi or read_ahead or filtered),
             )
             progress.capture_plan(weights=weights, expected=expected)
-        if _has_packet_filters(effective_bpf, time_start, time_end):
+        if filtered:
             bpf_status: dict[str, object] = {}
             packets, meta = load_filtered_packets(
                 path,
                 show_status=show_status,
-                bpf=effective_bpf,
+                bpf=bpf,
+                address=address,
                 time_start=time_start,
                 time_end=time_end,
                 bpf_status=bpf_status,
             )
-            if effective_bpf and bpf_status.get("used_bpf") is False:
+            if bpf and bpf_status.get("used_bpf") is False:
                 # load_filtered_packets falls back to the whole capture: say
                 # so, or a "--bpf udp" report silently covers every packet.
                 print(
-                    f"[pcapper] WARNING: BPF filter {effective_bpf!r} could not be applied to {path.name} "
+                    f"[pcapper] WARNING: BPF filter {bpf!r} could not be applied to {path.name} "
                     f"({bpf_status.get('error', 'unknown error')}); the analysis below covers the whole capture.",
                     file=sys.stderr,
                 )
-            if ip_scope_requested and timeline_ip:
-                ip_scope_enabled_for_path = True
         elif multi and not (lite_only and _streams_lite_plan(path, multi)):
             # Analyses that all read lite records dissect only the packets
             # they need from disk: on a scan-heavy capture holding every
@@ -3701,12 +3459,7 @@ def _analyze_paths(
                 step_status = show_status
 
         forced_view_for_path = False
-        if ip_scope_enabled_for_path and packets is not None:
-            set_forced_packet_view(path, packets, meta, complete=False)  # the -ip host's packets only
-            forced_view_for_path = True
-        elif packets is not None and not _has_packet_filters(
-            effective_bpf, time_start, time_end
-        ):
+        if packets is not None and not filtered:
             # Share the preloaded, unfiltered packet list with every analyzer
             # via the forced-view hook in get_reader(). This covers analyzers
             # that do not accept packets=/meta= kwargs as well as nested
@@ -3715,10 +3468,10 @@ def _analyze_paths(
             set_forced_packet_view(path, packets, meta)
             forced_view_for_path = True
         elif packets is not None:
-            # Filtered (BPF, time window): every analysis -- nested ones too,
+            # Filtered (-ip, BPF, time window): every analysis -- nested ones too,
             # which take no packets= (the NFS analysis inside --files) -- sees
             # the filtered packets, instead of reading the whole capture again.
-            set_forced_packet_view(path, packets, meta, complete=False)
+            set_forced_packet_view(path, packets, meta)
             forced_view_for_path = True
 
         if auto_decode_enabled and any(
@@ -3762,19 +3515,29 @@ def _analyze_paths(
                 _print_error(f"Baseline: {err}")
             baseline_parts.append(parts)
         if correlate_requested:
-            # The host inventory (IPs, MACs, hostnames, OS, open ports) a
-            # correlation matches across captures; without it a correlation
-            # could only speak about services.
-            host_summary = baseline_parts[-1].hosts if baseline_requested else None
-            if host_summary is None:
-                try:
-                    host_summary = analyze_hosts(path, show_status=step_status, packets=packets, meta=meta)
-                except Exception as exc:  # noqa: BLE001 - the rest of the run stands
-                    _print_error(f"Host inventory for correlation failed on {path.name}: {exc}")
-            if host_summary is not None:
-                correlate_host_summaries.append(host_summary)
-        for step in ordered_steps:
-            progress.capture_next_unit()
+            try:
+                appearances.append(appearance(path, show_status=step_status, packets=packets, meta=meta))
+            except Exception as exc:  # noqa: BLE001 - the rest of the run stands
+                _print_error(f"Correlation: {path.name} could not be read: {exc}")
+        # Each step sees its own packets: the reports what every filter left,
+        # those for which -ip is a question the packets without that limit,
+        # and those about the file all of it.
+        views: dict[str, tuple] = {"": (packets, meta, sharedpass.saved_view(path))}
+        if filtered and requested_steps & _WHOLE_FILE_STEPS:
+            clear_forced_packet_view(path)
+            views["whole"] = (None, None, sharedpass.saved_view(path))
+        if address and requested_steps & _OWN_IP_STEPS:
+            if _has_packet_filters(bpf, time_start, time_end):
+                everyone = load_filtered_packets(path, show_status=show_status, bpf=bpf, time_start=time_start, time_end=time_end)
+                set_forced_packet_view(path, *everyone)
+            else:
+                everyone = (None, None)
+                clear_forced_packet_view(path)
+            views["own"] = (*everyone, sharedpass.saved_view(path))
+        sharedpass.restore_view(path, views[""][2])
+
+        def _report(step: str) -> None:
+            nonlocal suricata_scans, suricata_strict_failures
             if step == "search" and search_query:
                 search_summary = analyze_search(
                     path,
@@ -3798,7 +3561,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("vlan", []).append(vlan_summary)
                 else:
-                    print(render_vlan_summary(vlan_summary, verbose=verbose))
+                    print(render_vlan_summary(vlan_summary))
                 export_summaries["vlan"] = vlan_summary
             elif step == "icmp" and show_icmp:
                 icmp_summary = analyze_icmp(
@@ -3892,7 +3655,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("ftp", []).append(ftp_summary)
                 else:
-                    print(render_ftp_summary(ftp_summary, verbose=verbose))
+                    print(render_ftp_summary(ftp_summary))
                 export_summaries["ftp"] = ftp_summary
             elif step == "aim" and show_aim:
                 aim_summary = analyze_aim(
@@ -3904,14 +3667,6 @@ def _analyze_paths(
                     print(render_aim_summary(aim_summary, verbose=verbose))
                 export_summaries["aim"] = aim_summary
             elif step == "tls" and show_tls:
-                quic_summary = None
-                if show_quic and "quic" in requested_steps:
-                    quic_summary = export_summaries.get("quic")
-                    if quic_summary is None:
-                        quic_summary = analyze_quic(
-                            path, show_status=step_status, packets=packets, meta=meta
-                        )
-                        export_summaries["quic"] = quic_summary
                 tls_summary = analyze_tls(
                     path,
                     show_status=step_status,
@@ -3923,12 +3678,10 @@ def _analyze_paths(
                     port_filter=stream_port,
                     search_query=stream_search,
                 )
-                if quic_summary is not None:
-                    tls_summary = _annotate_tls_with_quic(tls_summary, quic_summary)
                 if summarize_rollups:
                     rollups.setdefault("tls", []).append(tls_summary)
                 else:
-                    print(render_tls_summary(tls_summary, verbose=verbose))
+                    print(render_tls_summary(tls_summary))
                 export_summaries["tls"] = tls_summary
             elif step == "ssh" and show_ssh:
                 ssh_summary = analyze_ssh(
@@ -3937,7 +3690,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("ssh", []).append(ssh_summary)
                 else:
-                    print(render_ssh_summary(ssh_summary, verbose=verbose))
+                    print(render_ssh_summary(ssh_summary))
                 export_summaries["ssh"] = ssh_summary
             elif step == "rdp" and show_rdp:
                 rdp_summary = analyze_rdp(
@@ -3946,7 +3699,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("rdp", []).append(rdp_summary)
                 else:
-                    print(render_rdp_summary(rdp_summary, verbose=verbose))
+                    print(render_rdp_summary(rdp_summary))
                 export_summaries["rdp"] = rdp_summary
             elif step == "telnet" and show_telnet:
                 telnet_summary = analyze_telnet(
@@ -3955,7 +3708,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("telnet", []).append(telnet_summary)
                 else:
-                    print(render_telnet_summary(telnet_summary, verbose=verbose))
+                    print(render_telnet_summary(telnet_summary))
                 export_summaries["telnet"] = telnet_summary
             elif step == "vnc" and show_vnc:
                 vnc_summary = analyze_vnc(
@@ -3964,7 +3717,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("vnc", []).append(vnc_summary)
                 else:
-                    print(render_vnc_summary(vnc_summary, verbose=verbose))
+                    print(render_vnc_summary(vnc_summary))
                 export_summaries["vnc"] = vnc_summary
             elif step == "voip" and show_voip:
                 voip_summary = analyze_voip(
@@ -3991,7 +3744,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("teamviewer", []).append(tv_summary)
                 else:
-                    print(render_teamviewer_summary(tv_summary, verbose=verbose))
+                    print(render_teamviewer_summary(tv_summary))
                 export_summaries["teamviewer"] = tv_summary
             elif step == "winrm" and show_winrm:
                 winrm_summary = analyze_winrm(
@@ -4036,7 +3789,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("syslog", []).append(syslog_summary)
                 else:
-                    print(render_syslog_summary(syslog_summary, verbose=verbose))
+                    print(render_syslog_summary(syslog_summary))
                 export_summaries["syslog"] = syslog_summary
             elif step == "snmp" and show_snmp:
                 snmp_summary = analyze_snmp(
@@ -4045,7 +3798,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("snmp", []).append(snmp_summary)
                 else:
-                    print(render_snmp_summary(snmp_summary, verbose=verbose))
+                    print(render_snmp_summary(snmp_summary))
                 export_summaries["snmp"] = snmp_summary
             elif step == "email" and show_email:
                 email_summary = analyze_email(
@@ -4054,11 +3807,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("email", []).append(email_summary)
                 else:
-                    print(
-                        render_email_summary(
-                            email_summary, verbose=verbose, show_timeline=show_timeline
-                        )
-                    )
+                    print(render_email_summary(email_summary, verbose=verbose))
                 export_summaries["email"] = email_summary
             elif step == "rpc" and show_rpc:
                 rpc_summary = analyze_rpc(
@@ -4067,7 +3816,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("rpc", []).append(rpc_summary)
                 else:
-                    print(render_rpc_summary(rpc_summary, verbose=verbose))
+                    print(render_rpc_summary(rpc_summary))
                 export_summaries["rpc"] = rpc_summary
             elif step == "tcp" and show_tcp:
                 tcp_summary = analyze_tcp(
@@ -4094,7 +3843,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("exfil", []).append(exfil_summary)
                 else:
-                    print(render_exfil_summary(exfil_summary, verbose=verbose))
+                    print(render_exfil_summary(exfil_summary))
                 export_summaries["exfil"] = exfil_summary
             elif step == "sizes" and show_sizes:
                 size_summary = analyze_sizes(
@@ -4195,22 +3944,19 @@ def _analyze_paths(
                     eve_types=suricata_eve_types,
                     suppress_sid=suricata_suppress_sid,
                     only_sid=suricata_only_sid,
-                    strict=suricata_strict,
                 )
                 suricata_scans += 1
                 if summarize_rollups:
                     rollups.setdefault("suricata", []).append(suricata_summary)
                 else:
-                    print(render_threats_summary(suricata_summary, verbose=verbose))
+                    print(render_suricata_summary(suricata_summary))
                 export_summaries["suricata"] = suricata_summary
                 if suricata_strict and suricata_summary.errors:
                     suricata_strict_failures += 1
             elif step == "quic" and show_quic:
-                quic_summary = export_summaries.get("quic")
-                if quic_summary is None:
-                    quic_summary = analyze_quic(
-                        path, show_status=step_status, packets=packets, meta=meta
-                    )
+                quic_summary = analyze_quic(
+                    path, show_status=step_status, packets=packets, meta=meta
+                )
                 if summarize_rollups:
                     rollups.setdefault("quic", []).append(quic_summary)
                 else:
@@ -4272,7 +4018,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("ssdp", []).append(ssdp_summary)
                 else:
-                    print(render_ssdp_summary(ssdp_summary, verbose=verbose))
+                    print(render_ssdp_summary(ssdp_summary))
                 export_summaries["ssdp"] = ssdp_summary
             elif step == "socks" and show_socks:
                 socks_summary = analyze_socks(
@@ -4307,8 +4053,8 @@ def _analyze_paths(
                     port_filter=stream_port,
                     search_query=stream_search,
                     executable_only=files_executable_only,
-                    packets=packets if not timeline_ip else None,
-                    meta=meta if not timeline_ip else None,
+                    packets=packets,
+                    meta=meta,
                 )
                 if summarize_rollups:
                     rollups.setdefault("files", []).append(files_summary)
@@ -4327,15 +4073,13 @@ def _analyze_paths(
                     path,
                     show_status=step_status,
                     vt_lookup=dns_vt,
-                    ot_commands_fast=show_ot_commands_fast,
-                    ot_commands_config=ot_commands_config,
                     packets=packets,
                     meta=meta,
                 )
                 if summarize_rollups:
                     rollups.setdefault("overview", []).append(overview_summary)
                 else:
-                    print(render_overview_summary(overview_summary, verbose=verbose))
+                    print(render_overview_summary(overview_summary))
                 export_summaries["overview"] = overview_summary
             elif step == "protocols" and show_protocols:
                 proto_summary = analyze_protocols(
@@ -4344,7 +4088,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("protocols", []).append(proto_summary)
                 else:
-                    print(render_protocols_summary(proto_summary, verbose=verbose))
+                    print(render_protocols_summary(proto_summary))
                 export_summaries["protocols"] = proto_summary
             elif step == "routing" and show_routing:
                 routing_summary = analyze_routing(
@@ -4353,7 +4097,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("routing", []).append(routing_summary)
                 else:
-                    print(render_routing_summary(routing_summary, verbose=verbose))
+                    print(render_routing_summary(routing_summary))
                 export_summaries["routing"] = routing_summary
             elif step == "services" and show_services:
                 svc_summary = analyze_services(
@@ -4368,22 +4112,10 @@ def _analyze_paths(
                 else:
                     print(render_services_summary(svc_summary, verbose=verbose))
                 export_summaries["services"] = svc_summary
-                if correlate_requested:
-                    correlate_service_summaries.append(svc_summary)
             elif step == "smb" and show_smb:
-                quic_summary = None
-                if show_quic and "quic" in requested_steps:
-                    quic_summary = export_summaries.get("quic")
-                    if quic_summary is None:
-                        quic_summary = analyze_quic(
-                            path, show_status=step_status, packets=packets, meta=meta
-                        )
-                        export_summaries["quic"] = quic_summary
                 smb_summary = analyze_smb(
                     path, show_status=step_status, packets=packets, meta=meta
                 )
-                if quic_summary is not None:
-                    smb_summary = _annotate_smb_with_quic(smb_summary, quic_summary)
                 if summarize_rollups:
                     rollups.setdefault("smb", []).append(smb_summary)
                 else:
@@ -4541,29 +4273,14 @@ def _analyze_paths(
                     path,
                     timeline_ip,
                     show_status=step_status,
-                    # Identity-only scoping: -ip shows hostnames that resolve to /
-                    # are presented by the target itself, not every name it merely
-                    # contacted or looked up. analyze_hostname keeps only findings
-                    # whose session-aware mapping points at the target IP.
-                    include_related=False,
                     hostname_query=hostname_name,
                     port_filter=stream_port,
                     search_query=stream_search,
-                    # Scope output to the supplied -ip (and -name/-port/-search)
-                    # when any filter is given; with no filter, show every
-                    # discovered hostname as before.
-                    apply_filters=bool(
-                        timeline_ip or hostname_name or stream_port or stream_search
-                    ),
                 )
                 if summarize_rollups:
                     rollups.setdefault("hostnames", []).append(hostname_summary)
                 else:
-                    print(
-                        render_hostname_summary(
-                            hostname_summary, limit=10_000, verbose=True
-                        )
-                    )
+                    print(render_hostname_summary(hostname_summary))
                 export_summaries["hostnames"] = hostname_summary
             elif step == "hostdetails" and show_hostdetails:
                 target_ips = _discover_hostdetails_targets(
@@ -4578,7 +4295,7 @@ def _analyze_paths(
                     _print_error(
                         "No host targets matched --hostdetails filters (-ip/-name/-port/-search)."
                     )
-                    continue
+                    return
 
                 hostdetails_results: list[object] = []
                 for target_ip in target_ips:
@@ -4593,8 +4310,7 @@ def _analyze_paths(
                         smb_summary=export_summaries.get("smb"),
                         file_summary=export_summaries.get("files"),
                         threats_summary=export_summaries.get("threats"),
-                        timeline_summary=export_summaries.get("timeline"),
-                    )
+                        )
                     hostdetails_results.append(hostdetails_summary)
                     if summarize_rollups:
                         rollups.setdefault("hostdetails", []).append(hostdetails_summary)
@@ -4612,7 +4328,6 @@ def _analyze_paths(
                     timeline_ip,
                     show_status=step_status,
                     timeline_bins=timeline_bins,
-                    timeline_storyline_off=timeline_storyline_off,
                     categories=timeline_categories,
                     invert_categories=timeline_categories_invert,
                     vt_lookup=dns_vt,
@@ -4640,7 +4355,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("ldap", []).append(ldap_summary)
                 else:
-                    print(render_ldap_summary(ldap_summary, verbose=verbose))
+                    print(render_ldap_summary(ldap_summary))
                 export_summaries["ldap"] = ldap_summary
             elif step == "kerberos" and show_kerberos:
                 kerberos_summary = analyze_kerberos(
@@ -4649,7 +4364,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("kerberos", []).append(kerberos_summary)
                 else:
-                    print(render_kerberos_summary(kerberos_summary, verbose=verbose))
+                    print(render_kerberos_summary(kerberos_summary))
                 export_summaries["kerberos"] = kerberos_summary
             elif step == "ntlm" and show_ntlm:
                 ntlm_summary = analyze_ntlm(
@@ -4692,7 +4407,7 @@ def _analyze_paths(
                     path, show_status=step_status, packets=packets, meta=meta
                 )
                 if summarize_rollups:
-                    modbus_rollups.append(modbus_summary)
+                    rollups.setdefault("modbus", []).append(modbus_summary)
                 else:
                     print(render_modbus_summary(modbus_summary, verbose=verbose))
                 export_summaries["modbus"] = modbus_summary
@@ -4701,7 +4416,7 @@ def _analyze_paths(
                     path, show_status=step_status, packets=packets, meta=meta
                 )
                 if summarize_rollups:
-                    dnp3_rollups.append(dnp3_summary)
+                    rollups.setdefault("dnp3", []).append(dnp3_summary)
                 else:
                     print(render_dnp3_summary(dnp3_summary))
                 export_summaries["dnp3"] = dnp3_summary
@@ -4914,9 +4629,7 @@ def _analyze_paths(
                     print(render_iccp_summary(summary))
                 export_summaries["iccp"] = summary
             elif step == "safety" and show_safety:
-                summary = analyze_safety(
-                    path, show_status=step_status, packets=packets, meta=meta
-                )
+                summary = analyze_safety(path, show_status=step_status)
                 if summarize_rollups:
                     rollups.setdefault("safety", []).append(summary)
                 else:
@@ -4965,7 +4678,7 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("synchrophasor", []).append(summary)
                 else:
-                    print(render_synchrophasor_summary(summary, verbose=verbose))
+                    print(render_synchrophasor_summary(summary))
                 export_summaries["synchrophasor"] = summary
             elif step == "bsap" and show_bsap:
                 summary = analyze_bsap(path, show_status=step_status)
@@ -4997,7 +4710,6 @@ def _analyze_paths(
                         render_ot_commands_summary(
                             summary,
                             session_limit=ot_commands_sessions_limit,
-                            verbose=verbose,
                         )
                     )
                 export_summaries["ot_commands"] = summary
@@ -5008,20 +4720,32 @@ def _analyze_paths(
                 if summarize_rollups:
                     rollups.setdefault("iec101_103", []).append(summary)
                 else:
-                    print(render_iec101_103_summary(summary, verbose=verbose))
+                    print(render_iec101_103_summary(summary))
                 export_summaries["iec101_103"] = summary
             elif step in plugin_lookup:
                 spec = plugin_lookup[step]
-                if spec.analyze is None:
-                    continue
-                summary = spec.analyze(
-                    path, show_status=step_status, packets=packets, meta=meta
-                )
+                try:
+                    summary = spec.analyze(path, show_status=step_status, packets=packets, meta=meta)  # type: ignore[misc]
+                    text = "" if summarize_rollups else _render_plugin_summary(spec, summary, verbose=verbose)
+                except Exception as exc:  # noqa: BLE001 - other people's code: the other reports go on
+                    _print_error(f"Plugin {spec.flag} failed on {path.name}: {type(exc).__name__}: {exc}")
+                    failed_steps.append(step)
+                    return
                 if summarize_rollups:
                     rollups.setdefault(step, []).append(summary)
                 else:
-                    print(_render_plugin_summary(spec, summary, verbose=verbose))
+                    print(text)
                 export_summaries[spec.export_key or spec.name] = summary
+
+        for step in ordered_steps:
+            progress.capture_next_unit()
+            if len(views) > 1:
+                kind = "whole" if step in _WHOLE_FILE_STEPS else "own" if step in _OWN_IP_STEPS else ""
+                packets, meta, view = views.get(kind, views[""])
+                sharedpass.restore_view(path, view)
+            _set_limit(step)
+            with _contained(step, path.name, failed_steps):
+                _report(step)
         if ruleset:
             rules_summary = apply_rules(
                 path, ruleset, collect_detections(export_summaries)
@@ -5033,38 +4757,17 @@ def _analyze_paths(
             export_summaries["rules"] = rules_summary
 
         if decrypt_config and decrypt_config.enabled:
-            # TLS and SSH together: their streams followed in one tshark run.
-            out_base = decrypt_config.output_dir / (path.stem if len(paths) > 1 else "")
-            decrypt_summaries = decrypt_capture(
-                path,
-                tls_keylog=decrypt_config.tls_keylog,
-                ssh_keylog=decrypt_config.ssh_keylog,
-                tls_output_dir=out_base / "tls",
-                ssh_output_dir=out_base / "ssh",
-                limit=decrypt_config.limit,
-            )
-            if decrypt_summaries:
-                if summarize_rollups:
-                    decrypt_rollups.extend(decrypt_summaries)
-                else:
-                    for summary in decrypt_summaries:
-                        print(render_decrypt_summary(summary))
-                export_summaries["decrypt"] = decrypt_summaries
+            decrypted = decrypt_capture(path, decrypt_config, decrypt_config.output_dir / (path.stem if len(paths) > 1 else ""))
+            if summarize_rollups:
+                decrypt_rollups.append(decrypted)
+            else:
+                print(render_decrypt_summary(decrypted))
+            export_summaries["decrypt"] = decrypted
 
-        if (
-            export_json_path or export_csv_path or export_sqlite_path
-        ) and not summarize_rollups:
-            bundle = ExportBundle(path=path, summaries=export_summaries)
-            if export_json_path:
-                export_json(
-                    bundle, _resolve_export_path(export_json_path, path, "json")
-                )
-            if export_csv_path:
-                export_csv(bundle, _resolve_export_path(export_csv_path, path, "csv"))
-            if export_sqlite_path:
-                export_sqlite(
-                    bundle, _resolve_export_path(export_sqlite_path, path, "sqlite")
-                )
+        if not summarize_rollups and (export_summaries or not (baseline_requested or correlate_requested)):
+            _export(export_summaries, path)
+            if baseline_ref and (export_json_path or export_csv_path or export_sqlite_path):
+                exported[path] = export_summaries  # written again with the differences
 
         _log_event(
             log_config,
@@ -5080,19 +4783,32 @@ def _analyze_paths(
         discard_decrypt_feeds(path)
         pcap_cache.discard_primed(path)  # a head no whole read took
         progress.capture_end()
-        if idx < len(paths) and not summarize_rollups:  # rollups print nothing per capture
+        if idx < len(paths) and not summarize_rollups and (ordered_steps or render_base_summary):  # else nothing was printed for this one
             print()
+
+    baseline_reports: list[str] = []
+    baseline_deltas: list[BaselineDelta] = []
+    if baseline_requested and baseline_parts:
+        baseline_reports, baseline_deltas = _finish_baselines(
+            baseline_parts,
+            baseline_out=baseline_out,
+            baseline_ref=baseline_ref,
+            summarize=summarize,
+            case_dir=case_dir,
+            resolve=_resolve_misc_path,
+            fast=baseline_fast,
+            config=ot_commands_config,
+            filtered=_has_packet_filters(bpf, time_start, time_end),
+        )
+        for delta in baseline_deltas if not summarize_rollups else ():  # with -summarize it is part of the one export
+            _export({**exported.get(delta.path, {}), "baseline_diff": delta}, delta.path)
 
     correlation_summary = None
     if correlate_requested:
         if len(paths) > 1:
-            correlation_summary = correlate(
-                correlate_host_summaries,
-                correlate_service_summaries,
-                min_count=max(2, int(correlate_min or 2)),
-            )
+            correlation_summary = correlate(appearances, min_count=max(2, int(correlate_min or 2)))
         else:
-            _print_error("Correlation requires multiple pcaps.")
+            _print_error("--correlate compares several captures: name at least two.")
 
     if summarize_rollups:
         if base_rollups:
@@ -5105,30 +4821,11 @@ def _analyze_paths(
 
         def _render_auto_rollup(step_name: str, merged_summary: object) -> str | None:
             if step_name in OT_EXTRA_BY_STEP:  # the table-driven OT analyzers share one renderer
-                try:
-                    return render_ot_extra_summary(OT_EXTRA_BY_STEP[step_name], merged_summary)
-                except Exception:
-                    return None
-            render_fn_name = rollup_renderer_aliases.get(
-                step_name, f"render_{step_name}_summary"
-            )
-            render_fn = globals().get(render_fn_name)
+                return render_ot_extra_summary(OT_EXTRA_BY_STEP[step_name], merged_summary)
+            render_fn = globals().get(rollup_renderer_aliases.get(step_name, f"render_{step_name}_summary"))
             if not callable(render_fn):
                 return None
-            try:
-                signature = inspect.signature(render_fn)
-            except Exception:
-                signature = None
-            kwargs: dict[str, object] = {}
-            if signature is not None:
-                if "verbose" in signature.parameters:
-                    kwargs["verbose"] = verbose
-                if "show_timeline" in signature.parameters:
-                    kwargs["show_timeline"] = show_timeline
-            try:
-                return render_fn(merged_summary, **kwargs)
-            except Exception:
-                return None
+            return render_fn(merged_summary, **({"verbose": verbose} if "verbose" in inspect.signature(render_fn).parameters else {}))
 
         fallback_merged_rollups: dict[str, object] = {}
         merge_handlers: dict[str, tuple[callable, callable]] = {
@@ -5148,7 +4845,7 @@ def _analyze_paths(
             ),
             "hostnames": (
                 merge_hostname_summaries,
-                lambda s: render_hostname_summary(s, limit=10_000, verbose=True),
+                render_hostname_summary,
             ),
             "hostdetails": (
                 merge_hostdetails_summaries,
@@ -5172,72 +4869,19 @@ def _analyze_paths(
                     ),
                 ),
             ),
-            "ftp": (
-                merge_ftp_summaries,
-                lambda s: render_ftp_summary(s, verbose=verbose),
-            ),
-            "aim": (
-                merge_aim_summaries,
-                lambda s: render_aim_summary(s, verbose=verbose),
-            ),
-            "ssh": (
-                merge_ssh_summaries,
-                lambda s: render_ssh_summary(s, verbose=verbose),
-            ),
-            "protocols": (
-                merge_protocols_summaries,
-                lambda s: render_protocols_summary(s, verbose=verbose),
-            ),
-            "routing": (
-                merge_routing_summaries,
-                lambda s: render_routing_summary(s, verbose=verbose),
-            ),
+            "protocols": (merge_protocols_summaries, render_protocols_summary),
             "services": (
                 merge_services_summaries,
                 lambda s: render_services_summary(s, verbose=verbose),
             ),
-            "overview": (
-                merge_overview_summaries,
-                lambda s: render_overview_summary(s, verbose=verbose),
-            ),
+            "overview": (merge_overview_summaries, render_overview_summary),
             "strings": (merge_strings_summaries, render_strings_summary),
             "health": (merge_health_summaries, render_health_summary),
-            "rdp": (
-                merge_rdp_summaries,
-                lambda s: render_rdp_summary(s, verbose=verbose),
-            ),
-            "telnet": (
-                merge_telnet_summaries,
-                lambda s: render_telnet_summary(s, verbose=verbose),
-            ),
-            "vnc": (
-                merge_vnc_summaries,
-                lambda s: render_vnc_summary(s, verbose=verbose),
-            ),
-            "voip": (
-                merge_voip_summaries,
-                lambda s: render_voip_summary(s, verbose=verbose),
-            ),
-            "teamviewer": (
-                merge_teamviewer_summaries,
-                lambda s: render_teamviewer_summary(s, verbose=verbose),
-            ),
-            "winrm": (
-                merge_winrm_summaries,
-                lambda s: render_winrm_summary(s, verbose=verbose),
-            ),
-            "wmic": (
-                merge_wmic_summaries,
-                lambda s: render_wmic_summary(s, verbose=verbose),
-            ),
-            "powershell": (
-                merge_powershell_summaries,
-                lambda s: render_powershell_summary(s, verbose=verbose),
-            ),
             "malware": (
                 merge_malware_summaries,
                 lambda s: render_malware_summary(s, verbose=verbose),
             ),
+            "beacon": (merge_beacon_summaries, render_beacon_summary),
             "dhcp": (
                 merge_dhcp_summaries,
                 lambda s: render_dhcp_summary(s, verbose=verbose),
@@ -5250,10 +4894,6 @@ def _analyze_paths(
                 merge_threats_summaries,
                 lambda s: render_threats_summary(s, verbose=verbose),
             ),
-            "suricata": (
-                merge_threats_summaries,
-                lambda s: render_threats_summary(s, verbose=verbose),
-            ),
             "mitre": (
                 merge_mitre_summaries,
                 lambda s: render_mitre_summary(s, verbose=verbose),
@@ -5262,29 +4902,6 @@ def _analyze_paths(
                 merge_qos_summaries,
                 lambda s: render_qos_summary(s, verbose=verbose),
             ),
-            "socks": (merge_socks_summaries, render_socks_summary),
-            "vpn": (merge_vpn_summaries, render_vpn_summary),
-            "wlan": (merge_wlan_summaries, render_wlan_summary),
-            "snmp": (
-                merge_snmp_summaries,
-                lambda s: render_snmp_summary(s, verbose=verbose),
-            ),
-            "email": (
-                merge_email_summaries,
-                lambda s: render_email_summary(
-                    s, verbose=verbose, show_timeline=show_timeline
-                ),
-            ),
-            "scan": (
-                merge_scan_summaries,
-                lambda s: render_scan_summary(s, verbose=verbose),
-            ),
-            "rpc": (
-                merge_rpc_summaries,
-                lambda s: render_rpc_summary(s, verbose=verbose),
-            ),
-            "enip": (merge_enip_summaries, render_enip_summary),
-            "cip": (merge_cip_summaries, render_cip_summary),
             "creds": (merge_creds_summaries, render_creds_summary),
             "secrets": (
                 merge_secrets_summaries,
@@ -5299,10 +4916,9 @@ def _analyze_paths(
                     hash_filter=hash_name,
                 ),
             ),
-            "obfuscation": (merge_obfuscation_summaries, render_obfuscation_summary),
             "carve": (merge_carve_summaries, render_carve_summary),
+            "streams": (merge_streams_summaries, lambda s: render_streams_summary(s, verbose=verbose)),
             "control_loop": (merge_control_loop_summaries, render_control_loop_summary),
-            "safety": (merge_safety_summaries, render_safety_summary),
         }
         title_map = {
             "search": "SEARCH RESULTS",
@@ -5350,7 +4966,7 @@ def _analyze_paths(
             "socks": "SOCKS PROXY/TUNNEL ANALYSIS",
             "vpn": "VPN/TUNNEL ANALYSIS",
             "files": "FILE TRANSFER ANALYSIS",
-            "overview": "STRATEGIC OVERVIEW",
+            "overview": "OVERVIEW",
             "protocols": "PROTOCOL ANALYSIS",
             "routing": "ROUTING ANALYSIS",
             "services": "SERVICE ANALYSIS",
@@ -5382,11 +4998,11 @@ def _analyze_paths(
             "fins": "FINS ANALYSIS",
             "crimson": "CRIMSON V3 ANALYSIS",
             "pcworx": "PCWORX ANALYSIS",
-            "melsec": "MELSEC-Q ANALYSIS",
+            "melsec": "MELSEC ANALYSIS",
             "cip": "CIP ANALYSIS",
             "codesys": "CODESYS ANALYSIS",
             "niagara": "NIAGARA FOX ANALYSIS",
-            "mms": "IEC 61850 MMS ANALYSIS",
+            "mms": "MMS ANALYSIS",
             "srtp": "GE SRTP ANALYSIS",
             "df1": "DF1 ANALYSIS",
             "pccc": "PCCC ANALYSIS",
@@ -5404,7 +5020,7 @@ def _analyze_paths(
             "lldp": "LLDP/DCP ANALYSIS",
             "ptp": "PTP ANALYSIS",
             "synchrophasor": "SYNCHROPHASOR ANALYSIS",
-            "bsap": "BSAP-IP ANALYSIS",
+            "bsap": "BSAP ANALYSIS",
             "genisys": "GENISYS ANALYSIS",
             "opc_classic": "OPC CLASSIC ANALYSIS",
             "streams": "STREAM ANALYSIS",
@@ -5413,10 +5029,10 @@ def _analyze_paths(
             "obfuscation": "OBFUSCATION / TUNNELING",
             "carve": "STREAM CARVING",
             "control_loop": "CONTROL LOOP ANALYSIS",
-            "safety": "SAFETY SYSTEMS",
+            "safety": "TRICONEX",
             "pcapmeta": "PCAP METADATA",
             "ot_commands": "OT COMMANDS",
-            "iec101_103": "IEC 101/103 ANALYSIS",
+            "iec101_103": "IEC-101/103 ANALYSIS",
             **{spec.step: spec.title for spec in OT_EXTRA},
         }
         for spec in plugin_lookup.values():
@@ -5429,29 +5045,18 @@ def _analyze_paths(
                     ),
                 )
         # Every rollup in the order its step was asked for, as the
-        # single-capture reports print: Modbus, DNP3 and VLAN used to come
-        # after all the others.
-        own_lists = {"modbus": modbus_rollups if show_modbus else [], "dnp3": dnp3_rollups if show_dnp3 else []}
-        ordered_rollups = [step for step in ordered_steps if rollups.get(step) or own_lists.get(step)]
-        for step in ordered_rollups:
-            if step == "vlan":
-                print(render_vlan_rollup(rollups["vlan"], verbose=verbose))
+        # single-capture reports print.
+        for step in ordered_steps:
+            if not rollups.get(step):
                 continue
-            if step == "modbus":
-                print(render_modbus_rollup(modbus_rollups))
-                continue
-            if step == "dnp3":
-                print(render_dnp3_rollup(dnp3_rollups))
-                continue
-            if rollups.get(step):
+            _set_limit(step)
+            with _contained(step, "all captures together", failed_steps):
                 if step == "search":
                     print(render_search_rollup(rollups[step]))
                 elif step == "pcapmeta":
                     # File metadata describes each capture, not their sum.
                     for meta_summary in rollups[step]:
                         print(render_pcapmeta_summary(meta_summary))
-                elif step == "udp":
-                    print(render_udp_rollup(rollups[step], verbose=verbose))
                 elif step in merge_handlers:
                     merge_fn, render_fn = merge_handlers[step]
                     merged = _stamp_rollup(merge_fn(rollups[step]), len(rollups[step]))
@@ -5460,21 +5065,10 @@ def _analyze_paths(
                     merged = merge_generic_rollup_summaries(rollups[step])
                     if merged is not None:
                         fallback_merged_rollups[step] = merged
-                        rendered = _render_auto_rollup(step, merged)
-                        if rendered:
-                            print(rendered)
-                        else:
-                            print(
-                                render_generic_rollup(
-                                    title_map.get(step, step.upper()), [merged]
-                                )
-                            )
-                    else:
-                        print(
-                            render_generic_rollup(
-                                title_map.get(step, step.upper()), rollups[step]
-                            )
-                        )
+                        print(_render_auto_rollup(step, merged) or render_generic(title_map.get(step, step), merged))
+                    else:  # they can't be put together
+                        for summary in rollups[step]:
+                            print(_render_auto_rollup(step, summary) or render_generic(title_map.get(step, step), summary))
         # Each report opens with its own blank line: no separators here.
         if export_json_path or export_csv_path or export_sqlite_path:
             merged_summaries: dict[str, object] = {}
@@ -5496,24 +5090,15 @@ def _analyze_paths(
                 else:
                     merged = merge_generic_rollup_summaries(values)
                     merged_summaries[key] = merged if merged is not None else values
-            # Modbus and DNP3 keep their own rollup lists (above); without
-            # these the merged export silently lacked both.
-            from .reporting.dnp3 import merge_dnp3_rollup
-            from .reporting.modbus import merge_modbus_rollup
-
-            if show_modbus and modbus_rollups:
-                merged_modbus = merge_modbus_rollup(modbus_rollups)
-                if merged_modbus is not None:
-                    merged_summaries["modbus"] = merged_modbus
-            if show_dnp3 and dnp3_rollups:
-                merged_dnp3 = merge_dnp3_rollup(dnp3_rollups)
-                if merged_dnp3 is not None:
-                    merged_summaries["dnp3"] = merged_dnp3
             if rules_rollups:
                 merged_summaries["rules"] = merge_rules_summaries(rules_rollups)
             if correlation_summary:
                 merged_summaries["correlation"] = correlation_summary
-            bundle = ExportBundle(path=Path("ALL_PCAPS"), summaries=merged_summaries)
+            if baseline_deltas:
+                merged_summaries["baseline_diff"] = baseline_deltas[0]
+            if decrypt_rollups:
+                merged_summaries["decrypt"] = merge_decrypt_summaries(decrypt_rollups)
+            bundle = ExportBundle(path=Path("ALL_PCAPS"), summaries=merged_summaries, limited_to=limited_to)
             if export_json_path:
                 export_json(bundle, export_json_path)
             if export_csv_path:
@@ -5524,66 +5109,23 @@ def _analyze_paths(
             merged_rules = merge_rules_summaries(rules_rollups)
             print(render_rules_summary(merged_rules))
         if decrypt_rollups:
-            merged_by_proto: dict[str, DecryptSummary] = {}
-            for item in decrypt_rollups:
-                proto = getattr(item, "protocol", "UNKNOWN")
-                existing = merged_by_proto.get(proto)
-                if existing is None:
-                    merged_by_proto[proto] = DecryptSummary(
-                        path=Path("ALL_PCAPS"),
-                        protocol=proto,
-                        keylog_path=getattr(item, "keylog_path", None),
-                        output_dir=getattr(item, "output_dir", Path("decrypted")),
-                        stream_count=getattr(item, "stream_count", 0),
-                        outputs=list(getattr(item, "outputs", []) or []),
-                        errors=list(getattr(item, "errors", []) or []),
-                        notes=list(getattr(item, "notes", []) or []),
-                    )
-                else:
-                    merged_by_proto[proto] = DecryptSummary(
-                        path=Path("ALL_PCAPS"),
-                        protocol=proto,
-                        keylog_path=existing.keylog_path,
-                        output_dir=existing.output_dir,
-                        stream_count=existing.stream_count
-                        + getattr(item, "stream_count", 0),
-                        outputs=list(existing.outputs)
-                        + list(getattr(item, "outputs", []) or []),
-                        errors=list(existing.errors)
-                        + list(getattr(item, "errors", []) or []),
-                        notes=list(existing.notes)
-                        + list(getattr(item, "notes", []) or []),
-                    )
-            for summary in merged_by_proto.values():
-                print(render_decrypt_summary(summary))
+            print(render_decrypt_summary(merge_decrypt_summaries(decrypt_rollups)))
 
     if correlation_summary:
-        print(
-            render_correlation_summary(
-                correlation_summary, min_count=correlate_min, verbose=verbose
-            )
-        )
+        print(render_correlation_summary(correlation_summary, min_count=correlate_min, verbose=verbose))
+        if not summarize_rollups:  # there it is part of the one export
+            _export({"correlation": correlation_summary}, Path("correlation"))
 
-    if baseline_requested and baseline_parts:
-        _finish_baselines(
-            baseline_parts,
-            baseline_out=baseline_out,
-            baseline_ref=baseline_ref,
-            summarize=summarize,
-            case_dir=case_dir,
-            resolve=_resolve_misc_path,
-            fast=baseline_fast,
-            config=ot_commands_config,
-            filtered=_has_packet_filters(bpf, time_start, time_end),
-        )
+    for report in baseline_reports:
+        print(report)
     if suricata_strict and suricata_scans:
         print(
             "Suricata strict mode summary: "
-            f"{suricata_strict_failures} failure(s) across {suricata_scans} scan(s)."
+            f"{plural(suricata_strict_failures, 'failure')} across {plural(suricata_scans, 'scan')}."
         )
     if suricata_strict and suricata_strict_failures:
         return 2
-    return 0
+    return 1 if failed_steps else 0
 
 
 def _make_output_encodable() -> None:
@@ -5605,7 +5147,40 @@ def _make_output_encodable() -> None:
             continue  # replaced by something that takes any text, or closed
 
 
+@contextlib.contextmanager
+def _sending_nothing() -> Iterator[None]:
+    """scapy asks the network, by ARP, for the hardware address of a frame that
+    has none. pcapper only reads: whatever a capture holds, no packet leaves
+    this machine because of it."""
+    from scapy.config import conf
+
+    conf.neighbor.resolve = lambda _below, _above: None  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        del conf.neighbor.resolve
+
+
 def main() -> int:
+    """The command line. It ends quietly when it is stopped, or when nobody
+    reads its output any more (``pcapper x.pcap --dns | head``)."""
+    try:
+        with _sending_nothing():
+            code = _main()
+        sys.stdout.flush()
+        return code
+    except KeyboardInterrupt:
+        _print_error("Stopped.")
+        return 130
+    except OSError as exc:
+        if not _reader_gone(exc):
+            raise
+    with contextlib.suppress(OSError, ValueError):  # what is left to print would fail once more at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return 0
+
+
+def _main() -> int:
     _make_output_encodable()
     # At exit the interpreter's last collection walks every object still
     # alive -- millions with a capture's packets in memory: 3.6 s of a run's
@@ -5620,15 +5195,18 @@ def main() -> int:
     plugins, plugin_errors = _filtered_plugins(
         _builtin_flag_map(), enabled=plugins_enabled
     )
+    if not {"--list-plugins", "--self-check"} & set(argv):  # which list them
+        for error in plugin_errors:
+            _print_error(f"Plugin left out: {error}")
     parser = build_parser(plugins)
     if _handle_help_request(parser, plugins, argv):
         return 0
     if len(argv) == 0:
         print(_build_banner())
-        print("Usage: pcapper <target> [options]")
-        print("Run with -h for full help and options.")
+        print(parser.format_usage(), end="")
+        print("Begin with: pcapper CAPTURE --overview. All options: pcapper --help")
         return 0
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)  # captures may stand between the options
     # With --quiet, __init__ parked stderr in a buffer so scapy's import-time
     # noise never reaches the user. Imports are done now; every diagnostic
     # from here on (config notices, usage errors) must be visible.
@@ -5666,6 +5244,7 @@ def main() -> int:
         # be used is an error, not a silent fallback to defaults.
         _print_error(f"Config: {config_result.error}")
         return 2
+    asked = parser.given(args)  # on the command line, not in the configuration
     config_applied = _apply_config_defaults(parser, args, config_result.data, argv)
     if getattr(args, "network", None):
         os.environ["PCAPPER_NETWORK"] = str(args.network)
@@ -5679,7 +5258,7 @@ def main() -> int:
         _print_error(f"Config: {config_result.path}")
         if config_applied.unknown:
             _print_error(
-                "Config: ignored unknown key(s): " + ", ".join(config_applied.unknown)
+                "Config: ignored unknown keys: " + ", ".join(config_applied.unknown)
             )
         for key in config_applied.egress:
             _print_error(
@@ -5699,10 +5278,6 @@ def main() -> int:
     if baseline_out is None:
         baseline_out = getattr(args, "baseline_save", None)
     baseline_ref = getattr(args, "baseline_diff", None) or getattr(args, "baseline_compare", None)
-
-    correlate_requested = bool(getattr(args, "correlate", False))
-    if correlate_requested:
-        args.services = True
 
     ruleset: list[Rule] | None = None
     rules_errors: list[str] = []
@@ -5754,27 +5329,22 @@ def main() -> int:
         set_quiet_mode(True)
         args.no_color = True
         args.no_status = True
-        args.oui = True
-    if getattr(args, "oui", False):
-        set_oui_annotation(True)
     if not getattr(args, "quiet", False):
         print(_build_run_header())
-    if rules_errors:
-        print("Rule load warnings:")
-        for err in rules_errors:
-            print(f"  - {err}")
+    for err in rules_errors:
+        _print_error(f"Rules: {err}")
 
     if getattr(args, "list_plugins", False):
         if plugin_errors:
-            print("Plugin load warnings:")
+            print("Left out:")
             for err in plugin_errors:
-                print(f"  - {err}")
+                print(f"  {err}")
         if not plugins:
-            print("No plugins discovered.")
+            print("No plugins found.")
         else:
             print("Plugins:")
             for spec in sorted(plugins, key=lambda item: item.flag):
-                print(f"  {spec.flag} -> {spec.name} ({spec.group})")
+                print(f"  {spec.flag}  {spec.help}")
         _log_event(log_config, "list_plugins", count=len(plugins))
         return 0
 
@@ -5817,15 +5387,11 @@ def main() -> int:
         _print_timeline_categories()
         return 0
     if invalid_categories:
-        invalid_text = ", ".join(
-            item.strip() for item in invalid_categories if item.strip()
-        )
-        if invalid_text:
-            _print_error(f"Unknown timeline categories: {invalid_text}")
+        _print_error(f"-categories: no such kind of event: {', '.join(invalid_categories)}")
         _print_timeline_categories()
         return 2
     if getattr(args, "timeline_categories_invert", False) and not timeline_categories:
-        _print_error("-not requires -categories/--timeline-categories with one or more values.")
+        _print_error("-not requires -categories with one or more values.")
         return 2
 
     if args.no_color:
@@ -5836,16 +5402,12 @@ def main() -> int:
     # even on non-TTY (background/CI) captures where the spinner is a no-op.
     from .progress import set_verbose_progress as _set_verbose_progress
     _set_verbose_progress(bool(args.verbose))
-    # Wire the skeptical filter's module-level default so every subsequent
-    # apply_skeptical_filter(...) call (from _append_detection_items in
-    # threats.py) reads the right value without threading `strict=` through
-    # every analyzer signature.
-    from .skeptical import set_default_strict as _set_skeptical_strict
-    _set_skeptical_strict(bool(getattr(args, "strict", False)))
-    # Same pattern for the hypothesis lens — set once at startup, read
-    # every time _append_detection_items merges a detection.
-    from .hypothesis import set_active_lens as _set_active_lens
-    _set_active_lens(getattr(args, "hypothesis", None))
+    set_strict(bool(getattr(args, "strict", False)))
+    try:
+        set_active_lens(getattr(args, "hypothesis", None))
+    except re.error as exc:
+        _print_error(f"--hypothesis is not a valid regular expression: {exc}")
+        return 2
     if (
         getattr(args, "vt", False)
         and getattr(args, "dns", False)
@@ -5881,39 +5443,15 @@ def main() -> int:
     if getattr(args, "correlate_min", 1) <= 0:
         _print_error("--correlate-min must be a positive integer.")
         return 2
-    if args.profile_out and not args.profile:
-        _print_error("--profile-out requires --profile.")
+    if in_vain := parser.in_vain(asked, parser.given(args)):
+        for text in in_vain:
+            _print_error(text)
         return 2
 
     if args.timeline and not args.timeline_ip and not getattr(args, "email", False):
         _print_error(
-            "Timeline analysis requires a target IP. Use -ip <address> with --timeline."
+            "--timeline requires -ip ADDRESS: the host to follow."
         )
-        return 2
-    if getattr(args, "webrequests_post_only", False) and not getattr(
-        args, "webrequests", False
-    ):
-        _print_error("-post requires --webrequests.")
-        return 2
-    if getattr(args, "webrequests_high_only", False) and not getattr(
-        args, "webrequests", False
-    ):
-        _print_error("-high requires --webrequests.")
-        return 2
-    if getattr(args, "webrequests_host_view", False) and not getattr(
-        args, "webrequests", False
-    ):
-        _print_error("-host requires --webrequests.")
-        return 2
-    if getattr(args, "files_executable_only", False) and not getattr(
-        args, "files", False
-    ):
-        _print_error("-exe requires --files.")
-        return 2
-    if getattr(args, "hash_name", None) is not None and not getattr(
-        args, "files", False
-    ):
-        _print_error("-hash requires --files.")
         return 2
     if getattr(args, "hostname_name", None) and not (
         getattr(args, "hostnames", False)
@@ -5932,7 +5470,7 @@ def main() -> int:
         or getattr(args, "stream_search", None)
     ):
         _print_error(
-            "--hostdetails requires at least one filter: -ip, -name, -port, or -search."
+            "--hostdetails requires -ip, -name, -port or -search: which host."
         )
         return 2
     ip_target_scope_requested = bool(
@@ -5941,7 +5479,7 @@ def main() -> int:
             args.timeline
             or args.hostdetails
             or getattr(args, "mac_lookup", False)
-            or any(step in _IP_TARGET_FILTER_STEPS for step in ordered_steps)
+            or set(ordered_steps) - _WHOLE_FILE_STEPS
         )
     )
     if ip_target_scope_requested:
@@ -5951,10 +5489,7 @@ def main() -> int:
             _print_error("Invalid -ip value. Provide a valid IPv4/IPv6 address.")
             return 2
     if args.ioc and not args.ioc_file:
-        _print_error("IOC analysis requires --ioc-file <path>.")
-        return 2
-    if getattr(args, "stream_id", None) and not getattr(args, "streams", False):
-        _print_error("-id requires --streams.")
+        _print_error("--ioc requires --ioc-file PATH: the list of indicators.")
         return 2
     if getattr(args, "stream_search", None) and not (
         getattr(args, "streams", False)
@@ -5981,11 +5516,6 @@ def main() -> int:
     ):
         _print_error("-port requires --streams, --hostnames, --hostdetails, --http, --tls/--tlsm, or --files.")
         return 2
-    if getattr(args, "streams_established", False) and not getattr(
-        args, "streams", False
-    ):
-        _print_error("-established requires --streams.")
-        return 2
     if getattr(args, "ip_lookup", False) and getattr(args, "lookup_mac", None):
         mac_value = str(getattr(args, "lookup_mac", "") or "").strip()
         canonical = re.sub(r"[^0-9a-fA-F]", "", mac_value)
@@ -6008,10 +5538,7 @@ def main() -> int:
     if filters_enabled:
         unsupported = _collect_filter_incompatibilities(ordered_steps, plugins)
         if unsupported:
-            _print_error(
-                "Packet filtering only supports filter-aware analyzers to avoid mixed-scope output."
-            )
-            _print_error("Run these flags without --bpf/--time-start/--time-end:")
+            _print_error("These plugins read the capture themselves, so no filter reaches them. Run them without --bpf/--time-start/--time-end:")
             for item in unsupported:
                 _print_error(f"  - {item}")
             return 2
@@ -6068,10 +5595,12 @@ def main() -> int:
             limit=int(getattr(args, "decrypt_limit", 50) or 50),
         )
         if not tls_keylog and not ssh_keylog:
-            _print_error(
-                "Decrypt requested but no keylog file provided (--tls-keylog/--ssh-keylog)."
-            )
+            _print_error("--decrypt needs keys: --tls-keylog FILE (the SSLKEYLOGFILE of a browser or curl) or --ssh-keylog FILE.")
             return 2
+        for keylog in filter(None, (tls_keylog, ssh_keylog)):
+            if not keylog.is_file():
+                _print_error(f"Key log not found: {keylog}")
+                return 2
 
     paths: list[Path] = []
     seen_paths: set[Path] = set()
@@ -6095,7 +5624,9 @@ def main() -> int:
             continue
 
         if not target.exists():
-            _print_error(f"Target not found: {raw_target}")
+            typed = str(raw_target)
+            option = "-ip" if is_valid_ip(typed) else "-mac" if _MAC_RE.fullmatch(typed) else ""
+            _print_error(f"Target not found: {typed}" + (f" (did you mean {option} {typed}?)" if option else ""))
             return 2
 
         if target.is_file():
@@ -6104,10 +5635,7 @@ def main() -> int:
             # a file with a .pcap name but no capture magic is refused instead
             # of being read as an empty capture and reported as zero packets.
             if detect_file_type(target) == "unknown":
-                _print_error(
-                    f"Target is not a pcap/pcapng capture (unrecognised file "
-                    f"header): {raw_target}"
-                )
+                _print_error(f"{raw_target} {why_not_a_capture(target)}")
                 return 2
             resolved = target
             if resolved not in seen_paths:
@@ -6121,7 +5649,7 @@ def main() -> int:
             shown = ", ".join(str(item) for item in rejected[:3])
             more = f" (+{len(rejected) - 3} more)" if len(rejected) > 3 else ""
             _print_error(
-                f"Skipped {len(rejected)} file(s) named like captures but without "
+                f"Skipped {plural(len(rejected), 'file')} named like captures but without "
                 f"a pcap/pcapng header: {shown}{more}"
             )
         for path in discovered:
@@ -6152,7 +5680,7 @@ def main() -> int:
             if group.missing:
                 shown = ", ".join(f"{index:03d}" for index in group.missing[:8])
                 more = " ..." if len(group.missing) > 8 else ""
-                note += f"; MISSING part(s) {shown}{more} - results have a gap"
+                note += f"; MISSING parts {shown}{more} - results have a gap"
             _print_error(note)
 
     export_json_path = (
@@ -6290,7 +5818,6 @@ def main() -> int:
                 timeline_ip=args.timeline_ip,
                 lookup_mac=getattr(args, "lookup_mac", None),
                 timeline_bins=args.timeline_bins,
-                timeline_storyline_off=args.timeline_storyline_off,
                 timeline_categories=timeline_categories,
                 timeline_categories_invert=bool(
                     getattr(args, "timeline_categories_invert", False)
@@ -6406,47 +5933,27 @@ def main() -> int:
                 split=(os.cpu_count() or 1) if getattr(args, "split", 1) == 0 else max(1, getattr(args, "split", 1)),
             )
 
-    def _write_case_metadata(end_time: datetime) -> None:
+    def _record_run(end_time: datetime, exit_code: int | None) -> None:
         if not case_dir:
             return
         try:
             restrict_dir_permissions(case_dir)
-        except Exception:
+        except OSError:
             pass
-        case_id = getattr(args, "case_id", None) or getattr(args, "case_name", None)
-        if not case_id:
-            case_id = end_time.strftime("case-%Y%m%d-%H%M%S")
-        analyst = getattr(args, "case_analyst", None) or os.environ.get(
-            "PCAPPER_ANALYST", ""
-        )
-        notes = getattr(args, "case_notes", None) or ""
-        metadata = build_case_metadata(
-            case_id=str(case_id),
-            analyst=str(analyst),
-            notes=str(notes),
-            version=__version__,
-            argv=(
-                [redact_sensitive_text(item) for item in list(sys.argv)]
-                if output_redaction_enabled()
-                else list(sys.argv)
-            ),
-            config_path=str(config_result.path) if config_result.path else "",
-            inputs=paths,
-            start_time=run_start,
-            end_time=end_time,
-        )
-        safe_write_text(
-            case_dir / "case.json",
-            json.dumps(metadata.to_dict(), indent=2),
-            encoding="utf-8",
-            context="case metadata",
-        )
+        written = add_run(case_dir, str(getattr(args, "case_id", None) or getattr(args, "case_name", None) or ""), run_record(
+            analyst=str(getattr(args, "case_analyst", None) or os.environ.get("PCAPPER_ANALYST", "")),
+            notes=str(getattr(args, "case_notes", None) or ""), version=__version__,
+            argv=[redact_sensitive_text(item) for item in sys.argv] if output_redaction_enabled() else list(sys.argv),
+            config_path=str(config_result.path or ""), inputs=paths, start_time=run_start, end_time=end_time, exit_code=exit_code,
+            case_dir=case_dir, files_before=files_before))
+        if written.name != RECORD:
+            _print_error(f"{case_dir / RECORD} can't be read as the record of a case: this run is in {written.name}")
 
+    files_before = files_in(case_dir) if case_dir and case_dir.is_dir() else {}
     run_start = datetime.now(timezone.utc)
     if not args.profile:
         result = _run_analysis()
-        run_end = datetime.now(timezone.utc)
-        _write_case_metadata(run_end)
+        _record_run(datetime.now(timezone.utc), result)
         _log_event(log_config, "end", status="ok" if result == 0 else "fail")
         return result
 
@@ -6467,7 +5974,6 @@ def main() -> int:
         if args.profile_out:
             out_path = Path(args.profile_out).expanduser()
             _dump_profile_private(profiler, out_path)
-    run_end = datetime.now(timezone.utc)
-    _write_case_metadata(run_end)
+    _record_run(datetime.now(timezone.utc), result)
     _log_event(log_config, "end", status="ok" if result == 0 else "fail")
     return result

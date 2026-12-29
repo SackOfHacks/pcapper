@@ -44,6 +44,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from .utils import plural
 from . import pcap_cache, utils
 from .capture_parts import capture_parts
 from . import progress
@@ -247,8 +248,9 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_new_build_lock_in_child)
 
 
-class _Aborted(Exception):
-    pass
+class _Aborted(BaseException):
+    """Ends an analysis whose pass was given up; its own error handling must not
+    take it for a fault in the capture."""
 
 
 class _Subscription:
@@ -373,39 +375,6 @@ class SharedPass:
                 if consumer.state in (_ATTACHED, _WAITING, _BLOCKED_ATTACHED):
                     consumer.state = _RUNNING
                 self.cond.notify_all()
-
-    def spawn(self, parent: _Consumer, call: Callable[[], Any]) -> Callable[[], Any]:
-        """Run ``call`` on a consumer thread of its own, beside ``parent``.
-
-        Rounds start only once every live consumer is parked, so a sibling
-        spawned before ``parent`` parks reads in the same round as ``parent``
-        and the analyses ``parent`` then waits for. Returns the function that
-        waits for it (``parent`` counts as blocked meanwhile, so rounds go on)
-        and hands over its result, re-raising its error."""
-        box: dict[str, Any] = {}
-
-        def run() -> None:
-            box["value"] = call()
-
-        child = _Consumer(self, run, f"{parent.name}+")
-        child.thread = threading.Thread(
-            target=self._run_consumer, args=(child,), name=f"pcapper-shared-{parent.name}+", daemon=True
-        )
-        with self.cond:
-            self.consumers.append(child)
-        child.thread.start()
-
-        def result() -> Any:
-            self.blocked(parent, True)
-            try:
-                child.thread.join()  # type: ignore[union-attr]
-            finally:
-                self.blocked(parent, False)
-            if child.error is not None:
-                raise child.error
-            return box.get("value")
-
-        return result
 
     def blocked(self, consumer: _Consumer, waiting: bool) -> None:
         with self.cond:
@@ -664,30 +633,25 @@ class Plan:
         return len(self.calls)
 
 
-def _saved_view(path: Path) -> tuple:
+def saved_view(path: Path) -> tuple:
     key = pcap_cache._path_key(Path(path))
     return (
         key,
         pcap_cache._FORCED_PACKET_VIEWS.get(key),
         pcap_cache._FORCED_VIEW_SERIALS.get(key),
-        key in pcap_cache._COMPLETE_VIEWS,
     )
 
 
-def _restore_view(path: Path, saved: tuple) -> None:
+def restore_view(path: Path, saved: tuple) -> None:
     """Put a capture's packet view back exactly, serial included (a new serial
     would turn every result memoised for it into a miss)."""
-    key, view, serial, complete = saved
+    key, view, serial = saved
     if view is None:
         pcap_cache.clear_forced_packet_view(path)
         return
     pcap_cache._FORCED_PACKET_VIEWS[key] = view
     if serial is not None:
         pcap_cache._FORCED_VIEW_SERIALS[key] = serial
-    if complete:
-        pcap_cache._COMPLETE_VIEWS.add(key)
-    else:
-        pcap_cache._COMPLETE_VIEWS.discard(key)
 
 
 def discover(path: Path, roots: list[tuple[Callable, tuple, dict]]) -> Plan:
@@ -696,7 +660,7 @@ def discover(path: Path, roots: list[tuple[Callable, tuple, dict]]) -> Plan:
     packet view already set for the capture (one held in memory) is put back
     before the calls are keyed, so the keys are the ones the real calls use."""
     recorder = _Recorder()
-    saved = _saved_view(path)
+    saved = saved_view(path)
     pcap_cache.set_forced_packet_view(path, [], None)
     saved_hook = utils._FAN_OUT_HOOK
     utils._FAN_OUT_HOOK = None
@@ -715,7 +679,7 @@ def discover(path: Path, roots: list[tuple[Callable, tuple, dict]]) -> Plan:
         pcap_cache._READ_NOTE = None
         utils._MEMO_RECORDER = None
         utils._FAN_OUT_HOOK = saved_hook
-        _restore_view(path, saved)
+        restore_view(path, saved)
     # Merge repeated calls (same memo key) and compute levels bottom-up.
     plan = Plan()
     index_of: dict[tuple, int] = {}
@@ -830,8 +794,8 @@ def prefetch(
             failed = [c.name for c in session.consumers if c.error is not None]
             sys.stderr.write(
                 f"[pcapper] shared pass {path.name}: {len(pending)} analyses, "
-                f"{session.rounds} read(s) {session.round_sizes}, "
-                f"{session.records} records, {session.detaches} detached, "
+                f"{plural(session.rounds, 'read')} {session.round_sizes}, "
+                f"{plural(session.records, 'record')}, {session.detaches} detached, "
                 f"{len(failed)} failed {failed[:5]}, {time.monotonic() - started:.1f}s\n"
             )
             for index, names in enumerate(session.round_names, start=1):
@@ -983,7 +947,7 @@ _COSTS: dict[str, float] = {
     "threats": 11.8, "routing": 11.8, "beacon": 11.4, "malware": 11.2, "services": 10.8,
     "files": 9.5, "tls": 9.5, "certificates": 9.3, "rdp": 8.9, "vnc": 8.5, "ftp": 8.4, "dnp3": 8.4,
     "tcp": 7.8, "voip": 7.7, "vpn": 7.7, "ctf": 7.7, "winrm": 7.7, "remote_access": 7.3,
-    "netbios": 7.2, "ssh": 7.0, "safety": 6.9, "ldap": 6.9, "syslog": 6.7, "powershell": 6.6,
+    "netbios": 7.2, "ssh": 7.0, "ldap": 6.9, "syslog": 6.7, "powershell": 6.6,
     "obfuscation": 6.5, "wmic": 6.4, "exfil": 6.3, "encrypted_dns": 6.2, "rpc": 6.0, "aim": 5.9,
     "telnet": 5.8, "enip": 5.7, "cip": 5.7, "modbus": 5.6, "kerberos": 5.5, "dns": 5.3,
     "powerlink": 5.2, "creds": 5.0, "carving": 4.9, "email": 4.7, "profinet": 4.5,
@@ -992,7 +956,7 @@ _COSTS: dict[str, float] = {
     "iccp": 3.0, "knx": 3.0, "ntlm": 3.0, "ptp": 3.0, "xgt": 3.0, "dlms": 3.0, "fins": 3.0,
     "pccc": 3.0, "rocplus": 3.0, "codesys": 2.9, "iec104": 2.9, "pcworx": 2.9, "s7": 2.9,
     "coap": 2.9, "crimson": 2.9, "lontalk": 2.9, "melsec": 2.9, "mms": 2.9, "mqtt": 2.9,
-    "srtp": 2.9, "bsap": 2.8, "bacnet": 2.8, "iec101_103": 2.8, "niagara": 2.8, "prconos": 2.8,
+    "srtp": 2.9, "bsap": 2.8, "bacnet": 2.8, "safety": 2.8, "iec101_103": 2.8, "niagara": 2.8, "prconos": 2.8,
     "yokogawa": 2.8, "csp": 2.8, "honeywell": 2.8, "opc_classic": 2.5, "http": 2.3, "smb": 2.3,
     "udp": 2.2, "arp": 2.2, "dhcp": 2.2, "quic": 2.1, "ethercat": 2.0, "sv": 1.8,
 }
@@ -1624,20 +1588,6 @@ def consuming(path: Path) -> bool:
         and not consumer.session.aborted
         and consumer.session.key == pcap_cache._path_key(Path(path))
     )
-
-
-def ahead(path: Path, call: Callable[[], Any]) -> Optional[Callable[[], Any]]:
-    """Start ``call`` -- a packet loop of the running analysis that needs none
-    of the results it is about to wait for -- now, on a consumer thread of its
-    own, when the analysis runs in a shared pass over ``path``: the loop then
-    reads in the round that computes those results instead of in a round (a
-    read of the capture) of its own after them. Returns the function that hands
-    over its result; None outside a shared pass, where the caller runs
-    ``call`` at its place as before."""
-    if not consuming(path):
-        return None
-    consumer = _local.consumer
-    return consumer.session.spawn(consumer, call)
 
 
 def _fan_out_hook(func: Callable, path: Path, args: tuple, kwargs: dict) -> bool:

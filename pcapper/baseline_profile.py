@@ -1,98 +1,30 @@
-"""The communication profile a --baseline records and --baseline-diff compares.
-
-One pass over a capture collects what an OT/ICS/IoT baseline is made of:
-
-* every conversation, as client -> server on the server's service port, with
-  its protocol, category (OT, IoT, IT, other), volume and time span;
-* the request cadence of each conversation (client -> server packets that
-  carry data): an HMI polling its PLC every second is the baseline, the same
-  poll every 100 ms or not at all is a deviation;
-* layer-2 industrial streams (GOOSE, SV, PROFINET RT, EtherCAT, PTP, LLDP)
-  between MAC addresses;
-* the IP -> MAC bindings each host announced, from its own frames and ARP.
-
-Commands per pair come from --ot-commands (``OtCommandSummary.pair_commands``);
-hosts and services from their own analyses. This module records traffic only.
-"""
+"""What --baseline records of the traffic itself, in one pass over a capture: who
+talks to whom on which service, how much and in which rhythm, the industrial
+protocols right on Ethernet, and the MAC addresses behind each address. Hosts,
+services, commands and values come from their own analyses."""
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .lite import UNSUPPORTED, LitePacket
-from .ot_ports import OT_PORT_PROTOCOLS
+from .frame_heads import Head, carried, head_of, ip_ends, mac_ends
+from .ot_ports import COAP_PORTS, OT_PORT_PROTOCOLS, PTP_PORTS
 from .pcap_cache import PcapMeta, iter_packets
-from .protocols import ETHERTYPE_PROTOCOLS, KNOWN_PORTS
-from .utils import (
-    extract_packet_endpoints,
-    memoize_analysis,
-    packet_length,
-    safe_float,
-    tcp_segment_length,
-)
+from .services import ETHERTYPE_PROTOCOLS, ip_protocol_name, port_name
+from .transport import sender_serves
+from .utils import env_int, ip_object, is_unicast_host_ip, memoize_analysis, packet_wirelen, plural, safe_float
 
-try:  # pragma: no cover - scapy is a hard dependency; the guard keeps imports cheap in tests
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import ARP, Dot1Q, Ether  # type: ignore
-except Exception:  # pragma: no cover
-    IP = TCP = UDP = IPv6 = ARP = Dot1Q = Ether = None  # type: ignore
-
-# IoT messaging and constrained-device protocols. CoAP is also in the OT map;
-# it is classed here as IoT.
-IOT_PORT_PROTOCOLS: dict[int, str] = {
-    1883: "MQTT",
-    8883: "MQTT-TLS",
-    5683: "CoAP",
-    5684: "CoAP-DTLS",
-    5671: "AMQP-TLS",
-    5672: "AMQP",
-    61613: "STOMP",
-    5222: "XMPP",
-}
-
-# Request-interval samples kept per conversation (enough for a stable median
-# on a day of 1 s polling; the median of a capped prefix is still the cadence).
-MAX_INTERVAL_SAMPLES = 20_000
-# Requests closer together than this are one burst (a request split over
-# segments, a write followed by its read-back): cadence is burst to burst.
-BURST_GAP_SECONDS = 0.005
-# Conversations tracked per capture; past the cap, new ones are counted only.
-MAX_FLOWS = 200_000
-
-_ETHERTYPE_LABELS: dict[int, str] = dict(ETHERTYPE_PROTOCOLS)
-_ARP = 0x0806
-_IP_PROTOCOLS: dict[int, str] = {0: "IPv6 hop-by-hop", 1: "ICMP", 2: "IGMP", 47: "GRE", 50: "ESP", 51: "AH", 58: "ICMPv6", 89: "OSPF", 112: "VRRP"}
-
-
-def _ip_protocol(number: int) -> str:
-    return _IP_PROTOCOLS.get(number, f"IP/{number}")
-
-
-def classify_port(port: int) -> tuple[str, str]:
-    """(protocol label, category) of a service port."""
-    if port in IOT_PORT_PROTOCOLS:
-        return IOT_PORT_PROTOCOLS[port], "IoT"
-    if port in OT_PORT_PROTOCOLS:
-        return OT_PORT_PROTOCOLS[port], "OT"
-    if port in KNOWN_PORTS:
-        return KNOWN_PORTS[port], "IT"
-    return "", "other"
-
-
-def _service_side(sport: int, dport: int) -> int:
-    """Which port is the service: 1 (dst), 0 (src). A known service port wins;
-    otherwise the lower port, since clients use ephemeral high ports."""
-    d_known = dport in IOT_PORT_PROTOCOLS or dport in OT_PORT_PROTOCOLS or dport in KNOWN_PORTS
-    s_known = sport in IOT_PORT_PROTOCOLS or sport in OT_PORT_PROTOCOLS or sport in KNOWN_PORTS
-    if d_known and not s_known:
-        return 1
-    if s_known and not d_known:
-        return 0
-    return 1 if dport <= sport else 0
+IOT_PORTS = {1883: "MQTT", 8883: "MQTT over TLS", 5683: "CoAP", 5684: "CoAP over DTLS"}
+_OT_PORTS = {port: name for port, name in OT_PORT_PROTOCOLS.items() if port not in PTP_PORTS | COAP_PORTS}
+LAYER2 = {**ETHERTYPE_PROTOCOLS, 0x88AB: "POWERLINK", 0x88CD: "SERCOS III"}
+MAX_FLOWS = env_int("PCAPPER_MAX_BASELINE_FLOWS", 200_000, minimum=1)
+# Enough for a stable median on a day of polls every few seconds.
+_MOST_INTERVALS = 20_000
+_BURST = 0.005  # seconds: requests closer together are one poll, such as a write and its read-back
+_ARP = b"\x00\x01\x08\x00\x06\x04"  # how ARP for IPv4 on Ethernet begins
+_ECHO = {(1, 8): True, (1, 0): False, (58, 128): True, (58, 129): False}  # asks or answers
 
 
 @dataclass
@@ -101,27 +33,41 @@ class FlowStats:
     bytes: int = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-    requests: int = 0
-    intervals: list[float] = field(default_factory=list)
+    requests: int = 0  # packets of the client that carry data
+    answers: int = 0  # packets of the server that take or answer something
+    refusals: int = 0  # its resets
+    certain: bool = False  # who the client is: it opened the connection, or the ports tell
+    client_port: int = 0  # else the client's own port, which may be the service's
+    intervals: list[float] = field(default_factory=list)  # between requests
     last_request: Optional[float] = None
 
-    def add(self, ts: float, size: int) -> None:
+    def add(self, ts: Optional[float], size: int) -> None:
         self.packets += 1
         self.bytes += size
-        if self.first_seen is None or ts < self.first_seen:
-            self.first_seen = ts
-        if self.last_seen is None or ts > self.last_seen:
-            self.last_seen = ts
+        if ts is not None:
+            self.first_seen = ts if self.first_seen is None or ts < self.first_seen else self.first_seen
+            self.last_seen = ts if self.last_seen is None or ts > self.last_seen else self.last_seen
 
-    def request(self, ts: float) -> None:
+    def request(self, ts: Optional[float]) -> None:
         self.requests += 1
         last = self.last_request
+        if ts is None:
+            return
         if last is not None and ts >= last:
-            if ts - last < BURST_GAP_SECONDS:
-                return  # same burst: the cadence runs from its first request
-            if len(self.intervals) < MAX_INTERVAL_SAMPLES:
+            if ts - last < _BURST:
+                return
+            if len(self.intervals) < _MOST_INTERVALS:
                 self.intervals.append(ts - last)
         self.last_request = ts
+
+
+@dataclass
+class Binding:
+    """An address as sent from one MAC address."""
+
+    frames: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
 @dataclass
@@ -130,117 +76,141 @@ class TrafficProfile:
     total_packets: int = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-    # (client, server, transport, service port) -> stats
-    flows: dict[tuple[str, str, str, int], FlowStats] = field(default_factory=dict)
-    # (src MAC, dst MAC, protocol label) -> stats
-    l2_flows: dict[tuple[str, str, str], FlowStats] = field(default_factory=dict)
-    ip_macs: dict[str, Counter[str]] = field(default_factory=dict)
-    # (first, last) time each IP was seen sending from each MAC.
-    ip_mac_times: dict[tuple[str, str], tuple[float, float]] = field(default_factory=dict)
-    skipped_flows: int = 0
+    flows: dict[tuple[str, str, str, int], FlowStats] = field(default_factory=dict)  # by client, server, transport, port
+    l2_flows: dict[tuple[str, str, str], FlowStats] = field(default_factory=dict)  # by source, destination, protocol
+    ip_macs: dict[tuple[str, str], Binding] = field(default_factory=dict)  # by address and MAC address
     errors: list[str] = field(default_factory=list)
 
     @property
     def duration_seconds(self) -> float:
-        if self.first_seen is None or self.last_seen is None:
-            return 0.0
-        return max(0.0, self.last_seen - self.first_seen)
+        return max(0.0, self.last_seen - self.first_seen) if self.first_seen is not None and self.last_seen is not None else 0.0
 
 
-def _scapy_fields(pkt) -> tuple:
-    """(src_mac, dst_mac, ethertype, src_ip, dst_ip, is_arp, transport, sport,
-    dport, payload_len) from a dissected packet."""
-    src_mac = dst_mac = None
-    ethertype = None
-    ether = pkt.getlayer(Ether) if Ether is not None else None
-    if ether is not None:
-        src_mac = str(getattr(ether, "src", "") or "") or None
-        dst_mac = str(getattr(ether, "dst", "") or "") or None
-        ethertype = int(getattr(ether, "type", 0) or 0)
-        vlan = pkt.getlayer(Dot1Q) if Dot1Q is not None else None
-        if vlan is not None:
-            ethertype = int(getattr(vlan, "type", 0) or 0)
-    arp = pkt.getlayer(ARP) if ARP is not None else None
-    if arp is not None:
-        return (src_mac, dst_mac, _ARP, str(getattr(arp, "psrc", "") or ""), None, True, None, 0, 0, 0)
-    ip_layer = pkt.getlayer(IP) if IP is not None else None
-    if ip_layer is None and IPv6 is not None:
-        ip_layer = pkt.getlayer(IPv6)
-    if ip_layer is None:
-        return (src_mac, dst_mac, ethertype, None, None, False, None, 0, 0, 0)
-    src_ip = str(getattr(ip_layer, "src", "") or "")
-    dst_ip = str(getattr(ip_layer, "dst", "") or "")
-    tcp = pkt.getlayer(TCP) if TCP is not None else None
-    if tcp is not None:
-        seg = tcp_segment_length(tcp, ip_layer)
-        if seg is None:
-            seg = len(bytes(tcp.payload))
-        return (src_mac, dst_mac, ethertype, src_ip, dst_ip, False, "TCP",
-                int(tcp.sport), int(tcp.dport), seg)
-    udp = pkt.getlayer(UDP) if UDP is not None else None
-    if udp is not None:
-        return (src_mac, dst_mac, ethertype, src_ip, dst_ip, False, "UDP",
-                int(udp.sport), int(udp.dport), max(0, int(getattr(udp, "len", 8) or 8) - 8))
-    number = getattr(ip_layer, "proto", None)
-    if number is None:
-        number = getattr(ip_layer, "nh", 0)
-    return (src_mac, dst_mac, ethertype, src_ip, dst_ip, False, _ip_protocol(int(number or 0)), 0, 0, 0)
+def classify_port(port: int, transport: str = "TCP") -> tuple[str, str]:
+    """(protocol, "OT", "IoT" or "IT") of a service's port."""
+    if port in IOT_PORTS:
+        return IOT_PORTS[port], "IoT"
+    if port in _OT_PORTS:
+        return _OT_PORTS[port], "OT"
+    return port_name(port, transport == "TCP") or "", "IT"
 
 
-def _lite_fields(pkt: LitePacket) -> Optional[tuple]:
-    """The same fields from the record's bytes; None when scapy must answer."""
-    ether, l3, l4 = pkt.headers()
-    if ether is UNSUPPORTED or l3 is UNSUPPORTED or l4 is UNSUPPORTED:
-        return None
-    src_mac = dst_mac = None
-    ethertype = None
-    if ether is not None:
-        first = pkt.lite_first_ether()
-        if first is UNSUPPORTED:
-            return None
-        if first is not None:
-            src_mac, dst_mac = first[1], first[2]
-        ethertype = ether[0] if ether[0] is not UNSUPPORTED else None
-    if l3 is None:
-        if l4 is not None:
-            return None
-        return (src_mac, dst_mac, ethertype, None, None, False, None, 0, 0, 0)
-    if l3[0] == 1:  # ARP
-        endpoints = pkt.lite_endpoints()
-        if endpoints is UNSUPPORTED:
-            return None
-        return (src_mac, dst_mac, _ARP, endpoints[0], None, True, None, 0, 0, 0)
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    if not src_ip or not dst_ip:
-        return None
-    data = pkt.original
-    kind, offset = l3
-    if l4 is None:
-        # IPv4 protocol: 3 bytes before the source address; IPv6 next header:
-        # 2 bytes after the header start (8 before the source address).
-        number = data[offset - 3] if kind == 4 else data[offset - 2]
-        return (src_mac, dst_mac, ethertype, src_ip, dst_ip, False, _ip_protocol(number), 0, 0, 0)
-    is_tcp, sport, dport = l4[0], l4[1], l4[2]
-    if not is_tcp:
-        if l4[5] >= 0:
-            size = l4[6] - l4[5]
+def passing(address: str) -> bool:
+    """Broadcast, multicast, link-local or none: what comes and goes on every
+    network, and says nothing about a host."""
+    found = ip_object(address)
+    return found is None or found.is_link_local or found.is_loopback or not is_unicast_host_ip(address)
+
+
+class _Reader:
+    def __init__(self, profile: TrafficProfile) -> None:
+        self.profile = profile
+        self.asks: dict[tuple, bool] = {}  # (is TCP, address, port, address, port) of a direction: its sender is the client
+        self.certain: set[tuple] = set()
+        self.dropped = 0
+
+    def frame(self, pkt: object, ts: Optional[float]) -> None:
+        data, head = head_of(pkt)
+        size = packet_wirelen(pkt)
+        if head.version:
+            src, dst = ip_ends(data, head)
+            sender = mac_ends(data, head)[0]
+            if sender:
+                self._bound(src, sender, ts)
+            self._packet(data, head, src, dst, ts, size)
+        elif head.ethertype == 0x0806:
+            at = data.find(_ARP, 12, 60)
+            if at >= 0 and at + 18 <= len(data):
+                self._bound(".".join(map(str, data[at + 14:at + 18])), ":".join(f"{byte:02x}" for byte in data[at + 8:at + 14]), ts)
+        elif head.ethertype in LAYER2:
+            source, destination = mac_ends(data, head)
+            if source:
+                stats = self.profile.l2_flows.setdefault((source, destination, LAYER2[head.ethertype]), FlowStats())
+                stats.add(ts, size)
+                stats.request(ts)
+
+    def _bound(self, address: str, mac: str, ts: Optional[float]) -> None:
+        one = self.profile.ip_macs.get((address, mac))
+        if one is None:
+            if not is_unicast_host_ip(address) or int(mac[:2], 16) & 1 or mac == "00:00:00:00:00:00" or len(self.profile.ip_macs) >= MAX_FLOWS:
+                return
+            one = self.profile.ip_macs[(address, mac)] = Binding(0, ts, ts)
+        one.frames += 1
+        if ts is not None:
+            one.first_seen = ts if one.first_seen is None or ts < one.first_seen else one.first_seen
+            one.last_seen = ts if one.last_seen is None or ts > one.last_seen else one.last_seen
+
+    def _packet(self, data: bytes, head: Head, src: str, dst: str, ts: Optional[float], size: int) -> None:
+        number, at = carried(data, head)
+        if at < 0:
+            return  # a later fragment: the first one stands for the packet
+        if number not in (6, 17):
+            asks = _ECHO.get((number, data[at])) if number in (1, 58) and at < len(data) else True if number not in (1, 2, 58) else None
+            if asks is not None and not passing(src) and not passing(dst):
+                name = "ICMP" if number in (1, 58) else ip_protocol_name(number)
+                self._count((src, dst, name, 0) if asks else (dst, src, name, 0), asks, ts, size, 1, True)
+            return
+        tcp = number == 6
+        if at + (20 if tcp else 8) > len(data):
+            return
+        sport, dport = data[at] << 8 | data[at + 1], data[at + 2] << 8 | data[at + 3]
+        flags = data[at + 13] if tcp else 0
+        group = passing(dst)
+        if group:  # only a request goes to all; what a device tells everybody is named by its own port
+            asks, certain = True, True
+            port = sport if classify_port(dport)[1] == "IT" and classify_port(sport)[1] != "IT" else dport
         else:
-            data = pkt.original
-            start = l4[7] - 8
-            size = max(0, ((data[start + 4] << 8) | data[start + 5]) - 8)
-        return (src_mac, dst_mac, ethertype, src_ip, dst_ip, False, "UDP", sport, dport, size)
-    if kind == 4:  # offset: the source address; the header starts 12 before
-        ip = offset - 12
-        total = (data[ip + 2] << 8) | data[ip + 3]
-        if not total:
-            return None
-        end = ip + total
-    else:  # IPv6: the header starts 8 before; its payload 40 after
-        ip = offset - 8
-        end = ip + 40 + ((data[ip + 4] << 8) | data[ip + 5])
-    body = l4[7]
-    seg = end - body if end > body else 0
-    return (src_mac, dst_mac, ethertype, src_ip, dst_ip, False, "TCP", sport, dport, seg)
+            asks, certain = self._client_sent(tcp, src, sport, dst, dport, flags)
+            port = dport if asks else sport
+        if (group or passing(src)) and classify_port(port)[1] == "IT":
+            return
+        if tcp:
+            total = data[head.at + 2] << 8 | data[head.at + 3] if head.version == 4 else 40 + (data[head.at + 4] << 8 | data[head.at + 5])
+            carries = max(0, (head.at + total if total > (0 if head.version == 4 else 40) else len(data)) - at - (data[at + 12] >> 4) * 4)
+        else:
+            carries = max(0, (data[at + 4] << 8 | data[at + 5]) - 8)
+        # A server takes a connection by its SYN with ACK, and answers with data; a reset is a refusal.
+        says = 1 if carries or not tcp or asks or flags & 0x12 == 0x12 else -1 if flags & 0x04 else 0
+        self._count((src, dst, "TCP" if tcp else "UDP", port) if asks else (dst, src, "TCP" if tcp else "UDP", port), asks, ts, size,
+                    says if not asks else int(carries > 0), certain, 0 if certain else sport if asks else dport)
+
+    def _client_sent(self, tcp: bool, src: str, sport: int, dst: str, dport: int, flags: int) -> tuple[bool, bool]:
+        """(whether the client sent this packet, whether that is certain)."""
+        key = (tcp, src, sport, dst, dport)
+        opens = tcp and bool(flags & 0x02)
+        if not opens and key in self.asks:
+            return self.asks[key], key in self.certain
+        serves = bool(flags & 0x10) if opens else sender_serves(sport, dport)
+        certain = serves is not None
+        if serves is None and sport != dport:  # the same choice in every capture, whoever speaks first there
+            serves = sport < dport
+        if len(self.asks) >= 2 * MAX_FLOWS:
+            self.asks.clear()
+            self.certain.clear()
+        back = (tcp, dst, dport, src, sport)
+        self.asks[key], self.asks[back] = not serves, bool(serves)  # who speaks first asks, when nothing tells
+        if certain:
+            self.certain.update((key, back))
+        return not serves, certain
+
+    def _count(self, key: tuple[str, str, str, int], asks: bool, ts: Optional[float], size: int, says: int, certain: bool,
+               client_port: int = 0) -> None:
+        flows = self.profile.flows
+        stats = flows.get(key)
+        if stats is None:
+            if len(flows) >= MAX_FLOWS:
+                self.dropped += 1
+                return
+            stats = flows[key] = FlowStats()
+        stats.add(ts, size)
+        stats.certain, stats.client_port = stats.certain or certain, stats.client_port or client_port
+        if asks:
+            if says:
+                stats.request(ts)
+        elif says > 0:
+            stats.answers += 1
+        elif says < 0:
+            stats.refusals += 1
 
 
 @memoize_analysis
@@ -251,101 +221,30 @@ def analyze_baseline_profile(
     meta: PcapMeta | None = None,
 ) -> TrafficProfile:
     profile = TrafficProfile(path=path)
-    if Ether is None and IP is None:
-        profile.errors.append("Scapy layers unavailable; install scapy for the baseline profile.")
-        return profile
-
-    flows = profile.flows
-    l2_flows = profile.l2_flows
-    ip_macs: dict[str, Counter[str]] = defaultdict(Counter)
-    mac_times = profile.ip_mac_times
-
+    reader = _Reader(profile)
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        profile.total_packets += 1
         ts = safe_float(getattr(pkt, "time", None))
-        if ts is None:
-            continue
-        if profile.first_seen is None or ts < profile.first_seen:
-            profile.first_seen = ts
-        if profile.last_seen is None or ts > profile.last_seen:
-            profile.last_seen = ts
-        size = packet_length(pkt)
-        fields = None
-        if type(pkt) is LitePacket:
-            try:
-                fields = _lite_fields(pkt)
-            except Exception:  # noqa: BLE001 - scapy answers instead
-                fields = None
-            if fields is None:
-                pkt = pkt.materialize()
-        if fields is None:
-            try:
-                fields = _scapy_fields(pkt)
-            except Exception as exc:  # noqa: BLE001 - one bad frame
-                if len(profile.errors) < 5:
-                    profile.errors.append(f"Unreadable packet skipped: {exc}")
-                continue
-        src_mac, dst_mac, ethertype, src_ip, dst_ip, is_arp, transport, sport, dport, payload = fields
-
-        if src_ip and src_mac and src_mac != "ff:ff:ff:ff:ff:ff":
-            mac = src_mac.lower()
-            ip_macs[src_ip][mac] += 1
-            seen = mac_times.get((src_ip, mac))
-            if seen is None:
-                mac_times[(src_ip, mac)] = (ts, ts)
-            elif ts > seen[1] or ts < seen[0]:
-                mac_times[(src_ip, mac)] = (min(seen[0], ts), max(seen[1], ts))
-        if is_arp:
-            continue
-        if src_ip is None:
-            label = _ETHERTYPE_LABELS.get(ethertype or -1)
-            if label and src_mac and dst_mac:
-                key2 = (src_mac.lower(), dst_mac.lower(), label)
-                stats = l2_flows.get(key2)
-                if stats is None:
-                    stats = l2_flows[key2] = FlowStats()
-                stats.add(ts, size)
-                stats.request(ts)
-            continue
-        if not dst_ip:
-            continue
-
-        if transport in ("TCP", "UDP"):
-            if _service_side(sport, dport):
-                client, server, port, to_server = src_ip, dst_ip, dport, True
-            else:
-                client, server, port, to_server = dst_ip, src_ip, sport, False
-        else:
-            client, server, port, to_server = src_ip, dst_ip, 0, True
-        key = (client, server, transport, port)
-        stats = flows.get(key)
-        if stats is None:
-            if len(flows) >= MAX_FLOWS:
-                profile.skipped_flows += 1
-                continue
-            stats = flows[key] = FlowStats()
-        stats.add(ts, size)
-        if to_server and (payload > 0 or transport != "TCP"):
-            stats.request(ts)
-
-    profile.ip_macs = dict(ip_macs)
-    if profile.skipped_flows:
-        profile.errors.append(
-            f"Conversation cap reached ({MAX_FLOWS:,}); {profile.skipped_flows:,} packets of further conversations not profiled."
-        )
+        profile.total_packets += 1
+        if ts is not None:
+            profile.first_seen = ts if profile.first_seen is None or ts < profile.first_seen else profile.first_seen
+            profile.last_seen = ts if profile.last_seen is None or ts > profile.last_seen else profile.last_seen
+        reader.frame(pkt, ts)
+    if reader.dropped:
+        profile.errors.append(f"{plural(reader.dropped, 'packet')} of conversations beyond the first {MAX_FLOWS:,} are left out "
+                              "(PCAPPER_MAX_BASELINE_FLOWS).")
     return profile
 
 
 def interval_stats(intervals: list[float]) -> tuple[Optional[float], Optional[float]]:
-    """(median interval, jitter) of request intervals; jitter is the median
-    absolute deviation over the median (0 = clockwork). None below 5 samples."""
+    """(median interval, jitter): the jitter is the median deviation from it as
+    a share of it, 0 for clockwork. None below five intervals."""
     if len(intervals) < 5:
         return None, None
-    values = sorted(intervals)
-    mid = len(values) // 2
-    median = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
-    if median <= 0:
-        return median, None
-    deviations = sorted(abs(v - median) for v in values)
-    mad = deviations[mid] if len(deviations) % 2 else (deviations[mid - 1] + deviations[mid]) / 2
-    return median, mad / median
+
+    def median(values: list[float]) -> float:
+        values = sorted(values)
+        middle = len(values) // 2
+        return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+
+    usual = median(intervals)
+    return usual, median([abs(value - usual) for value in intervals]) / usual if usual > 0 else None

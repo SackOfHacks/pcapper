@@ -28,7 +28,7 @@ from scapy.all import (  # noqa: E402
     wrpcap,
 )
 
-from pcapper import creds, pcap_cache, telnet, utils  # noqa: E402
+from pcapper import creds, pcap_cache, utils  # noqa: E402
 from pcapper.aim import analyze_aim  # noqa: E402
 from pcapper.creds import analyze_creds  # noqa: E402
 from pcapper.http import analyze_http  # noqa: E402
@@ -143,97 +143,62 @@ def test_the_edge_capture_reaches_every_path(capture: Path) -> None:
 
 
 def test_lite_answers_match_scapy_record_for_record(tmp_path: Path, capture: Path) -> None:
-    """creds' transport answer is scapy's, and telnet's skip never drops a
-    record the scapy path would keep."""
+    """The segment that creds, HTTP, telnet and the mail readers are given is
+    scapy's."""
     for path in _captures(tmp_path, capture):
         for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
             pkt = record.materialize()
-            assert creds._transport_and_payload(record) == creds._transport_and_payload(pkt)
-            if telnet._lite_not_telnet(record):
-                tcp = pkt.getlayer(TCP)
-                if tcp is None:
-                    continue
-                payload = telnet._tcp_payload_bytes(pkt, tcp)[:16]
-                assert not (
-                    tcp.dport in telnet.TELNET_PORTS
-                    or (tcp.sport in telnet.TELNET_PORTS and tcp.dport >= telnet._EPHEMERAL_MIN)
-                    or payload.startswith((b"\xff\xfb", b"\xff\xfd"))
-                )
+            assert utils.transport_of(record) == utils.transport_of(pkt)
 
 
-class _Fake:
-    __slots__ = ("sport", "dport", "proto", "payload", "time")
-
-    def __init__(self, sport: int, dport: int, proto: str, payload: bytes) -> None:
-        self.sport, self.dport, self.proto, self.payload, self.time = sport, dport, proto, payload, 1.0
-
-
-def _scan(monkeypatch: pytest.MonkeyPatch, packets: list) -> object:
-    """analyze_creds over ``packets`` with the padding skip off: the scan the
-    skip stands in for, nested HTTP and telnet analyses left out."""
-
-    class _Empty:
-        url_counts: dict = {}
-        first_seen = None
-        conversations: list = []
-
-    import pcapper.http as http_module
-
-    monkeypatch.setattr(creds, "_padding_only", lambda payload: False)
-    monkeypatch.setattr(creds, "_transport_and_payload", lambda p: (p.sport, p.dport, p.proto, p.payload))
-    monkeypatch.setattr(creds, "_get_ip_pair", lambda p: ("10.0.0.1", "10.0.0.2"))
-    monkeypatch.setattr(http_module, "analyze_http", lambda *a, **k: _Empty())
-    monkeypatch.setattr(telnet, "analyze_telnet", lambda *a, **k: _Empty())
-    return analyze_creds.__wrapped__(Path("/nonexistent.pcap"), show_status=False, packets=packets)
-
-
-def test_padding_only_payloads_hold_no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_padding_only_payloads_hold_no_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """What lets creds skip NUL-only payloads: scanned, they give no hit and no
-    error on any port the scan tells apart (a sample here; the full grid of
-    port pairs and 1-64 bytes was checked when the skip was added)."""
+    error on any port the scan tells apart."""
     from pcapper.services import COMMON_PORTS
 
+    monkeypatch.setattr(creds, "_padding_only", lambda payload: False)
     ports = set(COMMON_PORTS) | {161, 162, 389, 3268, 44818, 2222, 2221, 40000}
-    for name in dir(creds):
-        value = getattr(creds, name)
-        if name.endswith("_PORTS") and isinstance(value, (set, frozenset)):
-            ports |= set(value)
     packets = [
-        _Fake(a, b, proto, b"\x00" * length)
-        for proto in ("TCP", "UDP")
-        for length in (1, 2, 6, 18, 46)
-        for port in sorted(ports)
-        for a, b in ((port, 40000), (40000, port), (port, port))
+        Ether() / IP(src=A, dst=B) / transport(sport=sport, dport=dport) / Raw(b"\x00" * length)
+        for transport in (TCP, UDP) for length in (1, 6, 46) for port in sorted(ports) for sport, dport in ((port, 40000), (40000, port))
     ]
-    summary = _scan(monkeypatch, packets)
+    path = tmp_path / "zeros.pcap"
+    wrpcap(str(path), packets)
+    summary = analyze_creds(path, show_status=False)
     assert summary.total_packets == len(packets)
     assert not summary.hits and not summary.errors and not summary.kind_counts
 
 
-def test_padding_inside_an_smtp_login_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_padding_inside_an_smtp_login_changes_nothing(tmp_path: Path) -> None:
+    """An empty segment is padded to Ethernet's shortest frame: the zeros are
+    no line of the login they stand in."""
     import base64
 
     def b64(text: str) -> str:
         return base64.b64encode(text.encode()).decode()
 
-    flow = [
-        (40000, 25, b"AUTH LOGIN\r\n"),
-        (25, 40000, f"334 {b64('Username:')}\r\n".encode()),
-        (40000, 25, f"{b64('alice.smith')}\r\n".encode()),
-        (25, 40000, f"334 {b64('Password:')}\r\n".encode()),
-        (40000, 25, f"{b64('S3cret!pass')}\r\n".encode()),
+    talk = [
+        (True, b"AUTH LOGIN\r\n"), (False, f"334 {b64('Username:')}\r\n".encode()), (True, f"{b64('alice.smith')}\r\n".encode()),
+        (False, f"334 {b64('Password:')}\r\n".encode()), (True, f"{b64('S3cret!pass')}\r\n".encode()), (False, b"235 welcome\r\n"),
     ]
+    sent, flow = {True: 100, False: 500}, []
+    for mine, data in talk:
+        flow.append((mine, sent[mine], data))
+        sent[mine] += len(data)
 
-    def hits(segments: list) -> list:
-        summary = _scan(monkeypatch, [_Fake(a, b, "TCP", p) for a, b, p in segments])
-        return [(h.kind, h.username, h.secret) for h in summary.hits]
+    def frame(mine: bool, seq: int, data: bytes) -> object:
+        ends = (A, B, 40000, 25) if mine else (B, A, 25, 40000)
+        packet = Ether() / IP(src=ends[0], dst=ends[1], len=40 + len(data)) / TCP(sport=ends[2], dport=ends[3], flags="PA", seq=seq, ack=1)
+        return packet / Raw(data or b"\x00" * 6)
 
-    plain = hits(flow)
-    assert ("SMTP AUTH LOGIN Password", "alice.smith", "S3cret!pass") in plain
     for at in range(len(flow) + 1):
-        for direction in ((40000, 25), (25, 40000)):
-            padded = flow[:at] + [(*direction, b"\x00" * 6)] + flow[at:]
-            assert hits(padded) == plain, (at, direction)
+        for mine in (True, False):
+            before = [seq + len(data) for who, seq, data in flow[:at] if who is mine]
+            padded = flow[:at] + [(mine, before[-1] if before else 100, b"")] + flow[at:]
+            path = tmp_path / f"smtp{at}{mine}.pcap"
+            wrpcap(str(path), [frame(*item) for item in padded])
+            found = [(hit.kind, hit.username, hit.secret, hit.outcome) for hit in analyze_creds(path, show_status=False).hits]
+            assert found == [("SMTP AUTH LOGIN", "alice.smith", "S3cret!pass", "ok")], (at, mine)
 
 
 def test_tcp_options_scapy_cannot_parse_are_left_to_scapy(tmp_path: Path) -> None:

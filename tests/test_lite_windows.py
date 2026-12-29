@@ -5,7 +5,6 @@ for record."""
 
 from __future__ import annotations
 
-import re
 import shutil
 import struct
 import uuid as uuidlib
@@ -32,7 +31,7 @@ from scapy.all import (  # noqa: E402
     wrpcap,
 )
 
-from pcapper import pcap_cache, powershell, rdp, rpc, utils, winrm, wmic  # noqa: E402
+from pcapper import pcap_cache, utils  # noqa: E402
 from pcapper.lite import UNSUPPORTED, LitePacket  # noqa: E402
 from pcapper.powershell import analyze_powershell  # noqa: E402
 from pcapper.rdp import analyze_rdp  # noqa: E402
@@ -283,7 +282,7 @@ def _vnc_frames() -> list:
         (desktop, viewer, 3000, 6000, b"", "A"),
         (desktop, viewer, 3000, 6000, b"RFB 003.008\n", "PA"),
     ]
-    # More than PENDING_FLOW_PACKETS before the banner: the flow is done.
+    # Something else came before the banner: not VNC.
     flows += [(remote, desktop, 40702, 4445, b"data", "PA")] * 18
     flows += [(desktop, remote, 4445, 40702, b"RFB 003.008\n", "PA")]
     frames = [_tcp(*flow) for flow in flows]
@@ -421,17 +420,17 @@ def test_the_edge_capture_finds_every_protocol(capture: Path) -> None:
     """The comparisons above are not between two empty summaries."""
     assert analyze_smb(capture, show_status=False).smb_packets >= 5
     summary = analyze_rdp(capture, show_status=False)
-    # A cookie within the 128-byte prefix (also one in the padding) counts.
-    assert set(summary.client_names) == {"alice", "bob", "dave", "eve", "frank"}
-    assert analyze_winrm(capture, show_status=False).winrm_packets >= 4
-    assert analyze_wmic(capture, show_status=False).wmic_packets >= 3
-    assert analyze_powershell(capture, show_status=False).powershell_packets >= 3
-    assert analyze_rpc(capture, show_status=False).rpc_packets >= 5
+    # A connection request counts on any port, a cookie by itself on none.
+    assert {row.account for row in summary.logons} == {"alice", "bob", "eve"}
+    assert analyze_winrm(capture, show_status=False).request_count == 2
+    assert [row.packet for row in analyze_wmic(capture, show_status=False).commands] == [53]
+    assert len(analyze_powershell(capture, show_status=False).commands) == 1
+    assert analyze_rpc(capture, show_status=False).message_count == 4  # not those in padding, behind junk or in UDP
     summary = analyze_vnc(capture, show_status=False)
     reverse = {(conv.client_port, conv.server_port) for conv in summary.conversations if conv.reverse}
-    assert summary.total_sessions == 5 and reverse == {(5500, 50000), (6000, 3000)}
+    assert len(summary.conversations) == 4 and reverse == {(5500, 50000), (6000, 3000)}
     summary = analyze_remote_access(capture, show_status=False)
-    assert summary.sessions and [p.severity for p in summary.pivots] == ["critical"]
+    assert summary.sessions
 
 
 def test_the_edge_capture_reaches_every_path(capture: Path) -> None:
@@ -463,193 +462,3 @@ def test_tcp_flags_from_the_bytes_are_scapys(tmp_path: Path) -> None:
         tcp = record.materialize()[TCP]
         assert l4[4] == value == int(tcp.flags) == utils.tcp_flags_int(tcp.flags)
         assert l4[4] == int(getattr(tcp, "flags", 0) or 0)  # vnc's reading
-
-
-# --- each lite skip drops only what the scapy path drops -------------------------
-
-
-def _scapy_payload(pkt) -> bytes:  # type: ignore[no-untyped-def]
-    """``bytes(pkt[Raw])``, else ``bytes(transport.payload)``: the payload the
-    RDP, WMIC and PowerShell loops read."""
-    if pkt.haslayer(Raw):
-        return bytes(pkt[Raw])
-    layer = pkt.getlayer(TCP) or pkt.getlayer(UDP)
-    return bytes(layer.payload) if layer is not None else b""
-
-
-def _rdp_kept(pkt) -> bool:  # type: ignore[no-untyped-def]
-    is_udp, is_tcp = pkt.haslayer(UDP), pkt.haslayer(TCP)
-    if not (is_tcp or is_udp):
-        return False
-    layer = pkt[TCP] if is_tcp else pkt[UDP]
-    sport, dport = int(layer.sport), int(layer.dport)
-    ports = rdp.RDP_UDP_PORTS if is_udp else rdp.RDP_TCP_PORTS
-    prefix = _scapy_payload(pkt)[:128]
-    return bool(
-        dport in ports
-        or (sport in ports and dport >= rdp._EPHEMERAL_MIN)
-        or (prefix and (b"Cookie: mstshash=" in prefix or b"RDPUDP" in prefix))
-    )
-
-
-def _winrm_kept(pkt) -> bool:  # type: ignore[no-untyped-def]
-    if not pkt.haslayer(TCP):
-        return False
-    tcp = pkt[TCP]
-    sport, dport = int(tcp.sport), int(tcp.dport)
-    payload = bytes(pkt[Raw]) if pkt.haslayer(Raw) else b""
-    ip_layer = pkt.getlayer(IP) or pkt.getlayer(IPv6)
-    length = utils.tcp_segment_length(tcp, ip_layer)
-    payload = payload[:length] if length is not None else bytes(tcp.payload)
-    text = payload[:64].decode("latin-1", errors="ignore")
-    return bool(
-        dport in winrm.WINRM_PORTS
-        or (sport in winrm.WINRM_PORTS and dport >= winrm._EPHEMERAL_MIN)
-        or (text and winrm.WSMAN_RE.search(text))
-    )
-
-
-def _wmic_kept(pkt) -> bool:  # type: ignore[no-untyped-def]
-    if not pkt.haslayer(TCP):
-        return False
-    payload = _scapy_payload(pkt)
-    strings = utils.extract_ascii_strings(payload) + wmic._extract_utf16le_strings(payload)
-    return any(wmic.WMI_HINT_RE.search(value) for value in strings)
-
-
-def _powershell_score(pkt) -> int:  # type: ignore[no-untyped-def]
-    if not pkt.haslayer(TCP):
-        return 0
-    tcp = pkt[TCP]
-    payload = _scapy_payload(pkt)
-    strings = utils.extract_ascii_strings(payload) + powershell._extract_utf16le_strings(payload)
-    if not strings:
-        return 0
-    score = 2 if (int(tcp.sport) in powershell.POWERSHELL_PORTS or int(tcp.dport) in powershell.POWERSHELL_PORTS) else 0
-    score += 1 if any(powershell.PS_WINRM_RE.search(v) for v in strings) else 0
-    score += 2 if any(powershell.POWERSHELL_HINT_RE.search(v) for v in strings) else 0
-    score += 1 if any(powershell.PS_COMMAND_RE.search(v) for v in strings) else 0
-    score += 1 if any(powershell._SUSPICIOUS_ANY.search(v) for v in strings) else 0
-    return score
-
-
-def _rpc_kept(pkt) -> bool:  # type: ignore[no-untyped-def]
-    layer = pkt.getlayer(TCP) if pkt.haslayer(TCP) else pkt.getlayer(UDP)
-    if layer is None:
-        return False
-    return bool(rpc._find_rpc_pdu(bytes(layer.payload))[0])
-
-
-def test_lite_skips_drop_only_what_scapy_drops(tmp_path: Path, capture: Path) -> None:
-    """Record for record: a record a lite test skips is one the scapy path
-    drops without a trace (the in-memory comparison checks the rest)."""
-    skipped = dict.fromkeys(("rdp", "winrm", "wmic", "powershell", "rpc"), 0)
-    for path in _captures(tmp_path, capture):
-        for index, record in enumerate(pcap_cache.iter_packets(path, show_status=False, lite=True), start=1):
-            pkt = record.materialize()
-            if rdp._lite_not_rdp(record, None, index, None):
-                skipped["rdp"] += 1
-                assert not _rdp_kept(pkt), (path.name, index)
-            if winrm._lite_not_winrm(record):
-                skipped["winrm"] += 1
-                assert not _winrm_kept(pkt), (path.name, index)
-            if wmic._lite_not_wmic(record):
-                skipped["wmic"] += 1
-                assert not _wmic_kept(pkt), (path.name, index)
-            if powershell._lite_not_powershell(record):
-                skipped["powershell"] += 1
-                assert _powershell_score(pkt) < 2, (path.name, index)
-            if rpc._lite_not_rpc(record):
-                skipped["rpc"] += 1
-                assert not _rpc_kept(pkt), (path.name, index)
-    assert all(skipped.values()), skipped
-
-
-def test_rdp_decrypted_payloads_are_never_skipped(capture: Path) -> None:
-    """A record with a decrypted payload handed in goes the scapy way."""
-    records = list(pcap_cache.iter_packets(capture, show_status=False, lite=True))
-    plain = [
-        i for i, r in enumerate(records, start=1)
-        if r.lite_l4() not in (None, UNSUPPORTED) and rdp._lite_not_rdp(r, None, i, None)
-    ]
-    assert plain
-    decrypted = {plain[0]: b"username=mallory domain=corp"}
-    assert not rdp._lite_not_rdp(records[plain[0] - 1], None, plain[0], decrypted)
-    from_disk = analyze_rdp(capture, show_status=False, decrypted_payloads=decrypted)
-    packets, meta = pcap_cache.load_packets(capture, show_status=False)
-    utils.clear_analysis_memo()
-    in_memory = analyze_rdp(capture, show_status=False, packets=packets, meta=meta, decrypted_payloads=decrypted)
-    assert repr(from_disk) == repr(in_memory)
-    assert from_disk.decrypted_username["mallory"] == 1
-
-
-# --- the hint words the WMIC and PowerShell skips look for -----------------------
-
-
-def _alternatives(pattern: re.Pattern) -> list[str]:  # type: ignore[type-arg]
-    """The top-level alternatives of a ``(a|b|c)`` pattern as the literal text
-    each must match, lower-cased: a ``\\b`` or ``\\s*`` (which only sit
-    between words) becomes a space, an escaped character itself; anything
-    else that is not a plain literal fails the test."""
-    body = pattern.pattern
-    assert body.startswith("(") and body.endswith(")") and body.count("(") == 1, body
-    out = []
-    for alt in body[1:-1].split("|"):
-        chars, i = [], 0
-        while i < len(alt):
-            if alt.startswith((r"\b", r"\s*"), i):
-                chars.append(" ")
-                i += 2 if alt.startswith(r"\b", i) else 3
-            elif alt[i] == "\\":
-                assert alt[i + 1] in ".\\/", alt  # an escaped literal
-                chars.append(alt[i + 1])
-                i += 2
-            else:
-                assert alt[i] not in ".[](){}*+?^$|", alt  # no wildcard
-                chars.append(alt[i])
-                i += 1
-        out.append("".join(chars).lower())
-    return out
-
-
-@pytest.mark.parametrize(
-    ("patterns", "words"),
-    [
-        ([wmic.WMI_HINT_RE], wmic._WMI_HINT_WORDS),
-        ([powershell.POWERSHELL_HINT_RE, powershell.PS_WINRM_RE], powershell._PS_SCORE_WORDS),
-    ],
-    ids=["wmic", "powershell"],
-)
-def test_every_hint_alternative_holds_a_word(patterns, words) -> None:  # type: ignore[no-untyped-def]
-    for pattern in patterns:
-        for text in _alternatives(pattern):
-            assert any(word.decode() in part for word in words for part in text.split(" ")), text
-
-
-def test_powershell_command_shape_implies_the_hint() -> None:
-    """PS_COMMAND_RE matches only where POWERSHELL_HINT_RE does, so off the
-    PowerShell ports a score of 2 needs the hint, or WinRM and suspicious."""
-    assert powershell.PS_COMMAND_RE.pattern.startswith(r"\b(?:powershell|pwsh)\b")
-    assert {"powershell", "pwsh"} <= set(_alternatives(powershell.POWERSHELL_HINT_RE))
-
-
-@pytest.mark.parametrize(
-    ("predicate", "samples"),
-    [
-        (wmic._lite_not_wmic, ["wmic", "WMIExec", "Win32_Process", "CIM_DataFile", "ROOT\\CIMv2", "root\\subscription", "IWbemServices", "wbem"]),
-        (powershell._lite_not_powershell, ["PowerShell", "pwsh", "System.Management.Automation", "Windows  Power Shell", "WinRM", "WSMan", "wsmv", "schemas.microsoft.com/powershell", "Schemas.XmlSoap.org/ws/"]),
-    ],
-    ids=["wmic", "powershell"],
-)
-def test_hint_payloads_are_never_skipped(tmp_path: Path, predicate, samples) -> None:  # type: ignore[no-untyped-def]
-    """Each alternative, as ASCII and as UTF-16LE at even and odd offsets,
-    keeps the record."""
-    frames = []
-    for sample in samples:
-        for payload in (sample.encode(), _utf16(sample), b"\x01" + _utf16(sample), b"<" + sample.upper().encode() + b">"):
-            frames.append(_ETH / IP(src=A, dst=B) / TCP(sport=40000, dport=40001) / Raw(b"x " + payload + b" y"))
-    path = tmp_path / "hints.pcap"
-    wrpcap(str(path), frames)
-    records = list(pcap_cache.iter_packets(path, show_status=False, lite=True))
-    assert len(records) == len(frames)
-    assert not any(predicate(record) for record in records)

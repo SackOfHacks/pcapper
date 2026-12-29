@@ -1,401 +1,290 @@
-"""Unit tests for the tshark-driven decryption helpers.
-
-These run without tshark installed: the subprocess boundary is stubbed, which is
-the point — the defects being pinned here were all in how pcapper *interpreted*
-tshark's output, not in tshark itself.
-"""
+"""--decrypt: which connections the keys open, what is written of them, and
+what is said of the others."""
 
 from __future__ import annotations
 
+import base64
+import ssl
 import subprocess
 from pathlib import Path
 
+import keyed_talk as talk
 import pytest
+from scapy.layers.inet import IP, TCP
+from scapy.utils import rdpcap, wrpcap
 
 from pcapper import decryption
-from pcapper.decryption import (
-    _STREAM_FIELDS,
-    _collect_streams,
-    _follow_stream,
-    _label_from_row,
-    _run_tshark,
-    _split_fields,
-    _stream_label,
-)
+from pcapper.decryption import DecryptConfig, DecryptSummary, SshStory, decrypt_capture, merge_decrypt_summaries, read_keylog
+from pcapper.reporting import _style
+from pcapper.reporting.decrypt import render_decrypt_summary
+
+needs_tshark = pytest.mark.skipif(decryption._tshark_path() is None, reason="needs tshark")
+ANSWER = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
 
 
-class _Completed:
-    def __init__(self, stdout: str = "", stderr: str = "", returncode: int = 0) -> None:
-        self.stdout = stdout
-        self.stderr = stderr
-        self.returncode = returncode
+def _ask(page: int) -> bytes:
+    return b"GET /page%d HTTP/1.1\r\nHost: test.example\r\n\r\n" % page
 
 
-class TestSplitFields:
-    def test_ipv4_row(self) -> None:
-        row = "3\t10.0.0.1\t44300\t10.0.0.2\t443\t\t"
-        assert _split_fields(row, 7) == [
-            "3", "10.0.0.1", "44300", "10.0.0.2", "443", "", "",
-        ]
-
-    def test_ipv6_row_keeps_its_empty_leading_columns(self) -> None:
-        """The bug: tshark pads unmatched fields, and for IPv6 the empty
-        columns come first. Stripping the row before splitting removed the
-        leading tab and shifted every index down by one."""
-        row = "7\t\t44300\t\t443\tfe80::1\tfe80::2"
-        assert _split_fields(row, 7) == [
-            "7", "", "44300", "", "443", "fe80::1", "fe80::2",
-        ]
-
-    def test_short_row_is_padded(self) -> None:
-        assert _split_fields("9\t10.0.0.1", 7) == ["9", "10.0.0.1", "", "", "", "", ""]
-
-    def test_long_row_is_clipped(self) -> None:
-        assert len(_split_fields("\t".join("abcdefghij"), 7)) == 7
-
-    def test_empty_row(self) -> None:
-        assert _split_fields("", 7) == [""] * 7
+def _decrypt(tmp_path: Path, packets: list, *, tls: Path | None = None, ssh: Path | None = None, limit: int = 50) -> DecryptSummary:
+    path = tmp_path / "talk.pcap"
+    wrpcap(str(path), packets)
+    return decrypt_capture(path, DecryptConfig(True, tls, ssh, tmp_path / "out", limit), tmp_path / "out")
 
 
-class TestLabelFromRow:
-    def test_ipv4_label(self) -> None:
-        row = _split_fields("3\t10.0.0.1\t44300\t10.0.0.2\t443\t\t", 7)
-        assert _label_from_row(row) == "10.0.0.1-44300_to_10.0.0.2-443"
-
-    def test_ipv6_label_uses_the_ipv6_columns(self) -> None:
-        row = _split_fields("7\t\t44300\t\t443\tfe80::1\tfe80::2", 7)
-        assert _label_from_row(row) == "fe80::1-44300_to_fe80::2-443"
-
-    def test_row_without_addresses_yields_no_label(self) -> None:
-        assert _label_from_row(_split_fields("5\t\t\t\t\t\t", 7)) == ""
+def _told(summary: DecryptSummary) -> list[tuple[str, str, str, int, int]]:
+    return [(row.client, row.holds, row.why_not, row.sent, row.received) for row in summary.connections]
 
 
-class TestStreamLabel:
-    def test_known_stream_is_sanitised(self) -> None:
-        labels = {4: "fe80::1-44300_to_fe80::2-443"}
-        # ':' is not filename-safe and must not reach a path.
-        assert _stream_label(4, labels) == "fe80_1-44300_to_fe80_2-443"
-
-    def test_unknown_stream_falls_back(self) -> None:
-        assert _stream_label(9, {}) == "stream_9"
-
-    def test_empty_label_falls_back(self) -> None:
-        assert _stream_label(9, {9: ""}) == "stream_9"
+# ---- with tshark -----------------------------------------------------------
 
 
-class TestCollectStreams:
-    def _patch(self, monkeypatch: pytest.MonkeyPatch, result) -> list[list[str]]:
-        seen: list[list[str]] = []
-
-        def fake(cmd, timeout=None):
-            seen.append(cmd)
-            return result
-
-        monkeypatch.setattr(decryption, "_run_tshark", fake)
-        return seen
-
-    def test_streams_and_labels_come_from_one_pass(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        stdout = (
-            "0\t10.0.0.1\t44300\t10.0.0.2\t443\t\t\n"
-            "0\t10.0.0.2\t443\t10.0.0.1\t44300\t\t\n"
-            "1\t\t50000\t\t443\tfe80::1\tfe80::2\n"
-        )
-        cmds = self._patch(monkeypatch, _Completed(stdout=stdout))
-        streams, labels, errors, _frames = _collect_streams(Path("x.pcap"), "tls", None)
-        assert streams == [0, 1]
-        assert labels[0] == "10.0.0.1-44300_to_10.0.0.2-443"
-        assert labels[1] == "fe80::1-50000_to_fe80::2-443"
-        assert errors == []
-        assert len(cmds) == 1, "labelling must not cost an extra pass per stream"
-
-    def test_no_packet_count_cap_is_used(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``-c`` caps packets *read*, not packets matched, so combining it with
-        a display filter returned nothing for every stream that did not contain
-        the capture's first packet."""
-        cmds = self._patch(monkeypatch, _Completed(stdout=""))
-        _collect_streams(Path("x.pcap"), "tls", None)
-        assert "-c" not in cmds[0]
-
-    def test_all_label_fields_are_requested(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        cmds = self._patch(monkeypatch, _Completed(stdout=""))
-        _collect_streams(Path("x.pcap"), "tls", None)
-        assert [c for c in cmds[0] if c in _STREAM_FIELDS] == list(_STREAM_FIELDS)
-
-    def test_first_occurrence_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Without occurrence=f a tunnelled packet yields "0,1" for tcp.stream,
-        # which fails int() and silently drops the stream from the listing.
-        cmds = self._patch(monkeypatch, _Completed(stdout=""))
-        _collect_streams(Path("x.pcap"), "tls", None)
-        assert "occurrence=f" in cmds[0]
-
-    def test_unparseable_stream_ids_are_skipped(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._patch(
-            monkeypatch,
-            _Completed(stdout="\n-\t\t\t\t\t\t\nnope\t\t\t\t\t\t\n2\t1.1.1.1\t1\t2.2.2.2\t2\t\t\n"),
-        )
-        streams, labels, errors, _frames = _collect_streams(Path("x.pcap"), "tls", None)
-        assert streams == [2]
-        assert errors == []
-
-    def test_later_packets_can_supply_a_missing_label(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._patch(
-            monkeypatch,
-            _Completed(stdout="4\t\t\t\t\t\t\n4\t10.0.0.1\t1\t10.0.0.2\t2\t\t\n"),
-        )
-        _, labels, _, _ = _collect_streams(Path("x.pcap"), "tls", None)
-        assert labels[4] == "10.0.0.1-1_to_10.0.0.2-2"
-
-    def test_nonzero_exit_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._patch(monkeypatch, _Completed(stderr="boom", returncode=2))
-        streams, labels, errors, _frames = _collect_streams(Path("x.pcap"), "tls", None)
-        assert streams == [] and labels == {}
-        assert errors == ["boom"]
-
-    def test_timeout_is_reported_not_raised(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._patch(monkeypatch, None)
-        streams, labels, errors, _frames = _collect_streams(Path("capture.pcap"), "tls", None)
-        assert streams == [] and labels == {}
-        assert len(errors) == 1
-        assert "timed out" in errors[0]
-        assert "capture.pcap" in errors[0]
+@needs_tshark
+@pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3], ids=["TLS 1.2", "TLS 1.3"])
+def test_only_what_a_key_opens_counts_as_decrypted(tmp_path: Path, version: ssl.TLSVersion) -> None:
+    """Three connections, the keys of two, and other traffic before them:
+    tshark numbers TLS connections by themselves, not as TCP ones."""
+    keys = tmp_path / "keys.log"
+    packets = [packet for n in range(4) for packet in talk.plain(40000 + n, talk.T0 - 60 + n)]
+    for n in range(3):
+        packets += talk.tls(tmp_path, 50000 + n, talk.T0 + 10 * n, _ask(n), ANSWER, keys if n < 2 else None, version)
+    summary = _decrypt(tmp_path, packets, tls=keys)
+    assert _told(summary) == [
+        ("10.0.0.5:50000", "HTTP/1.1", "", len(_ask(0)), len(ANSWER)),
+        ("10.0.0.5:50001", "HTTP/1.1", "", len(_ask(1)), len(ANSWER)),
+        ("10.0.0.5:50002", "", "no key for it in the log", 0, 0),
+    ]
+    assert not summary.errors
+    texts = [Path(row.output).read_text(encoding="utf-8") for row in summary.connections if row.output]
+    assert ["GET /page0" in text and "hello" in text for text in texts] == [True, False] and "GET /page1" in texts[1]
+    # The same as a capture without encryption, for the other reports.
+    plain = rdpcap(summary.plain_captures[0])
+    assert [bytes(packet[TCP].payload) for packet in plain if packet[TCP].payload] == [_ask(0), ANSWER, _ask(1), ANSWER]
+    assert all(IP(bytes(packet)[:]).src in (talk.CLIENT, talk.WEB) for packet in plain)
+    text = render_decrypt_summary(summary)
+    assert "2 of 3 TLS connections decrypted" in text and "1 not decrypted: no key for it in the log" in text and "test.example" in text
 
 
-class TestRunTshark:
-    def test_timeout_returns_none_rather_than_propagating(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def boom(*args, **kwargs):
-            raise subprocess.TimeoutExpired(cmd="tshark", timeout=1)
-
-        monkeypatch.setattr(subprocess, "run", boom)
-        assert _run_tshark(["tshark"], timeout=1) is None
-
-    def test_a_timeout_is_always_passed_to_subprocess(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        seen = {}
-
-        def fake(cmd, **kwargs):
-            seen.update(kwargs)
-            return _Completed()
-
-        monkeypatch.setattr(subprocess, "run", fake)
-        _run_tshark(["tshark"])
-        assert seen.get("timeout") == decryption.TSHARK_TIMEOUT
-        assert seen["timeout"] > 0
+@needs_tshark
+def test_a_connection_without_its_beginning(tmp_path: Path) -> None:
+    keys = tmp_path / "keys.log"
+    whole = talk.tls(tmp_path, 50000, talk.T0, _ask(0), ANSWER, keys)
+    summary = _decrypt(tmp_path, whole[6:], tls=keys)
+    assert [row.why_not for row in summary.connections] == ["its beginning is not in the capture"]
+    assert summary.connections[0].client == "10.0.0.5:50000" and not summary.plain_captures
 
 
-class TestFollowStream:
-    def test_timeout_surfaces_as_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(decryption, "_run_tshark", lambda cmd, **kw: None)
-        assert _follow_stream(Path("x.pcap"), 1, None, "tls") is None
-
-    def test_output_is_returned_verbatim(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            decryption, "_run_tshark", lambda cmd, **kw: _Completed("body", "warn")
-        )
-        assert _follow_stream(Path("x.pcap"), 1, None, "tls") == ("body", "warn")
-
-
-class TestDecryptTls:
-    def test_a_stalled_stream_is_skipped_not_fatal(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """One pathological stream must not take the whole run with it."""
-        monkeypatch.setattr(decryption, "_tshark_available", lambda: True)
-        monkeypatch.setattr(
-            decryption,
-            "_collect_streams",
-            lambda path, flt, pref: ([0, 1], {0: "a-1_to_b-2", 1: "c-3_to_d-4"}, [], {}),
-        )
-        calls: list[int] = []
-
-        def fake_follow(path, stream_id, pref, proto):
-            calls.append(stream_id)
-            if stream_id == 0:
-                return None  # stalled
-            return ("decrypted payload", "")
-
-        monkeypatch.setattr(decryption, "_follow_stream", fake_follow)
-        monkeypatch.setattr(decryption, "_follow_streams", lambda *a, **k: None)  # the batch timed out
-
-        summary = decryption.decrypt_tls(
-            Path("x.pcap"), tmp_path / "keys.log", tmp_path / "out", limit=0
-        )
-        assert calls == [0, 1], "the second stream must still be attempted"
-        assert summary.stream_count == 1
-        assert len(summary.outputs) == 1
-        assert any("timed out" in err for err in summary.errors)
-
-    def test_filename_uses_the_endpoint_label(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        monkeypatch.setattr(decryption, "_tshark_available", lambda: True)
-        monkeypatch.setattr(
-            decryption,
-            "_collect_streams",
-            lambda path, flt, pref: ([2], {2: "fe80::1-44300_to_fe80::2-443"}, [], {}),
-        )
-        monkeypatch.setattr(
-            decryption, "_follow_stream", lambda *a, **k: ("payload", "")
-        )
-        monkeypatch.setattr(decryption, "_follow_streams", lambda *a, **k: {})
-        summary = decryption.decrypt_tls(
-            Path("x.pcap"), tmp_path / "keys.log", tmp_path / "out", limit=0
-        )
-        assert summary.outputs[0].name == "tls_2_fe80_1-44300_to_fe80_2-443.txt"
+@needs_tshark
+def test_the_limit_counts_what_can_be_opened(tmp_path: Path) -> None:
+    keys = tmp_path / "keys.log"
+    packets = []
+    for n in range(4):
+        packets += talk.tls(tmp_path, 50000 + n, talk.T0 + 10 * n, _ask(n), ANSWER, keys if n else None)
+    summary = _decrypt(tmp_path, packets, tls=keys, limit=2)
+    assert [row.client[-1] for row in summary.connections if row.output] == ["1", "2"]
+    assert summary.notes == ["1 more TLS connection with a key left out (--decrypt-limit 2)"]
 
 
+@needs_tshark
+def test_ssh_is_told_by_what_was_done(tmp_path: Path) -> None:
+    one, two = talk.Ssh(51000, talk.T0), talk.Ssh(51001, talk.T0 + 100)
+    for ssh in (one, two):
+        for up, message in talk.session():
+            ssh.say(up, message)
+    keys = tmp_path / "ssh.log"
+    keys.write_text(one.key)
+    summary = _decrypt(tmp_path, one.packets + two.packets, ssh=keys)
+    first, second = summary.connections
+    assert (first.name, first.holds) == ("tester", 'command "uname -a", exit status 3; shell; connection to 10.1.1.1:3389')
+    assert (first.sent, first.received) == (7 + 6, 24 + 19 + 8 + 8)
+    assert second.why_not == "no key for it in the log" and not second.output
+    text = Path(first.output).read_text(encoding="utf-8")
+    assert "logon as tester with a password 'wrong': refused" in text and "'made-up': accepted" in text
+    assert "a warning" in text and "$ whoami\ntester" in text and "\x1b" not in text and "box\x07" not in text
+    assert "made-up" not in render_decrypt_summary(summary)
 
-def _follow_block(stream_id: int, body: str) -> str:
-    """What ``tshark -q -z follow,tls,ascii,<id>`` prints for one stream."""
-    rule = "=" * 67
-    return (
-        f"\n{rule}\nFollow: tls,ascii\nFilter: tcp.stream eq {stream_id}\n"
-        f"Node 0: 10.0.0.1:5000{stream_id}\nNode 1: 10.0.0.2:443\n{body}{rule}\n"
+
+# ---- without ---------------------------------------------------------------
+
+
+def _row(**cells: object) -> str:
+    names = (*decryption._FIELDS, decryption._TLS_NUMBER)
+    usual = {"frame.number": 1, "frame.time_epoch": talk.T0, "tcp.stream": 0, "ip.src": talk.CLIENT, "tcp.srcport": 50000, "ip.dst": talk.WEB,
+             "tcp.dstport": 443, "tls.stream": 0}
+    given = {**usual, **{name.replace("__", "."): value for name, value in cells.items()}}
+    return "\t".join(str(given.get(name, "")) for name in names)
+
+
+def _seen(*rows: str) -> list[decryption._Seen]:
+    return decryption._seen((row.split("\t") for row in rows), {"TLS", "SSH"})
+
+
+def test_who_is_the_client() -> None:
+    back = {"ip.src": talk.WEB, "tcp.srcport": 443, "ip.dst": talk.CLIENT, "tcp.dstport": 50000}
+    hello = {"tls.handshake.type": "1", "tls.handshake.random": "AB" * 32, "tls.handshake.extensions_server_name": "test.example"}
+    names = (*decryption._FIELDS, decryption._TLS_NUMBER)
+
+    def row(**cells: object) -> str:
+        return "\t".join(str({"frame.number": 1, "frame.time_epoch": 1.0, "tcp.stream": 0, **cells}.get(name, "")) for name in names)
+
+    seen, = _seen(row(**back), row(**{**hello, "ip.src": talk.CLIENT, "tcp.srcport": 50000, "ip.dst": talk.WEB, "tcp.dstport": 443}))
+    assert (seen.client, seen.server, seen.name, seen.keys) == ("10.0.0.5:50000", "192.0.2.7:443", "test.example", {"ab" * 32})
+    # A server on a high port, known by the hello of its client.
+    seen, = _seen(row(**{**hello, "ip.src": talk.CLIENT, "tcp.srcport": 3000, "ip.dst": talk.WEB, "tcp.dstport": 8443}))
+    assert seen.client == "10.0.0.5:3000"
+    # In a tunnel the addresses inside count; IPv6 has fields of its own.
+    seen, = _seen(row(**{**hello, "ip.src": f"203.0.113.1,{talk.CLIENT}", "tcp.srcport": 50000, "ip.dst": f"203.0.113.2,{talk.WEB}", "tcp.dstport": 443}))
+    assert (seen.client, seen.server) == ("10.0.0.5:50000", "192.0.2.7:443")
+    seen, = _seen(row(**{**hello, "ipv6.src": "fe80::1", "tcp.srcport": 50000, "ipv6.dst": "fe80::2", "tcp.dstport": 443}))
+    assert (seen.client, seen.server) == ("fe80::1:50000", "fe80::2:443")
+
+
+def test_a_tshark_that_does_not_number_tls_connections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Older ones know no tls.stream and follow TLS by the TCP connection."""
+    asked: list[bool] = []
+
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        asked.append("tls.stream" in command)
+        if asked[-1]:
+            return subprocess.CompletedProcess(command, 1, "", "tshark: Some fields aren't valid:\n\ttls.stream\n")
+        return subprocess.CompletedProcess(command, 0, _row(**{"tcp.stream": 7}).rpartition("\t")[0] + "\n", "")
+
+    monkeypatch.setattr(decryption.subprocess, "run", run)
+    errors: list[str] = []
+    rows = list(decryption._listing(tmp_path / "x.pcap", {"TLS": tmp_path / "k"}, errors))
+    assert asked == [True, False] and not errors and rows[0][-1] == "7"
+
+
+def test_a_tshark_that_fails_or_hangs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    errors: list[str] = []
+    monkeypatch.setattr(decryption.subprocess, "run", lambda command, **_: subprocess.CompletedProcess(command, 2, "", "tshark: cut short\nin the middle"))
+    assert not list(decryption._listing(tmp_path / "x.pcap", {"TLS": tmp_path / "k"}, errors))
+
+    def hang(command: list[str], **_: object) -> None:
+        raise subprocess.TimeoutExpired(command, 1)
+
+    monkeypatch.setattr(decryption.subprocess, "run", hang)
+    assert not list(decryption._listing(tmp_path / "x.pcap", {"TLS": tmp_path / "k"}, errors))
+    assert errors[0] == "tshark: tshark: cut short in the middle" and "PCAPPER_TSHARK_TIMEOUT" in errors[1]
+
+
+def _followed(port: int, *pieces: tuple[int, int, bytes]) -> list[str]:
+    lines = ["peers:", "  - peer: 0", f"    host: {talk.WEB if port else ''}", f"    port: {443 if port else 0}",
+             "  - peer: 1", f"    host: {talk.CLIENT if port else ''}", f"    port: {port}", "packets:"]
+    for packet, peer, data in pieces:
+        text = base64.b64encode(data).decode()
+        lines += [f"  - packet: {packet}", f"    peer: {peer}", "    index: 0", f"    timestamp: {talk.T0 + packet}", "    data: !!binary |",
+                  *(f"      {text[at : at + 76]}" for at in range(0, len(text), 76))]
+    return [line + "\n" for line in lines]
+
+
+def test_reading_what_tshark_follows() -> None:
+    long = bytes(range(256)) * 3
+    lines = decryption._Lines(iter([*_followed(50002, (9, 1, b"two"), (11, 0, long)), *_followed(0), *_followed(50000, (3, 1, b"peers:\npackets:"))]))
+    found = []
+    while (second := lines.second_peer()) is not None:
+        found.append((second, [(piece.packet, piece.ts, piece.peer, piece.data) for piece in lines.pieces()]))
+    assert found == [
+        ("10.0.0.5:50002", [(9, talk.T0 + 9, 1, b"two"), (11, talk.T0 + 11, 0, long)]),
+        ("", []),
+        ("10.0.0.5:50000", [(3, talk.T0 + 3, 1, b"peers:\npackets:")]),
+    ]
+
+
+def test_what_a_key_log_has_keys_for(tmp_path: Path) -> None:
+    log = tmp_path / "keys.log"
+    log.write_text(f"# made\nCLIENT_RANDOM {'AB' * 32} 00\nCLIENT_TRAFFIC_SECRET_0 {'cd' * 32} 00\n0123456789ABCDEF SHARED_SECRET 00\nnonsense\n")
+    assert read_keylog(log) == ({"ab" * 32, "cd" * 32, "0123456789abcdef"}, False)
+    log.write_text("RSA 0011223344556677 00\n")  # which connection that is for, it doesn't say
+    assert read_keylog(log) == (set(), True)
+    hello = _row(**{"tls.handshake.type": "1", "tls.handshake.random": "ab" * 32})
+    seen, = _seen(hello)
+    assert [decryption._why_not(seen, known, others) for known, others in (({"ab" * 32}, False), ({"cd" * 32}, False), (set(), True))] == [
+        "", "no key for it in the log", ""]
+
+
+def test_a_log_that_is_missing_or_holds_no_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(decryption, "_tshark_path", lambda: None)
+    assert "was not found" in _decrypt(tmp_path, talk.plain(40000, talk.T0), tls=tmp_path / "none.log").errors[0]
+    monkeypatch.undo()
+    monkeypatch.setattr(decryption, "_tshark_path", lambda: "tshark")
+    monkeypatch.setattr(decryption, "executable_path_warnings", lambda _tool: [])
+    monkeypatch.setattr(decryption, "_listing", lambda *_: iter([]))
+    empty = tmp_path / "empty.log"
+    empty.write_text("nothing here\n")
+    summary = _decrypt(tmp_path, talk.plain(40000, talk.T0), tls=empty, ssh=tmp_path / "none.log")
+    assert [error.partition(": ")[2] for error in summary.errors] == ["no TLS key in it", "No such file or directory"]
+    assert "no TLS connection in the capture" in render_decrypt_summary(summary)
+
+
+def _story(*messages: tuple[bool, bytes]) -> SshStory:
+    return SshStory([(up, place, talk.T0 + place, message) for place, (up, message) in enumerate(messages, 1)])
+
+
+def test_ssh_messages() -> None:
+    story = _story(*talk.session())
+    assert story.account == "tester" and [what for _packet, _ts, what in story.logons] == [
+        "logon as tester with a password 'wrong': refused", "logon as tester with a password 'made-up': accepted"]
+    key = b"\x32" + talk.string(b"bob") + talk.string(b"ssh-connection") + talk.string(b"publickey")
+    story = _story(
+        (True, key + b"\0" + talk.string(b"ssh-ed25519")), (False, b"\x3c"), (True, key + b"\1" + talk.string(b"ssh-ed25519")), (False, b"\x34"),
+        (True, b"\x50" + talk.string(b"tcpip-forward") + b"\1" + talk.string(b"") + talk.number(2222)), (False, b"\x51"),
+        *talk.opened(5), talk.asked(5, b"subsystem", talk.string(b"sftp")),
+        (True, b"\x5a" + talk.string(b"session") + talk.number(6) + bytes(8)), (False, b"\x5c" + talk.number(6) + talk.number(1)),
+        (False, b"\x5a" + talk.string(b"forwarded-tcpip") + talk.number(0) + bytes(8) + talk.string(b"0.0.0.0") + talk.number(2222) + talk.string(b"203.0.113.9") + talk.number(40000)),
     )
+    assert [what for _packet, _ts, what in story.logons] == ["logon as bob with a key: accepted"]
+    assert [channel.told() for channel in story.channels] == [
+        "asks the server to pass on what comes to any address, port 2222", "file transfer (SFTP)", "session: refused", "connection from outside to 0.0.0.0:2222"]
 
 
-class TestFollowManyStreamsInOneRun:
-    def test_blocks_are_split_by_stream(self) -> None:
-        # tshark prints the taps last first; a body may hold a rule of '='.
-        output = _follow_block(5, "five\n" + "=" * 67 + "\n") + _follow_block(1, "one\n") + _follow_block(0, "")
-        blocks = decryption._split_follow_output(output, [("tls", 0), ("tls", 1), ("tls", 5)])
-        assert blocks == {
-            ("tls", 5): _follow_block(5, "five\n" + "=" * 67 + "\n"),
-            ("tls", 1): _follow_block(1, "one\n"),
-            ("tls", 0): _follow_block(0, ""),
-        }
-
-    def test_a_payload_that_looks_like_a_block_header_is_not_trusted(self) -> None:
-        """A stream that carries tshark's own block header (someone following
-        a follow) would cut it short: such a run is followed stream by stream."""
-        fake = "\n" + "=" * 67 + "\nFollow: tls,ascii\nFilter: tcp.stream eq 9\n"
-        output = _follow_block(1, "one" + fake + "more\n") + _follow_block(0, "")
-        assert decryption._split_follow_output(output, [("tls", 0), ("tls", 1)]) == {}
-        # A block missing, one extra, or another stream than asked for: same.
-        assert decryption._split_follow_output(_follow_block(1, "x\n"), [("tls", 0), ("tls", 1)]) == {}
-        both = _follow_block(1, "x\n") + _follow_block(2, "y\n")
-        assert decryption._split_follow_output(both, [("tls", 0), ("tls", 1)]) == {}
-        assert decryption._split_follow_output("tshark: invalid -z argument\n", [("tls", 0)]) == {}
-
-    def test_one_run_follows_every_stream(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        """One tshark read for all the streams, each file what a run of its
-        own would have written."""
-        monkeypatch.setattr(decryption, "_tshark_available", lambda: True)
-        monkeypatch.setattr(
-            decryption, "_collect_streams",
-            lambda path, flt, pref: ([0, 1, 5], {0: "a_to_b", 1: "c_to_d", 5: "e_to_f"}, [], {0: 7, 1: 9, 5: 4}),
-        )
-        runs: list[list[str]] = []
-
-        def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
-            runs.append(cmd)
-            follows = [arg for arg in cmd if arg.startswith("follow,")]
-            out = "".join(_follow_block(int(arg.rsplit(",", 1)[1]), f"body {arg}\n") for arg in reversed(follows))
-            return _Completed(out, "")
-
-        monkeypatch.setattr(decryption, "_run_tshark", fake_run)
-        monkeypatch.setattr(decryption, "_follow_stream", lambda *a, **k: pytest.fail("followed on its own"))
-        summary = decryption.decrypt_tls(Path("x.pcap"), tmp_path / "keys.log", tmp_path / "out", limit=0)
-        assert len(runs) == 1
-        assert runs[0][runs[0].index("-c") + 1] == "9", "the follow run stops at the last frame its streams need"
-        assert summary.stream_count == 3
-        texts = {path.name: path.read_text(encoding="utf-8") for path in summary.outputs}
-        assert texts["tls_1_c_to_d.txt"] == _follow_block(1, "body follow,tls,ascii,1\n")
-
-    def test_a_timed_out_run_falls_back_to_one_stream_at_a_time(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        monkeypatch.setattr(decryption, "_tshark_available", lambda: True)
-        monkeypatch.setattr(decryption, "_collect_streams", lambda path, flt, pref: ([3, 4], {}, [], {}))
-        monkeypatch.setattr(decryption, "_follow_streams", lambda *a, **k: None)
-        followed: list[int] = []
-
-        def fake_follow(path, stream_id, pref, proto):  # type: ignore[no-untyped-def]
-            followed.append(stream_id)
-            return ("payload", "")
-
-        monkeypatch.setattr(decryption, "_follow_stream", fake_follow)
-        summary = decryption.decrypt_tls(Path("x.pcap"), tmp_path / "keys.log", tmp_path / "out", limit=0)
-        assert followed == [3, 4] and summary.stream_count == 2
+def test_ssh_messages_that_are_cut_short() -> None:
+    for up, message in talk.session():
+        for size in range(len(message)):
+            _story(*talk.session()[:14], (up, message[:size]))
+    _story((True, b"\x62\xff\xff\xff\xff"), (False, b"\x5b" + b"\xff" * 40), (True, b"\x32" + b"\xff" * 9), (True, b""))
 
 
+@pytest.mark.parametrize(("source", "target"), [("10.0.0.5:50000", "192.0.2.7:443"), ("fe80::1:50000", "fe80::2:443")])
+def test_the_plain_capture_is_valid(tmp_path: Path, source: str, target: str) -> None:
+    plain = decryption._PlainCapture()
+    data = bytes(range(256)) * 300 + b"!"
+    plain.add(talk.T0 + 5, target, source, 0x18, 1, 1, b"later")
+    plain.add(talk.T0 + 0.25, source, target, 0x18, 1, 1, data)
+    plain.save(tmp_path / "x.pcap")
+    plain.close()
+    packets = rdpcap(str(tmp_path / "x.pcap"))
+    assert b"".join(bytes(packet[TCP].payload) for packet in packets) == data + b"later"
+    assert [float(packet.time) - talk.T0 for packet in packets] == [0.25, 0.25, 5.0]
+    for packet in packets:
+        sums = packet[TCP].chksum, getattr(packet, "chksum", None)
+        fresh = packet.copy()
+        del fresh[TCP].chksum
+        if IP in fresh:
+            del fresh[IP].chksum
+        fresh = packet.__class__(bytes(fresh))
+        assert (fresh[TCP].chksum, getattr(fresh, "chksum", None)) == sums
 
-def _ssh_block(stream_id: int, body: str) -> str:
-    return _follow_block(stream_id, body).replace("Follow: tls,ascii", "Follow: ssh,ascii")
+
+def test_what_is_text() -> None:
+    assert decryption._shown("größe\r\n\tx\x00".encode() + b"y" * 30) == "größe\n\tx." + "y" * 30
+    assert decryption._shown(bytes(range(200))).startswith("[200 bytes that are no text: 00 01 02") and decryption._shown(b"") == ""
+    assert decryption._content_name(b"PRI * HTTP/2.0\r\n\r\nSM", b"") == "HTTP/2"
+    assert decryption._content_name(b"", b"HTTP/1.0 200 OK\r\n") == "HTTP/1.0"
+    assert (decryption._content_name(b"EHLO me\r\n", b""), decryption._content_name(b"\x16\x03\x01\x02\x00", b"")) == ("text", "binary data")
 
 
-class TestFrameBoundAndOneRunForBothProtocols:
-    def test_listing_keeps_each_stream_s_last_frame(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rows = (
-            "0\t10.0.0.1\t1\t10.0.0.2\t443\t\t\t12\n"
-            "0\t10.0.0.2\t443\t10.0.0.1\t1\t\t\t40\n"
-            "3\t10.0.0.3\t2\t10.0.0.4\t443\t\t\t33\n"
-            "4\t10.0.0.5\t3\t10.0.0.6\t443\t\t\t\n"
-        )
-        monkeypatch.setattr(decryption, "_run_tshark", lambda cmd, **kw: _Completed(rows, ""))
-        streams, _labels, _errors, frames = _collect_streams(Path("x.pcap"), "tls", None)
-        assert streams == [0, 3, 4]
-        assert frames == {0: 40, 3: 33}  # stream 4: a row without one, so no bound for it
+def test_several_captures(tmp_path: Path) -> None:
+    def summary(name: str, at: float) -> DecryptSummary:
+        found = decryption.DecryptedConnection("TLS", "0", "10.0.0.5:50000", "192.0.2.7:443", first_seen=at, holds="text", output=f"{name}.txt")
+        return DecryptSummary(Path(name), tmp_path / name, {"TLS": "keys.log"}, [found], [f"{name}.pcap"], [f"{name} broken"], [])
 
-    def test_no_bound_when_a_stream_has_none(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.setattr(decryption, "_tshark_available", lambda: True)
-        monkeypatch.setattr(decryption, "_collect_streams", lambda path, flt, pref: ([1, 2], {}, [], {1: 5}))
-        seen: list[list[str]] = []
+    merged = merge_decrypt_summaries([summary("b", 20.0), summary("a", 10.0)])
+    assert [row.output for row in merged.connections] == ["a.txt", "b.txt"] and merged.errors == ["b broken", "a broken"]
+    text = render_decrypt_summary(merged)
+    assert "-r -summarize --http --files --creds" in _style._ANSI_RE.sub("", text)
 
-        def fake_follow(path, wanted, prefs, last_frame=None):  # type: ignore[no-untyped-def]
-            seen.append([last_frame])
-            return {}
 
-        monkeypatch.setattr(decryption, "_follow_streams", fake_follow)
-        monkeypatch.setattr(decryption, "_follow_stream", lambda *a, **k: ("", ""))
-        decryption.decrypt_tls(Path("x.pcap"), tmp_path / "keys.log", tmp_path / "out", limit=0)
-        assert seen == [[None]]
-
-    def test_tls_and_ssh_are_followed_in_one_run(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        """Both key logs: one tshark read follows the streams of both, and each
-        protocol's files are the ones a run of its own writes."""
-        monkeypatch.setattr(decryption, "_tshark_available", lambda: True)
-
-        def listing(path, flt, pref):  # type: ignore[no-untyped-def]
-            if flt == "tls":
-                return [0, 2], {0: "a_to_b", 2: "c_to_d"}, [], {0: 10, 2: 30}
-            return [5], {5: "e_to_f"}, [], {5: 20}
-
-        monkeypatch.setattr(decryption, "_collect_streams", listing)
-        runs: list[list[str]] = []
-
-        def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
-            runs.append(cmd)
-            taps = [arg.split(",") for arg in cmd if arg.startswith("follow,")]
-            blocks = [
-                (_follow_block if proto == "tls" else _ssh_block)(int(stream), f"{proto} body {stream}\n")
-                for _f, proto, _fmt, stream in reversed(taps)
-            ]
-            return _Completed("".join(blocks), "")
-
-        monkeypatch.setattr(decryption, "_run_tshark", fake_run)
-        monkeypatch.setattr(decryption, "_follow_stream", lambda *a, **k: pytest.fail("followed on its own"))
-        tls_out, ssh_out = tmp_path / "tls", tmp_path / "ssh"
-        summaries = decryption.decrypt_capture(
-            Path("x.pcap"), tls_keylog=tmp_path / "tls.keys", ssh_keylog=tmp_path / "ssh.keys",
-            tls_output_dir=tls_out, ssh_output_dir=ssh_out, limit=0,
-        )
-        assert [summary.protocol for summary in summaries] == ["TLS", "SSH"]
-        assert len(runs) == 1
-        command = runs[0]
-        assert f"tls.keylog_file:{tmp_path / 'tls.keys'}" in command and f"ssh.keylog_file:{tmp_path / 'ssh.keys'}" in command
-        assert command[command.index("-c") + 1] == "30"
-        assert sorted(p.name for p in tls_out.iterdir()) == ["tls_0_a_to_b.txt", "tls_2_c_to_d.txt"]
-        assert (ssh_out / "ssh_5_e_to_f.txt").read_text(encoding="utf-8") == _ssh_block(5, "ssh body 5\n")
+def test_the_names_of_files() -> None:
+    assert decryption._label("10.0.0.5:50000", "192.0.2.7:443") == "10.0.0.5-50000_to_192.0.2.7-443"
+    assert decryption._label("fe80::1:50000", "fe80::2:443") == "fe80_1-50000_to_fe80_2-443"

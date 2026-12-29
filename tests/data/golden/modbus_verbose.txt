@@ -1,76 +1,52 @@
 
 MODBUS · modbus.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  HIGH      1 finding · state-changing commands: confirm an authorized master and change window
-            6 Modbus packets · 396 B · 50.0 ms
-            1 master -> 1 server · unit 1 · 2 reads / 1 write / 0 exceptions
+  MEDIUM    1 finding · writes or probing to check
+            6 Modbus packets · 50.0 ms · 2021-01-01T00:00:00Z → 00:00:00.050000Z
+            1 client -> 1 device · 3 requests · 1 write
 
 Findings ───────────────────────────────────────────────────────────────────────
-  HIGH      Modbus Coil Force (output manipulation)  192.168.10.50 -> 192.168.10.10  T0831 Manipulation of Control
-            2021-01-01T00:00:00.040000Z  192.168.10.50 -> 192.168.10.10  Write Single Coil to unit 1: 1 accepted [coil[3] value=0xff00]
+  MEDIUM    Coils written over Modbus  192.168.10.50 -> 192.168.10.10  T1692.001 Unauthorized Message: Command Message
+            2021-01-01T00:00:00.040000Z  coil 3: on, unit 1; accepted
+              packet 5
 
-Writes ─────────────────────────────────────────────────────────────────────────
-  192.168.10.50 -> 192.168.10.10  unit 1  Write Single Coil  coil[3]
-            1 write · 1 accepted · 1 distinct value set · 2021-01-01T00:00:00.040000Z
+Changes to the devices ─────────────────────────────────────────────────────────
+  TIME                         PACKET  CLIENT         DEVICE         WHAT           DETAIL              OUTCOME
+  2021-01-01T00:00:00.040000Z       5  192.168.10.50  192.168.10.10  Coils written  coil 3: on, unit 1  accepted
 
-Commands ───────────────────────────────────────────────────────────────────────
-  FUNCTION                COUNT  CLASS
-  Read Holding Registers      2  read
-  Read Input Registers        2  read
-  Write Single Coil           2  write
+Values written ─────────────────────────────────────────────────────────────────
+  CLIENT         DEVICE         UNIT  FUNCTION           WHERE   VALUE  WRITES  FIRST
+  192.168.10.50  192.168.10.10     1  Write Single Coil  coil 3  on          1  2021-01-01T00:00:00.040000Z
 
-Endpoints ──────────────────────────────────────────────────────────────────────
-  ROLE    ADDRESS        PACKETS  BYTES  SENT  SENT BYTES  UNITS
-  master  192.168.10.50        6  396 B     3       198 B
-  server  192.168.10.10        6  396 B     3       198 B  1
+Conversations ──────────────────────────────────────────────────────────────────
+  CLIENT         DEVICE         UNITS  REQUESTS  WRITES   SIZE  FIRST                 LAST
+  192.168.10.50  192.168.10.10  1             3       1  396 B  2021-01-01T00:00:00Z  2021-01-01T00:00:00.050000Z
 
-Traffic ────────────────────────────────────────────────────────────────────────
-  Duration:    0.05s
-  Packets:     6 total · 6 Modbus (100.0%)
-  Bytes:       396 B total · 396 B Modbus (100.0%)
-  Payload:     30 B · avg 5.0 bytes
-  Avg packet:  66.0 bytes
-  Rate:        120.00 pkt/s · 63.36 Kbps
-  Clients:     1
-  Servers:     1
-  Error rate:  0.00%
+Requests ───────────────────────────────────────────────────────────────────────
+  REQUEST                 CHANGES  ASKED  FLOW
+  Write Single Coil       values       1  192.168.10.50 -> 192.168.10.10
+  Read Holding Registers  -            1  192.168.10.50 -> 192.168.10.10
+  Read Input Registers    -            1  192.168.10.50 -> 192.168.10.10
 
-Register map ───────────────────────────────────────────────────────────────────
-  SERVER/UNIT       READS  READ RANGE  WRITES  WRITE RANGE  HOT ADDR:COUNT
-  192.168.10.10 U1      2  0-16             1  3-3          3:1
+Devices ────────────────────────────────────────────────────────────────────────
+  DEVICE         UNIT  REQUESTS
+  192.168.10.10     1         3
+
+Polled ranges ──────────────────────────────────────────────────────────────────
+  DEVICE         UNIT  RANGE                  READS  BY             FIRST                        LAST
+  192.168.10.10     1  holding registers 0-1      1  192.168.10.50  2021-01-01T00:00:00Z         2021-01-01T00:00:00Z
+  192.168.10.10     1  input register 16          1  192.168.10.50  2021-01-01T00:00:00.020000Z  2021-01-01T00:00:00.020000Z
 
 Response times ─────────────────────────────────────────────────────────────────
-  SERVER         MIN MS  P50 MS  P95 MS  MAX MS
-  192.168.10.10       9       9       9       9
+  DEVICE         ANSWERS   MEDIAN     95 %  LONGEST
+  192.168.10.10        3  10.0 ms  10.0 ms  10.0 ms
 
-Transaction pairing ────────────────────────────────────────────────────────────
-  Matched req/resp:                   3
-  Orphan requests:                    0
-  Unsolicited responses:              0
-  Static transaction-id connections:  0
-  Normal near the capture edges; a sustained imbalance suggests DoS or injection.
-
-Function endpoints ─────────────────────────────────────────────────────────────
-  FUNCTION                REQUESTS  ENDPOINTS
-  Read Holding Registers         1  192.168.10.50 -> 192.168.10.10 (1)
-  Read Input Registers           1  192.168.10.50 -> 192.168.10.10 (1)
-  Write Single Coil              1  192.168.10.50 -> 192.168.10.10 (1)
-
-Sizes ──────────────────────────────────────────────────────────────────────────
-  Packet sizes:   ▁█▁▁▁▁▁▁  <=64:0, 65-128:6, 129-256:0, 257-512:0, 513-1024:0, 1025-1500:0, 1501-9000:0, >9000:0
-  Packet stats:   min 65 / p50 66 / p95 67 / max 67
-  Payload sizes:  █▁▁▁▁▁▁▁  <=64:6, 65-128:0, 129-256:0, 257-512:0, 513-1024:0, 1025-1500:0, 1501-9000:0, >9000:0
-  Payload stats:  min 4 / p50 5 / p95 6 / max 6
-
-Flow durations ─────────────────────────────────────────────────────────────────
-  All flows:       <=1s:2, 1-10s:0, 10-60s:0, 1-5m:0, 5-30m:0, >30m:0
-  Request flows:   <=1s:1, 1-10s:0, 10-60s:0, 1-5m:0, 5-30m:0, >30m:0
-  Response flows:  <=1s:1, 1-10s:0, 10-60s:0, 1-5m:0, 5-30m:0, >30m:0
-
-Write log ──────────────────────────────────────────────────────────────────────
-  TIME                         FLOW                            WRITE
-  2021-01-01T00:00:00.040000Z  192.168.10.50 -> 192.168.10.10  Write Single Coil coil[3] value=0xff00
+Single writes ──────────────────────────────────────────────────────────────────
+  TIME                         PACKET  CLIENT         DEVICE         UNIT  FUNCTION           WHERE   VALUE  OUTCOME
+  2021-01-01T00:00:00.040000Z       5  192.168.10.50  192.168.10.10     1  Write Single Coil  coil 3  on     accepted
 
 Next ───────────────────────────────────────────────────────────────────────────
-  pcapper <capture> --hostdetails -ip 192.168.10.50  the host behind the finding
-  pcapper <capture> --timeline -ip 192.168.10.50     what it did before and after
+  pcapper <capture> --control-loop                   where those values stood before, and which others moved
+  pcapper <capture> --hostdetails -ip 192.168.10.50  what else that host did
+  pcapper <capture> --ot-commands                    every protocol's commands that change a device
+  pcapper <capture> --timeline -ip 192.168.10.50     the requests among everything else

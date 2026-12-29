@@ -1,384 +1,194 @@
+"""IEC 61850 Sampled Values: the streams of current and voltage that merging
+units publish for protection and metering (IEC 61850-9-2).
+
+A stream counts its samples (smpCnt) and begins again every second. A number
+that comes twice within half a second, with other values, has two senders."""
+
 from __future__ import annotations
 
-from .utils import read_ber_length as _read_ber_length, memoize_analysis
-from collections import Counter
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
-from .industrial_helpers import _ethertype_prefilter
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PassStats, PcapMeta, iter_packets
-from .utils import safe_float
-
-try:
-    from scapy.layers.l2 import Ether  # type: ignore
-except Exception:  # pragma: no cover
-    Ether = None  # type: ignore
-
+from .goose import ethernet_payload
+from .industrial_helpers import IndustrialAnomaly, _ethertype_prefilter
+from .mms_wire import integer, read_tlv, tlvs
+from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
+from .utils import memoize_analysis, plural, safe_float, text_of
 
 SV_ETHERTYPE = 0x88BA
-VLAN_ETHERTYPES = {0x8100, 0x88A8, 0x9100}
-
-# Max backward smpCnt step still treated as a replay/out-of-order anomaly.
-# A normal cycle wrap-to-zero is a much larger drop (≈ smpRate, thousands) and
-# is intentionally excluded.
-SMP_REPLAY_STEP = 64
-
-SV_TAGS = {
-    0x80: "svID",
-    0x82: "smpCnt",
-    0x83: "confRev",
-    0x85: "smpSynch",
-    0x87: "seqOfData",
-}
-
-SV_STRING_TAGS = {"svID"}
-SV_INT_TAGS = {"smpCnt", "confRev", "smpSynch"}
+_SYNC = {0: "none", 1: "local clock", 2: "global clock"}
+_COPY, _SOON = 0.0001, 0.5  # seconds: the same frame captured twice; the same number again, before the count begins anew
+_HOUSEKEEPING = 2_000  # samples remembered of a stream
 
 
-@dataclass(frozen=True)
+class SvSample(NamedTuple):
+    """One sample of every channel of a stream."""
+
+    sv_id: str
+    dataset: str
+    count: int
+    revision: int
+    sync: int
+    data: bytes
+
+
+def parse_sv(payload: bytes) -> Optional[tuple[int, bool, list[SvSample]]]:
+    """(APPID, simulated, samples) of what stands behind the EtherType, None
+    when it isn't whole."""
+    size = int.from_bytes(payload[2:4], "big")
+    if len(payload) < 8 or size < 8:
+        return None
+    # Some merging units leave the APPID and the length itself out of the length.
+    end = len(payload) if size + 4 == len(payload) else size
+    tag, body, _next = read_tlv(payload[8:end], 0) if end <= len(payload) else (None, b"", 0)
+    if tag != 0x60:
+        return None
+    samples = []
+    for kind, units in tlvs(body):
+        for _tag, unit in tlvs(units) if kind == 0xA2 else ():
+            said = dict(tlvs(unit))
+            count = integer(said.get(0x82, b""), False)
+            if count is not None:
+                samples.append(SvSample(text_of(said.get(0x80, b"")).strip("\0"), text_of(said.get(0x81, b"")).strip("\0"), count,
+                                        integer(said.get(0x83, b""), False) or 0, integer(said.get(0x85, b""), False) or 0, said.get(0x87, b"")))
+    return (int.from_bytes(payload[:2], "big"), bool(payload[4] & 0x80), samples) if samples else None
+
+
+@dataclass
+class SvStream:
+    """A stream of samples, and who publishes it."""
+
+    sv_id: str
+    publisher: str
+    group: str
+    app_id: str
+    dataset: str = ""
+    marks: str = ""  # "simulated"
+    frames: int = 0
+    sample_count: int = 0
+    missing_count: int = 0  # samples that the capture lacks, by their numbers
+    sync: list[str] = field(default_factory=list)  # what the samples are timed by
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
 class SvSummary:
     path: Path
-    total_packets: int
-    sv_packets: int
-    src_macs: Counter[str]
-    dst_macs: Counter[str]
-    app_ids: Counter[str]
-    lengths: Counter[int]
-    sv_ids: Counter[str]
-    smp_counts: Counter[int]
-    conf_revs: Counter[int]
-    seq_data_lengths: Counter[int]
-    data_type_counts: Counter[str]
-    data_value_samples: Counter[str]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
+    total_packets: int = 0
+    sv_packets: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
+    streams: list[SvStream] = field(default_factory=list)
+    anomalies: list[IndustrialAnomaly] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
-def _extract_appid(payload: bytes) -> Optional[int]:
-    if len(payload) < 4:
-        return None
-    return int.from_bytes(payload[0:2], "big")
+class _Stream:
+    def __init__(self, row: SvStream, packet: int, ts: Optional[float]) -> None:
+        self.row, self.packet, self.ts = row, packet, ts
+        self.last: Optional[SvSample] = None
+        self.recent: OrderedDict[int, tuple[bytes, Optional[float]]] = OrderedDict()
+        self.twins: list[tuple[int, Optional[float], int]] = []  # packet, time and number of samples that came twice
+        self.steps: list[tuple[str, int, Optional[float], str]] = []  # what changed: title, packet, time, text
+
+    def add(self, sample: SvSample, packet: int, ts: Optional[float]) -> None:
+        known = self.recent.get(sample.count)
+        if known is not None and (ts is None or known[1] is None or abs(ts - known[1]) < _SOON):
+            if known[0] != sample.data:
+                self.twins.append((packet, ts, sample.count))
+            return
+        self.recent.pop(sample.count, None)
+        self.recent[sample.count] = sample.data, ts
+        if len(self.recent) > _HOUSEKEEPING:
+            self.recent.popitem(last=False)
+        row, last = self.row, self.last
+        row.sample_count += 1
+        sync = _SYNC.get(sample.sync, f"clock {sample.sync}")
+        if last is not None:
+            if last.count < sample.count:
+                row.missing_count += sample.count - last.count - 1
+            if sample.revision != last.revision:
+                self.steps.append(("Sampled values configuration changed", packet, ts, f"revision {last.revision} -> {sample.revision}"))
+            if sample.sync != last.sync and not sample.sync:
+                self.steps.append(("Merging unit lost its time source", packet, ts, f"timed by {_SYNC.get(last.sync, 'a clock')} until then"))
+        if sync not in row.sync:
+            row.sync.append(sync)
+        self.last = sample
 
 
-def _extract_length(payload: bytes) -> Optional[int]:
-    if len(payload) < 4:
-        return None
-    return int.from_bytes(payload[2:4], "big")
+def _tell(out: SvSummary, streams: list[_Stream]) -> None:
+    """The findings about one stream, by who sends it."""
+    streams.sort(key=lambda stream: stream.packet)
+    first = streams[0].row
+    for stream in streams:
+        row = stream.row
 
+        def note(severity: str, title: str, text: str, src: str, dst: str, packet: int, ts: Optional[float], attack: str = "") -> None:
+            out.anomalies.append(IndustrialAnomaly(severity, title, f"{row.sv_id}: {text}", src, dst, ts or 0.0, attack=attack,
+                                                   evidence=[f"packet {packet}"]))
 
-def _parse_sv_tlvs(data: bytes, result: dict[str, object], depth: int = 0) -> None:
-    if depth > 4:
-        return
-    idx = 0
-    while idx < len(data):
-        tag = data[idx]
-        idx += 1
-        length, idx = _read_ber_length(data, idx)
-        if length is None or idx + length > len(data):
-            break
-        value = data[idx : idx + length]
-        idx += length
-        tag_name = SV_TAGS.get(tag)
-        if tag_name:
-            if tag_name in SV_STRING_TAGS:
-                result[tag_name] = value.decode("utf-8", errors="ignore").strip("\x00")
-            elif tag_name in SV_INT_TAGS:
-                # IEC 61850 header integers are <= 8 bytes; a longer one is malformed
-                # (and a 2 KB INTEGER used to crash rendering and export).
-                result[tag_name] = int.from_bytes(value, "big") if 0 < len(value) <= 8 else (0 if not value else None)
-            elif tag_name == "seqOfData":
-                result["seqOfData_len"] = len(value)
-                result["seqOfData_preview"] = value[:16].hex()
-                dtype, values = _decode_seq_of_data(value)
-                result["seqOfData_type"] = dtype
-                result["seqOfData_values"] = values
-        if tag == 0x60 or (tag & 0x20):
-            _parse_sv_tlvs(value, result, depth + 1)
-
-
-def _decode_seq_of_data(value: bytes) -> tuple[str, list[str]]:
-    if not value:
-        return "empty", []
-    return "bytes", [value[:16].hex()]
-
-
-def _parse_sv_payload(payload: bytes) -> dict[str, object]:
-    result: dict[str, object] = {}
-    if len(payload) < 8:
-        result["_parse_error"] = "truncated SV Ethernet header"
-        return result
-    declared_length = int.from_bytes(payload[2:4], "big")
-    if declared_length < 8:
-        result["_parse_error"] = "invalid SV length below Ethernet header size"
-        return result
-    payload_end = declared_length
-    # Some captured SV streams count from Reserved1 rather than from AppID.
-    if declared_length + 4 == len(payload):
-        payload_end = len(payload)
-    if payload_end > len(payload):
-        result["_parse_error"] = "truncated SV payload"
-        return result
-    data = payload[8:payload_end]
-    _parse_sv_tlvs(data, result)
-    return result
-
-
-def _extract_sv_payload(eth: object) -> bytes | None:
-    ethertype = int(getattr(eth, "type", 0) or 0)
-    layer = getattr(eth, "payload", None)
-    while ethertype in VLAN_ETHERTYPES and layer is not None:
-        ethertype = int(getattr(layer, "type", 0) or 0)
-        layer = getattr(layer, "payload", None)
-    if ethertype != SV_ETHERTYPE or layer is None:
-        return None
-    return bytes(layer)
+        if row.marks:
+            note("MEDIUM", "Simulated sampled values", f"{plural(row.sample_count, 'sample')} with the test bit; a device in test mode acts on them "
+                 "instead of the real ones", row.publisher, row.group, stream.packet, stream.ts)
+            continue
+        if row.publisher != first.publisher:
+            note("HIGH", "Second sender of a stream of sampled values", f"{plural(row.sample_count, 'sample')}; the publisher is {first.publisher}",
+                 row.publisher, row.group, stream.packet, stream.ts, "T1692.002")
+            continue
+        if stream.twins:
+            packet, ts, number = stream.twins[0]
+            note("HIGH", "Sampled values forged",
+                 f"{plural(len(stream.twins), 'number')} used twice, with other values the second time, the first {number:,}",
+                 row.publisher, row.group, packet, ts, "T1692.002")
+        for title, packet, ts, text in stream.steps[:5]:
+            note("MEDIUM", title, text, "", row.publisher, packet, ts)
 
 
 @memoize_analysis
-def analyze_sv(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> SvSummary:
-    if Ether is None:
-        return SvSummary(
-            path,
-            0,
-            0,
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            [],
-            ["Scapy Ether unavailable"],
-            None,
-            None,
-            None,
-        )
-
-    total_packets = 0
-    sv_packets = 0
-    src_macs: Counter[str] = Counter()
-    dst_macs: Counter[str] = Counter()
-    app_ids: Counter[str] = Counter()
-    lengths: Counter[int] = Counter()
-    sv_ids: Counter[str] = Counter()
-    smp_counts: Counter[int] = Counter()
-    conf_revs: Counter[int] = Counter()
-    seq_data_lengths: Counter[int] = Counter()
-    data_type_counts: Counter[str] = Counter()
-    data_value_samples: Counter[str] = Counter()
-    src_appids: dict[str, set[str]] = {}
-    unicast_dsts: set[str] = set()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    malformed_frames: Counter[str] = Counter()
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    smp_state: dict[tuple[str, str], int] = {}
-    # One regression finding per (src, appid) -- a sustained replay would
-    # otherwise emit a unique detail string per frame and flood the report.
-    smp_regression_seen: set[tuple[str, str]] = set()
-    # A given SV stream (svID) is published by exactly ONE merging unit (MAC);
-    # the same svID from 2+ source MACs = injected/spoofed Sampled Values, the
-    # SV analogue of GOOSE publisher spoofing (ATT&CK ICS T0856).
-    svid_macs: dict[str, set[str]] = {}
-    svid_spoof_flagged: set[str] = set()
-
-    # Read from disk, only SV frames are handed over (the totals come from
-    # the pass) and they come as lite records, parsed from their own bytes.
-    stats = PassStats()
-    for pkt in iter_packets(
-        path,
-        packets=packets,
-        meta=meta,
-        show_status=show_status,
-        lite=True,
-        prefilter=_ethertype_prefilter(SV_ETHERTYPE),
-        stats=stats,
-    ):
-        total_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
-
-        lite = pkt.lite_ether(SV_ETHERTYPE) if type(pkt) is LitePacket else UNSUPPORTED
-        if lite is None:
+def analyze_sv(path: Path, show_status: bool = True, packets: Optional[list[object]] = None, meta: Optional[PcapMeta] = None) -> SvSummary:
+    out, stats, counted, damaged = SvSummary(path), PassStats(), 0, 0
+    streams: dict[tuple[str, int, bool], dict[str, _Stream]] = {}  # by the publisher
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True, prefilter=_ethertype_prefilter(SV_ETHERTYPE),
+                            stats=stats):
+        counted += 1
+        found = ethernet_payload(pkt, SV_ETHERTYPE)
+        if found is None:
             continue
-        if lite is not UNSUPPORTED:
-            # The SV EtherType's bytes are left as Raw by scapy, so its
-            # bytes(layer) is exactly the rest of the frame.
-            src_mac, dst_mac, payload = lite  # type: ignore[misc]
-        else:
-            if type(pkt) is LitePacket:
-                pkt = pkt.materialize()
-            if not pkt.haslayer(Ether):  # type: ignore[truthy-bool]
-                continue
-            eth = pkt[Ether]  # type: ignore[index]
-            try:
-                payload = _extract_sv_payload(eth)
-            except Exception as exc:
-                malformed_frames[f"could not decode Ethernet payload ({type(exc).__name__})"] += 1
-                continue
-            if payload is None:
-                continue
-            src_mac = str(getattr(eth, "src", "-"))
-            dst_mac = str(getattr(eth, "dst", "-"))
-
-        sv_packets += 1
-        # The report window spans this protocol's traffic, not every packet.
+        src, dst, payload = found
+        packet, ts = frame_number(pkt, stats.position(counted)), safe_float(getattr(pkt, "time", None))
+        out.sv_packets += 1
         if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-        src_macs[src_mac] += 1
-        dst_macs[dst_mac] += 1
-        try:
-            first_octet = int(dst_mac.split(":")[0], 16)
-            if (first_octet & 1) == 0:
-                unicast_dsts.add(dst_mac)
-        except Exception:
-            pass
-        appid = _extract_appid(payload)
-        if appid is not None:
-            appid_label = f"0x{appid:04x}"
-            app_ids[appid_label] += 1
-            src_appids.setdefault(src_mac, set()).add(appid_label)
-        length = _extract_length(payload)
-        if length is not None:
-            lengths[length] += 1
-
-        sv_info = _parse_sv_payload(payload) if payload else {}
-        parse_error = sv_info.get("_parse_error")
-        if parse_error:
-            malformed_frames[str(parse_error)] += 1
-        sv_id = str(sv_info.get("svID", "") or "")
-        smp_cnt = sv_info.get("smpCnt")
-        conf_rev = sv_info.get("confRev")
-        if sv_id:
-            sv_ids[sv_id] += 1
-            macs = svid_macs.setdefault(sv_id, set())
-            macs.add(src_mac)
-            if len(macs) >= 2 and sv_id not in svid_spoof_flagged:
-                svid_spoof_flagged.add(sv_id)
-                detections.append(
-                    {
-                        "severity": "high",
-                        "summary": "SV Publisher Spoofing",
-                        "details": (
-                            f"svID {sv_id} published from multiple source MACs "
-                            f"({', '.join(sorted(macs))}); a Sampled Values stream "
-                            "has one legitimate merging unit — likely SV injection/"
-                            "spoofing into the protection bus (ATT&CK ICS T0856)."
-                        ),
-                    }
-                )
-        if isinstance(smp_cnt, int):
-            smp_counts[smp_cnt] += 1
-            if appid is not None:
-                key = (src_mac, f"0x{appid:04x}")
-                prev = smp_state.get(key)
-                # smpCnt resets to 0 at the start of each sampling cycle
-                # (IEC 61850-9-2: typically once per second at thousands of
-                # samples/sec), so the large periodic wrap-to-zero is normal
-                # and must NOT be flagged. Only a SMALL backward step is a
-                # genuine anomaly (out-of-order or replayed SV frame).
-                if (
-                    prev is not None
-                    and 0 < (prev - smp_cnt) <= SMP_REPLAY_STEP
-                    and key not in smp_regression_seen
-                ):
-                    smp_regression_seen.add(key)
-                    detections.append(
-                        {
-                            "severity": "warning",
-                            "summary": "SV Sample Counter Regression",
-                            "details": (
-                                f"{key[0]} appid {key[1]} smpCnt stepped back "
-                                f"{prev}->{smp_cnt} (out-of-order or replayed SV frame; "
-                                "first occurrence shown)."
-                            ),
-                        }
-                    )
-                smp_state[key] = smp_cnt
-        if isinstance(conf_rev, int):
-            conf_revs[conf_rev] += 1
-        seq_len = sv_info.get("seqOfData_len")
-        seq_type = sv_info.get("seqOfData_type")
-        seq_values = sv_info.get("seqOfData_values") or []
-        if isinstance(seq_len, int):
-            seq_data_lengths[seq_len] += 1
-        if seq_type:
-            data_type_counts[str(seq_type)] += 1
-        for value in seq_values[:8]:
-            data_value_samples[f"{seq_type}={value}"] += 1
-
-    if stats.active:
-        total_packets = stats.packets
-    errors.extend(
-        f"{count} malformed SV frame(s): {reason}."
-        for reason, count in sorted(malformed_frames.items())
-    )
-
-    if sv_packets:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "IEC 61850 Sampled Values traffic observed",
-                "details": f"{sv_packets} SV frames detected at L2.",
-            }
-        )
-    for src_mac, appid_set in src_appids.items():
-        if len(appid_set) >= 5:
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "SV Source Uses Many AppIDs",
-                    "details": f"{src_mac} advertised {len(appid_set)} AppIDs (possible spoofing or misconfiguration).",
-                }
-            )
-    if unicast_dsts:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "SV Unicast Destinations",
-                "details": f"Unicast MAC destinations observed: {', '.join(sorted(unicast_dsts)[:5])}.",
-            }
-        )
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return SvSummary(
-        path=path,
-        total_packets=total_packets,
-        sv_packets=sv_packets,
-        src_macs=src_macs,
-        dst_macs=dst_macs,
-        app_ids=app_ids,
-        lengths=lengths,
-        sv_ids=sv_ids,
-        smp_counts=smp_counts,
-        conf_revs=conf_revs,
-        seq_data_lengths=seq_data_lengths,
-        data_type_counts=data_type_counts,
-        data_value_samples=data_value_samples,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+            out.first_seen = ts if out.first_seen is None else min(out.first_seen, ts)
+            out.last_seen = ts if out.last_seen is None else max(out.last_seen, ts)
+        said = parse_sv(payload)
+        if said is None:
+            damaged += 1
+            continue
+        app_id, simulated, samples = said
+        for name in dict.fromkeys(sample.sv_id for sample in samples):
+            senders = streams.setdefault((name, app_id, simulated), {})
+            stream = senders.get(src)
+            if stream is None:
+                row = SvStream(name or "(no name)", src, dst, f"0x{app_id:04X}", samples[0].dataset, "simulated" if simulated else "", first_seen=ts,
+                               last_seen=ts)
+                stream = senders[src] = _Stream(row, packet, ts)
+            row = stream.row
+            row.frames += 1
+            if ts is not None:
+                row.first_seen, row.last_seen = min(row.first_seen or ts, ts), max(row.last_seen or ts, ts)
+            for sample in samples:
+                if sample.sv_id == name:
+                    stream.add(sample, packet, ts)
+    out.total_packets = stats.packets if stats.active else counted
+    if damaged:
+        out.errors.append(f"{plural(damaged, 'frame')} of sampled values not read: cut short, or not as long as they say.")
+    if out.first_seen is not None and out.last_seen is not None:
+        out.duration_seconds = out.last_seen - out.first_seen
+    for senders in streams.values():
+        _tell(out, list(senders.values()))
+        out.streams += [stream.row for stream in senders.values()]
+    return out

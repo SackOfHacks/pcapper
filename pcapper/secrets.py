@@ -1,820 +1,517 @@
+"""Values that were only encoded, and what they hold: JSON web tokens (who
+issued them for whom, how they are signed, until when they are good), private
+keys, and text in Base64, hex or needless percent signs. What such a value opens
+a door with isn't printed here: logons and tokens as credentials are ``--creds``'
+to show, encoded programs and commands ``--obfuscation``'s."""
+
 from __future__ import annotations
 
 import base64
-import binascii
+import hashlib
+import json
 import re
-import urllib.parse
-import zlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
+from urllib.parse import unquote_to_bytes
 
-from .pcap_cache import PcapMeta, iter_packets
-from .utils import (
-    decode_payload,
-    env_int,
-    extract_packet_endpoints,
-    is_public_ip,
-    memoize_analysis,
-    safe_float,
-)
+from .command_lines import commands_in
+from .files import _safe_decompress
+from .pcap_cache import PcapMeta
+from .payloads import Line, Payloads, TextLines
+from .rollup import rollup_path
+from .strings import reads, words_in
+from .utils import env_int, memoize_analysis, redact_sensitive_text
+from .webrequests import WebReader, _Request
 
-try:
-    from scapy.layers.inet import TCP, UDP  # type: ignore
-    from scapy.packet import Packet, Raw  # type: ignore
-except Exception:  # pragma: no cover
-    TCP = UDP = Raw = None  # type: ignore
-    Packet = object  # type: ignore
+MAX_VALUES = env_int("PCAPPER_MAX_SECRETS", 20_000, minimum=1)
+_LONGEST = 8192  # characters of an encoded value; a longer one is a file or a program
+_MOST_TEXT = 1 << 16  # that a compressed value may grow to
+_LAYERS = 4
 
+_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])e[yw][A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"
+                       r"(?:\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)?(?![A-Za-z0-9_-])")
+_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=_-])|[A-Za-z0-9_-]{16,}={0,2}(?![A-Za-z0-9+/=_-]))")
+_HEX_RE = re.compile(r"(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{2}){8,}(?![0-9A-Za-z])")
+_PERCENT_RE = re.compile(r"(?:[\w.~+/=&?:@-]|%[0-9A-Fa-f]{2}){4,}")
+_NEEDLESS_RE = re.compile(r"%(?:3[0-9]|[46][1-9A-Fa-f]|[57][0-9Aa])")  # letters and digits, which no address has to encode
+_WHOLE_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{56,}={0,2}")
+_KEY_RE = re.compile(r"-----BEGIN (?:(RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP|SSH2 ENCRYPTED) )?"
+                     r"PRIVATE KEY(?: BLOCK)?-----(?:(?:\\r)?\\n([A-Za-z0-9+/]{40,}))?")
+_KEY_BODY_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+_LOGON_RE = re.compile(r"(?i)(?:proxy-)?authorization: *(?:basic|ntlm|negotiate|digest) "
+                       r"|AUTH(?:ENTICATE)? (?:PLAIN|LOGIN|NTLM|CRAM-MD5|XOAUTH2|GSSAPI)\b")
+_PAIR_RE = re.compile(r"([\w.@\\-]{1,64}):(\S{3,})")
+_NAMED_RE = re.compile(r"(?:^|[&;,\s{\"'])[A-Za-z_][\w.\[\]-]{1,40}[\"']?\s*[=:]\s*[^\s=&;:]")
+_FIELDS_RE = re.compile(r"[\w.\[\]-]{2,40}=[^=]")
+_LINK_RE = re.compile(r"[a-z][a-z0-9+.-]{1,15}://[^\s/]{3,}")
 
-MAX_PAYLOAD_SCAN = 64 * 1024
-MAX_TOKEN_LEN = 4096
-MIN_BASE64_LEN = 16
-MIN_HEX_LEN = 16
-MIN_URLENC_LEN = 12
-MAX_DECOMPRESSED_BYTES = env_int("PCAPPER_MAX_DECOMPRESSED_BYTES", 10 * 1024 * 1024, minimum=0)
-_ALL_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
-# key=value as a form, a query or a config writes it: the key starts the text
-# or follows a separator, and a value follows ("MajCFy=#" out of random bytes
-# is neither). The key must read as a word, or be a credential's short name.
-_KEY_VALUE_RE = re.compile(r"(?:^|[\s&;,?{\"'])([A-Za-z_][A-Za-z0-9_.-]{2,})\s*=\s*[^\s=&;]")
-_SHORT_KEYS = {"pwd", "uid", "usr", "key", "pin", "sid", "tok", "otp", "api"}
-# A word as people write one -- lower case, Capitalised or ALL CAPS -- with
-# a vowel. Random bytes decode into letter runs ("SzjSi", "zjqW") as well.
-_WORD_RE = re.compile(r"(?<![A-Za-z])(?:[A-Z][a-z]{3,}|[a-z]{4,}|[A-Z]{4,})(?![a-z])")
-_VOWELS = set("aeiouAEIOU")
-# A name in CamelCase ("MaxTempTableSize", "ContentEncoding") is an
-# identifier that happens to use the Base64 alphabet, not Base64.
-_IDENTIFIER_RE = re.compile(r"(?:[A-Z][a-z]+){2,}|(?<![a-z])[a-z]+(?:[A-Z][a-z]+)+")
+# How mail headers write other alphabets (RFC 2047), and pages their pictures.
+_USUAL_RE = re.compile(r"(?i)(?:=\?[\w-]+\?B\?|data:(?:image|font|application/(?:x-)?font)[\w./;=+-]*;base64,)$")
 
-BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
-BASE64URL_RE = re.compile(
-    r"(?<![A-Za-z0-9_\-=])[A-Za-z0-9_\-]{16,}={0,2}(?![A-Za-z0-9_\-=])"
-)
-HEX_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{16,}(?![0-9A-Fa-f])")
-URLENC_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){4,}")
-JWT_RE = re.compile(r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]{8,})?")
+# Where a value stands, by the text in front of it.
+_HEADER_RE = re.compile(r"([A-Za-z][\w-]{1,40}): ")
+_NAME_RE = re.compile(r"(?:^|[?&;,\s])([\w.\[\]-]{1,60})=\"?$")
+_JSON_NAME_RE = re.compile(r"\\?[\"']([\w.$-]{1,60})\\?[\"']\s*:\s*\\?[\"']$")
+_XML_NAME_RE = re.compile(r"<([\w:.-]{1,60})(?:\s[^<>]*)?>\s*$")
 
-PRINTABLE_BYTES = set(range(32, 127)) | {9, 10, 13}
-
-CRED_KV_RE = re.compile(
-    r"\b(?:user(?:name)?|login|account|uid|pass(?:word)?|pwd)\s*[:=]\s*([^\s;&,]{1,128})",
-    re.IGNORECASE,
-)
-TOKEN_RE = re.compile(
-    r"\b(?:bearer|token|apikey|api_key|secret|session(?:id)?)\b", re.IGNORECASE
-)
-PRIVATE_KEY_RE = re.compile(
-    r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP) PRIVATE KEY", re.IGNORECASE
-)
-LOLBIN_RE = re.compile(
-    r"\b(?:powershell(?:\.exe)?|cmd(?:\.exe)?|wscript(?:\.exe)?|cscript(?:\.exe)?|mshta(?:\.exe)?|rundll32(?:\.exe)?|regsvr32(?:\.exe)?|certutil(?:\.exe)?|bitsadmin(?:\.exe)?)\b",
-    re.IGNORECASE,
-)
-C2_RE = re.compile(
-    r"\b(?:beacon|callback|c2|cnc|reverse[_ -]?shell|meterpreter|implant|stager|dropper)\b",
-    re.IGNORECASE,
-)
-EXFIL_RE = re.compile(
-    r"\b(?:/upload|/exfil|/gate\.php|multipart/form-data|content-disposition:\s*attachment|ftp put|stor\s+)\b",
-    re.IGNORECASE,
-)
-OT_RE = re.compile(
-    r"\b(?:modbus|dnp3|iec[- ]?104|s7(?:comm)?|profinet|ethernet/ip|enip|cip|opc ua|mms|goose|sv|plc|scada|hmi)\b",
-    re.IGNORECASE,
-)
-CTF_RE = re.compile(r"\b(?:flag|ctf|picoctf)\{[^}]{1,220}\}", re.IGNORECASE)
-URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_WHO = ("preferred_username", "upn", "unique_name", "email", "username", "user", "name", "sub")
+_REFUSED = frozenset({401, 403})
 
 
-@dataclass(frozen=True)
-class SecretHit:
-    packet_number: int
-    ts: Optional[float]
-    src_ip: str
-    dst_ip: str
-    src_port: Optional[int]
-    dst_port: Optional[int]
-    protocol: str
-    offset: Optional[int]
-    kind: str
-    encoded: str
-    decoded: str
-    note: str
+@dataclass
+class _Sent:
+    """Who sent it to whom, where it stood, and how often."""
+
+    count: int = 0
+    place: str = ""
+    src: str = ""
+    src_port: int = 0
+    dst: str = ""
+    dst_port: int = 0
+    protocol: str = ""
+    from_server: Optional[bool] = None
+    packet: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+    @property
+    def ends(self) -> tuple:
+        return self.src, self.src_port, self.dst, self.dst_port, self.protocol
+
+
+@dataclass
+class WebToken(_Sent):
+    """A JSON web token (RFC 7519), told apart by its digest."""
+
+    digest: str = ""
+    algorithm: str = ""  # that it is signed with; "none": it isn't
+    issuer: str = ""
+    subject: str = ""
+    audience: str = ""
+    issued: Optional[float] = None
+    not_before: Optional[float] = None
+    expires: Optional[float] = None
+    key_id: str = ""
+    claims: list[str] = field(default_factory=list)  # their names
+    encrypted: bool = False
+    answers: Counter[int] = field(default_factory=Counter)  # to the web requests it came with
+    # What makes two tokens the same one, changed: not for the reader.
+    identity: tuple = field(default=(), metadata={"export": False})
+    signature: str = field(default="", metadata={"export": False})
+    values: dict[str, str] = field(default_factory=dict, metadata={"export": False})
+
+    @property
+    def signed(self) -> bool:
+        return self.algorithm.lower() != "none" and (self.encrypted or bool(self.signature))
+
+
+@dataclass
+class DecodedValue(_Sent):
+    encoding: str = ""  # "Base64 in hex": the outermost last
+    text: str = ""  # what it says, secrets in it masked
+    size: int = 0  # characters of the encoded value
+
+
+@dataclass
+class PrivateKey(_Sent):
+    kind: str = ""
+    protected: bool = False  # by a passphrase
 
 
 @dataclass(frozen=True)
 class SecretsSummary:
     path: Path
-    total_packets: int
-    matches: int
-    hits: list[SecretHit]
-    truncated: bool
-    kind_counts: Counter[str]
-    top_sources: Counter[str]
-    top_destinations: Counter[str]
-    protocol_counts: Counter[str]
-    deterministic_checks: dict[str, list[str]]
-    threat_hypotheses: list[dict[str, object]]
-    ot_findings: list[str]
-    ctf_indicators: list[str]
-    errors: list[str]
+    total_packets: int = 0
+    tokens: list[WebToken] = field(default_factory=list)
+    values: list[DecodedValue] = field(default_factory=list)
+    keys: list[PrivateKey] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    sealed: Counter[str] = field(default_factory=Counter)  # what is encrypted, and so not read
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _get_ip_pair(pkt: Packet) -> tuple[str, str]:
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
+# --- Decoding ---------------------------------------------------------------
 
 
-def _transport_and_payload(pkt: Packet) -> tuple[object, str, bytes]:
-    """(transport layer or None, protocol label, payload bytes) resolved once."""
-    transport = pkt.getlayer(TCP) if TCP is not None else None
-    protocol = "TCP"
-    if transport is None and UDP is not None:
-        transport = pkt.getlayer(UDP)
-        protocol = "UDP"
-    if transport is None:
-        protocol = "OTHER"
-    raw_layer = pkt.getlayer(Raw) if Raw is not None else None
+def _is_name(value: str) -> bool:
+    """A name in CamelCase, or a path: made of the letters of Base64 as well."""
+    return sum(map(len, words_in(value))) * 3 >= len(value) * 2
+
+
+def _from_base64(text: str) -> bytes:
+    text = text.rstrip("=").replace("-", "+").replace("_", "/")
     try:
-        if raw_layer is not None:
-            return transport, protocol, bytes(raw_layer)
-        if transport is not None:
-            return transport, protocol, bytes(transport.payload)
-    except Exception:
-        pass
-    return transport, protocol, b""
-
-
-def _printable_ratio(data: bytes) -> float:
-    if not data:
-        return 0.0
-    printable = sum(1 for b in data if b in PRINTABLE_BYTES)
-    return printable / max(len(data), 1)
-
-
-def _text_score(text: str) -> float:
-    if not text:
-        return 0.0
-    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
-    return printable / max(len(text), 1)
-
-
-def _decode_text(data: bytes) -> str:
-    if not data:
-        return ""
-    text_utf8 = decode_payload(data, encoding="utf-8")
-    text_latin = decode_payload(data, encoding="latin-1")
-    if _text_score(text_utf8) >= _text_score(text_latin):
-        return text_utf8
-    return text_latin
-
-
-def _maybe_decompress(
-    data: bytes, max_output: int = MAX_DECOMPRESSED_BYTES
-) -> Optional[bytes]:
-    if not data:
-        return None
-    if max_output <= 0:
+        return base64.b64decode(text + "=" * (-len(text) % 4), validate=True) if len(text) % 4 != 1 else b""
+    except ValueError:
         return b""
-    if data.startswith(b"\x1f\x8b"):
-        try:
-            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            out = decompressor.decompress(data, max_output + 1)
-            # flush() inflates leftover input with no limit (gzip bomb): only
-            # call it once the bounded decompress() consumed everything.
-            if not decompressor.unconsumed_tail and len(out) <= max_output:
-                out += decompressor.flush()
-            if len(out) > max_output:
-                return out[:max_output]
-            return out
-        except Exception:
-            return None
-    if data[:2] in (b"\x78\x01", b"\x78\x9c", b"\x78\xda"):
-        try:
-            decompressor = zlib.decompressobj()
-            out = decompressor.decompress(data, max_output + 1)
-            # flush() inflates leftover input with no limit (gzip bomb): only
-            # call it once the bounded decompress() consumed everything.
-            if not decompressor.unconsumed_tail and len(out) <= max_output:
-                out += decompressor.flush()
-            if len(out) > max_output:
-                return out[:max_output]
-            return out
-        except Exception:
-            return None
-    return None
 
 
-def _looks_cleartext(data: bytes) -> bool:
-    if not data:
+def _as_text(data: bytes) -> str:
+    """The bytes as text; "" when they are none, down to the last one."""
+    if data[:2] == b"\x1f\x8b" or data[:1] == b"\x78" and int.from_bytes(data[:2], "big") % 31 == 0:
+        data = _safe_decompress(data, "gzip" if data[0] == 0x1F else "deflate", _MOST_TEXT)
+    wide = len(data) > 7 and not len(data) % 2 and not any(data[1:16:2])
+    try:
+        text = data.decode("utf-16-le" if wide else "utf-8").rstrip("\0")
+    except UnicodeDecodeError:
+        return ""
+    return text if all(char.isprintable() or char in "\t\r\n" for char in text) else ""
+
+
+def _layer(value: str) -> tuple[str, str]:
+    """(encoding, text) of what a value encodes; empty when it is no encoded text."""
+    if _HEX_RE.fullmatch(value):
+        text = _as_text(bytes.fromhex(value))
+        if text:
+            return "hex", text
+    if len(value) >= 16 and _BASE64_RE.fullmatch(value) and not value.isdigit() and not _is_name(value):
+        data = _from_base64(value)
+        text = _as_text(data)
+        if text:
+            packed = data[:2] == b"\x1f\x8b" or data[:1] == b"\x78" and len(text) > len(data)
+            return "Base64 of a compressed text" if packed else "Base64", text
+    if len(_NEEDLESS_RE.findall(value)) >= 4:
+        text = _as_text(unquote_to_bytes(value))
+        if text:
+            return "percent signs", text
+    return "", ""
+
+
+def tells(text: str) -> bool:
+    """Whether a decoded text says something: a structure, a link, words."""
+    text = text.strip()
+    if len(text) < 6 or len(set(text)) < 4:
         return False
-    if data.count(b"\x00") > len(data) * 0.2:
-        return False
-    ratio = _printable_ratio(data)
-    if ratio >= 0.75:
+    if text[0] in "{[" and text[-1] in "}]" and ('"' in text or "'" in text) or _LINK_RE.match(text) or _PAIR_RE.fullmatch(text) and reads(text):
         return True
-    if ratio >= 0.6:
-        text = _decode_text(data)
-        if any(token in text for token in ("{", "}", "=", ":", "<", ">")):
-            return True
-    return False
+    return bool(_NAMED_RE.search(text)) and reads(text) or " " in text and reads(text)
 
 
-def _has_word(text: str) -> bool:
-    return any(_VOWELS & set(word) for word in _WORD_RE.findall(text))
+def decoded(value: str) -> tuple[str, str]:
+    """(encodings, text) of a value, through several layers; empty when what
+    comes out says nothing."""
+    names: list[str] = []
+    text = value
+    while len(names) < _LAYERS:
+        name, inner = _layer(text.strip())
+        if not name:
+            break
+        names.append(name)
+        text = inner
+    return (" in ".join(reversed(names)), text) if names and tells(text) else ("", "")
 
 
-def _is_meaningful_text(text: str) -> bool:
-    """Decoded output that is actually readable, not binary-as-text soup.
-
-    `_looks_cleartext` only checks that bytes are *printable*, so decoding a
-    random identifier ("Content-Encoding") or certificate DER bytes as base64
-    yields all-printable garbage ("z{~w(v)", "<]8M4g@u") that gets reported as a
-    secret. A genuine encoded secret decodes to either structured data (JSON /
-    key=value) or natural text containing real words, so require one of those
-    and reject high-bit binary rendered as Latin-1.
-    """
-    t = (text or "").strip()
-    if len(t) < 6:
-        return False
-    # Reject high-bit / binary content rendered as text (cert DER, ciphertext),
-    # and control characters: text people wrote has none but tabs and breaks.
-    ascii_printable = sum(1 for c in t if 32 <= ord(c) <= 126)
-    if ascii_printable / len(t) < 0.85:
-        return False
-    if any(ord(c) < 32 and c not in "\t\r\n" for c in t):
-        return False
-    # Structured data is meaningful even when symbol-heavy: JSON / arrays / kv.
-    if t[0] in "{[" and ":" in t and '"' in t:
-        return True
-    for key in _KEY_VALUE_RE.findall(t):
-        if key.lower() in _SHORT_KEYS or _has_word(key.replace("_", " ").replace(".", " ").replace("-", " ")):
-            return True
-    # Otherwise require word-bearing, alnum-dense, varied text.
-    alnum = sum(1 for c in t if c.isalnum())
-    if alnum / len(t) < 0.72:
-        return False
-    if len(set(t)) < 5:
-        return False
-    return _has_word(t)
+def masked(text: str) -> str:
+    """A decoded text without the secrets in it."""
+    text = " ".join(text.split())
+    pair = _PAIR_RE.fullmatch(text)
+    if pair and "://" not in text:
+        return f"{pair[1]}:[REDACTED]"
+    return redact_sensitive_text(text)
 
 
-def _looks_like_jwt_header(text: str) -> bool:
-    # A real JWT header is base64url-encoded JSON: {"alg":"HS256","typ":"JWT"}.
-    # JS member expressions (a.b.c) also match JWT_RE but never decode to this.
-    stripped = (text or "").strip()
-    return stripped.startswith("{") and ":" in stripped and '"' in stripped
-
-
-def _decode_base64(token: str, *, urlsafe: bool = False) -> Optional[bytes]:
-    if not token:
-        return None
-    padded = token + ("=" * (-len(token) % 4))
+def _json_part(part: str) -> dict[str, Any]:
     try:
-        if urlsafe:
-            return base64.urlsafe_b64decode(padded)
-        return base64.b64decode(padded, validate=False)
-    except Exception:
-        return None
+        found = json.loads(_from_base64(part).decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
-def _decode_hex(token: str) -> Optional[bytes]:
-    if not token:
-        return None
-    if len(token) % 2 != 0:
-        return None
-    try:
-        return binascii.unhexlify(token)
-    except Exception:
-        return None
+def _said(value: object) -> str:
+    return ", ".join(map(str, value)) if isinstance(value, list) else "" if value is None else str(value)
 
 
-def _decode_urlencoded(token: str) -> Optional[bytes]:
-    if not token:
+def _time(value: object) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < 1e11 else None
+
+
+def web_token(text: str) -> Optional[WebToken]:
+    """The JSON web token in its compact form (RFC 7515, 7516), or None."""
+    parts = text.split(".")
+    head = _json_part(parts[0])
+    if not isinstance(head.get("alg"), str):
         return None
-    try:
-        return urllib.parse.unquote_to_bytes(token)
-    except Exception:
+    encrypted = len(parts) == 5
+    body = {} if encrypted else _json_part(parts[1])
+    if not encrypted and not body:
         return None
+    issued = _time(body.get("iat"))
+    identity = tuple(str(body[name]) for name in ("jti",) if name in body) or (
+        (_said(body.get("iss")), _said(body.get("sub")), issued) if issued and "sub" in body else ())
+    return WebToken(
+        digest=hashlib.sha256(text.encode()).hexdigest()[:16], algorithm=head["alg"][:40], issuer=_said(body.get("iss"))[:200],
+        subject=next((_said(body[name])[:200] for name in _WHO if body.get(name)), ""), audience=_said(body.get("aud"))[:200], issued=issued,
+        not_before=_time(body.get("nbf")), expires=_time(body.get("exp")), key_id=_said(head.get("kid"))[:80], claims=sorted(map(str, body))[:60],
+        encrypted=encrypted, identity=identity, signature="" if encrypted else hashlib.sha256(parts[2].encode()).hexdigest()[:16] if parts[2] else "",
+        values={str(name): hashlib.sha256(repr(value).encode()).hexdigest()[:16] for name, value in list(body.items())[:60]},
+    )
+
+
+def place_of(line: str, at: int) -> str:
+    """Where in a message a value stands: the header, cookie or field that has
+    it, "" when that can't be told."""
+    before = line[max(0, at - 300) : at]
+    header = _HEADER_RE.match(line)
+    named = _NAME_RE.search(before)
+    if header and header.end() <= at:
+        if header[1].lower() in ("cookie", "set-cookie"):
+            return f"cookie {named[1]}" if named else "cookie"
+        return f"{header[1]} header"
+    for kind, found in (("field", _JSON_NAME_RE.search(before)), ("element", _XML_NAME_RE.search(before)), ("parameter", named)):
+        if found:
+            return f"{kind} {found[1]}"
+    return "address" if re.match(r"[A-Z]{3,10} \S*$", before) else ""
+
+
+# --- Reading a capture ------------------------------------------------------
+
+
+class _Reader:
+    def __init__(self, from_server: Callable[[tuple], Optional[bool]]) -> None:
+        self.from_server = from_server
+        self.tokens: dict[tuple, WebToken] = {}
+        self.values: dict[tuple, DecodedValue] = {}
+        self.keys: dict[tuple, PrivateKey] = {}
+        self.known: dict[str, Optional[WebToken]] = {}
+        self.answers: dict[tuple[str, str, str], Counter[int]] = {}
+        self.passed = 0  # values beyond the limit
+        self._held: dict[tuple, Line] = {}  # a line of Base64, until the next one tells whether it is part of a file
+        self._files: set[tuple] = set()  # directions in the middle of one
+        self._key: dict[tuple, tuple[Line, str, bool]] = {}  # a private key's first line
+        self._asked: set[tuple] = set()  # connections in which a server asked for a logon
+
+    def _add(self, rows: dict, key: tuple, line: Line, place: str, make: Callable[[], Any]) -> None:
+        row = rows.get(key)
+        if row is None:
+            if len(rows) >= MAX_VALUES:
+                self.passed += 1
+                return
+            src, sport, dst, dport, protocol = line.ends
+            row = rows[key] = make()
+            row.place, row.src, row.src_port, row.dst, row.dst_port, row.protocol = place, src, sport, dst, dport, protocol
+            row.from_server, row.packet, row.first_seen, row.last_seen = self.from_server(line.ends), line.packet, line.ts, line.ts
+        row.count += 1
+        if line.ts is not None:
+            row.first_seen = line.ts if row.first_seen is None else min(row.first_seen, line.ts)
+            row.last_seen = line.ts if row.last_seen is None else max(row.last_seen, line.ts)
+
+    def line(self, line: Line) -> None:
+        ends, text = line.ends, line.text
+        if ends in self._key:
+            self._key_goes_on(line)
+        # What a mail server asks for with "334" or "+", and gets in Base64, is a logon.
+        if text.startswith(("334 ", "+ ")):
+            self._asked.add((ends[2], ends[3], ends[0], ends[1]))
+            return
+        if ends[:4] in self._asked:
+            self._asked.discard(ends[:4])
+            return
+        held = self._held.pop(ends, None)
+        if len(text) >= 56 and _WHOLE_BASE64_RE.fullmatch(text) and len(text) < _LONGEST:
+            if held is not None or ends in self._files:
+                self._files.add(ends)
+            else:
+                self._held[ends] = line
+            return
+        if ends in self._files:
+            self._files.discard(ends)
+            if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", text):  # its last line
+                return
+        if held is not None:
+            self._read(held)
+        self._read(line)
+
+    def _read(self, line: Line) -> None:
+        text = line.text
+        if len(text) < 16 or _LOGON_RE.match(text):
+            return
+        begins = _KEY_RE.search(text) if "PRIVATE KEY" in text else None
+        if begins:
+            kind = (begins[1] or "").replace("SSH2 ", "")
+            if begins[2]:
+                self._private_key(line, kind, begins[1] == "ENCRYPTED")
+            else:
+                self._key[line.ends] = (line, kind, begins[1] == "ENCRYPTED")
+            return
+        if ".e" in text:
+            for found in _TOKEN_RE.finditer(text):
+                self._token(line, found)
+            text = _TOKEN_RE.sub(lambda found: " " * len(found.group()), text)
+        for pattern in (_BASE64_RE, _HEX_RE, _PERCENT_RE):
+            if pattern is _PERCENT_RE and "%" not in text:
+                continue
+            for found in pattern.finditer(text):
+                value = found.group()
+                if len(value) > _LONGEST or _USUAL_RE.search(text, max(0, found.start() - 60), found.start()):
+                    continue
+                encoding, said = decoded(value)
+                if encoding and not commands_in(said) and (pattern is not _HEX_RE or not encoding.startswith("Base64")):
+                    said = masked(said)
+                    self._add(self.values, (said, encoding, line.ends[0], line.ends[2]), line, place_of(line.text, found.start()),
+                              lambda encoding=encoding, said=said, value=value: DecodedValue(encoding=encoding, text=said[:500],
+                                                                                             size=len(value)))  # type: ignore[misc]
+
+    def _token(self, line: Line, found: "re.Match[str]") -> None:
+        text = found.group()
+        token = self.known.get(text)
+        if token is None:
+            token = web_token(text)
+            if token is None:
+                return
+            if len(self.known) < MAX_VALUES:
+                self.known[text] = token
+        self._add(self.tokens, (token.digest, line.ends[0], line.ends[2]), line, place_of(line.text, found.start()),
+                  lambda: replace(token, answers=Counter()))
+
+    def _key_goes_on(self, line: Line) -> None:
+        first, kind, protected = self._key.pop(line.ends)
+        text = line.text.strip()
+        if re.match(r"(?:Proc-Type|DEK-Info|Version|Comment|Subject): ", text):
+            self._key[line.ends] = (first, kind, protected or "ENCRYPTED" in text)
+        elif _KEY_BODY_RE.fullmatch(text):
+            self._private_key(first, kind, protected)
+
+    def _private_key(self, line: Line, kind: str, protected: bool) -> None:
+        self._add(self.keys, (kind, protected, line.ends[0], line.ends[2]), line, place_of(line.text, line.text.index("-----")),
+                  lambda: PrivateKey(kind="" if kind == "ENCRYPTED" else kind, protected=protected))
+
+    def answered(self, request: _Request) -> None:
+        """How a web request that carried a token was answered."""
+        if request.answer is None:
+            return
+        message = request.message
+        said = [str(message["uri"]), *message["headers"].values(), *request.body]  # type: ignore[union-attr,attr-defined]
+        for text in said:
+            for found in _TOKEN_RE.finditer(text) if ".e" in text else ():
+                digest = hashlib.sha256(found.group().encode()).hexdigest()[:16]
+                self.answers.setdefault((digest, request.source[0], request.target[0]), Counter())[request.answer.code] += 1
+
+    def finish(self) -> None:
+        for line in self._held.values():
+            self._read(line)
+        for (digest, src, dst), codes in self.answers.items():
+            token = self.tokens.get((digest, src, dst))
+            if token is not None:
+                token.answers.update(codes)
+
+
+# --- Findings ---------------------------------------------------------------
+
+
+def _answered(codes: Counter[int]) -> str:
+    if not codes:
+        return "no answer captured"
+    return "answered with " + ", ".join(f"{code}" + (f" ({count:,} times)" if count > 1 else "") for code, count in codes.most_common(3))
+
+
+def findings_of(tokens: Iterable[WebToken], keys: Iterable[PrivateKey]) -> list[dict[str, object]]:
+    tokens = list(tokens)
+    out: list[dict[str, object]] = []
+    real: dict[tuple, WebToken] = {}  # the signed one of each identity: the server's, else the first
+    for token in sorted(tokens, key=lambda row: (row.from_server is not True, row.first_seen or 0.0, row.packet)):
+        if token.identity and token.signed:
+            real.setdefault(token.identity, token)
+    for token in tokens:
+        known = real.get(token.identity) if token.identity else None
+        whose = f'for "{token.subject}"' if token.subject else "that names nobody"
+        finding: dict[str, object] = {"severity": "warning", "summary": "", "src": token.src, "dst": token.dst, "ts": token.first_seen,
+                                      "packet": token.packet}
+        if known is not None and known.digest != token.digest and token.from_server is not True and (not token.signed
+            or token.signature == known.signature):
+            changed = sorted(name for name in {*token.values, *known.values} if token.values.get(name) != known.values.get(name))
+            refused = bool(token.answers) and set(token.answers) <= _REFUSED
+            finding["summary"] = "Web token forged" + (" refused" if refused else "")
+            finding["details"] = (
+                f"the token {whose} came back ({_answered(token.answers)}) " + ("without its signature" if not token.signed
+                                                                                else "with the old signature")
+                + (f" and with {'another' if len(changed) == 1 else 'other'} {', '.join(changed[:4])}" if changed else "")
+                + f", made from the {known.algorithm} one in packet {known.packet:,}")
+            if not refused:
+                finding["severity"] = "high"
+            finding["attack"] = "T1606"
+        elif not token.signed:
+            finding["summary"] = "Web token without a signature"
+            finding["details"] = (
+                f"a token {whose}" + (f" from {token.issuer}" if token.issuer else "") + (f" in the {token.place}" if token.place else "")
+                + ", which anybody can write himself" + ("" if token.from_server else f" ({_answered(token.answers)})"))
+        if finding["summary"]:
+            out.append(finding)
+    for key in keys:
+        kind = f"{key.kind} key" if key.kind else "key"
+        out.append({
+            "severity": "warning" if key.protected else "high", "summary": "Private key in clear text", "src": key.src, "dst": key.dst,
+            "ts": key.first_seen,
+            "packet": key.packet, "details": f"{'an' if kind[0] in 'EO' or kind.startswith('RSA') else 'a'} {kind}, "
+            + ("protected by a passphrase" if key.protected else "without a passphrase: whoever listens can use it"),
+        })
+    return out
+
+
+def _ranked(rows: Iterable[Any]) -> list[Any]:
+    return sorted(rows, key=lambda row: (row.first_seen or 0.0, row.packet))
+
+
+def _telling(rows: Iterable[DecodedValue]) -> list[DecodedValue]:
+    """What names things first, then the longest."""
+    return sorted(rows, key=lambda row: (row.text[:1] not in ("{", "[") and not _LINK_RE.match(row.text) and not _FIELDS_RE.match(row.text),
+                                         -row.size,
+                                         row.first_seen or 0.0, row.packet))
 
 
 @memoize_analysis
-def analyze_secrets(
-    path: Path,
-    *,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-    max_hits: int = 200,
-) -> SecretsSummary:
-    if TCP is None and UDP is None and Raw is None:
-        return SecretsSummary(
-            path,
-            0,
-            0,
-            [],
-            False,
-            Counter(),
-            Counter(),
-            Counter(),
-            Counter(),
-            {},
-            [],
-            [],
-            [],
-            ["Scapy not available"],
-        )
-
-    total_packets = 0
-    matches = 0
-    hits: list[SecretHit] = []
-    kind_counts: Counter[str] = Counter()
+def analyze_secrets(path: Path, *, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> SecretsSummary:
     errors: list[str] = []
-    truncated = False
-    seen: set[tuple[int, str, str, int]] = set()
-    skipped_packets = 0
-    first_skip_error: str | None = None
-
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
-        total_packets += 1
-        try:
-            transport, protocol, payload = _transport_and_payload(pkt)
-            if not payload:
-                continue
-            if len(payload) > MAX_PAYLOAD_SCAN:
-                payload = payload[:MAX_PAYLOAD_SCAN]
-
-            text = decode_payload(payload, encoding="latin-1")
-            if not text:
-                continue
-
-            src_ip, dst_ip = _get_ip_pair(pkt)
-            src_port = dst_port = None
-            if transport is not None:
-                src_port = int(getattr(transport, "sport", 0) or 0)
-                dst_port = int(getattr(transport, "dport", 0) or 0)
-            ts = safe_float(getattr(pkt, "time", None))
-
-            def _record(kind: str, token: str, decoded: str, note: str, offset: int) -> None:
-                # Same accounting in every decoder: every match counts, the
-                # first sighting of (packet, kind, token, offset) is kept up
-                # to max_hits, and anything past the cap only sets truncated.
-                nonlocal matches, truncated
-                matches += 1
-                kind_counts[kind] += 1
-                key = (total_packets, kind, token, offset)
-                if key in seen:
-                    return
-                if len(hits) >= max_hits:
-                    truncated = True
-                    return
-                seen.add(key)
-                hits.append(
-                    SecretHit(
-                        packet_number=total_packets,
-                        ts=ts,
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                        src_port=src_port,
-                        dst_port=dst_port,
-                        protocol=protocol,
-                        offset=offset,
-                        kind=kind,
-                        encoded=token,
-                        decoded=decoded,
-                        note=note,
-                    )
-                )
-
-            jwt_spans: list[tuple[int, int]] = []
-            base64_spans: list[tuple[int, int]] = []
-            for match in JWT_RE.finditer(text):
-                token = match.group(0)
-                if len(token) > MAX_TOKEN_LEN:
-                    continue
-                parts = token.split(".")
-                if len(parts) < 2:
-                    continue
-                header_raw = _decode_base64(parts[0], urlsafe=True) or b""
-                payload_raw = _decode_base64(parts[1], urlsafe=True) or b""
-                # The header MUST decode to JSON for this to be a real JWT —
-                # otherwise it is just an `a.b.c` token (JS member access, a
-                # filename, a version string) that happens to match JWT_RE.
-                if not _looks_like_jwt_header(_decode_text(header_raw)):
-                    continue
-                decoded_parts = []
-                note_parts = []
-                if _looks_cleartext(header_raw):
-                    decoded_parts.append(f"header={_decode_text(header_raw).strip()}")
-                    note_parts.append("header")
-                if _looks_cleartext(payload_raw):
-                    decoded_parts.append(f"payload={_decode_text(payload_raw).strip()}")
-                    note_parts.append("payload")
-                if decoded_parts:
-                    _record(
-                        "JWT",
-                        token,
-                        " | ".join(decoded_parts),
-                        "JWT " + "/".join(note_parts),
-                        match.start(),
-                    )
-                jwt_spans.append((match.start(), match.end()))
-
-            def _overlaps_jwt(start: int, end: int) -> bool:
-                for s, e in jwt_spans:
-                    if start < e and end > s:
-                        return True
-                return False
-
-            for match in BASE64_RE.finditer(text):
-                token = match.group(0)
-                if len(token) < MIN_BASE64_LEN or len(token) > MAX_TOKEN_LEN:
-                    continue
-                if _overlaps_jwt(match.start(), match.end()):
-                    continue
-                if _ALL_HEX_RE.fullmatch(token) or _IDENTIFIER_RE.fullmatch(token):
-                    continue
-                raw = _decode_base64(token, urlsafe=False)
-                if not raw:
-                    continue
-                note = "base64"
-                decoded_bytes = raw
-                decompressed = _maybe_decompress(raw)
-                if decompressed and _looks_cleartext(decompressed):
-                    decoded_bytes = decompressed
-                    note = "base64+decompress"
-                if not _looks_cleartext(decoded_bytes):
-                    continue
-                decoded_text = _decode_text(decoded_bytes).strip()
-                if not decoded_text or not _is_meaningful_text(decoded_text):
-                    continue
-                # Standard-base64 tokens also match BASE64URL_RE; record the
-                # span so the base64url pass below doesn't double-report them.
-                base64_spans.append((match.start(), match.end()))
-                _record("Base64", token, decoded_text, note, match.start())
-
-            def _overlaps_base64(start: int, end: int) -> bool:
-                for s, e in base64_spans:
-                    if start < e and end > s:
-                        return True
-                return False
-
-            for match in BASE64URL_RE.finditer(text):
-                token = match.group(0)
-                if len(token) < MIN_BASE64_LEN or len(token) > MAX_TOKEN_LEN:
-                    continue
-                if _overlaps_jwt(match.start(), match.end()) or _overlaps_base64(
-                    match.start(), match.end()
-                ):
-                    continue
-                if _IDENTIFIER_RE.fullmatch(token):
-                    continue
-                raw = _decode_base64(token, urlsafe=True)
-                if not raw:
-                    continue
-                note = "base64url"
-                decoded_bytes = raw
-                decompressed = _maybe_decompress(raw)
-                if decompressed and _looks_cleartext(decompressed):
-                    decoded_bytes = decompressed
-                    note = "base64url+decompress"
-                if not _looks_cleartext(decoded_bytes):
-                    continue
-                decoded_text = _decode_text(decoded_bytes).strip()
-                if not decoded_text or not _is_meaningful_text(decoded_text):
-                    continue
-                _record("Base64URL", token, decoded_text, note, match.start())
-
-            for match in HEX_RE.finditer(text):
-                token = match.group(0)
-                if len(token) < MIN_HEX_LEN or len(token) > MAX_TOKEN_LEN:
-                    continue
-                if len(token) % 2 != 0:
-                    continue
-                raw = _decode_hex(token)
-                if not raw:
-                    continue
-                if not _looks_cleartext(raw):
-                    continue
-                # Hex blobs are uniquely FP-prone: a random 8-byte value decodes
-                # to ~6/8 printable bytes by chance and, once the non-printable
-                # bytes are stripped by _decode_text, can look like a short word
-                # ("3001805773435453" -> "0WsCTS"). Genuine hex-encoded ASCII
-                # (passwords/tokens/keys) is essentially fully printable, so the
-                # hex path requires a high RAW printable ratio (evaluated before
-                # stripping) — base64/JWT keep the looser shared gate.
-                if _printable_ratio(raw) < 0.9:
-                    continue
-                decoded_text = _decode_text(raw).strip()
-                if not decoded_text or not _is_meaningful_text(decoded_text):
-                    continue
-                _record("Hex", token, decoded_text, "hex", match.start())
-
-            for match in URLENC_RE.finditer(text):
-                token = match.group(0)
-                if len(token) < MIN_URLENC_LEN or len(token) > MAX_TOKEN_LEN:
-                    continue
-                raw = _decode_urlencoded(token)
-                if not raw:
-                    continue
-                if not _looks_cleartext(raw):
-                    continue
-                decoded_text = _decode_text(raw).strip()
-                if (
-                    not decoded_text
-                    or decoded_text == token
-                    or not _is_meaningful_text(decoded_text)
-                ):
-                    continue
-                _record("URL-Encoded", token, decoded_text, "url-decode", match.start())
-        except Exception as exc:  # noqa: BLE001 — one malformed payload must not end the scan
-            skipped_packets += 1
-            if first_skip_error is None:
-                first_skip_error = f"{type(exc).__name__}: {exc}"
-
-    if skipped_packets:
-        errors.append(
-            f"{skipped_packets} packet(s) skipped after a decode error "
-            f"(first: {first_skip_error}); counts are lower bounds."
-        )
-
-    top_sources: Counter[str] = Counter()
-    top_destinations: Counter[str] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    encoded_reuse: Counter[str] = Counter()
-    deterministic_checks: dict[str, list[str]] = {
-        "cleartext_credentials_in_decoded_secrets": [],
-        "token_or_session_material": [],
-        "private_key_or_cryptographic_material": [],
-        "command_execution_or_lolbin_in_secrets": [],
-        "c2_or_exfil_markers_in_decoded_payloads": [],
-        "external_public_secret_flow": [],
-        "ot_ics_secret_transport_or_context": [],
-        "ctf_flag_or_challenge_markers": [],
-        "multi_stage_decoding_chain": [],
-        "high_reuse_or_staging_pattern": [],
-    }
-    threat_hypotheses: list[dict[str, object]] = []
-    ot_findings: list[str] = []
-    ctf_indicators: list[str] = []
-
-    for hit in hits:
-        src = str(hit.src_ip or "-")
-        dst = str(hit.dst_ip or "-")
-        proto = str(hit.protocol or "-")
-        top_sources[src] += 1
-        top_destinations[dst] += 1
-        protocol_counts[proto] += 1
-        encoded_reuse[str(hit.encoded)] += 1
-
-        decoded_blob = f"{hit.decoded}\n{hit.encoded}"
-        lower_blob = decoded_blob.lower()
-        if CRED_KV_RE.search(decoded_blob):
-            deterministic_checks["cleartext_credentials_in_decoded_secrets"].append(
-                f"pkt {hit.packet_number} {src}->{dst} decoded credential-like key/value"
-            )
-        if TOKEN_RE.search(decoded_blob):
-            deterministic_checks["token_or_session_material"].append(
-                f"pkt {hit.packet_number} {src}->{dst} token/session markers in decoded payload"
-            )
-        if PRIVATE_KEY_RE.search(decoded_blob) or "ssh-rsa" in lower_blob:
-            deterministic_checks["private_key_or_cryptographic_material"].append(
-                f"pkt {hit.packet_number} {src}->{dst} private key/crypto material signature"
-            )
-        if LOLBIN_RE.search(decoded_blob):
-            deterministic_checks["command_execution_or_lolbin_in_secrets"].append(
-                f"pkt {hit.packet_number} {src}->{dst} execution/lolbin command string"
-            )
-        if C2_RE.search(decoded_blob) or EXFIL_RE.search(decoded_blob):
-            deterministic_checks["c2_or_exfil_markers_in_decoded_payloads"].append(
-                f"pkt {hit.packet_number} {src}->{dst} C2/exfil marker in decoded payload"
-            )
-        if ("+" in hit.note and "decompress" in hit.note.lower()) or (
-            "+" in hit.note and "decode" in hit.note.lower()
-        ):
-            deterministic_checks["multi_stage_decoding_chain"].append(
-                f"pkt {hit.packet_number} {src}->{dst} multi-stage decoding path ({hit.note})"
-            )
-        if is_public_ip(dst):
-            deterministic_checks["external_public_secret_flow"].append(
-                f"pkt {hit.packet_number} {src}->{dst} decoded secret material to public destination"
-            )
-        if OT_RE.search(decoded_blob):
-            ot_line = (
-                f"pkt {hit.packet_number} {src}->{dst} OT/ICS marker in decoded content"
-            )
-            deterministic_checks["ot_ics_secret_transport_or_context"].append(ot_line)
-            if ot_line not in ot_findings and len(ot_findings) < 20:
-                ot_findings.append(ot_line)
-        if CTF_RE.search(decoded_blob):
-            ctf_line = f"pkt {hit.packet_number} {src}->{dst} CTF flag-like marker in decoded content"
-            deterministic_checks["ctf_flag_or_challenge_markers"].append(ctf_line)
-            if ctf_line not in ctf_indicators and len(ctf_indicators) < 20:
-                ctf_indicators.append(ctf_line)
-        for url in URL_RE.findall(decoded_blob):
-            try:
-                host = urllib.parse.urlsplit(url).hostname or ""
-            except Exception:
-                host = ""
-            if host and is_public_ip(host):
-                deterministic_checks["external_public_secret_flow"].append(
-                    f"pkt {hit.packet_number} URL host is public IP ({host}) in decoded secret payload"
-                )
-
-    for encoded_value, count in encoded_reuse.items():
-        if count >= 3:
-            preview = encoded_value[:40] + ("..." if len(encoded_value) > 40 else "")
-            deterministic_checks["high_reuse_or_staging_pattern"].append(
-                f"Encoded token reused {count} times: {preview}"
-            )
-
-    for key, values in list(deterministic_checks.items()):
-        deterministic_checks[key] = list(dict.fromkeys(values))
-
-    if (
-        deterministic_checks["cleartext_credentials_in_decoded_secrets"]
-        and deterministic_checks["c2_or_exfil_markers_in_decoded_payloads"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Credential-bearing decoded payloads with C2/exfil semantics",
-                "confidence": "high",
-                "evidence": len(
-                    deterministic_checks["cleartext_credentials_in_decoded_secrets"]
-                )
-                + len(deterministic_checks["c2_or_exfil_markers_in_decoded_payloads"]),
-            }
-        )
-    if (
-        deterministic_checks["token_or_session_material"]
-        and deterministic_checks["external_public_secret_flow"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Token/session material transmitted toward external/public infrastructure",
-                "confidence": "medium",
-                "evidence": len(deterministic_checks["token_or_session_material"])
-                + len(deterministic_checks["external_public_secret_flow"]),
-            }
-        )
-    if deterministic_checks["ot_ics_secret_transport_or_context"]:
-        threat_hypotheses.append(
-            {
-                "hypothesis": "OT/ICS context appears in decoded secret-bearing payloads",
-                "confidence": "medium",
-                "evidence": len(
-                    deterministic_checks["ot_ics_secret_transport_or_context"]
-                ),
-            }
-        )
-    if deterministic_checks["ctf_flag_or_challenge_markers"]:
-        threat_hypotheses.append(
-            {
-                "hypothesis": "CTF/challenge markers embedded in reversible secret payloads",
-                "confidence": "low",
-                "evidence": len(deterministic_checks["ctf_flag_or_challenge_markers"]),
-            }
-        )
-
+    payloads = Payloads(path, TextLines, packets=packets, meta=meta, show_status=show_status)
+    read = _Reader(payloads.from_server)
+    web = WebReader(read.answered)
+    payloads.also = web.feed
+    try:
+        for line in payloads:
+            read.line(line)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    web.close()
+    read.finish()
+    if read.passed:
+        errors.append(f"More than {MAX_VALUES:,} encoded values: {read.passed:,} later ones are not listed (PCAPPER_MAX_SECRETS).")
+    tokens, keys = _ranked(read.tokens.values()), _ranked(read.keys.values())
     return SecretsSummary(
-        path=path,
-        total_packets=total_packets,
-        matches=matches,
-        hits=hits,
-        truncated=truncated,
-        kind_counts=kind_counts,
-        top_sources=top_sources,
-        top_destinations=top_destinations,
-        protocol_counts=protocol_counts,
-        deterministic_checks=deterministic_checks,
-        threat_hypotheses=threat_hypotheses,
-        ot_findings=ot_findings,
-        ctf_indicators=ctf_indicators,
-        errors=errors,
+        path=path, total_packets=payloads.packets, tokens=tokens, values=_telling(read.values.values()), keys=keys,
+        detections=findings_of(tokens, keys), sealed=payloads.passed_over, errors=errors + payloads.errors, first_seen=payloads.first_seen,
+        last_seen=payloads.last_seen,
     )
 
 
-def merge_secrets_summaries(
-    summaries: list[SecretsSummary]
-    | tuple[SecretsSummary, ...]
-    | set[SecretsSummary],
-) -> SecretsSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return SecretsSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            matches=0,
-            hits=[],
-            truncated=False,
-            kind_counts=Counter(),
-            top_sources=Counter(),
-            top_destinations=Counter(),
-            protocol_counts=Counter(),
-            deterministic_checks={},
-            threat_hypotheses=[],
-            ot_findings=[],
-            ctf_indicators=[],
-            errors=[],
-        )
-
-    total_packets = sum(
-        int(getattr(item, "total_packets", 0) or 0) for item in summary_list
-    )
-    matches = sum(int(getattr(item, "matches", 0) or 0) for item in summary_list)
-    truncated = any(bool(getattr(item, "truncated", False)) for item in summary_list)
-
-    hits: list[SecretHit] = []
-    kind_counts: Counter[str] = Counter()
-    top_sources: Counter[str] = Counter()
-    top_destinations: Counter[str] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    deterministic_checks: dict[str, list[str]] = {}
-    threat_hypotheses: list[dict[str, object]] = []
-    ot_findings: list[str] = []
-    ctf_indicators: list[str] = []
-    errors: set[str] = set()
-
-    for summary in summary_list:
-        kind_counts.update(getattr(summary, "kind_counts", Counter()) or Counter())
-        top_sources.update(getattr(summary, "top_sources", Counter()) or Counter())
-        top_destinations.update(
-            getattr(summary, "top_destinations", Counter()) or Counter()
-        )
-        protocol_counts.update(
-            getattr(summary, "protocol_counts", Counter()) or Counter()
-        )
-
-        errors.update(
-            str(err)
-            for err in (getattr(summary, "errors", []) or [])
-            if str(err).strip()
-        )
-
-        for hit in getattr(summary, "hits", []) or []:
-            hits.append(hit)
-
-        checks = getattr(summary, "deterministic_checks", {}) or {}
-        for key, values in checks.items():
-            bucket = deterministic_checks.setdefault(str(key), [])
-            for value in values or []:
-                text = str(value).strip()
-                if text:
-                    bucket.append(text)
-
-        for row in getattr(summary, "threat_hypotheses", []) or []:
-            if isinstance(row, dict):
-                threat_hypotheses.append(dict(row))
-
-        for line in getattr(summary, "ot_findings", []) or []:
-            text = str(line).strip()
-            if text:
-                ot_findings.append(text)
-
-        for line in getattr(summary, "ctf_indicators", []) or []:
-            text = str(line).strip()
-            if text:
-                ctf_indicators.append(text)
-
-    for key, values in list(deterministic_checks.items()):
-        deterministic_checks[key] = list(dict.fromkeys(values))[:100]
-
-    hits.sort(
-        key=lambda item: (
-            safe_float(getattr(item, "ts", None))
-            if getattr(item, "ts", None) is not None
-            else float("inf"),
-            int(getattr(item, "packet_number", 0) or 0),
-        )
-    )
-
-    dedup_hypotheses: list[dict[str, object]] = []
-    seen_hypotheses: set[str] = set()
-    for row in threat_hypotheses:
-        sig = repr(sorted((str(k), repr(v)) for k, v in row.items()))
-        if sig in seen_hypotheses:
+def _together(rows: Iterable[Any], key: Callable[[Any], tuple]) -> Iterator[Any]:
+    """Rows of several captures, equal ones as one."""
+    found: dict[tuple, Any] = {}
+    for row in rows:
+        same = found.get(key(row))
+        if same is None:
+            found[key(row)] = replace(row, packet=0)
             continue
-        seen_hypotheses.add(sig)
-        dedup_hypotheses.append(row)
+        same.count += row.count
+        same.first_seen = min((ts for ts in (same.first_seen, row.first_seen) if ts is not None), default=None)
+        same.last_seen = max((ts for ts in (same.last_seen, row.last_seen) if ts is not None), default=None)
+        if isinstance(same, WebToken):
+            same.answers = same.answers + row.answers
+    return iter(_ranked(found.values()))
 
-    ot_findings = list(dict.fromkeys(ot_findings))[:100]
-    ctf_indicators = list(dict.fromkeys(ctf_indicators))[:100]
 
+def merge_secrets_summaries(summaries: Iterable[SecretsSummary]) -> SecretsSummary:
+    items = list(summaries)
     return SecretsSummary(
-        path=Path(f"ALL_PCAPS_{len(summary_list)}"),
-        total_packets=total_packets,
-        matches=matches,
-        hits=hits,
-        truncated=truncated or matches > len(hits),
-        kind_counts=kind_counts,
-        top_sources=top_sources,
-        top_destinations=top_destinations,
-        protocol_counts=protocol_counts,
-        deterministic_checks=deterministic_checks,
-        threat_hypotheses=dedup_hypotheses,
-        ot_findings=ot_findings,
-        ctf_indicators=ctf_indicators,
-        errors=sorted(errors),
+        path=rollup_path(len(items)), total_packets=sum(item.total_packets for item in items),
+        tokens=list(_together((row for item in items for row in item.tokens), lambda row: (row.digest, row.src, row.dst))),
+        values=_telling(_together((row for item in items for row in item.values), lambda row: (row.text, row.encoding, row.src, row.dst))),
+        keys=list(_together((row for item in items for row in item.keys), lambda row: (row.kind, row.protected, row.src, row.dst))),
+        detections=[row for item in items for row in item.detections], sealed=sum((item.sealed for item in items), Counter()),
+        errors=list(dict.fromkeys(error for item in items for error in item.errors)),
+        first_seen=min((item.first_seen for item in items if item.first_seen is not None), default=None),
+        last_seen=max((item.last_seen for item in items if item.last_seen is not None), default=None),
     )

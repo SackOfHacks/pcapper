@@ -137,15 +137,6 @@ def part_group(path: Path) -> tuple[Path, int, tuple[Path, ...]] | None:
     return _MEMBERS.get(_key(path))
 
 
-def is_joined_capture(path: Path) -> bool:
-    return len(capture_parts(path)) > 1
-
-
-def display_name(name: str) -> str:
-    """The name to show for a capture file name (a joined head shows its base)."""
-    return _DISPLAY.get(name, name)
-
-
 def apply_display_names(text: str) -> str:
     """Rewrite any registered head file name inside a report title."""
     if not _DISPLAY:
