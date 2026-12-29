@@ -4,7 +4,7 @@ the directory replicated (DCSync), accounts listed, a password set, a server
 told to log on somewhere else (PrinterBug, PetitPotam).
 
 A sealed call shows nothing but the number of its operation: it is counted, and
-judged by that number alone. The calls of WMI are handed on to ``--wmic``."""
+judged by that number alone. The calls of WMI are handed on to ``--wmi``."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import html
 import re
 import struct
 import uuid
+from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +22,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .ndr import Ndr, sids_in, texts_in, variants_in
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rpc_names import WMI_INTERFACES, interface, operation
-from .rpc_wire import ANSWERED, MOST_BYTES, NO_ANSWER, SMB_PORTS, Event, RpcBind, RpcCall, RpcReader, interface_id
+from .rpc_wire import ANSWERED, NO_ANSWER, SMB_PORTS, Event, RpcBind, RpcCall, RpcReader, interface_id
 from .utils import (
     LATERAL_HOSTS,
     env_int,
@@ -40,10 +41,14 @@ from .utils import (
 MAX_ACTS = env_int("PCAPPER_MAX_RPC_ACTS", 5000, minimum=1)
 MAX_WMI_CALLS = env_int("PCAPPER_MAX_WMI_CALLS", 5000, minimum=1)
 _MAX_TALKS = 20_000
-_WMI_BYTES = 4096  # of the parameters of a WMI call, each way
-# PutClass, PutInstance and ExecMethod, each with its ...Async: the values, such
-# as a command or a subscription, stand at the end of what is sent.
-_WHOLE_REQUESTS = (8, 9, 14, 15, 24, 25)
+_WMI_BYTES = 4096  # of the parameters of a WMI call, each way ...
+# ... but all there is of those that write, run something or bring the rows of an answer, as long as there is room.
+_WMI_WHOLE = frozenset({"PutClass", "PutClassAsync", "PutInstance", "PutInstanceAsync", "ExecMethod", "ExecMethodAsync", "Next", "Indicate",
+                        "GetResultObject"})
+_WMI_ROOM = 64 << 20  # bytes
+_LONGEST = 1 << 17  # bytes of one call; the parameters of some methods bring a class of 65 KB with them
+_WMI_CLASS = uuid.UUID("8bc3f05e-d86b-11d0-a075-00c04fb68820").bytes_le  # by which DCOM starts WMI
+IWBEMSERVICES_UUID = "9556dc99-828c-11cf-a37e-00aa003240c7"
 _COMMAND = 70  # characters of a command that are shown
 
 DRSUAPI_UUID = "e3514235-4b06-11d1-ab04-00c04fc2dcd2"
@@ -87,6 +92,7 @@ _WHOLE_LIST = 10  # interfaces told: a client that looks for its own asks for on
 _TCP_FLOOR = re.compile(rb"\x01\0\x07\x02\0(..)", re.DOTALL)
 _MADE_UP = 8  # unknown interfaces in one bind; Windows asks for one or two that it knows
 _RUN = 20  # consecutive account numbers
+_ZERO_TRIES, _ZERO_WINDOW = 20, 30.0  # sealed logons of a computer at a controller, and the seconds they take
 
 # What was done: (title of the finding, severity, technique). An act that was
 # refused or that nobody answered is one grade lower.
@@ -137,12 +143,6 @@ _RULES = {
 }
 _LOWER = {"high": "warning", "warning": "low", "low": "low"}
 _LEAVES_NO_ANSWER = frozenset({"Path that climbs above its root", "Machine code in a DCOM request", "Pop-up message"})
-
-
-def _shorten(call: RpcCall) -> None:
-    """Keep of a WMI call what --wmic reads."""
-    call.request = call.request[: MOST_BYTES if call.opnum in _WHOLE_REQUESTS else _WMI_BYTES]
-    call.response = call.response[:_WMI_BYTES]
 
 
 @dataclass
@@ -208,8 +208,8 @@ class RpcSummary:
     talks: list[RpcTalk] = field(default_factory=list)
     acts: list[RpcAct] = field(default_factory=list)
     endpoints: list[EndpointQuery] = field(default_factory=list)
-    # One RpcCall (rpc_wire.py) for each call of a WMI interface (rpc_names.WMI_INTERFACES), for --wmic, in the order of the
-    # capture; its request and response are cut to 4,096 bytes and stay out of the JSON export.
+    # One RpcCall (rpc_wire.py) for each call of a WMI interface (rpc_names.WMI_INTERFACES) and each time that DCOM refused to
+    # start WMI, for --wmi, in the order of the capture; their parameters stay out of the JSON export.
     wmi_calls: list[RpcCall] = field(default_factory=list)
     detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -246,6 +246,16 @@ def _result(call: RpcCall, name: str) -> _Result:
     else:
         refused = code >= 0x80000000 and code != _NO_INTERFACE if name in _HRESULT else code not in _NO_REFUSAL
     return _Result(code, f"refused ({_CODES.get(code, f'error 0x{code:x}' if code > 0xFFFF else f'error {code}')})" if refused else "accepted")
+
+
+def _is_wmi(call: RpcCall) -> bool:
+    """A call of IWbemServices by what it carries: a query with the name of its
+    language, or an object (MS-WMIO 2.2.1)."""
+    if call.sealed:
+        return False
+    if call.opnum in (20, 21, 22, 23):
+        return variants_in(call.request[:256])[:1] == ["WQL"]
+    return call.opnum in (8, 9, 14, 15, 24, 25) and b"\x78\x56\x34\x12" in call.request
 
 
 def _cut(text: str, most: int = _COMMAND) -> str:
@@ -295,6 +305,7 @@ class _Reading:
         self.endpoints: dict[tuple, EndpointQuery] = {}
         self.told: dict[tuple, tuple[Optional[RpcAct], set[str]]] = {}  # (client, server): the services that the endpoint mapper listed
         self.wmi: list[RpcCall] = []
+        self.room = _WMI_ROOM  # for the parameters of the calls of WMI
         self.unbound: dict[tuple, list[RpcCall]] = defaultdict(list)
         self.binds: dict[tuple, list[RpcBind]] = defaultdict(list)  # by packet
         self.things: dict[tuple, object] = {}  # (client, server, handle): the service, key, account ... that it stands for
@@ -308,6 +319,8 @@ class _Reading:
         self.own_names: dict[str, set[str]] = defaultdict(set)  # what a client calls itself
         self.reached: dict[str, deque] = defaultdict(lambda: deque(maxlen=256))  # host: when it opened SMB connections, and where to
         self.zero: dict[tuple, dict] = {}  # Zerologon
+        self.sealed_logons: dict[tuple, list[float]] = defaultdict(list)  # (client, server): when a computer proved who it is, sealed
+        self.sealed_sets: dict[tuple, list[float]] = defaultdict(list)  # ... and when it set its password
         self.kerberos: set[str] = set()  # hosts that answer as a KDC
         self.directory: set[str] = set()  # hosts that domain members use as a controller
         self.listed: dict[str, dict[str, Counter[str]]] = {"users": defaultdict(Counter), "shares": defaultdict(Counter)}  # client: servers
@@ -327,11 +340,22 @@ class _Reading:
             self.call(event)
         else:
             waiting = self.unbound[(event.client, event.server, event.client_port, event.server_port, event.pipe)]
-            _shorten(event)
+            self._shorten(event, _is_wmi(event))
             if len(waiting) < 1000:
                 waiting.append(event)
             else:
                 self._count(event, UNBOUND, "", f"operation {event.opnum}", _result(event, ""))
+
+    def _shorten(self, call: RpcCall, whole: bool = False) -> None:
+        """Keep of a call what --wmi reads: the beginning of its parameters, and
+        all of those that hold a command, an object or the rows of an answer."""
+        most = _WMI_BYTES
+        if whole or operation(call.interface, call.opnum) in _WMI_WHOLE:
+            most = max(min(_LONGEST, self.room), _WMI_BYTES)
+            if self.room < len(call.request) + len(call.response):
+                self.full.add("answers")
+        call.request, call.response = call.request[:most], call.response[:most]
+        self.room -= len(call.request) + len(call.response)
 
     def _talk(self, client: str, server: str, name: str, purpose: str, seen: Event) -> RpcTalk:
         talk = self.talks.get((client, server, name))
@@ -366,8 +390,9 @@ class _Reading:
         if op == "Lookup" and result.words.endswith("(not registered)"):
             result = _Result(0, "accepted")  # the end of the list
         self._count(call, name, purpose or known.purpose, op, result)
-        if call.interface in WMI_INTERFACES:
-            _shorten(call)
+        if call.interface in WMI_INTERFACES or (
+                name in ("ISystemActivator", "IActivation") and result.words.startswith("refused") and _WMI_CLASS in call.request):
+            self._shorten(call)
             self.wmi.append(call)
         read = _READERS.get(name)
         if read is not None:
@@ -647,7 +672,9 @@ class _Reading:
         ends = (call.client, call.server)
         if result.words == "accepted" or call.sealed:
             self.directory.add(call.server)
-        if op in ("NetrServerAuthenticate2", "NetrServerAuthenticate3") and len(call.request) >= 12 and call.request[-12:-4] == bytes(8):
+        if call.sealed and call.ts is not None and op.startswith(("NetrServerAuthenticate", "NetrServerPasswordSet")):
+            (self.sealed_logons if op.startswith("NetrServerAuthenticate") else self.sealed_sets)[ends].append(call.ts)
+        elif op in ("NetrServerAuthenticate2", "NetrServerAuthenticate3") and len(call.request) >= 12 and call.request[-12:-4] == bytes(8):
             seen = self.zero.setdefault(ends, {"tries": 0, "ok": 0, "set": 0, "ts": call.ts})
             seen["tries"] += 1
             seen["ok"] += result.words == "accepted"
@@ -796,7 +823,10 @@ class _Reading:
         elif all(call.request.startswith(b"\x05\0\x07\0") and call.request[8:12] == bytes(4) for call in calls):  # ORPCTHIS (MS-DCOM 2.2.13.3)
             name, purpose = OBJECT, UNBOUND
         for call in calls:
-            if uuid or name:
+            if name == OBJECT and _is_wmi(call):
+                call.interface = IWBEMSERVICES_UUID
+                self.call(call)
+            elif uuid or name:
                 call.interface = uuid
                 self.call(call, name, purpose)
             else:
@@ -904,6 +934,22 @@ class _Reading:
                    else ": the server is not patched" if seen["ok"] else ""),
                 "src": client, "dst": server, "ts": seen["ts"], "attack": "T1210",
             })
+        for (client, server), times in self.sealed_logons.items():
+            # Sealed, the credentials don't show, but their number does: a
+            # computer proves once who it is, Zerologon some 256 times.
+            times.sort()
+            most, begins = max((bisect_right(times, ts + _ZERO_WINDOW) - at, ts) for at, ts in enumerate(times))
+            if most < _ZERO_TRIES or (client, server) in self.zero:
+                continue
+            tried = [ts for ts in times if begins <= ts <= begins + _ZERO_WINDOW]
+            broken = any(ts >= begins for ts in self.sealed_sets.get((client, server), ()))
+            out.append({
+                "severity": "critical" if broken else "high",
+                "summary": "Zerologon exploited (CVE-2020-1472)" if broken else "Zerologon attempt (CVE-2020-1472)",
+                "details": f"{plural(most, 'sealed Netlogon authentication')} within {format_duration(tried[-1] - begins)}, where a computer needs one"
+                + ("; the password of a machine account was then set: treat the domain as compromised" if broken else ""),
+                "src": client, "dst": server, "ts": begins, "attack": "T1210",
+            })
         return out
 
     def _exposed(self) -> list[dict[str, object]]:
@@ -952,7 +998,7 @@ def _answers_kerberos(is_tcp: bool, data: bytes) -> bool:
 
 @memoize_analysis
 def analyze_rpc(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> RpcSummary:
-    reader = RpcReader()
+    reader = RpcReader(_LONGEST)
     read = _Reading(reader)
     total = 0
     errors: list[str] = []
@@ -996,6 +1042,8 @@ def analyze_rpc(path: Path, show_status: bool = True, packets: list[object] | No
         errors.append(f"More than {_MAX_TALKS:,} pairs of hosts and interfaces: only the first are listed.")
     if "acts" in read.full:
         errors.append(f"More than {MAX_ACTS:,} acts: only the first are listed (PCAPPER_MAX_RPC_ACTS).")
+    if "answers" in read.full:
+        errors.append(f"WMI calls hold more than {_WMI_ROOM >> 20} MB: of the later ones only the beginning is read.")
     wmi = sorted(read.wmi, key=lambda call: call.packet)
     if len(wmi) > MAX_WMI_CALLS:
         errors.append(f"More than {MAX_WMI_CALLS:,} WMI calls: only the first are listed (PCAPPER_MAX_WMI_CALLS).")

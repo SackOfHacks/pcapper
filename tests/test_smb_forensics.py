@@ -38,5 +38,5 @@ def test_smb_pending_io_tracking_is_bounded_and_reported(
     summary = smb.analyze_smb(capture, show_status=False)
 
     assert summary.smb_packets == 2
-    assert len(summary.files) == 2
+    assert [(row.action, row.count) for row in summary.files] == [("Read", 2)]
     assert any("More than 1 SMB requests that wait" in error and "PCAPPER_MAX_SMB_PENDING" in error for error in summary.errors)

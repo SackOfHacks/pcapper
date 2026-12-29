@@ -227,6 +227,7 @@ _HEADER_END_RE = re.compile(r"\r?\n\r?\n")
 _CHUNK_RE = re.compile(r"(?:\r?\n)?([0-9A-Fa-f]{1,15})[ \t]*(?:;[^\r\n]{0,1024})?\r?\n")
 _MAX_CHUNK_LINE = 1100
 _FIRST_WORDS = (*HTTP_METHODS, "HTTP/")
+_FIRST_LETTERS = frozenset(word[0] for word in _FIRST_WORDS)
 
 _Stamp = tuple[int, Optional[float]]  # packet number, time
 
@@ -236,7 +237,7 @@ def _open_line(text: str, start: int) -> int:
     next segment; the end of ``text`` if nowhere."""
     begin = max(text.rfind("\n", start) + 1, start)
     word = text[begin : begin + 8].upper()
-    if word and any(word.startswith(first[: len(word)]) for first in _FIRST_WORDS):
+    if word and word[0] in _FIRST_LETTERS and any(word.startswith(first[: len(word)]) for first in _FIRST_WORDS):
         return begin
     return len(text)
 

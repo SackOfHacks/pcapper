@@ -54,3 +54,22 @@ def test_expiry_is_judged_at_capture_time(tmp_path) -> None:
         (shown,) = summary.artifacts
         results[label] = any("expired" in flag for flag in shown.flags)
     assert results == {"valid-then": False, "lapsed-then": True}
+
+
+def test_the_kind_of_a_key_is_told_without_a_warning() -> None:
+    """cryptography warns whoever mentions its DSA classes, and will drop them:
+    neither may reach the user."""
+    import warnings
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    from pcapper.certificates import _key_of
+
+    old = type("DSAPublicKey", (), {"key_size": 1024})()
+    keys = [rsa.generate_private_key(65537, 2048).public_key(), ec.generate_private_key(ec.SECP256R1()).public_key(),
+            ed25519.Ed25519PrivateKey.generate().public_key(), old]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        told = [_key_of(SimpleNamespace(public_key=lambda key=key: key)) for key in keys]  # type: ignore[arg-type]
+    assert told == [("RSA", 2048), ("EC", 256), ("Ed25519", 0), ("DSA", 1024)]

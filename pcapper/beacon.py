@@ -24,7 +24,7 @@ from .ot_ports import OT_PORT_PROTOCOLS, PTP_PORTS
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
 from .services import port_name
-from .vendor_hosts import is_vendor_domain, registered_domain
+from .vendor_hosts import is_vendor_address, is_vendor_domain, registered_domain
 from .tls_wire import first_hello
 from .utils import (
     limit_note,
@@ -407,6 +407,9 @@ _MANAGEMENT_PAGES = tuple((product, re.compile(pattern, re.IGNORECASE)) for prod
 _strict = False
 
 
+_PAGE_LOADS = 15.0  # seconds within which a browser asks for the parts of a page
+
+
 def set_strict(strict: bool) -> None:
     """--strict: no allowance for the pages of management products."""
     global _strict
@@ -488,7 +491,7 @@ def _judge_outwards(seen: _Seen) -> _Grade:
     port, what, tcp = seen.port, seen.what, seen.proto == "TCP"
     if port == 123 and not tcp and not seen.answered:  # a plant without the internet: its devices go on asking
         return _Grade("low", "Time server on the internet asked in vain")
-    if port in _WEB_PORTS and seen.names and all(is_vendor_domain(name) for name in seen.names):
+    if port in _WEB_PORTS and (all(is_vendor_domain(name) for name in seen.names) if seen.names else is_vendor_address(seen.server)):
         return _expected("software vendor or cloud service")
     product = _management_product(what)
     if product and seen.answered:
@@ -740,6 +743,19 @@ def _raise_rounds(beacons: list[Beacon]) -> list[Beacon]:
     return out
 
 
+def _lower_pages(beacons: list[Beacon]) -> list[Beacon]:
+    """A page that reloads itself: different things asked of several hosts of
+    one site at the same moments."""
+    sites: dict[tuple[str, str], list[Beacon]] = defaultdict(list)
+    for one in beacons:
+        if one.severity == "warning" and one.what.startswith("HTTP GET /") and one.names:
+            sites[one.client, registered_domain(one.names[0])].append(one)
+    parts = {id(one) for group in sites.values() for one in group for other in group if other.names[0] != one.names[0] and other.what != one.what
+             and abs(other.interval - one.interval) <= 0.02 * one.interval and abs(other.first_seen - one.first_seen) <= _PAGE_LOADS}
+    return [replace(one, severity="low", reasons=["other hosts of the site are asked at the same moments, as by a page that reloads itself"])
+            if id(one) in parts else one for one in beacons]
+
+
 def _evidence(beacon: Beacon) -> str:
     name = f" {beacon.names[0]}" if beacon.names else ""
     where = f"{beacon.server}{f':{beacon.port}' if beacon.port and beacon.proto != 'DNS' else ''}"
@@ -811,7 +827,7 @@ def analyze_beacons(
         errors.append(f"Only the first {MAX_REQUESTS:,} of {traffic.requests:,} requests were looked at.")
     beacons = _of_connections(traffic)
     tunnels = analyze_dns_traffic(path, show_status=False, packets=packets, meta=meta).tunnels if traffic.lookups else frozenset()
-    return _summary(path, total, _raise_rounds(beacons + _of_lookups(traffic, beacons, tunnels)), errors)
+    return _summary(path, total, _lower_pages(_raise_rounds(beacons + _of_lookups(traffic, beacons, tunnels))), errors)
 
 
 def beacons_over(protocol: str, path: Path, packets: list[object] | None, meta: PcapMeta | None,

@@ -26,17 +26,19 @@ from .file_types import disguise
 from .files import _safe_decompress
 from .lookups import api_request, read_json, vt_attributes
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .vendor_hosts import is_vendor_domain
+from .vendor_hosts import is_vendor_domain, registered_domain
 from .utils import (
     limit_note,
     counter_inc,
     env_int,
     form_fields,
+    is_outside,
     is_public_ip,
     memoize_analysis,
     network_egress_allowed,
     packet_length,
     plural,
+    some,
     text_of,
     vt_api_key,
 )
@@ -384,10 +386,10 @@ def _vt_lookup_targets(
 class _Quote:
     """A request as a finding quotes it."""
 
-    __slots__ = ("packet", "ts", "method", "host", "uri", "code")
+    __slots__ = ("packet", "ts", "method", "host", "uri", "code", "server")
 
-    def __init__(self, packet: int, ts: Optional[float], method: str, host: str, uri: str, code: Optional[int]) -> None:
-        self.packet, self.ts, self.method, self.host, self.uri, self.code = packet, ts, method, host, uri, code
+    def __init__(self, packet: int, ts: Optional[float], method: str, host: str, uri: str, code: Optional[int], server: str) -> None:
+        self.packet, self.ts, self.method, self.host, self.uri, self.code, self.server = packet, ts, method, host, uri, code, server
 
     def __str__(self) -> str:
         uri = self.uri if len(self.uri) <= 90 else self.uri[:89] + "…"
@@ -485,7 +487,8 @@ class _Logons:
 class _Asked:
     """What one client asked of one server, as far as a finding needs it."""
 
-    __slots__ = ("requests", "host", "pages", "missing", "first_missing", "attacks", "proof", "scanners", "logons", "forms", "uploads", "scripts")
+    __slots__ = ("requests", "host", "pages", "missing", "first_missing", "attacks", "proof", "scanners", "logons", "forms", "uploads", "scripts",
+                 "ordered")
 
     def __init__(self, host: str) -> None:
         self.requests = 0
@@ -500,6 +503,7 @@ class _Asked:
         self.forms: dict[str, _Logons] = {}
         self.uploads = _Kind()
         self.scripts: set[str] = set()  # names of uploaded scripts
+        self.ordered: dict[str, tuple[int, _Quote]] = {}  # sites asked for over a connection that the "server" opened, and the port it called
 
 
 def _finding(severity: str, summary: str, details: str, *, kind: str, src: str, dst: str = "", quotes: Iterable[_Quote] = (),
@@ -633,6 +637,14 @@ class _Browser:
         self.clients: dict[str, dict[str, _Quote]] = {}  # command-line client -> host -> request
         self.lookups: dict[str, tuple[_Quote, bool]] = {}  # services asked for the own address, by a browser or not
 
+    def forget(self, sites: set[str]) -> None:
+        """Leave out what the host asked for somebody else, as a proxy."""
+        for hosts in (*self.versions.values(), self.bare, *self.clients.values(), self.lookups):
+            for site in sites & hosts.keys():
+                del hosts[site]  # type: ignore[attr-defined]
+        self.versions = {version: hosts for version, hosts in self.versions.items() if hosts}
+        self.clients = {program: hosts for program, hosts in self.clients.items() if hosts}
+
     def own(self) -> tuple[str, str]:
         """The host's own Windows version, and how it is known."""
         if self.system:
@@ -656,7 +668,23 @@ def _named(hosts: Iterable[str], limit: int = 5) -> str:
     return ", ".join(listed[:limit]) + (f" and {plural(len(listed) - limit, 'other host')}" if len(listed) > limit else "")
 
 
-def _program_findings(client: str, seen: _Browser, servers: dict[str, str]) -> Iterator[dict[str, object]]:
+def _proxy_findings(client: str, server: str, asked: _Asked, hosts: dict[str, HttpHost]) -> Iterator[dict[str, object]]:
+    """An infected host as the way out for others (Bunitu and its like): it
+    calls somebody outside, gets web requests back over that connection and
+    makes them itself."""
+    sites = {site: quote for site, (_port, quote) in asked.ordered.items() if site in hosts and server in hosts[site].clients}
+    if not sites:
+        return
+    port = next(iter(asked.ordered.values()))[0]
+    went_to = {site: [address for address in hosts[site].addresses if address != server] for site in sites}
+    inner = [site for site, addresses in went_to.items() if any(not is_outside(address, server) for address in addresses)]
+    yield {**_finding(
+        "high", "Reverse HTTP proxy", f"called {client}:{port} and serves as its proxy; {plural(asked.requests, 'request')}: {_named(sites, 3)}"
+        + (f"; of this network: {_named(inner, 3)}" if inner else ""), kind="proxy", src=server, dst=client, quotes=sites.values(), attack="T1090"),
+        "evidence": [f"{quote}; {server} asked {some(went_to[site], 2) or 'it'} for the site itself" for site, quote in list(sites.items())[:8]]}
+
+
+def _program_findings(client: str, seen: _Browser) -> Iterator[dict[str, object]]:
     said: list[str] = []
     quotes: dict[str, _Quote] = {}
     own, known_by = seen.own()
@@ -673,8 +701,8 @@ def _program_findings(client: str, seen: _Browser, servers: dict[str, str]) -> I
         first = min(quotes.values(), key=lambda quote: quote.packet)
         yield _finding(
             "warning", "Program poses as a browser", f"{client} {'; it '.join(said)}", kind="user_agent", src=client,
-            dst=servers.get(first.host, ""), quotes=sorted(quotes.values(), key=lambda quote: quote.packet), attack="T1071.001",
-            top_destinations=[(servers[host], 1) for host in quotes if host in servers][:5])
+            dst=first.server, quotes=sorted(quotes.values(), key=lambda quote: quote.packet), attack="T1071.001",
+            top_destinations=[(server, 1) for server in dict.fromkeys(quote.server for quote in quotes.values())][:5])
     techniques = {"PowerShell": "T1059.001", "certutil": "T1105", "BITS": "T1197"}
     for program, hosts in seen.clients.items():
         if program in techniques:
@@ -682,19 +710,22 @@ def _program_findings(client: str, seen: _Browser, servers: dict[str, str]) -> I
             # Many updaters fetch with BITS: from a named host that is routine.
             routine = program == "BITS" and not any(is_public_ip(_normalize_host(host)) for host in hosts)
             yield _finding("low" if routine else "warning", f"{program} fetched from a public host", f"{program} asked {_named(hosts)}; {first}",
-                           kind="user_agent", src=client, dst=servers.get(first.host, ""), quotes=hosts.values(), attack=techniques[program])
+                           kind="user_agent", src=client, dst=first.server, quotes=hosts.values(), attack=techniques[program])
     for by_browser in (False, True):
         asked = [quote for quote, browser in seen.lookups.values() if browser == by_browser]
         if asked:
             yield _finding(
                 "info" if by_browser else "warning", "Host asks a web service for its public address",
                 f"{'a browser' if by_browser else 'a program'} on {client} asked {_named(dict.fromkeys(q.host for q in asked))}",
-                kind="own_address", src=client, dst=servers.get(asked[0].host, ""), quotes=asked, attack="T1016")
+                kind="own_address", src=client, dst=asked[0].server, quotes=asked, attack="T1016")
 
 
-def _cookie_findings(cookies: dict[tuple[str, str], dict[str, tuple[str, _Quote]]], pairs: Iterable[tuple[str, str]]) -> Iterator[dict[str, object]]:
+def _cookie_findings(
+    cookies: dict[tuple[str, str], dict[str, tuple[str, _Quote]]], pairs: Iterable[tuple[str, str]], names: dict[str, set[str]],
+) -> Iterator[dict[str, object]]:
     """One session cookie sent by two hosts: the session was taken over, unless
-    one of them passes the other's requests on (a proxy, an address translation)."""
+    one of them passes the other's requests on (a proxy, an address
+    translation), or they are one computer that got another address."""
     talked = set(pairs)
     shared: dict[tuple[str, str, str], list[tuple[str, _Quote, _Quote, str]]] = {}
     for (host, cookie), senders in cookies.items():
@@ -706,12 +737,111 @@ def _cookie_findings(cookies: dict[tuple[str, str], dict[str, tuple[str, _Quote]
                 continue
             shared.setdefault((first, second, host), []).append((cookie, before, quote, server))
     for (first, second, host), found in shared.items():
+        if names.get(first, set()) & names.get(second, set()):
+            continue
         cookie, before, quote, server = found[0]
-        yield _finding(
+        told = _finding(
             "warning", "One session cookie used by two hosts",
             f"{second} sends {host} a cookie that {first} was using"
             + (f" (and {plural(len(found) - 1, 'more')})" if len(found) > 1 else "") + f": {cookie[:40]}{'…' if len(cookie) > 40 else ''}",
             kind="cookie", src=second, dst=server, quotes=[before, quote], attack="T1550.004")
+        yield {**told, "ts": quote.ts}  # when the second host sends it, not when the first one did
+
+
+# A name as Windows keeps it: up to 15 characters, all of them large.
+_COMPUTER_NAME_RE = re.compile(r"(?<![A-Za-z0-9-])(?=[0-9-]*[A-Z])[A-Z0-9][A-Z0-9-]{4,14}(?![A-Za-z0-9-])")
+_SYSTEM_LISTING_RE = re.compile(r"Host Name {0,40}[:-][ \t][^\r\n]{1,80}[\r\n]{1,4}OS Name {0,40}[:-][ \t]")  # what systeminfo prints
+_ALIKE = 16  # characters, from which on the same data is no coincidence
+_MOST_SITES = 200  # that are kept for what a client tells
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")  # in no text, and a ninth of encrypted data
+_HEX_FIELD_RE = re.compile(r"([A-Za-z_]\w{0,15})=([0-9A-F]{65,}|[0-9a-f]{65,})")
+_TOKEN_RE = re.compile(r"(?i)token|csrf|xsrf|sess|sid|hash|nonce|key|sign")  # what a page puts into a form of its own
+
+
+def _odd_form(body: str, headers: dict[str, str]) -> Optional[tuple[str, str]]:
+    """What no browser sends, as a title and in short: raw bytes, which it
+    escapes in a form and has a type for elsewhere, or one field with nothing
+    but hex digits. Malware packs what it encrypted that way (Zeus, Asprox,
+    SmokeLoader; CryptoWall and TeslaCrypt), so does a careless program."""
+    kind, sample = headers.get("content-type", ""), body[:2048]
+    if len(body) < 2 * _ALIKE or "content-encoding" in headers or kind and "urlencoded" not in kind:
+        return None
+    if len(_CONTROL_RE.findall(sample)) >= 0.05 * len(sample) and sample[:2] not in ("\xff\xfe", "\xfe\xff"):  # UTF-16
+        return ("Binary data posted as a web form" if kind else "Binary data posted without a content type"), f"{len(body):,} B"
+    field = _HEX_FIELD_RE.fullmatch(body.strip()) if kind else None
+    if field and not _TOKEN_RE.search(field[1]) and len(field[2]) not in (96, 128):  # as long as a hash
+        return "Web form that holds nothing but hex data", f"{field[1]}= with {len(field[2]):,} hex digits"
+    return None
+
+
+class _Told:
+    """What clients tell web servers outside about themselves, whether they
+    tell several the same, and what they tell in an odd form."""
+
+    def __init__(self) -> None:
+        self.words: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and what may be its name -> site -> request
+        self.listings: dict[str, dict[str, _Quote]] = {}  # client -> site -> request with the output of systeminfo
+        self.posted: dict[tuple[str, int, int], dict[str, _Quote]] = {}  # client and the data -> site -> request
+        self.odd: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and title -> site -> request
+        self.said: dict[tuple[str, str], str] = {}  # client and title -> what the first of them is
+
+    @staticmethod
+    def _keep(kept: dict, key: object, site: str, quote: _Quote) -> None:
+        sites = kept.get(key)
+        if sites is None:
+            if len(kept) >= MAX_HTTP_UNIQUE:
+                return
+            sites = kept[key] = {}
+        if len(sites) < _MOST_SITES:
+            sites.setdefault(site, quote)
+
+    def note(self, client: str, site: str, quote: _Quote, headers: dict[str, str], body: str) -> None:
+        text = f"{quote.uri}\n{headers.get('user-agent', '')}\n{body[:8192]}"
+        for word in _COMPUTER_NAME_RE.findall(unquote(text) if "%" in text else text):
+            self._keep(self.words, (client, word), site, quote)
+        if _SYSTEM_LISTING_RE.search(text):
+            self._keep(self.listings, client, site, quote)
+        if quote.method != "POST" or len(body) < _ALIKE:
+            return
+        if "ocsp" not in headers.get("content-type", ""):
+            self._keep(self.posted, (client, len(body), hash(body)), site, quote)
+        if odd := _odd_form(body, headers):
+            self._keep(self.odd, (client, odd[0]), site, quote)
+            self.said.setdefault((client, odd[0]), odd[1])
+
+    def findings(self, names: dict[str, set[str]]) -> Iterator[dict[str, object]]:
+        for client, sites in self.listings.items():
+            yield self._finding("high", "System details sent to a public web server", "the output of systeminfo", client, sites, "T1048.003")
+        for (client, word), sites in self.words.items():
+            listed = {quote.packet for quote in self.listings.get(client, {}).values()}
+            left = {site: quote for site, quote in sites.items() if quote.packet not in listed}
+            if left and word.lower() in names.get(client, ()) and (len(word) > 5 or not word.isalpha()):
+                yield self._finding("warning", "Computer name sent to a public web server", word, client, left, "T1071.001")
+        alike: dict[str, dict[str, _Quote]] = {}
+        messages: Counter[str] = Counter()
+        sizes: dict[str, int] = {}
+        for (client, size, _hash), sites in self.posted.items():
+            if len(sites) > 1:
+                messages[client] += 1
+                sizes.setdefault(client, size)
+                for site, quote in sites.items():
+                    alike.setdefault(client, {}).setdefault(site, quote)
+        for client, sites in alike.items():
+            more = f"; so were {plural(messages[client] - 1, 'other message')}" if messages[client] > 1 else ""
+            yield self._finding("high" if len(sites) > 2 or more else "warning", "Same data posted to several websites",
+                                f"the same {sizes[client]:,} B", client, sites, "T1071.001", f", as malware tries its servers in turn{more}")
+        for (client, title), sites in self.odd.items():
+            left = {site: quote for site, quote in sites.items() if site not in alike.get(client, {})}
+            if left:
+                yield self._finding("warning", title, self.said[client, title], client, left, "T1071.001")
+
+    @staticmethod
+    def _finding(severity: str, title: str, what: str, client: str, sites: dict[str, _Quote], attack: str, remark: str = "") -> dict[str, object]:
+        quotes = sorted(sites.values(), key=lambda quote: quote.packet)
+        servers = Counter(quote.server for quote in quotes)
+        ends: dict[str, object] = {"dst": quotes[0].server} if len(servers) == 1 else {"top_destinations": servers.most_common(10)}
+        return _finding(severity, title, f"{what} to {_named(dict.fromkeys(quote.host for quote in quotes), 3)}{remark}; {quotes[0]}", kind="told",
+                        src=client, quotes=quotes, attack=attack, **ends)
 
 
 @memoize_analysis
@@ -760,6 +890,7 @@ def analyze_http(
     cookies: dict[tuple[str, str], dict[str, tuple[str, _Quote]]] = {}
     tunnels: list[tuple[str, str, _Quote]] = []
     pages_asked: Counter[tuple[str, str]] = Counter()  # (server, name of the page)
+    told = _Told()
     server_of: dict[str, str] = {}  # host -> the address that was asked for it
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
@@ -835,13 +966,13 @@ def analyze_http(
         headers: dict[str, str] = message["headers"]  # type: ignore[assignment]
         params: list[tuple[str, str]] = message["params"]  # type: ignore[assignment]
         method, uri, host = str(message["method"]), str(message["uri"]), str(message["host"])
-        (client, _sport), (server, _dport) = request.source, request.target
+        (client, sport), (server, dport) = request.source, request.target
         packet, ts = request.stamp
         answer = request.answer
         code = answer.code if answer is not None else None
         name = _normalize_host(host) if host else server
         body = "".join(request.body)
-        quote = _Quote(packet, ts, method, host or server, uri, code)
+        quote = _Quote(packet, ts, method, host or server, uri, code, server)
         total_requests += 1
         counter_inc(method_counts, method)
         if message["http_version"]:
@@ -887,6 +1018,8 @@ def analyze_http(
             pairs[(client, server)] = _Asked(host or server)
         asked = pairs[(client, server)]
         asked.requests += 1
+        if sport < 1024 <= dport and name != server and len(asked.ordered) < _MAX_PAGES and is_outside(client, server):
+            asked.ordered.setdefault(host, (sport, quote))
         if len(asked.pages) < _MAX_PAGES:
             asked.pages.add(page)
             if code in (404, 410):
@@ -898,6 +1031,7 @@ def analyze_http(
                 asked.proof = "the answer holds the server's /etc/passwd; "
         agent = headers.get("user-agent", "")
         public = is_public_ip(server) or uri.startswith("http://")
+        visitor = is_public_ip(client) and not is_public_ip(server)  # there may be many computers behind that address
         if agent:
             if agent in agents or len(agents) < MAX_HTTP_UNIQUE:
                 sender = agents.setdefault(agent, HttpAgent(agent))
@@ -908,6 +1042,8 @@ def analyze_http(
             browser = browsers[client]
             if tool:
                 asked.scanners.setdefault(tool, quote)
+            elif visitor:
+                pass
             elif program:
                 if public and not is_vendor_domain(name):
                     browser.clients.setdefault(program, {}).setdefault(host or server, quote)
@@ -920,10 +1056,12 @@ def analyze_http(
                     browser.typed[version.group(1)] += "accept-language" in headers
                 if public and "accept" not in headers and "accept-language" not in headers and not is_vendor_domain(name):
                     browser.bare.setdefault(host or server, quote)
-        if public:
-            told = _IP_ALONE_RE.fullmatch(_answer_text(answer)) if answer is not None and code == 200 and len(answer.start) < 100 else None
-            if asks_own_address(name) or (told and is_public_ip(told.group(1))):
+        if public and not visitor:
+            alone = _IP_ALONE_RE.fullmatch(_answer_text(answer)) if answer is not None and code == 200 and len(answer.start) < 100 else None
+            if asks_own_address(name) or (alone and is_public_ip(alone.group(1))):
                 browsers[client].lookups.setdefault(host or server, (quote, "accept-language" in headers))
+            if not is_vendor_domain(name):
+                told.note(client, name if is_public_ip(name) else registered_domain(name), quote, headers, body)
         for part in headers.get("cookie", "").split(";"):
             key, _, value = part.strip().partition("=")
             if _SESSION_COOKIE_RE.search(key) and _UNIQUE_RE.search(unquote(value)) and ((name, part.strip()) in cookies or len(cookies) < _MAX_COOKIES):
@@ -974,6 +1112,7 @@ def analyze_http(
     # The files that were carried, and what is wrong with them, are the file
     # analysis's to say; --threats has its findings from there.
     detections: list[dict[str, object]] = []
+    own_names: dict[str, set[str]] = defaultdict(set)  # what the hosts call themselves
     if discover_files:
         try:
             from .files import analyze_files
@@ -1006,15 +1145,26 @@ def analyze_http(
         check_ins, beacon_errors = beacons_over("HTTP", path, packets, meta, only_ip)
         detections += check_ins
         errors.extend(beacon_errors)
+        from .hostname import analyze_hostname
+
+        for name_row in analyze_hostname(path, None, show_status=False, packets=packets, meta=meta).findings:
+            if name_row.basis == "itself":
+                own_names[name_row.mapped_ip].add(name_row.hostname.lower().partition(".")[0])
 
     for (client, server), asked in pairs.items():
         detections += _attack_findings(client, server, asked)
         detections += _scan_findings(client, server, asked)
         detections += _logon_findings(client, server, asked)
         detections += _upload_findings(client, server, asked, pages_asked)
+        proxied = list(_proxy_findings(client, server, asked, hosts))
+        if proxied and server in browsers:
+            browsers[server].forget(set(asked.ordered))
+        detections += proxied
     for client, seen in browsers.items():
-        detections += _program_findings(client, seen, server_of)
-    detections += _cookie_findings(cookies, pairs)
+        detections += _program_findings(client, seen)
+
+    detections += _cookie_findings(cookies, pairs, own_names)
+    detections += told.findings(own_names)
     for client, server, quote in tunnels:
         detections.append(_finding(
             "warning", f"Proxy opened a connection to port {quote.uri.rpartition(':')[2]}",

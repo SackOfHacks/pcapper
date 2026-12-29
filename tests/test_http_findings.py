@@ -9,13 +9,15 @@ so the harmless twin stands beside each sample.
 from __future__ import annotations
 
 import base64
+import random
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
-from scapy.all import IP, TCP, Ether, Raw, wrpcap  # type: ignore
+from scapy.all import IP, TCP, Ether, Raw, rdpcap, wrpcap  # type: ignore
 
 import pcapper.http as http_module
+from pcapper.exfil import analyze_exfil
 from pcapper.http import analyze_http
 from pcapper.web_attacks import attacks_in, client_of, scanner_of
 from pcapper.webrequests import analyze_webrequests
@@ -157,6 +159,26 @@ def test_downloads_by_windows_own_tools(tmp_path) -> None:
     assert _titles(tmp_path, ("GET /a", updater, "", OK, CLIENT, PUBLIC), name="bits") == [("low", "BITS fetched from a public host")]
 
 
+def _claims(name: str, address: str = CLIENT, at: float = 1_699_999_990.0):
+    """A computer takes its name in the network, by NetBIOS."""
+    from scapy.all import UDP
+    from scapy.layers.netbios import NBNSHeader, NBNSRegistrationRequest
+
+    packet = (Ether() / IP(src=address, dst="10.0.0.255") / UDP(sport=137, dport=137) / NBNSHeader(NM_FLAGS=0x11, OPCODE=5, ARCOUNT=1)
+              / NBNSRegistrationRequest(QUESTION_NAME=name.ljust(15).encode(), SUFFIX=0x4141, NB_ADDRESS=address))
+    packet.time = at
+    return packet
+
+
+def test_a_computer_that_got_another_address_keeps_its_cookie(tmp_path) -> None:
+    """Both addresses call themselves the same."""
+    cookie = {**BROWSER, "Cookie": "PHPSESSID=a81bc81bdead4e5dabff90865d1e13b1"}
+    for names, found in ((("DESK-7", "DESK-7"), 0), (("DESK-7", "DESK-8"), 1)):
+        path = _capture(tmp_path, [("GET /a", cookie, "", OK, "10.0.0.6"), ("GET /b", cookie, "", OK, "10.0.0.7")], "-".join(names))
+        wrpcap(str(path), [_claims(name, address) for address, name in zip(("10.0.0.6", "10.0.0.7"), names)], append=True)
+        assert len([item for item in analyze_http(path, show_status=False).detections if "cookie" in item["summary"]]) == found, names
+
+
 def test_own_address_lookups_shared_cookies_and_tunnels(tmp_path) -> None:
     lookup = ("GET /", {"Host": "api.ipify.org", "User-Agent": "Go-http-client/1.1"}, "", OK + "|8.8.4.4", CLIENT, PUBLIC)
     assert _titles(tmp_path, lookup) == [("warning", "Host asks a web service for its public address")]
@@ -164,6 +186,12 @@ def test_own_address_lookups_shared_cookies_and_tunnels(tmp_path) -> None:
     two = [("GET /a", cookie, "", OK, "10.0.0.6"), ("GET /b", cookie, "", OK, "10.0.0.7")]
     ((severity, title, details),) = _found(tmp_path, *two, name="cookie")
     assert (severity, title) == ("warning", "One session cookie used by two hosts") and details.startswith("10.0.0.7 sends ")
+    # It happens when the second host sends the cookie, not when the first one did.
+    from scapy.all import rdpcap
+
+    path = _capture(tmp_path, two, "when")
+    finding, = [item for item in analyze_http(path, show_status=False).detections if item["summary"].startswith("One session cookie")]
+    assert finding["ts"] == min(float(packet.time) for packet in rdpcap(str(path)) if packet.haslayer("Raw") and packet["IP"].src == "10.0.0.7")
     # The same few words for everybody are no session.
     counter = {**BROWSER, "Cookie": "s_sess=%20s_cc%3Dtrue%3B%20s_sq%3D%3B"}
     assert not _found(tmp_path, ("GET /a", counter, "", OK, "10.0.0.6"), ("GET /b", counter, "", OK, "10.0.0.7"), name="counter")
@@ -210,3 +238,156 @@ def test_the_reasons_are_said_in_plain_words(tmp_path) -> None:
     text = " | ".join(text for item in summary.requests for _kind, text in item.marks)
     assert "Command injection" in text and "fetches a program (setup.exe)" in text and "password sent in clear text (URL field password)" in text
     assert summary.marked_requests == 3 and len(analyze_webrequests(path, show_status=False, high_only=True).requests) == 3
+
+
+# --- a host that asks for others -----------------------------------------------------
+def _asked_back(tmp_path: Path, site_at: str, *, passed_on: bool = True, port: int = 53) -> Path:
+    """CLIENT calls PUBLIC, which sends web requests back over that connection.
+    CLIENT makes them itself and hands on a page of 1.2 MB."""
+    packets, sent, received, page = [], 1, 1, b"x" * 60_000
+    own = b"GET /crl HTTP/1.1\r\nHost: crl.example.net\r\nUser-Agent: Microsoft-CryptoAPI/6.0\r\n\r\n"  # Windows Vista, by itself
+    packets.append(IP(src=CLIENT, dst="8.8.8.8") / TCP(sport=49_100, dport=80, flags="PA", seq=5, ack=5) / Raw(own))
+    packets.append(IP(src=CLIENT, dst=PUBLIC) / TCP(sport=49_197, dport=port, flags="S", seq=sent - 1))
+    for number, site in enumerate(("shop.example.org", "news.example.org")):
+        request = f"GET /{number} HTTP/1.1\r\nHost: {site}\r\nUser-Agent: {BROWSER['User-Agent']}\r\nAccept-Language: en\r\n\r\n".encode()
+        head, pages = f"HTTP/1.1 200 OK\r\nContent-Length: {10 * len(page)}\r\n\r\n".encode(), [page] * 10
+        packets.append(IP(src=PUBLIC, dst=CLIENT) / TCP(sport=port, dport=49_197, flags="PA", seq=received, ack=sent) / Raw(request))
+        received += len(request)
+        if passed_on:
+            packets.append(IP(src=CLIENT, dst=site_at) / TCP(sport=49_200 + number, dport=80, flags="PA", seq=1, ack=1) / Raw(request))
+            packets.append(IP(src=site_at, dst=CLIENT) / TCP(sport=80, dport=49_200 + number, flags="PA", seq=1, ack=1 + len(request)) / Raw(head))
+        for piece in (head, *pages):
+            packets.append(IP(src=CLIENT, dst=PUBLIC) / TCP(sport=49_197, dport=port, flags="PA", seq=sent, ack=received) / Raw(piece))
+            sent += len(piece)
+    for index, packet in enumerate(packets):
+        packet.time = 1_700_000_000.0 + index / 10
+    path = tmp_path / "back.pcap"
+    wrpcap(str(path), [Ether() / packet for packet in packets])
+    return path
+
+
+def test_a_host_that_serves_somebody_outside_as_a_proxy(tmp_path: Path) -> None:
+    """What the Bunitu trojan does. Neither the outsider's browser is a program
+    of the host's, nor is what it hands on an upload of its own."""
+    path = _asked_back(tmp_path, "8.8.4.4")
+    (finding,) = analyze_http(path, show_status=False).detections
+    assert (finding["severity"], finding["summary"], finding["src"], finding["dst"], finding["attack"]) == (
+        "high", "Reverse HTTP proxy", CLIENT, PUBLIC, "T1090")
+    assert finding["details"] == f"called {PUBLIC}:53 and serves as its proxy; 2 requests: shop.example.org, news.example.org"
+    assert finding["evidence"][0] == (  # type: ignore[index]
+        f"packet 3: GET shop.example.org/0, answered 200; {CLIENT} asked 8.8.4.4 for the site itself")
+    (upload,) = [item for item in analyze_exfil(path, show_status=False).detections if "upload" in str(item["summary"])]
+    assert upload["severity"] == "low" and str(upload["details"]).endswith("what it fetched as the other's proxy (--http)")
+
+
+def test_a_proxy_that_leads_into_the_network(tmp_path: Path) -> None:
+    (finding,) = analyze_http(_asked_back(tmp_path, SERVER), show_status=False).detections
+    assert str(finding["details"]).endswith("; of this network: shop.example.org, news.example.org")
+
+
+def test_requests_that_are_not_passed_on_make_no_proxy(tmp_path: Path) -> None:
+    for number, case in enumerate(({"passed_on": False}, {"port": 8080})):  # a probe from port 53; an ordinary client's port
+        folder = tmp_path / str(number)
+        folder.mkdir()
+        found = analyze_http(_asked_back(folder, "8.8.4.4", **case), show_status=False).detections  # type: ignore[arg-type]
+        assert "Reverse HTTP proxy" not in [item["summary"] for item in found], case
+
+
+def test_visitors_from_the_internet_are_not_told_apart(tmp_path) -> None:
+    """Many computers may stand behind a public address."""
+    vista = {**BROWSER, "User-Agent": BROWSER["User-Agent"].replace("6.1", "6.0")}
+    visits = [("GET /a", BROWSER, "", OK, PUBLIC), ("GET /b", {**vista, "Host": "other.example"}, "", OK, PUBLIC)]
+    assert _titles(tmp_path, *visits) == []
+    assert _titles(tmp_path, *[(*visit[:4], CLIENT) for visit in visits]) == [("warning", "Program poses as a browser")]
+
+
+def test_a_finding_names_the_server_that_was_asked(tmp_path) -> None:
+    """Two hosts get different addresses for one name."""
+    fetch = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0) WindowsPowerShell/5.1", "Host": "files.example.org"}
+    path = _capture(tmp_path, [("GET /a", fetch, "", OK, CLIENT, PUBLIC), ("GET /a", fetch, "", OK, "10.0.0.6", "8.8.4.4")])
+    assert {item["src"]: item["dst"] for item in analyze_http(path, show_status=False).detections} == {CLIENT: PUBLIC, "10.0.0.6": "8.8.4.4"}
+
+
+# --- what a client tells of itself, and to how many ----------------------------------
+def _of_itself(tmp_path: Path, *exchanges, name: str = "PERTRUIDE-PC", file: str = "told") -> list[tuple]:
+    """The findings about what CLIENT, which is called ``name``, tells of itself."""
+    path = _capture(tmp_path, exchanges, file)
+    wrpcap(str(path), [_claims(name), *rdpcap(str(path))])
+    found = analyze_http(path, show_status=False).detections
+    return [(item["severity"], item["summary"], item["details"]) for item in found if item.get("type") == "told"]
+
+
+def test_a_computer_that_tells_its_name_to_a_server_outside(tmp_path) -> None:
+    """As Hancitor, TrickBot, Upatre and many others do."""
+    title = "Computer name sent to a public web server"
+    report = ("POST /accord/point.php", {**FORM, "Host": "c2.example"}, "ID_MAQUINA=PERTRUIDE-PC&VERSAO=3.7", OK, CLIENT, PUBLIC)
+    assert _of_itself(tmp_path, report) == [
+        ("warning", title, "PERTRUIDE-PC to c2.example; packet 2: POST c2.example/accord/point.php, answered 200")]
+    for number, line in enumerate(("GET /WY22/PERTRUIDE-PC/0/61-SP1/0/", "GET /rob124/PERTRUIDE-PC_W617601.FA9325/90", "GET /?id=1%20PERTRUIDE-PC%40LAB")):
+        assert [severity for severity, _title, _details in _of_itself(tmp_path, (line, {}, "", OK, CLIENT, PUBLIC), file=f"get{number}")] == ["warning"], line
+    worm = {"User-Agent": "1A2B<|>PERTRUIDE-PC<|>ann<|>Windows 7"}
+    assert len(_of_itself(tmp_path, ("POST /is-ready", worm, "", OK, CLIENT, PUBLIC), file="agent")) == 1
+
+
+def test_names_that_say_nothing(tmp_path) -> None:
+    ask = ("GET /HOME/index.asp", {}, "", OK, CLIENT, PUBLIC)
+    assert _of_itself(tmp_path, ask, name="HOME", file="word") == []  # a word that any page may hold
+    named = "GET /pcs/PERTRUIDE-PC"
+    assert _of_itself(tmp_path, (named, {}, "", OK), file="inside") == []
+    assert _of_itself(tmp_path, (named, {"Host": "ctldl.windowsupdate.com"}, "", OK, CLIENT, PUBLIC), file="vendor") == []
+    assert _of_itself(tmp_path, (named.lower(), {}, "", OK, CLIENT, PUBLIC), file="small") == []
+    assert _of_itself(tmp_path, (named, {}, "", OK, "10.0.0.6", PUBLIC), file="other") == []  # another computer's
+
+
+def test_the_output_of_systeminfo_on_its_way_out(tmp_path) -> None:
+    listing = "\r\nHost Name:                 PERTRUIDE-PC\r\nOS Name:                   Microsoft Windows 10 Pro\r\n"
+    found = _of_itself(tmp_path, ("POST /up", {"Host": "c2.example"}, listing, OK, CLIENT, PUBLIC))
+    assert found == [("high", "System details sent to a public web server", "the output of systeminfo to c2.example; packet 2: POST c2.example/up, answered 200")]
+
+
+def test_the_same_data_to_one_site_after_another(tmp_path) -> None:
+    """CryptoWall, TeslaCrypt and SquirrelWaffle go through a list of hacked websites."""
+    title, sites = "Same data posted to several websites", ("one.example", "two.example", "www.three.example", "four.example")
+
+    def posts(hosts, data="w=93f08f92fad09d3f47b9", kind=FORM["Content-Type"]) -> list[tuple]:
+        return [(f"POST /{number}.php", {"Host": host, "Content-Type": kind}, data, OK, CLIENT, PUBLIC) for number, host in enumerate(hosts)]
+
+    ((severity, summary, details),) = _of_itself(tmp_path, *posts(sites))
+    assert (severity, summary) == ("high", title)
+    assert details == ("the same 22 B to one.example, two.example, www.three.example and 1 other host, as malware tries its servers in turn; "
+                       "packet 2: POST one.example/0.php, answered 200")
+    assert [row[:2] for row in _of_itself(tmp_path, *posts(sites[:2]), file="two")] == [("warning", title)]
+    assert [row[:2] for row in _of_itself(tmp_path, *posts(sites[:2]), *posts(sites[:2], "z=48474905cd5e507ac586"), file="twice")] == [("high", title)]
+    for number, harmless in enumerate((posts(sites[:1]) * 3, posts(("a.one.example", "b.one.example")), posts(sites, "wb=1"),
+                                       posts(sites, kind="application/ocsp-request"), posts(("a.bing.com", "msn.com", "windowsupdate.com")))):
+        assert _of_itself(tmp_path, *harmless, file=f"harmless{number}") == [], number
+
+
+_NOISE = random.Random(7).randbytes(300).decode("latin-1")  # as encrypted data looks
+
+
+@pytest.mark.parametrize("kind, body, title, what", [
+    (FORM, _NOISE, "Binary data posted as a web form", "300 B"),
+    ({}, _NOISE, "Binary data posted without a content type", "300 B"),
+    (FORM, "x=" + "4cafb67b674dd8ab" * 8 + "54", "Web form that holds nothing but hex data", "x= with 130 hex digits"),
+    (FORM, "data=" + "CBD7F329ACAEE054" * 40, "Web form that holds nothing but hex data", "data= with 640 hex digits"),
+])
+def test_forms_that_no_browser_sends(tmp_path, kind, body, title, what) -> None:
+    """Zeus, Asprox and SmokeLoader; CryptoWall and TeslaCrypt."""
+    sent = ("POST /gate.php", {**kind, "Host": "c2.example"}, body, OK, CLIENT, PUBLIC)
+    assert _of_itself(tmp_path, sent) == [("warning", title, f"{what} to c2.example; packet 2: POST c2.example/gate.php, answered 200")]
+    assert _of_itself(tmp_path, (*sent[:4], CLIENT, SERVER), file="inside") == []
+    assert _of_itself(tmp_path, (sent[0], {**kind, "Host": "www.microsoft.com"}, *sent[2:]), file="vendor") == []
+    # To several sites it is one finding, the graver one.
+    assert [row[1] for row in _of_itself(tmp_path, sent, (sent[0], {**kind, "Host": "other.example"}, *sent[2:]), file="two")] == [
+        "Same data posted to several websites"]
+
+
+@pytest.mark.parametrize("kind, body", [
+    (FORM, "name=ann&city=Paris&comment=" + "nice+" * 20), (FORM, "name=" + "Grüße aus Köln ".encode().decode("latin-1") * 9), ({}, "just text " * 20),
+    (FORM, "csrf_token=" + "4cafb67b674dd8ab" * 5), (FORM, "file=" + "4cafb67b674dd8ab" * 4), (FORM, "file=" + "4cafb67b674dd8ab" * 8),  # as long as a hash
+    ({"Content-Type": "image/png"}, _NOISE), ({"Content-Type": "application/octet-stream"}, _NOISE), ({**FORM, "Content-Encoding": "gzip"}, _NOISE),
+    ({}, "Grüße".encode("utf-16").decode("latin-1") * 9), (FORM, _NOISE[:20]),
+])
+def test_forms_that_programs_send(tmp_path, kind, body) -> None:
+    assert _of_itself(tmp_path, ("POST /form", {**kind, "Host": "shop.example"}, body, OK, CLIENT, PUBLIC)) == []

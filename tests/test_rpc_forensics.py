@@ -154,6 +154,28 @@ def test_zerologon_is_told_from_an_ordinary_logon(tmp_path, credential, status, 
     assert [(item["severity"], item["src"], item["dst"]) for item in summary.detections] == ([(severity, CLIENT, SERVER)] if severity else [])
 
 
+@pytest.mark.parametrize("tries, sets, found", [(40, 1, "critical"), (40, 0, "high"), (19, 1, ""), (2, 0, "")])
+def test_zerologon_with_every_call_sealed(tmp_path, tries, sets, found) -> None:
+    """The credentials don't show, but a computer proves only once who it is."""
+    calls = t.Rpc(t.NETLOGON)
+    for _ in range(tries):
+        calls.call(4, bytes(40), bytes(16), sealed=True).call(15, bytes(60), bytes(20), sealed=True)
+    for _ in range(sets):
+        calls.call(30, bytes(600), bytes(20), sealed=True)
+    packets = calls.tcp()
+    for number, packet in enumerate(packets):
+        packet.time = ot_talk.T0 + number / 50
+    summary = _analyze(tmp_path, packets)
+    assert [item[0] for item in _found(summary)] == ([found] if found else [])
+    if found:
+        assert _details(summary).startswith("40 sealed Netlogon authentications within 3.1 s, where a computer needs one")
+        assert ("the password of a machine account was then set" in _details(summary)) == bool(sets)
+    slowly = [packet.copy() for packet in packets]  # the same over an hour: a server whose logons are renewed
+    for number, packet in enumerate(slowly):
+        packet.time = ot_talk.T0 + 30 * number
+    assert not _analyze(tmp_path, slowly, name="slowly.pcap").detections
+
+
 # ---- accounts and secrets -------------------------------------------------------
 
 

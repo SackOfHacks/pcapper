@@ -92,7 +92,8 @@ def test_large_exe_download_and_pairing_end_to_end(tmp_path) -> None:
     # The 304 no longer swallows the 403 as a fake x.gif body.
     assert "x.gif" not in by_name
 
-    assert [(row["severity"], "wannacry.exe" in row["details"]) for row in summary.detections if "malware" in row["summary"]] == [("high", True)]
+    assert [(row["severity"], "wannacry.exe" in row["details"], row.get("attack")) for row in summary.detections if "malware" in row["summary"]] == [
+        ("high", True, "T1570")]
 
 
 def test_named_internal_server_is_not_staging(tmp_path) -> None:

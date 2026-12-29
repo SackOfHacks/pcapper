@@ -104,7 +104,7 @@ _INVENTORIES = ("Hosts", "Devices", "Protocols", "Services", "Notable flows", "R
 
 def test_overview_is_a_short_view_that_chains_to_the_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     capture = str(DATA / "mixed.pcap")
-    assert _sections(_cli([capture, "--overview"], monkeypatch)) == ["Findings", "Hosts to look at", "Protocols", "Next"]
+    assert _sections(_cli([capture, "--overview"], monkeypatch)) == ["What happened", "Findings", "Hosts to look at", "Protocols", "Next"]
     text = _cli([capture, "--overview", "-v"], monkeypatch)
     assert "pcapper <capture> --ips" in text and "pcapper <capture> --threats" in text
 
@@ -121,6 +121,18 @@ def test_threats_rank_what_was_done_above_what_is_weak() -> None:
     on_controller = {**weak, "summary": "A weakness of the controller", "src": "10.0.0.2", "ts": 5.0}
     worst = {**weak, "severity": "critical", "summary": "Worse", "ts": 20.0}
     assert _ranked([weak, late, worst, early, on_controller], ["10.0.0.2"]) == [worst, on_controller, early, late, weak]
+
+
+def test_long_addresses_and_notes_stay_within_the_width() -> None:
+    """Two full IPv6 addresses leave a finding's text no room beside them."""
+    one, other = "2401:4900:1c94:925e:858a:de:52e0:59f9", "2600:1406:3a00:21::173e:2e66"
+    items = [st.finding({"severity": "warning", "summary": "Regular check-ins", "details": "every 60.9 s, 12 times", "src": one, "dst": f"{other[:-1]}{n}", "ts": 1.7e9})
+             for n in range(4)]
+    lines = _plain("\n".join(st.findings_block(items)))
+    assert max(map(len, lines)) <= st.LINE_WIDTH and lines[-1].strip() == "every 60.9 s, 12 times" and one in lines[-2] and other[:-1] in lines[-2]
+    rep = st.Report("Test", Path("x.pcap")).note("DC", "domain controller 10.0.0.2 (a.long.name.example.org) stands in 3 findings, " * 3)
+    noted = [line for line in _plain(rep.render()) if "stands" in line or "findings" in line]
+    assert len(noted) > 1 and max(map(len, noted)) <= st.LINE_WIDTH and {line[:12] for line in noted} == {"  DC        ", " " * 12}
 
 
 # --- Width: a default view fits a 120-column terminal (LINE_WIDTH). A ratchet

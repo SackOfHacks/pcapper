@@ -30,6 +30,7 @@ from .creds import analyze_creds, logins_of
 from .findings import host_of
 from .ips import analyze_ips
 from .kerberos import analyze_kerberos
+from .meterpreter import SESSION
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
 from .rollup import rollup_path
@@ -44,7 +45,11 @@ _CALLS_OUT = frozenset({"TA0011", "TA0010"})  # command and control, exfiltratio
 # technique the finding is about the sender alone.
 _DONE_TO = frozenset({"TA0001", "TA0002", "TA0003", "TA0004", "TA0005", "TA0008", "TA0112"})
 _BREAKS_IN = frozenset({"TA0001", "TA0004", "TA0008"})  # of these; the others bring something that runs there
+# What leaves something running there; the rest changes the host, or takes something from it.
+_RUNS_THERE = frozenset({"T1105", "T1027", "T1036", "T1037", "T1053", "T1140", "T1218", "T1505", "T1543", "T1546", "T1547"})
 _ASKS_ITSELF = frozenset({"T1189", "T1016"})  # the victim calls the server: a drive-by, a program that asks for its own address
+FETCHES = ("T1059", "T1105", "T1197")  # techniques of a program that gets something, where a host inside does it to one outside
+_BY_NAME = ("T1071.004", "T1568")  # through lookups of names
 _CREDENTIAL_ACCESS = "TA0006"
 _SHA256_RE = re.compile(r"^(?P<name>.+?): .*?\b(?P<decoded>decoded )?sha256 (?P<hash>[0-9a-f]{64})\b")
 
@@ -97,7 +102,11 @@ class CompromisedHost:
 
 
 # Somebody stood in between, under the address of a host that is innocent.
-_DOER_UNKNOWN = frozenset({"Forged segment in a connection", "Two different answers to one lookup", "SSH host key changed"})
+DOER_UNKNOWN = frozenset({"Forged segment in a connection", "Two different answers to one lookup", "SSH host key changed"})
+
+
+# The first host serves the second one, which gives the orders.
+OBEYS = frozenset({SESSION, "Reverse SOCKS proxy", "Reverse HTTP proxy"})
 
 
 @dataclass(frozen=True)
@@ -157,14 +166,18 @@ def _ends(row: dict[str, object], one: str, many: str) -> list[str]:
     return [host for host in dict.fromkeys(host_of(str(host)) for host in hosts if host) if is_unicast_host_ip(host)]
 
 
-def _accused(tid: str, tactic: str, rank: int, in_plant: bool, senders: list[str], receivers: list[str], refused: bool = False) -> dict[str, str]:
+def _accused(
+    tid: str, tactic: str, rank: int, in_plant: bool, senders: list[str], receivers: list[str], refused: bool = False, source: str = "",
+) -> dict[str, str]:
     """What a finding makes of the hosts that it names: {address: role}."""
-    asks_itself = tid.split(".")[0] in _ASKS_ITSELF
     outside = {host for host in senders if (all(is_outside(host, other) for other in receivers) if receivers else is_public_ip(host))}
     beyond = {host for host in receivers if (all(is_outside(host, other) for other in senders) if senders else is_public_ip(host))}
+    # PowerShell or certutil that asks a host outside fetches something for the host that it runs on.
+    fetches = tid.startswith(FETCHES) and source != "Commands" and bool(set(senders) - outside) and set(receivers) == beyond != set()
+    asks_itself = tid.split(".")[0] in _ASKS_ITSELF or fetches
     if in_plant and rank < _CRITICAL and not (outside and set(receivers) - beyond):
         return {host: "" for host in senders if host not in outside}
-    done_to = in_plant or tid == "T1105" or tactic in _DONE_TO and not asks_itself
+    done_to = in_plant or not asks_itself and (tid == "T1105" or tactic in _DONE_TO)
     if outside and beyond:  # two networks in public numbers: the capture was taken at the one who is hit
         (beyond if done_to else outside).clear()
     calls_out = tactic in _CALLS_OUT or asks_itself
@@ -173,14 +186,16 @@ def _accused(tid: str, tactic: str, rank: int, in_plant: bool, senders: list[str
         if host in beyond or refused:
             continue
         if done_to:
-            roles[host] = ATTACKED if in_plant or tactic in _BREAKS_IN else INFECTED
+            runs = tactic == "TA0002" or tid.split(".")[0] in _RUNS_THERE
+            roles[host] = INFECTED if runs and not in_plant and tactic not in _BREAKS_IN else ATTACKED
         elif calls_out:  # told by what came back; inside the network either end may be the one that obeys
-            roles[host] = INFECTED
+            if not (tid.startswith(_BY_NAME) and set(senders) - outside):  # but a resolver only answers
+                roles[host] = INFECTED
         elif tactic == _CREDENTIAL_ACCESS and rank >= _CRITICAL:  # a logon was accepted in the end
             roles[host] = ATTACKED
     for host in senders:
         if host not in outside:
-            roles[host] = INFECTED if calls_out and not done_to else ATTACKER
+            roles[host] = INFECTED if calls_out and not done_to or tid.startswith("T1566") else ATTACKER
     return roles
 
 
@@ -191,13 +206,16 @@ def _signs(rows: Iterable[dict[str, object]]) -> dict[str, list[Sign]]:
     for row in rows:
         rank, tag = severity_rank(row.get("severity")), str(row.get("attack") or "")
         known = technique(tag.split()[0].strip(";,")) if tag else None
-        if known is None or known.id in OPENINGS or rank < _MEDIUM or row["summary"] in _DOER_UNKNOWN:
+        if known is None or known.id in OPENINGS or rank < _MEDIUM or row["summary"] in DOER_UNKNOWN:
             continue
         senders, receivers = _ends(row, "src", "top_sources"), _ends(row, "dst", "top_destinations")
         tactic, source = known.tactic_ids[0], str(row.get("source", ""))
         in_plant = known.framework == "ics" or source in _ot_reports()
         refused = str(row["summary"]).endswith("refused")
-        for host, role in _accused(known.id, tactic, rank, in_plant, senders, receivers, refused).items():
+        roles = _accused(known.id, tactic, rank, in_plant, senders, receivers, refused, source)
+        if row["summary"] in OBEYS:
+            roles = {host: INFECTED if host in senders else ATTACKER for host in [*senders, *receivers] if host in senders or host in roles}
+        for host, role in roles.items():
             peers = [other for other in (receivers if host in senders else senders) if other != host]
             found[host].append(Sign(
                 ts=safe_float(row.get("ts")) or None, severity=str(row["severity"]), title=str(row["summary"]), detail=str(row.get("details") or ""),
@@ -224,6 +242,14 @@ def _assess(signs: dict[str, list[Sign]], names: dict[str, str], controllers: It
             is_public_ip(host.ip), -severity_rank(host.severity), not host.is_domain_controller, -len({sign.title for sign in host.accusing}),
             host.first_seen or float("inf"), host.ip))
     return listed, single
+
+
+def judged_hosts(
+    rows: Iterable[dict[str, object]], names: dict[str, str], controllers: Iterable[str],
+) -> tuple[list[CompromisedHost], list[CompromisedHost]]:
+    """The hosts that the findings of --threats make look infected, attacked or
+    attacking, and those that a lone sign speaks against."""
+    return _assess(_signs(rows), names, controllers)
 
 
 def judge(rows: Iterable[dict[str, object]], ip: str, name: str = "") -> Optional[CompromisedHost]:
@@ -324,7 +350,7 @@ def analyze_compromised(
     inside = frozenset(ip for ip in there if not is_public_ip(ip)) or frozenset(there)
     names = {ip: found[0] for ip, found in hosts.ip_hostnames.items() if found}
     names.update({ip: name for ip, name in threats.domain_controllers.items() if name and ip not in names})
-    listed, single = _assess(_signs(threats.detections), names, threats.domain_controllers)
+    listed, single = judged_hosts(threats.detections, names, threats.domain_controllers)
     return CompromiseSummary(
         path=path,
         host_count=len(inside),

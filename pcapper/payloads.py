@@ -291,6 +291,8 @@ def _without_ports(pkt: object) -> Optional[tuple[str, str, str, bytes]]:
         ether, l3, _l4 = pkt.headers()
         if l3 is None and ether not in (None, UNSUPPORTED) and ether[0] is not UNSUPPORTED:
             return data[6:12].hex(":"), data[:6].hex(":"), ethertype_name(ether[0]), data[ether[1] if ether[1] > 0 else 14 :]
+        if l3 is None and ether is None and linktype in WLAN_LINKTYPES:
+            return "", "", "Wi-Fi", data
         pkt = pkt.materialize()
     ip, layer = None, pkt
     while layer:

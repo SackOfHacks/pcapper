@@ -215,6 +215,16 @@ def test_the_same_page_on_many_hosts_is_one_finding(tmp_path) -> None:
     assert len(finding["top_destinations"]) == 6 and "dst" not in finding  # type: ignore[arg-type]
 
 
+def test_a_page_that_reloads_itself(tmp_path) -> None:
+    """Its parts come from several hosts of the site, at the same moments."""
+    parts = [(f"93.184.{i}.34", f"GET /{name} HTTP/1.1\r\nHost: {host}.example.org\r\n\r\n".encode())
+             for i, (host, name) in enumerate((("www", "scores"), ("img", "logo.gif")))]
+    page = [_checkins(server, request=request, start=T0 + i, sport=50_000 + 100 * i) for i, (server, request) in enumerate(parts)]
+    together = _found(tmp_path, page[0] + page[1])
+    assert [one.severity for one in together.beacons] == ["low", "low"] and "page that reloads itself" in together.beacons[0].reasons[0]
+    assert [severity for severity, _title in _graded(_found(tmp_path, page[0], "alone.pcap"))] == ["warning"]
+
+
 @pytest.mark.parametrize("client,server,port,severity,expected", [
     (HOST, PEER, 502, "info", "Modbus polling"), (HOST, PUBLIC, 502, "high", ""), (PUBLIC, HOST, 502, "high", ""),
     ("141.81.0.10", "141.81.0.86", 502, "info", "Modbus polling"),  # public addresses inside one plant
@@ -232,6 +242,12 @@ def test_an_update_service_is_expected(tmp_path) -> None:
     request = b"GET /check HTTP/1.1\r\nHost: ctldl.windowsupdate.com\r\n\r\n"
     summary = _found(tmp_path, _checkins(request=request))
     assert summary.beacons[0].expected == "software vendor or cloud service" and summary.detections == []
+
+
+def test_an_address_of_apple_needs_no_name(tmp_path) -> None:
+    summary = _found(tmp_path, _checkins("17.248.242.50", 443, b"made-up bytes"))
+    assert summary.beacons[0].expected == "software vendor or cloud service" and summary.detections == []
+    assert _found(tmp_path, _checkins("45.125.66.32", 443, b"made-up bytes"), name="other.pcap").detections
 
 
 def test_a_plant_management_product_is_low_unless_strict(tmp_path) -> None:

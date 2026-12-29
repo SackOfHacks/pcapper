@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric import dsa, ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from .pcap_cache import PcapMeta
 from .tls_wire import OtherTalk, TlsSession, analyze_tls_sessions
@@ -163,10 +163,11 @@ def _key_of(certificate: x509.Certificate) -> Tuple[str, int]:
         key = certificate.public_key()
     except Exception:  # noqa: BLE001 — a key cryptography does not know
         return "unknown", 0
-    for kind, name in ((rsa.RSAPublicKey, "RSA"), (ec.EllipticCurvePublicKey, "EC"), (dsa.DSAPublicKey, "DSA")):
+    for kind, name in ((rsa.RSAPublicKey, "RSA"), (ec.EllipticCurvePublicKey, "EC")):
         if isinstance(key, kind):
             return name, key.key_size
-    return type(key).__name__.strip("_").replace("PublicKey", ""), 0
+    # By its name: cryptography is about to drop DSA and warns whoever mentions the class.
+    return type(key).__name__.strip("_").replace("PublicKey", ""), int(getattr(key, "key_size", 0) or 0)
 
 
 @functools.lru_cache(maxsize=2048)

@@ -68,7 +68,7 @@ def render_rpc_summary(summary: RpcSummary) -> str:
     rep.chain(
         (f"--timeline -ip {host}", "what it did before and after") if host and material else None,
         ("--smb", "the shares and files of the same sessions") if over_smb or made_services else None,
-        ("--wmic", "what the calls of WMI did") if summary.wmi_calls else None,
+        ("--wmi", "what the calls of WMI did") if summary.wmi_calls else None,
         ("--creds", "the logons, and what they give away") if any(talk.accounts for talk in summary.talks) else None,
         ("--scan", "whether the same client asked many hosts") if any(act.what == "Services listed" for act in summary.acts) else None,
     )

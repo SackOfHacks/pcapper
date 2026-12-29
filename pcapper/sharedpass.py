@@ -654,11 +654,22 @@ def restore_view(path: Path, saved: tuple) -> None:
         pcap_cache._FORCED_VIEW_SERIALS[key] = serial
 
 
+# The last plans, by the memo keys of their roots: the progress bar and the run
+# ask for the same one, and a dry run of --overview takes a third of a second.
+_PLANS: "collections.OrderedDict[tuple, Plan]" = collections.OrderedDict()
+_MOST_PLANS = 8
+
+
 def discover(path: Path, roots: list[tuple[Callable, tuple, dict]]) -> Plan:
     """Every memoised call ``roots`` make, found by running them over an
     empty packet view (nothing is read from disk, nothing is memoised). A
     packet view already set for the capture (one held in memory) is put back
     before the calls are keyed, so the keys are the ones the real calls use."""
+    # The keys hold all that a plan depends on: the capture, its packet view,
+    # the port overrides, the arguments.
+    asked = tuple(utils._memo_key(func, path, args, kwargs) for func, args, kwargs in roots)
+    if None not in asked and asked in _PLANS:
+        return _PLANS[asked]
     recorder = _Recorder()
     saved = saved_view(path)
     pcap_cache.set_forced_packet_view(path, [], None)
@@ -721,6 +732,10 @@ def discover(path: Path, roots: list[tuple[Callable, tuple, dict]]) -> Plan:
         _level(i)
     plan.levels = levels
     plan.children = children
+    if asked and None not in asked:
+        _PLANS[asked] = plan
+        if len(_PLANS) > _MOST_PLANS:
+            _PLANS.popitem(last=False)
     return plan
 
 
@@ -937,28 +952,24 @@ def _grow_pipe(fd: int) -> None:
         pass
 
 
-# What an analysis costs, relative to the others: CPU seconds per 250,000
-# packets of an IT capture (maccdc2010, --overview, each analysis alone in a
-# process over the packets in memory). The order matters, not the values:
-# it decides which analyses share a worker. Analyses not listed cost
-# _DEFAULT_COST.
+# What an analysis costs, relative to the others: its share of the CPU time of
+# --overview, without what it asks other analyses for, as a mean over seven
+# captures (mail and web, SMB, Modbus, S7, a scan), the median set to 3. The
+# order matters, not the values: it decides which analyses share a worker.
+# Analyses not listed cost _DEFAULT_COST.
 _COSTS: dict[str, float] = {
-    "hostname": 35.5, "analyzer": 20.5, "protocols": 14.3, "scan": 14.0, "ips": 13.8,
-    "threats": 11.8, "routing": 11.8, "beacon": 11.4, "malware": 11.2, "services": 10.8,
-    "files": 9.5, "tls": 9.5, "certificates": 9.3, "rdp": 8.9, "vnc": 8.5, "ftp": 8.4, "dnp3": 8.4,
-    "tcp": 7.8, "voip": 7.7, "vpn": 7.7, "ctf": 7.7, "winrm": 7.7, "remote_access": 7.3,
-    "netbios": 7.2, "ssh": 7.0, "ldap": 6.9, "syslog": 6.7, "powershell": 6.6,
-    "obfuscation": 6.5, "wmic": 6.4, "exfil": 6.3, "encrypted_dns": 6.2, "rpc": 6.0, "aim": 5.9,
-    "telnet": 5.8, "enip": 5.7, "cip": 5.7, "modbus": 5.6, "kerberos": 5.5, "dns": 5.3,
-    "powerlink": 5.2, "creds": 5.0, "carving": 4.9, "email": 4.7, "profinet": 4.5,
-    "synchrophasor": 4.0, "snmp": 3.7, "goose": 3.5, "icmp": 3.5, "nfs": 3.3, "lldp_dcp": 3.2,
-    "genisys": 3.2, "modicon": 3.1, "df1": 3.1, "opc": 3.0, "ads": 3.0, "c1222": 3.0, "hart": 3.0,
-    "iccp": 3.0, "knx": 3.0, "ntlm": 3.0, "ptp": 3.0, "xgt": 3.0, "dlms": 3.0, "fins": 3.0,
-    "pccc": 3.0, "rocplus": 3.0, "codesys": 2.9, "iec104": 2.9, "pcworx": 2.9, "s7": 2.9,
-    "coap": 2.9, "crimson": 2.9, "lontalk": 2.9, "melsec": 2.9, "mms": 2.9, "mqtt": 2.9,
-    "srtp": 2.9, "bsap": 2.8, "bacnet": 2.8, "safety": 2.8, "iec101_103": 2.8, "niagara": 2.8, "prconos": 2.8,
-    "yokogawa": 2.8, "csp": 2.8, "honeywell": 2.8, "opc_classic": 2.5, "http": 2.3, "smb": 2.3,
-    "udp": 2.2, "arp": 2.2, "dhcp": 2.2, "quic": 2.1, "ethercat": 2.0, "sv": 1.8,
+    "creds": 22.5, "secrets": 19.8, "ips": 13.4, "files": 12.9, "command_lines": 12.4, "analyzer": 12.0, "hostname": 11.4, "health": 10.6,
+    "carving": 9.3, "ctf": 9.0, "protocols": 9.0, "http": 8.2, "s7": 7.0, "webrequests": 6.9, "beacon": 6.8, "http2": 6.8, "threats": 6.8,
+    "rocplus": 6.1, "modbus": 5.8, "smb": 5.5, "email": 5.4, "tls_wire": 5.4, "data_flows": 5.0, "genisys": 5.0, "iec101_103": 5.0,
+    "modicon": 5.0, "rpc": 5.0, "services": 5.0, "tcp": 5.0, "scan": 4.9, "telnet": 4.9, "df1": 4.8, "vnc": 4.8, "dnp3": 4.6, "ftp": 4.6,
+    "opc_classic": 4.6, "rdp": 4.6, "ssh": 4.6, "xgt": 4.6, "vpn": 4.3, "mms": 3.7, "socks": 3.5, "iccp": 3.4, "arp": 3.3, "powerlink": 3.3,
+    "profinet": 3.3, "remote_access": 3.2, "dns": 3.1, "bsap": 3.0, "c1222": 3.0, "cip": 3.0, "coap": 3.0, "hart": 3.0, "knx": 3.0, "ldap": 3.0,
+    "mqtt": 3.0, "pccc": 3.0, "prconos": 3.0, "synchrophasor": 3.0, "udp": 3.0, "voip": 3.0, "dlms": 2.9, "ethercat": 2.9, "honeywell": 2.9,
+    "nfs": 2.9, "bacnet": 2.8, "goose": 2.8, "iec104": 2.8, "lontalk": 2.8, "netbios": 2.8, "pcworx": 2.8, "syslog": 2.8, "teamviewer": 2.8,
+    "csp": 2.7, "encrypted_dns": 2.7, "logon_tokens": 2.7, "niagara": 2.7, "opc": 2.7, "ptp": 2.7, "yokogawa": 2.7, "ads": 2.6, "crimson": 2.6,
+    "dhcp": 2.6, "kerberos": 2.6, "srtp": 2.6, "ssdp": 2.6, "aim": 2.5, "fins": 2.5, "ntp": 2.5, "quic": 2.5, "safety": 2.5, "snmp": 2.5,
+    "winrm": 2.5, "codesys": 2.4, "icmp": 2.4, "melsec": 2.4, "routing": 1.8, "sv": 1.8, "lldp_dcp": 1.1, "vlan": 1.1, "wlan": 0.8, "exfil": 0.5,
+    "malware": 0.5, "certificates": 0.5, "enip": 0.5, "ntlm": 0.5, "obfuscation": 0.5, "powershell": 0.5, "tls": 0.5, "wmi": 0.5,
 }
 _DEFAULT_COST = 4.0
 # A worker reading from disk dissects every packet with scapy once if any
@@ -1557,6 +1568,22 @@ def run_plan(
         if utils._call_accepts_kwarg(func, "show_status"):
             kwargs["show_status"] = show_status
         func(path, *call_args, **kwargs)
+        return True
+    from . import workers
+
+    if (count := workers.count_for(path, plan)) > 1:  # no fork: they are started afresh
+        try:
+            workers.run(path, plan, count, show_status=show_status)
+        except Exception as exc:  # noqa: BLE001 - fall back to one process
+            sys.stderr.write(f"Worker processes failed ({type(exc).__name__}: {exc}); continuing in one process.\n")
+        prefetch(path, plan.calls, show_status=show_status)  # what is missing, in one read
+        # What puts the results together, without planning it once more.
+        saved_hook, utils._FAN_OUT_HOOK = utils._FAN_OUT_HOOK, None
+        try:
+            for call in plan.calls:
+                _call_quietly(path, call)
+        finally:
+            utils._FAN_OUT_HOOK = saved_hook
         return True
     jobs = (
         1 if _JOBS is None and _looks_up(plan)

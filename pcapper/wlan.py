@@ -171,6 +171,47 @@ def _frame_start(raw: bytes, linktype: int) -> _Start:
     return _Start(length, len(raw), None, False) if 8 <= length < len(raw) else _BROKEN
 
 
+# Bytes in front of the elements of a management frame, by its subtype.
+_BEFORE_ELEMENTS = {0x00: 4, 0x10: 6, 0x20: 10, 0x30: 6, 0x40: 0, 0x50: 12, 0x80: 12, 0xA0: 2, 0xB0: 6, 0xC0: 2}
+
+
+def frame_shape(raw: bytes, linktype: int) -> Optional[tuple]:
+    """All that scapy's layers of a frame without a packet in it depend on: the
+    form of the card's header, its kind and flags, how it is encrypted, which
+    elements it has. Frames of one shape need to be dissected once. None where
+    that can't be said."""
+    start = _frame_start(raw, linktype)
+    at, end = start.at, start.end
+    if at < 0 or at + 10 > end or start.padded:
+        return None
+    kind, flags = raw[at], raw[at + 1]
+    words = min(8, at)  # which fields the header has; a set highest bit says that one more word follows
+    while linktype == 127 and words < at and raw[words - 1] & 0x80:
+        words += 4
+    shape = (linktype, raw[:words], kind, flags & 0xC3, len(raw) - end, min(end - at, 64))
+    if kind >> 2 & 3 == 2:
+        if not flags & 0x40:
+            return shape
+        body = at + (30 if flags & 3 == 3 else 24) + ((2 + (4 if flags & 0x80 else 0)) if kind & 0x80 else 0)
+        first = raw[body : body + 4]
+        if len(first) < 4:
+            return None
+        return (*shape, end - body >= 8, first[3] & 0x20, first[1] == (first[0] | 0x20) & 0x7F, first[2] == 0)
+    if kind >> 2 & 3:  # a control frame; the few of the fourth kind have elements in a place of their own
+        return shape if kind >> 2 & 3 == 1 and not flags & 0x40 else None
+    before = _BEFORE_ELEMENTS.get(kind)
+    if before is None or flags & 0x40:
+        return None
+    at += 24 + before
+    elements = []
+    while at + 2 <= end:
+        size = raw[at + 1]
+        # The name of a network and what a maker adds in its own form don't matter, but for the maker's number.
+        elements.append((raw[at], 0 if raw[at] == 0 else size, raw[at + 2 : at + 26] if raw[at] in (48, 221) else b""))
+        at += 2 + size
+    return (*shape[:-1], tuple(elements)) if at == end else None
+
+
 def _elements(data: bytes) -> List[Tuple[int, bytes]]:
     out, at = [], 0
     while at + 2 <= len(data):

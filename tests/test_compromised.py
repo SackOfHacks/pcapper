@@ -68,7 +68,7 @@ def test_who_lends_an_address_to_somebody_in_between_is_innocent() -> None:
     """A forged segment comes under its victim's address, and a name server
     didn't give the second, forged answer."""
     code = "\n".join(path.read_text(encoding="utf-8") for path in Path(compromised.__file__).parent.glob("*.py") if path.name != "compromised.py")
-    for title in compromised._DOER_UNKNOWN:
+    for title in compromised.DOER_UNKNOWN:
         assert f'"{title}"' in code, "a finding of another name"
         assert _roles(_row("T1557", HOST, PEER, title=title)) == {}
     assert _roles(_row("T1557", HOST, PEER, title="Gateway role taken over")) == {HOST: {ATTACKER}}
@@ -96,6 +96,24 @@ def test_work_on_controllers_accuses_nobody_by_itself() -> None:
     assert _roles({**engineer, "src": OUTSIDE}) == {PEER: {ATTACKED}}  # from the internet
     assert _roles({**engineer, "attack": "T1571"}) == {HOST: {""}}  # an OT protocol on another port is no channel of an intruder
     assert _changers([engineer]) == {HOST: [PEER]}
+
+
+def test_a_changed_host_is_attacked_and_one_where_something_runs_infected() -> None:
+    for attack, role in (("T1098", ATTACKED), ("T1207", ATTACKED), ("T1685.005", ATTACKED), ("T1112", ATTACKED), ("T1543.003", INFECTED), ("T1047", INFECTED),
+                         ("T1569.002", INFECTED), ("T1546.003", INFECTED), ("T1570", ATTACKED)):
+        assert _roles(_row(attack, PEER, HOST)) == {PEER: {ATTACKER}, HOST: {role}}, attack
+
+
+def test_a_resolver_only_answers_and_a_host_that_sends_spam_is_infected() -> None:
+    assert _roles(_row("T1071.004", HOST, PEER)) == {HOST: {INFECTED}} == _roles(_row("T1568", HOST, PEER))
+    assert _roles(_row("T1071.004", OUTSIDE, HOST)) == {HOST: {INFECTED}}  # told by the answer
+    assert _roles(_row("T1566", HOST, OUTSIDE)) == {HOST: {INFECTED}}
+
+
+def test_a_program_that_fetches_something_speaks_against_its_own_host() -> None:
+    for attack in ("T1059.001", "T1197", "T1105"):
+        assert _roles(_row(attack, HOST, OUTSIDE)) == {HOST: {INFECTED}}, attack
+    assert _roles({**_row("T1059.001", HOST, OUTSIDE), "source": "Commands"}) == {HOST: {ATTACKER}}  # a command that it sends there
 
 
 def test_weaknesses_and_small_findings_say_nothing() -> None:

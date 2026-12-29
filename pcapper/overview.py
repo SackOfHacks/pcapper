@@ -1,22 +1,28 @@
 """What a capture holds and where to start (``--overview``).
 
-The entry point to all other reports: what kind of network it is, the findings
-of every report with the worst first, the hosts they name with their part in
-the traffic, and the protocols with the report that shows each."""
+The entry point to all other reports: what happened, in order of time
+(:mod:`pcapper.story`), the findings of every report with the worst first, the
+hosts they name with their part in the traffic, and the protocols with the
+report that shows each."""
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from .coloring import severity_rank
+from .data_flows import DataTalk, analyze_data_flows, is_unknown, service_of
 from .enip import analyze_enip
 from .ips import IpSummary, analyze_ips, host_role, merge_ips_summaries
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
 from .protocols import ProtocolSummary, analyze_protocols, merge_protocols_summaries
+from .rpc import analyze_rpc
+from .smb import analyze_smb
+from .story import Spoken, Story, tell
 from .threats import ThreatSummary, analyze_threats, hosts_of, merge_threats_summaries
 from .utils import call_with_packet_view, fan_out, is_public_ip, is_unicast_host_ip, memoize_analysis
 
@@ -42,6 +48,7 @@ class OverviewSummary:
     threats: ThreatSummary
     protocols: ProtocolSummary
     hosts: list[OverviewHost]  # those the worst findings name first, then by volume
+    story: Story = field(default_factory=Story)  # what happened, by time
     internal_host_count: int = 0
     public_host_count: int = 0
     silent_count: int = 0  # addresses that were asked and never sent anything
@@ -53,6 +60,8 @@ class OverviewSummary:
     # What a merge of several captures starts from.
     ips: Optional[IpSummary] = field(default=None, repr=False, compare=False, metadata={"export": False})
     products: dict[str, str] = field(default_factory=dict, repr=False, compare=False, metadata={"export": False})
+    unread: dict[str, tuple[int, int]] = field(default_factory=dict)  # kind of message -> how many are sealed, and of how many
+    spoken: Spoken = field(default_factory=dict, repr=False, compare=False, metadata={"export": False})
 
     @property
     def ot_protocols(self) -> dict[str, int]:
@@ -69,7 +78,28 @@ def _accused(rows: Iterable[dict[str, object]]) -> dict[str, dict[str, int]]:
     return {host: {severity: len(titles) for severity, titles in found.items()} for host, found in named.items()}
 
 
-def _overview(threats: ThreatSummary, ips: IpSummary, protocols: ProtocolSummary, products: dict[str, str]) -> OverviewSummary:
+_TRANSFERS = {(True, 21): "FTP", (False, 69): "TFTP"}  # begun on one port, carried over any other
+
+
+def _spoken(protocols: ProtocolSummary, flows: Iterable[DataTalk]) -> Spoken:
+    """The protocol of the conversations that --protocols knows by their ports
+    alone: calls, which their data shows, and the transfers of FTP and TFTP."""
+    flows = list(flows)
+    begun = {(frozenset((flow.client, flow.server)), flow.tcp): name for flow in flows if (name := _TRANSFERS.get((flow.tcp, flow.port)))}
+    sizes: dict[tuple[frozenset[str], str], Counter[str]] = {
+        (frozenset((talk.src, talk.dst)), talk.protocol): Counter() for talk in protocols.conversations if talk.protocol in ("TCP", "UDP")}
+    for flow in flows:
+        ends = frozenset((flow.client, flow.server))
+        found, name = sizes.get((ends, "TCP" if flow.tcp else "UDP")), service_of(flow)
+        if found is not None:
+            found[begun.get((ends, flow.tcp), "") if is_unknown(name) else name.partition(" on port ")[0]] += flow.sent + flow.received
+    return {key: name for key, found in sizes.items() for name, _size in found.most_common(1) if name}
+
+
+def _overview(
+    threats: ThreatSummary, ips: IpSummary, protocols: ProtocolSummary, products: dict[str, str], unread: dict[str, tuple[int, int]],
+    spoken: Spoken,
+) -> OverviewSummary:
     accused = _accused(threats.detections)
     hosts = []
     silent = 0
@@ -105,6 +135,7 @@ def _overview(threats: ThreatSummary, ips: IpSummary, protocols: ProtocolSummary
         threats=threats,
         protocols=protocols,
         hosts=hosts,
+        story=tell(threats.detections, threats.domain_controllers, threats.ot_protocol_counts, ips, protocols, unread, spoken),
         internal_host_count=sum(host.side == "internal" for host in hosts),
         public_host_count=sum(host.side == "public" for host in hosts),
         silent_count=silent,
@@ -116,6 +147,8 @@ def _overview(threats: ThreatSummary, ips: IpSummary, protocols: ProtocolSummary
             error for error in ips.errors if not any(error in known for known in threats.errors))])),
         ips=ips,
         products=products,
+        unread=unread,
+        spoken=spoken,
     )
 
 
@@ -140,18 +173,28 @@ def analyze_overview(
     for device in getattr(enip, "identities", None) or []:
         if device.product_name and not device.place:  # not a module behind the address
             products.setdefault(device.src_ip, f"{device.product_name} ({device.vendor_name})")
-    return _overview(threats, ips, protocols, products)
+    rpc, smb = (call_with_packet_view(analyze, path, **view) for analyze in (analyze_rpc, analyze_smb))
+    unread = {what: (sealed, count) for what, sealed, count in (
+        ("RPC calls", rpc.sealed_count, rpc.call_count), ("SMB messages", smb.encrypted_packets, sum(smb.commands.values()))) if sealed}
+    flows = call_with_packet_view(analyze_data_flows, path, **view)
+    return _overview(threats, ips, protocols, products, unread, _spoken(protocols, flows.talks))
 
 
 def merge_overview_summaries(summaries: Iterable[OverviewSummary]) -> OverviewSummary:
     items = list(summaries)
     products: dict[str, str] = {}
+    unread: dict[str, tuple[int, int]] = {}
     for item in items:
         for address, product in item.products.items():
             products.setdefault(address, product)
+        for what, (sealed, count) in item.unread.items():
+            before = unread.get(what, (0, 0))
+            unread[what] = before[0] + sealed, before[1] + count
     return _overview(
         merge_threats_summaries([item.threats for item in items]),
         merge_ips_summaries([item.ips for item in items if item.ips is not None]),
         merge_protocols_summaries([item.protocols for item in items]),
         products,
+        unread,
+        {key: name for item in reversed(items) for key, name in item.spoken.items()},
     )

@@ -140,4 +140,4 @@ from .vpn import render_vpn_summary
 from .webrequests import render_webrequests_summary
 from .winrm import render_winrm_summary
 from .wlan import render_wlan_summary
-from .wmic import render_wmic_summary
+from .wmi import render_wmi_summary

@@ -79,6 +79,19 @@ def test_an_upgrade_from_http1(tmp_path: Path) -> None:
     assert summary.connections[0].began == "upgrade from HTTP/1.1"
 
 
+@pytest.mark.parametrize("size", [1, 5, 11, 24, 40])
+def test_a_beginning_in_pieces_and_late(tmp_path: Path, size: int) -> None:
+    """What was looked through once isn't looked through again, but for a
+    beginning that a segment cuts."""
+    asked = b"GET /start HTTP/1.1\r\nHost: app.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nUser-Agent: x\r\n\r\n"
+    switched = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+    before = [("c", b"GET /old HTTP/1.1\r\nHost: app.example\r\n\r\n"), ("d", b"HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n" + b"x" * 20_000)]
+    client, server = asked + PREFACE + _frame(4, 0, 0, b"") + _ask(3, "/next"), switched + _frame(4, 0, 0, b"") + _answer(1) + _answer(3, "404")
+    said = before + [("c", client[at : at + size]) for at in range(0, len(client), size)] + [("d", server[at : at + size]) for at in range(0, len(server), size)]
+    summary = _read(save(tmp_path, tcp(80, said)))
+    assert summary.connections[0].began == "upgrade from HTTP/1.1" and [row[1:3] for row in _rows(summary)] == [("app.example", "/start"), ("app.example", "/next")]
+
+
 def test_words_in_a_body_are_no_http2(tmp_path: Path) -> None:
     path = save(tmp_path,
                 tcp(80, [("c", b"POST /notes HTTP/1.1\r\nHost: a\r\n\r\nplanning the h2c rollout, Upgrade: h2c"), ("d", b"HTTP/1.1 200 OK\r\n\r\n")]))

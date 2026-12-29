@@ -1,11 +1,14 @@
-"""``--overview``: what the capture is, what stands out in it, the hosts to look
-at first and the protocols with the report that shows each. ``-v`` lists every
-finding, host and protocol."""
+"""``--overview``: what the capture is, what happened in it by time, what stands
+out, the hosts to look at first and the protocols with the report that shows
+each. ``-v`` lists every step, finding, host and protocol."""
 
 from __future__ import annotations
 
+import textwrap
+
 from ..coloring import severity_rank
 from ..overview import OverviewHost, OverviewSummary
+from ..story import Step, Story
 from ..threats import flag_of, hosts_of
 from . import _style as st
 from .protocols import protocol_table, shown_by
@@ -13,6 +16,7 @@ from .threats import controllers_named, told_by
 
 _IOT = frozenset({"MQTT", "CoAP"})  # used in offices and homes too
 _SHOWN_FINDINGS = 8
+_SHOWN_STEPS = 8
 
 
 def _kind(summary: OverviewSummary) -> str:
@@ -33,11 +37,58 @@ def _role(host: OverviewHost) -> str:
     return st.join([host.side if host.side == "public" else "", host.role if host.role != "-" else ""], " ") or "-"
 
 
+def _brief(text: str, room: int = 70) -> str:
+    """The beginning of a detail, cut where a part of it ends."""
+    if len(text) <= room:
+        return text
+    begun = text[:room]
+    if " (" in begun and begun.rindex(" (") > begun.rfind(")"):
+        return begun[: begun.rindex(" (")].rstrip(",:")
+    at = max(begun.rfind(mark) for mark in (", ", ": ", " ("))
+    return begun[:at] if at >= 20 else st.cut(text, room)
+
+
+def _step(step: Step, when: str) -> list[str]:
+    """``12:54:41Z  a got a file from b: executable received from a public host, 8.exe``;
+    of several findings the first has its detail behind it in brackets."""
+    first, *others = step.what or ("",)
+    alone = not [text for text in others if text != "no answer captured"]
+    detail = step.detail if st.verbose() else _brief(step.detail, 70 if alone else 45)
+    if detail:
+        first = f"{first}, {detail}" if alone else f"{first} ({detail})"
+    room = st.LINE_WIDTH - len(when) - 4
+    said = st.plain(f"{step.text}: {', '.join([first, *others])}" if first else step.text)
+    head, *more = textwrap.wrap(said, room, break_long_words=False, break_on_hyphens=False) or [""]
+    paint = st.bad if st.sev_rank(step.severity) >= 3 else st.caution
+    return [f"  {paint(when)}  {head}", *(" " * (len(when) + 4) + line for line in more)]
+
+
+def _story(story: Story, days: int) -> list[str]:
+    """The setting, the steps with their times, and what it comes to. The
+    default view keeps the gravest steps."""
+    steps = list(story.steps)
+    if not st.verbose() and len(steps) > _SHOWN_STEPS:
+        kept = {id(step) for step in sorted(steps, key=lambda step: -st.sev_rank(step.severity))[:_SHOWN_STEPS]}
+        steps = [step for step in steps if id(step) in kept]
+    # The day stands in the headline; here only when there are several.
+    times = [st.ts(step.ts) if step.ts else "" for step in steps]
+    times = [when if days > 1 or st.verbose() else when.partition("T")[2] for when in times]
+    width = max(map(len, times), default=0)
+    lines = [f"  {line}" for text in story.setting for line in textwrap.wrap(text, st.LINE_WIDTH - 2, break_long_words=False, break_on_hyphens=False)]
+    for step, when in zip(steps, times):
+        lines += _step(step, when.ljust(width))
+    if len(steps) < len(story.steps):
+        lines.append(st.more(len(story.steps) - len(steps), "step"))
+    return lines + [f"  {line}" for text in story.ending
+                    for line in textwrap.wrap(text, st.LINE_WIDTH - 2, break_long_words=False, break_on_hyphens=False)]
+
+
 def _hosts(summary: OverviewSummary) -> list[str]:
     detail = st.verbose()
     return st.table(
         ["Host", "Findings", "Role", "Name", "System", "Serves", "Sent", "Received"] + (["First", "Last"] if detail else []),
-        [[host.address, _findings_cell(host), _role(host), (", ".join(host.names) if detail else "".join(host.names[:1])) or "-", host.system or "-", st.listing(host.serves, 4) or "-",
+        [[host.address, _findings_cell(host), _role(host), (", ".join(host.names) if detail else "".join(host.names[:1])) or "-",
+          host.system or "-", st.listing(host.serves, 4) or "-",
           st.size(host.sent_bytes), st.size(host.received_bytes)]
          + ([st.ts(host.first_seen), st.ts(host.last_seen)] if detail else []) for host in summary.hosts],
         align="llllllrrll", max_rows=st.DEFAULT_ROWS, widths=(None, None, None, 34, 28, 22), noun="host",
@@ -72,6 +123,8 @@ def render_overview_summary(summary: OverviewSummary) -> str:
     if controllers:
         rep.note("DC", f"domain controller {controllers}")
     rep.errors(summary.errors)
+    days = len({st.ts(ts)[:10] for ts in (summary.first_seen, summary.last_seen) if ts})
+    rep.section("What happened", _story(summary.story, days))
     worth = st.finding_count(found for found in findings if severity_rank(found.severity) >= 2)
     rep.findings(findings, keep_order=True, max_groups=min(worth, _SHOWN_FINDINGS) or _SHOWN_FINDINGS, more_hint="--threats")
     rep.section("Hosts to look at" if any(host.finding_counts for host in summary.hosts) else "Hosts", _hosts(summary))

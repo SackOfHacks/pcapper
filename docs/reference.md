@@ -159,7 +159,8 @@ flags can be combined, and the capture is read once for all of them.
 | `--webrequests` | Web requests with their answers: an overview, or with -ip those of one host in full (-host: headers and body; filters: -post, -high, -search). |
 | `--winrm` | WinRM: sessions with account, client, server and outcome, and commands where they are in clear. |
 | `--wlan` | Wi-Fi: networks and their protection, stations, handshakes, refused logons, deauthentication, twins of an access point. |
-| `--wmic` | WMI: processes started on other computers with their command and result, what else was called, written or asked for. |
+| `--wmi` | WMI: programs started on other computers with command, result and what followed; services, registry, event subscriptions; what was asked for (also --wmic). |
+| `--wmic` | Same as --wmi. |
 | `--tlsm` | Same as --tls. |
 
 ### Plant reports
@@ -223,9 +224,16 @@ flags can be combined, and the capture is read once for all of them.
 
 What isn't obvious from the report itself:
 
-**`--overview`** is the place to start: what kind of capture it is, its hosts with their roles, the gravest findings, and which report to open next.
+**`--overview`** is the place to start: what kind of capture it is, what happened in it, the gravest findings, its hosts with their roles, and which report
+to open next. "What happened" goes by time. Each step is one or more findings of MEDIUM or worse that say that somebody did something, in the words of the
+report that proved them; the verb says who did it to whom, and nothing about intent: an administrator "runs something on" a computer as an intruder does. The
+default view keeps the eight gravest steps, `-v` all. Which hosts look infected, attacked or like the attacker is judged as `--compromised` judges it. Without
+a finding it says so, and that this doesn't prove that nothing happened.
 
 **`--threats`** has the findings of all reports, worst first; within a grade, what touches a domain controller comes first.
+
+**`--malware`** knows a session of Metasploit's Meterpreter by the header of its packets, over TCP or HTTP and also when the capture begins in the middle: key,
+length and kind have to fit. Who sends the answers is the controlled computer. The content is encrypted.
 
 **`--compromised`** calls a host compromised when one HIGH finding or two different MEDIUM ones accuse it, each showing an attacker's technique. It
 tells hosts apart that are *infected*, that were *attacked*, and that *attack*. A password in clear text or an open service accuses nobody.
@@ -254,6 +262,10 @@ lines that hashcat reads, where the capture holds all of it. HTTP/2 in clear tex
 
 **`--files`** names a file by its bytes, not by its name: a program called `.jpg`, one encoded in Base64 or XOR, or a script without an extension is a
 finding.
+
+**`--http`** looks at what a program tells web servers outside: the computer's own name, the output of `systeminfo`, the same data to one website after
+another, raw bytes or a single field of hex digits where a browser sends a form. Malware does that, and now and then a careless program: MEDIUM means look at it.
+A host that gets web requests back over a connection which it opened itself, and then makes them, serves somebody outside as a proxy.
 
 **`--http`, `--tls`, `--hostnames`** read messages over as many packets as they take. JA3 and JA4 are fingerprints of client programs, not proof of
 one.
@@ -312,7 +324,13 @@ those in TLS are only counted.
 **`--ssh`, `--rdp`**: a logon is encrypted, but the size and number of the server's answers show how it went. Where they don't, the report says `not
 readable`. `--telnet` and `--vnc` list what was typed, except for passwords.
 
-**`--winrm`, `--powershell`, `--wmic`** show sessions, scripts and commands, as far as they weren't sealed. An administrator's sealed session is no finding.
+**`--winrm`, `--powershell`** show sessions, scripts and commands, as far as they weren't sealed. An administrator's sealed session is no finding.
+
+**`--wmi`** reads the calls of WMI over DCOM, and requests for WMI objects over WinRM where they are in clear. Windows seals most calls today. Of a sealed one
+there remain the operation, its size and the account, and what the two hosts do next: a client that reads a file from an administrative share, which it never
+put there, and deletes it, or one with the name that Impacket's wmiexec gives, fetches the output of a program it has started. A pipe is named when the command
+names it; a connection that the computer opens within ten seconds when it was never there before. That is what came next, not proof of a cause. The client's
+process number is the one that the target's event log has as ClientProcessId.
 
 **`--rpc`** tells what a remote call did: a service, a task, the registry, accounts, replication, with account and answer. Calls that are sealed show
 only their number and size, and the report says so.
@@ -375,7 +393,8 @@ a run. What makes a run faster:
 - **Fewer packets.** `-ip`, `--bpf` and a window of time limit the work. `editcap -A/-B` and `tcpdump -r IN -w OUT 'tcp port 502'` make
   smaller files for good.
 - **More memory.** `--cache-mb 1024` lets a larger capture be held; a packet in memory takes about 6 KB, whatever its size on disk.
-- **More processes.** `--jobs N` runs the analyses side by side where processes can fork (Linux, macOS); the report stays the same.
+- **More processes.** The analyses of a long run are spread over several processes by themselves; `--jobs N` says how many, `--jobs 1` none.
+  The report stays the same.
 - **Windows of time.** `--split N` cuts the capture into N windows of equally many packets and reports on each by itself. What crosses a
   border is seen in parts.
 
@@ -626,7 +645,7 @@ Exit codes: 0 done, 1 a report or plugin failed (the others are there), 2 wrong 
 | `--decode-as SPEC` | Read a port as a protocol, like tshark -d: tcp/PORT=PROTO (tcp/10203=s7), tcp.port==PORT,PROTO, or PORT=PROTO for TCP and UDP. PROTO is a protocol flag of pcapper or a dissector name of tshark (s7, tpkt, modbus, dnp3, iec104, enip, mms, opcua, knx, xgt, roc, ads ...). Repeatable. |
 | `--no-auto-decode` | Don't look for OT protocols on other ports than their own. By default the first 50,000 packets are checked, and a port is read as a protocol when at least 60% of its payloads frame exactly as that protocol does and three or more carry content of it. Each such port is named, for its capture only. |
 | `--no-join-parts` | Read the parts of a split capture (X.pcap.part000.pcap, X.pcap.part001.pcap ...) one by one. By default parts found together are read as one capture, so nothing is cut at a border; a part named alone is always read alone. |
-| `--jobs N`, `-j N` | Run the analyses of a capture in N processes (0 = one per CPU, 1 = a single one). The report stays the same, since every analysis sees the whole capture, which is still read once; what gets faster is a run of many reports (--threats, --overview, --ot-commands ...). Default: one per usable CPU, at most 16, when the run is large enough to gain, and no more than half the free memory allows. Where processes can't fork (Windows), a single one. |
+| `--jobs N`, `-j N` | Run the analyses of a capture in N processes (0 = one per CPU, 1 = a single one). The report stays the same, since every analysis sees the whole capture, which is still read once; what gets faster is a run of many reports (--threats, --overview, --ot-commands ...). Default: one per usable CPU, at most 16, when the run is large enough to gain, and no more than half the free memory allows. On Windows, where a process takes two seconds to start, only long runs get any, at most 12. |
 | `--split N` | Read a large capture as N windows of time side by side, each with a report of its own (0 = one per CPU), as after editcap -c. What crosses the border of a window is seen in parts. Packet filters, exports, -summarize, --packet, --streams, --carve and -extract read the capture whole. |
 | `-summarize` | One report over all captures given, instead of one for each (a single dash: -summarize). |
 | `-v`, `--verbose` | Every section and every row, with evidence, exact times and the state of the work. |
@@ -793,7 +812,7 @@ $env:PCAPPER_MAX_TCP_FLOWS = 500000; pcapper big.pcap --tcp                 # Po
 | `PCAPPER_MAX_WINRM_CONNECTIONS` | 50,000 | `--winrm`: connections followed at one time |
 | `PCAPPER_MAX_WEP_IVS` | 1,000,000 | `--wlan`: WEP packets counted by their initialization vector |
 | `PCAPPER_MAX_WLAN_DEVICES` | 50,000 | `--wlan`: devices |
-| `PCAPPER_MAX_WMI_CALLS` | 5,000 | `--wmic`: calls |
+| `PCAPPER_MAX_WMI_CALLS` | 5,000 | `--wmi`: calls |
 
 **Lookups**
 

@@ -10,13 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
-try:
-    from scapy.layers.inet import TCP
-    from scapy.packet import Packet, Raw
-except ImportError:
-    TCP = Raw = None
-    Packet = object
-
 from .lite import UNSUPPORTED, LitePacket
 from .logon_tries import Try, guessing_findings
 from .pcap_cache import PcapMeta, frame_number, iter_packets
@@ -42,15 +35,16 @@ from .utils import (
     counter_inc,
     decode_payload,
     env_int,
-    extract_packet_endpoints,
     format_duration,
     memoize_analysis,
     ntlm_names,
     safe_float,
     set_add_cap,
     some,
+    transport_of,
 )
 
+_PORTS = frozenset({139, 445})
 MAX_SMB_UNIQUE = env_int("PCAPPER_MAX_SMB_UNIQUE", 50000, minimum=1)
 MAX_SMB_CONVERSATIONS = env_int("PCAPPER_MAX_SMB_CONVERSATIONS", 50000, minimum=1)
 MAX_SMB_SESSIONS = env_int("PCAPPER_MAX_SMB_SESSIONS", 20000, minimum=1)
@@ -163,6 +157,8 @@ class SmbFileOp:
     share: Optional[str] = None
     file_id: Optional[str] = None
     packet: int = 0
+    count: int = 1  # calls: all the reads, or writes, of a file while it is open are one entry
+    last_ts: float = 0.0
 
 
 @dataclass
@@ -428,31 +424,9 @@ def _says_reply(message: bytes) -> Optional[bool]:
 
 def _by_port(src: str, dst: str, src_port: int, dst_port: int) -> Tuple[str, str]:
     """(client, server) of a connection whose messages do not say."""
-    if src_port in (445, 139) and dst_port not in (445, 139):
+    if src_port in _PORTS and dst_port not in _PORTS:
         return dst, src
     return src, dst
-
-
-def _segment(tcp_layer: Any) -> Tuple[bytes, int]:
-    """A TCP segment's bytes as captured, and how many more it had on the wire
-    (a snaplen cut them off). scapy dissects 445/139 into
-    NBTSession/SMB2_Header/... and leaves in Raw only the part it could not
-    account for, so ``getlayer(Raw)`` was the SMB2 body without its headers.
-    The IP header says where the segment ends: Ethernet padding is not data."""
-    inner = tcp_layer.payload
-    payload = bytes(getattr(inner, "original", None) or b"") or bytes(inner)
-    ip = tcp_layer.underlayer
-    try:
-        if getattr(ip, "len", None) and getattr(ip, "ihl", None):
-            size = int(ip.len) - 4 * int(ip.ihl) - 4 * int(tcp_layer.dataofs)
-        elif getattr(ip, "plen", None):
-            size = int(ip.plen) - 4 * int(tcp_layer.dataofs)
-        else:
-            return payload, 0  # segmentation offload, or a packet not built yet
-    except (TypeError, ValueError):
-        return payload, 0
-    size = max(size, 0)
-    return payload[:size], max(0, size - len(payload))
 
 
 def _smb1_path_list(message: bytes, data: bytes, start: int) -> List[str]:
@@ -568,9 +542,6 @@ def analyze_smb(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> SmbSummary:
-    if TCP is None:
-        return SmbSummary(path, errors=["Scapy not available"])
-
     total_packets = 0
     smb_packets = 0
     smb_ports: Counter[int] = Counter()
@@ -605,7 +576,8 @@ def analyze_smb(
     # process, message) in SMB1, where ids belong to one connection.
     pending_opens: Dict[Tuple, Tuple[int, str, Optional[str], _Where]] = {}
     asked_to_make: Dict[Tuple, bool] = {}
-    pending_io: Dict[Tuple, int] = {}
+    pending_io: Dict[Tuple, Tuple[int, int, _Where, Tuple]] = {}  # the entry, the bytes sent, where, and the file that is open
+    moving: Dict[Tuple, int] = {}  # (open file, action): the entry of its reads or writes
     pending_auth: Dict[Tuple, Dict[str, object]] = {}
     pending_trees: Dict[Tuple, Tuple[str, _Where]] = {}
     # What the answers assigned.
@@ -653,10 +625,6 @@ def analyze_smb(
             _cap_warn(key, message)
             return
         items.append(item)
-
-    def _get_ip_pair(pkt: Packet) -> Tuple[str, str]:
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-        return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
 
     def _update_window(obj: Any, ts: Optional[float]) -> None:
         if ts is None:
@@ -918,15 +886,23 @@ def analyze_smb(
 
     def _file_op(
         action: str, name: str, share: Optional[str], client: str, server: str, where: _Where,
-        size: int = 0, file_id: Optional[str] = None,
+        size: int = 0, file_id: Optional[str] = None, opened: Tuple = (),
     ) -> int:
-        """Index of the recorded operation, -1 when the list is full."""
+        """Index of the recorded operation, -1 when the list is full.
+        ``opened``: the open file that is read or written once more."""
+        at = moving.get((*opened, action)) if opened else None
+        if at is not None:
+            row = files[at]
+            row.count, row.size, row.last_ts = row.count + 1, row.size + size, max(row.last_ts, where.ts or 0.0)
+            return at
         if len(files) >= MAX_SMB_FILES:
             _cap_warn("files", limit_note(MAX_SMB_FILES, "file operations", "PCAPPER_MAX_SMB_FILES"))
             return -1
         name = name or "(unknown)"
         files.append(SmbFileOp(filename=name, action=action, path=name, size=size, ts=where.ts or 0.0,
-                               client_ip=client, server_ip=server, share=share, file_id=file_id, packet=where.packet))
+                               client_ip=client, server_ip=server, share=share, file_id=file_id, packet=where.packet, last_ts=where.ts or 0.0))
+        if opened:
+            moving[(*opened, action)] = len(files) - 1
         return len(files) - 1
 
     def _opened(
@@ -941,6 +917,8 @@ def analyze_smb(
         if status == STATUS_SUCCESS:
             if file_id:
                 _store_capped(file_ids, file_id, (name, share), MAX_SMB_FILE_IDS, "file_ids")
+                for way in ("Read", "Write"):  # a number used again is another file
+                    moving.pop((*file_id, way), None)
         elif status is not None:
             action = _OPEN_REFUSED.get(status, "Refused")
         if op >= 0 and action:
@@ -952,14 +930,19 @@ def analyze_smb(
     def _io_answered(key: Tuple, status: int, size: Optional[int]) -> None:
         """The reply to a read, write, delete or rename. ``size``: the bytes a
         read returned."""
-        op = pending_io.pop(key, -1)
-        if not 0 <= op < len(files):
+        op, sent, where, opened = pending_io.pop(key, (-1, 0, None, ()))
+        if where is None or not 0 <= op < len(files):
             return
-        if size is not None:
-            files[op].size = size
-        if status in _OPEN_REFUSED or status == STATUS_SHARING_VIOLATION:
-            files[op].action += " refused"
-            files[op].size = 0
+        row = files[op]
+        if status not in _OPEN_REFUSED and status != STATUS_SHARING_VIOLATION:
+            row.size += size or 0
+        elif row.count == 1:
+            moving.pop((*opened, row.action), None)
+            row.action += " refused"
+            row.size = 0
+        else:
+            row.count, row.size = row.count - 1, row.size - sent
+            _file_op(f"{row.action} refused", row.filename, row.share, row.client_ip or "", row.server_ip or "", where, 0, row.file_id, opened)
 
     def _parse_smb2(message: bytes, size: int, client: str, server: str, server_port: int, where: _Where) -> None:
         nonlocal signed_packets, unsigned_packets
@@ -1085,10 +1068,11 @@ def analyze_smb(
                     elif data[2] == 1 and data[3] in (0x0A, 0x41):
                         action = f"Rename to {utf16(body[20 : 20 + u32(body, 16)])}"
                 if action:
-                    op = _file_op(action, filename, share, client, server, where,
-                                  u32(data, 4) if cmd == SMB2_COM_WRITE else 0, data[16:32].hex())
+                    opened = (client, server, session_id, data[16:32]) if cmd != SMB2_COM_SET_INFO else ()
+                    sent = u32(data, 4) if cmd == SMB2_COM_WRITE else 0
+                    op = _file_op(action, filename, share, client, server, where, sent, data[16:32].hex(), opened)
                     if op >= 0:
-                        _store_capped(pending_io, io, op, MAX_SMB_PENDING, "pending_io")
+                        _store_capped(pending_io, io, (op, sent, where, opened), MAX_SMB_PENDING, "pending_io")
 
     def _signing_policy(client: str, server: str, required: bool, where: _Where) -> None:
         srv = _get_server(server)
@@ -1171,17 +1155,18 @@ def analyze_smb(
                     filename, share = file_ids.get(conn + (u16(words, 4),), opened_as or ("", None))
                     writing = part == SMB1_COM_WRITE_ANDX
                     length = (u16(words, 18) << 16 | u16(words, 20)) if writing and len(words) >= 24 else 0
+                    opened = conn + (u16(words, 4),) if not opened_as else ()  # opened by this message: the number isn't known yet
                     op = _file_op("Write" if writing else "Read", filename, share or trees.get(conn + (tid,)),
-                                  client, server, where, length)
+                                  client, server, where, length, None, opened)
                     if op >= 0:
-                        _store_capped(pending_io, call + (part,), op, MAX_SMB_PENDING, "pending_io")
+                        _store_capped(pending_io, call + (part,), (op, length, where, opened), MAX_SMB_PENDING, "pending_io")
                 elif part in (SMB1_COM_DELETE, SMB1_COM_RENAME):
                     names = _smb1_path_list(message, body, start)
                     if names:
                         action = "Delete" if part == SMB1_COM_DELETE else f"Rename to {names[1]}" if len(names) > 1 else "Rename"
                         op = _file_op(action, names[0], trees.get(conn + (tid,)), client, server, where)
                         if op >= 0:
-                            _store_capped(pending_io, call + (part,), op, MAX_SMB_PENDING, "pending_io")
+                            _store_capped(pending_io, call + (part,), (op, 0, where, ()), MAX_SMB_PENDING, "pending_io")
             return
 
         if cmd == SMB1_COM_SESSION_SETUP_ANDX:
@@ -1327,54 +1312,40 @@ def analyze_smb(
         path, packets=packets, meta=meta, show_status=show_status, lite=True
     ):
         total_packets += 1
-        number = frame_number(pkt, total_packets)
         if type(pkt) is LitePacket:
             # Only TCP segments on the SMB ports, or whose payload looks like
-            # SMB, go further: decided from the record's bytes.
-            l4 = pkt.lite_l4()
-            if l4 is None:
-                continue  # no TCP layer
-            if l4 is not UNSUPPORTED:
-                if not l4[0]:
-                    continue  # UDP: getlayer(TCP) finds nothing
-                if (
-                    l4[1] not in (445, 139)
-                    and l4[2] not in (445, 139)
-                    and (l4[1], l4[2]) not in other_ports
-                    and not _looks_like_smb(pkt.wire_payload()[0])
-                ):
-                    continue
-            pkt = pkt.materialize()
-        tcp_layer = pkt.getlayer(TCP)
-        if tcp_layer is None:
-            continue
+            # SMB, go further.
+            l4 = pkt.lite_ports()
+            if l4 is None or l4 is not UNSUPPORTED and (not l4[0] or (
+                    l4[1] not in _PORTS and l4[2] not in _PORTS and (l4[1], l4[2]) not in other_ports
+                    and not _looks_like_smb(pkt.wire_payload()[0]))):
+                continue
         try:
-            payload, lost = _segment(tcp_layer)
-            src_port, dst_port = int(tcp_layer.sport), int(tcp_layer.dport)
-            standard_port = src_port in (445, 139) or dst_port in (445, 139)
-            if not standard_port:
-                if (src_port, dst_port) not in other_ports:
-                    if not _looks_like_smb(payload):
-                        continue
-                    other_ports.update(((src_port, dst_port), (dst_port, src_port)))
-            opening = bool(int(tcp_layer.flags or 0) & 0x02)
+            found = transport_of(pkt)
+            if found is None or not found[0]:
+                continue
+            _tcp, src, dst, src_port, dst_port, seq, flags, payload, lost = found
+            if src_port not in _PORTS and dst_port not in _PORTS and (src_port, dst_port) not in other_ports:
+                if not _looks_like_smb(payload):
+                    continue
+                other_ports.update(((src_port, dst_port), (dst_port, src_port)))
+            opening = bool(flags & 0x02)
             if not payload and not lost and not opening:
                 continue
-            src, dst = _get_ip_pair(pkt)
             flow = (src, src_port, dst, dst_port)
-            if opening and reader.opens(flow, int(tcp_layer.seq or 0)):
+            if opening and reader.opens(flow, seq):
                 _handle(reader.restart(flow))
             if not payload and not lost:
                 continue
             smb_packets += 1
             ts = safe_float(getattr(pkt, "time", None))
-            where = _Where(number, ts)
+            where = _Where(frame_number(pkt, total_packets), ts)
             _handle(reader.feed(
-                flow, (int(tcp_layer.seq or 0) + int(opening)) % (1 << 32), payload, lost,
+                flow, (seq + int(opening)) % (1 << 32), payload, lost,
                 (src, dst, src_port, dst_port, where),
             ))
             client, server = roles.get(flow) or _by_port(src, dst, src_port, dst_port)
-            from_client = src == client and (src != dst or src_port not in (445, 139))
+            from_client = src == client and (src != dst or src_port not in _PORTS)
             _track_segment(client, server, len(payload) + lost, ts, from_client)
             _update_host_stats(client, server, len(payload) + lost, ts)
         except Exception as exc:  # noqa: BLE001 — one malformed record must not end the pass

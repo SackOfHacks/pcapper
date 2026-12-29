@@ -40,7 +40,7 @@ from pcapper.rpc import analyze_rpc  # noqa: E402
 from pcapper.smb import analyze_smb  # noqa: E402
 from pcapper.vnc import analyze_vnc  # noqa: E402
 from pcapper.winrm import analyze_winrm  # noqa: E402
-from pcapper.wmic import analyze_wmic  # noqa: E402
+from pcapper.wmi import analyze_wmi  # noqa: E402
 
 DATA = Path(__file__).parent / "data"
 T0 = 1_700_000_000.0
@@ -365,13 +365,13 @@ ANALYSES = [
     analyze_smb,
     analyze_rdp,
     analyze_winrm,
-    analyze_wmic,
+    analyze_wmi,
     analyze_powershell,
     analyze_rpc,
     analyze_vnc,
     analyze_remote_access,
 ]
-IDS = ["smb", "rdp", "winrm", "wmic", "powershell", "rpc", "vnc", "remote_access"]
+IDS = ["smb", "rdp", "winrm", "wmi", "powershell", "rpc", "vnc", "remote_access"]
 
 
 @pytest.mark.parametrize("analyze", ANALYSES, ids=IDS)
@@ -423,7 +423,7 @@ def test_the_edge_capture_finds_every_protocol(capture: Path) -> None:
     # A connection request counts on any port, a cookie by itself on none.
     assert {row.account for row in summary.logons} == {"alice", "bob", "eve"}
     assert analyze_winrm(capture, show_status=False).request_count == 2
-    assert [row.packet for row in analyze_wmic(capture, show_status=False).commands] == [53]
+    assert [row.packet for row in analyze_wmi(capture, show_status=False).commands] == [53]
     assert len(analyze_powershell(capture, show_status=False).commands) == 1
     assert analyze_rpc(capture, show_status=False).message_count == 4  # not those in padding, behind junk or in UDP
     summary = analyze_vnc(capture, show_status=False)

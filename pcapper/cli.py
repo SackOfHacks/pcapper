@@ -26,6 +26,7 @@ from typing import Any
 from . import __version__
 from . import pcap_cache
 from . import sharedpass
+from . import workers
 from .aim import analyze_aim
 from .analyzer import analyze_pcap, merge_pcap_summaries
 from .packet_at import analyze_packet_at
@@ -304,7 +305,7 @@ from .reporting import (
     render_webrequests_summary,
     render_winrm_summary,
     render_wlan_summary,
-    render_wmic_summary,
+    render_wmi_summary,
     render_yokogawa_summary,
     set_quiet_mode,
     set_report_limit,
@@ -372,7 +373,7 @@ from .vpn import analyze_vpn
 from .webrequests import analyze_webrequests, merge_webrequests_summaries
 from .winrm import analyze_winrm
 from .wlan import analyze_wlan
-from .wmic import analyze_wmic
+from .wmi import analyze_wmi
 from .yokogawa import analyze_yokogawa
 
 _PLUGIN_SPECS: list[PluginSpec] | None = None
@@ -427,7 +428,8 @@ def _core_flag_map() -> dict[str, str]:
         "--sip": "voip",
         "--teamviewer": "teamviewer",
         "--winrm": "winrm",
-        "--wmic": "wmic",
+        "--wmi": "wmi",
+        "--wmic": "wmi",
         "--powershell": "powershell",
         "--malware": "malware",
         "--syslog": "syslog",
@@ -662,7 +664,7 @@ _SIMPLE_STEP_ANALYZERS: dict[str, tuple[str, ...]] = {
     "vpn": ("analyze_vpn",),
     "winrm": ("analyze_winrm",),
     "wlan": ("analyze_wlan",),
-    "wmic": ("analyze_wmic",),
+    "wmi": ("analyze_wmi",),
     "yokogawa": ("analyze_yokogawa",),
 }
 
@@ -893,7 +895,13 @@ def _memory_file_override(path: Path, multi_analyzer: bool) -> int | None:
 # --overview: 27.3 s streamed, 8.6 s in memory). Below
 # _LITE_STREAM_MIN_BYTES the capture is loaded without looking; above it the
 # first 256 KiB of records are read to decide (a small fraction of it).
+# Without fork (Windows) that has turned around since the analyses
+# look at records without dissecting them: from 2 MB on streaming is never
+# slower, and 40 captures of 2 to 30 MB took 513 s instead of 766 s, with the
+# same --overview; and what is streamed can be spread over workers. Where
+# workers are forked it was not measured again.
 # PCAPPER_LITE_STREAM=1 always streams such a plan, =0 never does.
+_LITE_STREAM_ALONE_BYTES = 2 * 1024 * 1024
 _LITE_STREAM_MIN_BYTES = 8 * 1024 * 1024
 _LITE_STREAM_MIN_QUIET = 0.6
 _LITE_STREAM_DECISIONS: dict[tuple, bool] = {}
@@ -916,7 +924,9 @@ def _streams_lite_plan(path: Path, multi_analyzer: bool) -> bool:
         return False
     decision = _LITE_STREAM_DECISIONS.get(key)
     if decision is None:
-        if size < _LITE_STREAM_MIN_BYTES:
+        if not sharedpass.parallel_available():
+            decision = size >= _LITE_STREAM_ALONE_BYTES
+        elif size < _LITE_STREAM_MIN_BYTES:
             decision = False
         else:
             from .rawcap import head_quiet_share
@@ -959,7 +969,7 @@ def _note_large_capture(
     if estimate is None or estimate < threshold:
         return
     if jobs is None:
-        jobs = sharedpass.jobs_for(path)
+        jobs = sharedpass.jobs_for(path) if sharedpass.parallel_available() else workers.usual_count() if workers.available() else 1
     size = format_bytes_as_mb(capture_size(path)) if capture_size(path) else "?"
     per_packet = _seconds_per_dissection(path)
     timing = ""
@@ -2011,7 +2021,8 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
             "Run the analyses of a capture in N processes (0 = one per CPU, 1 = a single one). The report stays the same, since "
             "every analysis sees the whole capture, which is still read once; what gets faster is a run of many reports (--threats, "
             "--overview, --ot-commands ...). Default: one per usable CPU, at most 16, when the run is large enough to gain, and no "
-            "more than half the free memory allows. Where processes can't fork (Windows), a single one."
+            "more than half the free memory allows. On Windows, where a process takes two seconds to start, only long runs get any, at "
+            "most 12."
         ),
     )
     general.add_argument(
@@ -2495,7 +2506,12 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
     ),
         ),
         ("--winrm", "WinRM: sessions with account, client, server and outcome, and commands where they are in clear."),
-        ("--wmic", "WMI: processes started on other computers with their command and result, what else was called, written or asked for."),
+        (
+            "--wmi",
+            "WMI: programs started on other computers with command, result and what followed; services, registry, event subscriptions; "
+            "what was asked for (also --wmic).",
+        ),
+        ("--wmic", "Same as --wmi."),
         ("--powershell", "PowerShell: scripts and command lines the traffic carried, and remoting sessions."),
         (
             "--malware",
@@ -2877,7 +2893,7 @@ def _analyze_paths(
     show_voip: bool,
     show_teamviewer: bool,
     show_winrm: bool,
-    show_wmic: bool,
+    show_wmi: bool,
     show_powershell: bool,
     show_malware: bool,
     show_syslog: bool,
@@ -3755,15 +3771,15 @@ def _analyze_paths(
                 else:
                     print(render_winrm_summary(winrm_summary, verbose=verbose))
                 export_summaries["winrm"] = winrm_summary
-            elif step == "wmic" and show_wmic:
-                wmic_summary = analyze_wmic(
+            elif step == "wmi" and show_wmi:
+                wmi_summary = analyze_wmi(
                     path, show_status=step_status, packets=packets, meta=meta
                 )
                 if summarize_rollups:
-                    rollups.setdefault("wmic", []).append(wmic_summary)
+                    rollups.setdefault("wmi", []).append(wmi_summary)
                 else:
-                    print(render_wmic_summary(wmic_summary, verbose=verbose))
-                export_summaries["wmic"] = wmic_summary
+                    print(render_wmi_summary(wmi_summary, verbose=verbose))
+                export_summaries["wmi"] = wmi_summary
             elif step == "powershell" and show_powershell:
                 ps_summary = analyze_powershell(
                     path, show_status=step_status, packets=packets, meta=meta
@@ -4937,7 +4953,7 @@ def _analyze_paths(
             "voip": "VOIP ANALYSIS",
             "teamviewer": "TEAMVIEWER ANALYSIS",
             "winrm": "WINRM ANALYSIS",
-            "wmic": "WMIC/WMI ANALYSIS",
+            "wmi": "WMI ANALYSIS",
             "powershell": "POWERSHELL ANALYSIS",
             "malware": "MALWARE HUNTING ANALYSIS",
             "syslog": "SYSLOG ANALYSIS",
@@ -5753,7 +5769,7 @@ def _main() -> int:
                 show_vnc=args.vnc,
                 show_teamviewer=args.teamviewer,
                 show_winrm=args.winrm,
-                show_wmic=args.wmic,
+                show_wmi=args.wmi or args.wmic,
                 show_powershell=args.powershell,
                 show_malware=getattr(args, "malware", False),
                 show_syslog=args.syslog,

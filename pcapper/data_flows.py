@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from . import meterpreter
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .services import is_service_port, port_name
@@ -22,6 +23,8 @@ _MOST_BEGUN = 65_536  # connections remembered of which only the beginning was s
 _GAP = 64 << 20  # a hole in the numbers wider than this is no lost data
 _OPENING = 64  # bytes kept of what each side says first
 _FTP_DATA = 20  # from which the server dials the client
+_NOT_KNOWN = (None, "", "unknown")
+_FIRST_PIECES = 20  # of a connection that nothing is known of: one may be a packet of Meterpreter's, also where the capture lacks the beginning
 _CHATTY = frozenset({53, 123, 161, 514})  # datagrams to them come from ever new ports: one row for each pair of hosts
 WEB_PORTS = frozenset({53, 80, 443, 8000, 8080, 8443})  # what else is spoken there is not the service of the port's name
 _HTTP_HOST = re.compile(rb"\r\n[Hh]ost:[ \t]*([^\s]+)")
@@ -33,7 +36,7 @@ class DataTalk:
 
     __slots__ = ("client", "client_port", "server", "port", "tcp", "sent", "received", "sent_packets", "received_packets", "packet", "first", "last",
                  "start", "answered", "says", "host", "opening", "reply", "ends", "ports", "longest", "_run", "source",
-                 "steady")
+                 "steady", "obeys")
 
     def __init__(self, client: str, client_port: int, server: str, port: int, tcp: bool, start: Optional[int] = None, answered: bool = False) -> None:
         self.client, self.client_port, self.server, self.port, self.tcp = client, client_port, server, port, tcp
@@ -50,6 +53,7 @@ class DataTalk:
         self.ports: set[int] = set()  # the client's, where they are not told apart
         self.longest = self._run = 0  # bytes that the client sent before the server said something again: the most, and right now
         self.source, self.steady = b"", 0  # the source that datagrams name if they are RTP, and how many name the same
+        self.obeys: Optional[bool] = None  # in a session of Meterpreter: whether the client is the controlled side
 
     def __repr__(self) -> str:
         return f"DataTalk({', '.join(f'{name}={getattr(self, name)!r}' for name in self.__slots__)})"
@@ -65,6 +69,12 @@ class DataTalk:
             if not self.tcp and len(data) >= 12 and data[0] >> 6 == 2:
                 self.steady += data[8:12] == self.source
                 self.source = data[8:12]
+        if self.tcp and (self.says == meterpreter.NAME or self.says in _NOT_KNOWN and self.sent_packets + self.received_packets < _FIRST_PIECES):
+            answer = meterpreter.answers(data)
+            if answer is not None:
+                self.says = meterpreter.NAME
+                if answer or self.obeys is None:
+                    self.obeys = by_client if answer else not by_client
         fresh = size if not self.tcp or not seq else self._fresh(by_client, seq, size)
         if by_client:
             self.sent += fresh

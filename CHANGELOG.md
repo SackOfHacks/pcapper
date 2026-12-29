@@ -18,7 +18,8 @@ Every report was read against the packets it speaks of: its counts compared with
 #### Attacks that were missed
 
 - **Malware that hides.** Programs under an encoding (Base64, XOR, reversed) or a harmless name, scripts without an extension, commands behind PowerShell's `-EncodedCommand`. The files of a share rewritten under one new extension, as ransomware does it (T1486).
-- **Zerologon** (CVE-2020-1472), with its outcome. **PsExec and its relatives**, by the pipe of their service. **TRITON**: code of the malware sent to a Triconex safety controller.
+- **Zerologon** (CVE-2020-1472), with its outcome, also where every call is sealed. **PsExec and its relatives**, by the pipe of their service. **TRITON**: code of the malware sent to a Triconex safety controller.
+- **Meterpreter**, by the header of its packets, and which side obeys. **What malware tells its server in clear HTTP**: the computer's name, the output of `systeminfo`, the same data to one hacked website after another as CryptoWall does it, binary data posted as a web form. **A host that serves somebody outside as a web proxy**, as the Bunitu trojan makes it.
 - **What was done to controllers.** Programs downloaded over CIP, S7, UMAS, OPC UA or BACnet, for how long the controller stood, devices reset to factory settings, clocks set, forced points, network settings changed over PROFINET or CIP, PMU data turned off by a host that doesn't receive it. Each with the device's answer.
 - **Logins** in a form whose body comes in its own packet, in a link that spans packets, or sent as JSON.
 - **A pivot into the plant**: traffic to controllers that begins after a remote session came in. The rule existed and could never fire.
@@ -35,6 +36,8 @@ Every report was read against the packets it speaks of: its counts compared with
 
 #### New
 
+- **`--overview` tells what happened**, before it lists anything: who is there and where most of the data went, who did what to whom in order of time, which hosts look infected, attacked or like the attacker, and how much of it all is encrypted. It claims no more than the findings prove.
+- **`--wmi`** is the report on Windows Management Instrumentation (`--wmic` still works): the program that was started on another computer, with command, process number and account; services, registry, tasks, event subscriptions, Defender and firewall settings that were changed; what was asked for and how many rows came back. It also tells what followed: the client that fetched the output over SMB, the pipe it talked through, the host that the computer called next. That gives `wmiexec` away even where every call is sealed.
 - **`--compromised`** tells infected, attacked and attacking hosts apart and tells the story of each in order of time.
 - **`--timeline`** puts together what every report knows about one host. It had parsers of its own that disagreed with them.
 - **`--malware`** lists each program that moved with its hash, and the findings that speak of malicious software. No more score.
@@ -44,13 +47,13 @@ Every report was read against the packets it speaks of: its counts compared with
 - **`--help`** says what each report shows, in one line, wrapped to the terminal.
 - **`--ot-commands`** is one table of what changed a device, over every plant protocol. `--control-loop` follows values of ten protocols.
 - **ATT&CK v20.2**, Enterprise and ICS, from one table. Retired ids are still accepted.
-- `--overview` takes a third of the time.
+- **Faster.** `--overview` of the capture in the README takes 5 seconds instead of 56, one of 42 MB takes 6 instead of 158 (Windows, 32 processors). Long runs use several processes on Windows as well; `--jobs 1` keeps them in one. The report is the same.
 
 ### Report by report
 
 #### The capture and its hosts
 
-- **`--overview`** says what kind of capture it is, which hosts matter and why, the gravest findings, and where to go on.
+- **`--overview`** says what kind of capture it is, what happened in it, the gravest findings, which hosts matter and why, and where to go on.
 - **`--health`** tells on which side of the capture point a segment got lost, how long each service takes to answer, whose buffer was full, and whether control traffic keeps its cycle. It finds segments that somebody slipped into another's connection.
 - **`--services`** lists only what answered, by what it speaks. Port 443 that begins with something else is "not HTTPS": malware with a protocol of its own stands out.
 - **`--protocols`** takes the same names, so OpenVPN on port 443 is no longer HTTPS.
@@ -74,8 +77,8 @@ Every report was read against the packets it speaks of: its counts compared with
 - **`--creds`** has each logon with the server's answer, and a line for hashcat where the capture holds all it takes. It reads HTTP/2 in clear text, gRPC among it, and knows the tokens of GitHub, GitLab, Slack, Discord, Telegram, Stripe, SendGrid and npm by their form. A guessing attack is one finding, not hundreds. After a gap in the capture, an FTP reply is no longer booked to the wrong command.
 - **`--kerberos`**, **`--ntlm`**, **`--ldap`** name each account with what it asked for, where its tickets went and what came back; they find tickets collected for guessing, logons passed on to another server, changes to the directory.
 - **`--domain`** puts together what they know.
-- **`--smb`** tells programs copied to administrative shares, commands run through PsExec and its relatives, files rewritten by ransomware.
-- **`--rpc`** tells what a call did: services, tasks, registry, replication, accounts, forced logons, with the answer. **`--wmic`** has the command, the process it became, or why it didn't.
+- **`--smb`** tells programs copied to administrative shares, commands run through PsExec and its relatives, files rewritten by ransomware. All reads or writes of an open file are one operation, so a long transfer no longer crowds out what comes later. It takes a tenth of the time.
+- **`--rpc`** tells what a call did: services, tasks, registry, replication, accounts, forced logons, with the answer. **`--wmi`** reads what goes on inside WMI, over DCOM and over WinRM.
 - **`--netbios`** lists hosts with names, roles and systems, and finds a host that answers for the names of others.
 - **`--powershell`** names scripts by hash and purpose, and what an encoded command hides.
 

@@ -1504,7 +1504,7 @@ _DISGUISED, _RECEIVED = "Executable disguised as another file type", "Executable
 _MOVED, _SENT = "Executable moved between internal hosts", "Executable sent to a public host"
 _STAGED = "Executable pulled over HTTP from an internal IP-addressed server"
 _LIKE_WINDOWS, _LIKE_MALWARE = (
-    "Executable named after a Windows system program", "File named after a known malware family / offensive tool")
+    "Executable named after a Windows system program", "File named like known malware")
 _ENCODED = "Executable hidden by encoding"
 UNREADABLE_PROGRAM = "Unreadable download labelled as a program"
 _DISGUISED_FILE = "File disguised as another type"
@@ -1614,7 +1614,7 @@ def _file_problems(artifacts: List[FileArtifact]) -> Iterator[Tuple[FileArtifact
         armed = program or ext in _SCRIPTS or kind in _ARCHIVES | SCRIPT_FILE_TYPES | {"BINARY", "UNKNOWN", ""}
         malware = _known_malware_name(item.filename) if armed else None
         if malware and not (program and judge_program(item)[1]):
-            yield item, ("high", _LIKE_MALWARE, "", malware)
+            yield item, ("high", _LIKE_MALWARE, "T1105" if from_the_internet(item) else "" if is_public_ip(item.dst_ip) else "T1570", malware)
         elif program:
             yield item, _program_problem(item)
         elif store := _credential_store(item):

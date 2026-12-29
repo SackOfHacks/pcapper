@@ -895,10 +895,11 @@ def findings_block(
             sample = next((f for f in named + group if f.detail), None) or next((f for f in group if f.evidence), None)
             text = (sample.detail or "; ".join(sample.evidence)) if sample else ""
             when = join([ts_range(times[0], times[-1]) if times else "", long_flow], "  ")
-            room = max(24, min(detail_width, LINE_WIDTH - len(indent) - len(when) - 2))
-            info = join([when, cut(text, room)], "  ")
-            if info:
-                lines.append(indent + dim(info))
+            room = LINE_WIDTH - len(indent) - len(when) - 2
+            # Two long addresses leave the text no room: it gets a line of its own.
+            infos = [join([when, cut(text, min(detail_width, room))], "  ")] if room >= 24 or not text else [
+                when, cut(text, min(detail_width, LINE_WIDTH - len(indent)))]
+            lines += [indent + dim(info) for info in infos if info]
     hidden = len(ordered) - len(shown)
     if hidden > 0:
         lines.append(dim(f"  … {count(hidden)} more {noun_for(hidden, 'finding')} ({more_hint})") if more_hint
@@ -989,7 +990,10 @@ class Report:
 
     def note(self, label_text: str, text: str) -> "Report":
         """A highlighted hint under the headline, e.g. ``NOTE  2 masters``."""
-        self._head.append(f"  {caution(label_text.ljust(BADGE_W))}  {text}")
+        room = LINE_WIDTH - len(INDENT)
+        first, *more = textwrap.wrap(text, room, break_long_words=False, break_on_hyphens=False) if visible_len(text) > room and "\x1b" not in text else [text]
+        self._head.append(f"  {caution(label_text.ljust(BADGE_W))}  {first}")
+        self._head += [INDENT + line for line in more]
         return self
 
     def absent(self, what: str, errors: Iterable[object] = ()) -> str:

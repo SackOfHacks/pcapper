@@ -29,27 +29,33 @@ This is a real infection, a public sample from malware-traffic-analysis.net. Han
 ```text
 OVERVIEW · 2021-05-13-Hancitor-traffic-with-Ficker-Stealer-and-Cobalt-Strike.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  CRITICAL  9 findings · all name 10.0.0.101
+  CRITICAL  10 findings · all name 10.0.0.101
             IT/enterprise capture · 15,105 packets · 9.91 MB · 19m 21s · 86 hosts (3 internal, 83 public)
             2021-05-13T21:55:36Z → 22:14:56Z
   DC        domain controller 10.0.0.2 stands in 1 finding
 
-Findings ───────────────────────────────────────────────────────────────────────
-  CRITICAL  Certificate of an attack tool                   10.0.0.101 -> 103.207.42.11         T1573.002
-            2021-05-13T21:57:35Z  Certificates: Cobalt Strike's default certificate; 1 connection
-  HIGH      File hidden by encoding                         99.192.178.36 -> 10.0.0.101         T1027.013
-            2021-05-13T21:56:29Z  Obfuscation: an Office document with a macro as Base64 in grudging.php of…
-  HIGH      Regular HTTP check-ins with a public host       10.0.0.101 -> 103.207.42.11 +1  ×2  T1071.001
-            2021-05-13T21:57:33Z → 21:57:34Z  Beacons: every 60.3 s, 18 times in 17m 06s: HTTP GET /ca on TCP/80; the…
-  HIGH      Regular TLS check-ins with a public host        10.0.0.101 -> 103.207.42.11         T1071.001
-            2021-05-13T21:57:35Z  Beacons: every 60.6 s, 18 times in 17m 11s: TLS on TCP/443; the TLS handshake gives…
-  HIGH      Executable received from a public host          8.211.5.232 -> 10.0.0.101           T1105
-            2021-05-13T21:57:35Z  Files: 6huy67tgk.exe (EXE/DLL program, HTTP, 57umant.ru)
-  MEDIUM    Host asks a web service for its public address  10.0.0.101 -> 54.235.83.248         T1016
-            2021-05-13T21:57:29Z  HTTP: a program on 10.0.0.101 asked api.ipify.org
+What happened ──────────────────────────────────────────────────────────────────
+  Hosts: 10.0.0.101 (desktop-ugsxclb.local, Windows 10 or 11), 10.0.0.2 (battleax-dc.sunbattleaxes.com), 1 other of the
+  network that hardly speaks and 83 public ones.
+  The largest part of the data: 3.32 MB from 104.117.244.34 (bcbolt446c5271-a.akamaihd.net) to 10.0.0.101 over HTTPS.
+  21:56:29Z  10.0.0.101 got a file from 99.192.178.36 (dev.springbreaklife.com): file hidden by encoding, an Office
+             document with a macro as Base64 in grudging.php of…
+  21:57:29Z  10.0.0.101 asked 54.235.83.248 (api.ipify.org) for its own address
+  21:57:29Z  10.0.0.101 called 4 hosts: program poses as a browser, 10.0.0.101 names Windows 7 to api.ipify.org,
+             chnicallimigue.com
+  21:57:33Z  10.0.0.101 called 95.47.161.162 (chnicallimigue.com): regular HTTP check-ins with a public host (every
+             120.4 s, 9 times in 16m 05s), computer name sent to a public web server
+  21:57:34Z  10.0.0.101 called 103.207.42.11: certificate of an attack tool (Cobalt Strike's default certificate),
+             regular HTTP check-ins with a public host, regular TLS check-ins with a public host
+  21:57:35Z  10.0.0.101 got a file from 8.211.5.232 (57umant.ru): executable received from a public host, 6huy67tgk.exe
+             (EXE/DLL program, HTTP, 57umant.ru)
+  21:57:36Z  10.0.0.101 called 92.62.115.177 (sweyblidian.com): regular attempts to reach a public host, every 14.4 s,
+             73 times in 17m 17s: refused on TCP/80, sweyblidian.com
+  10.0.0.101 looks infected.
+  Encrypted: 76% of the data (HTTPS, QUIC) and 58% of the RPC calls. Of it shows who, when and how much, not what.
 ```
 
-The poisoned document, the malware download, the C2 server with its heartbeat and the infected machine. Every line has a time, the hosts and the proof. Want the story in order? `--timeline -ip 10.0.0.101`. Go get a coffee, you've earned it.
+The poisoned document, the malware asking for its own address, the C2 server with its heartbeat, the Cobalt Strike certificate, the stealer it pulls in. In order, with the time and the hosts. Right below it come the findings, each with its proof. Want everything that one machine did? `--timeline -ip 10.0.0.101`. Go get a coffee, you've earned it.
 
 ## Now do the plant floor
 
@@ -109,7 +115,7 @@ Some extras are worth having around: `tshark` for `--decrypt`, `suricata` for `-
 | Find what left the building | `--exfil --files --ftp --http --aim --email` |
 | See whose credentials got burned | `--creds --kerberos --ldap --ntlm --domain` |
 | Follow one host around | `--timeline -ip 10.0.0.5` |
-| Track lateral movement | `--smb --rpc --wmic --winrm --rdp` |
+| Track lateral movement | `--smb --rpc --wmi --winrm --rdp` |
 | Check who's been touching the PLCs | `--ot-commands --control-loop --safety` |
 | Look at building automation and meters | `--knx --lontalk --bacnet --dlms --c1222` |
 | Compare today with a good day | `--baseline`, then `--baseline-diff X.baseline.json` |

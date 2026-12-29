@@ -28,6 +28,7 @@ _ERRORS = ("no error", "protocol error", "internal error", "flow control error",
            "refused stream",
            "cancelled", "compression error", "connect error", "enhance your calm", "inadequate security", "HTTP/1.1 required")
 _SWITCHED_RE = re.compile(rb"HTTP/1\.1 101 [^\r\n]*\r\n(?:[^\r\n]+\r\n)*?upgrade:[ \t]*h2c[ \t]*\r\n(?:[^\r\n]+\r\n)*\r\n", re.IGNORECASE)
+_CHANGES_OVER = b"HTTP/1.1 101 "  # without it, there is no need to look for the rest
 _ASKED_RE = re.compile(rb"([A-Z]{3,10}) (\S+) HTTP/1\.1\r\n((?:[^\r\n]+\r\n)*)\r\n")
 _KEPT_BODY = 65536
 # Streams that a client opens and takes back at once: a few are a browser's, a
@@ -97,6 +98,8 @@ class _Frames(Direction):
         self._buffer = bytearray()
         self._speaks = False
         self._tried = 0  # bytes that were no HTTP/2
+        self._seen = 0  # how much of the buffer was looked through for a beginning
+        self._changes = False  # an answer 101 stands in it
         self._left = 0  # of a content that goes on in the next segment
         self._stream = 0  # whose it is
         self._place: Any = None
@@ -125,19 +128,24 @@ class _Frames(Direction):
         return out
 
     def _begins(self, out: list, origin: Any) -> bool:
-        at = self._buffer.find(PREFACE)
+        since = max(0, self._seen - len(PREFACE))
+        at = self._buffer.find(PREFACE, since)
         if at >= 0:
-            asked = _ASKED_RE.search(self._buffer, 0, at)
+            asked = None
+            for asked in _ASKED_RE.finditer(self._buffer, 0, at):  # the last request asked for the upgrade
+                pass
             out.append((self.key, "preface", (asked[1].decode(), asked[2].decode("latin-1"), asked[3].decode("latin-1")) if asked else None, origin))
             del self._buffer[: at + len(PREFACE)]
         else:
-            switched = _SWITCHED_RE.search(self._buffer)
+            self._changes = self._changes or self._buffer.find(_CHANGES_OVER, since) >= 0
+            switched = _SWITCHED_RE.search(self._buffer) if self._changes else None
             settings = len(self._buffer) >= 9 and self._buffer[3:9] == b"\x04\0\0\0\0\0" and int.from_bytes(self._buffer[:3],
                 "big") % 6 == 0 and not self._tried
             if not switched and not settings:
+                self._seen = len(self._buffer)
                 if len(self._buffer) > 16384:  # it speaks something else
                     self._tried += len(self._buffer)
-                    self._buffer.clear()
+                    self._forget()
                 return False
             if switched:
                 del self._buffer[: switched.end()]
@@ -145,12 +153,16 @@ class _Frames(Direction):
         self._place = origin
         return True
 
+    def _forget(self) -> None:
+        self._buffer.clear()
+        self._seen, self._changes = 0, False
+
     def skip(self, missing: int, origin: Any) -> list:
         """Inside of a content the frames go on behind it, else nothing tells where."""
         if missing <= self._left:
             self._left -= missing
             return []
-        self._buffer.clear()
+        self._forget()
         self._left = 0
         was, self._speaks, self._tried = self._speaks, False, 1
         return [(self.key, "lost", None, origin)] if was else []

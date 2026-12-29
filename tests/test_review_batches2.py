@@ -315,7 +315,7 @@ class TestEphemeralOtPorts:
         ("pcapper.ntlm", "analyze_ntlm", ()),
         ("pcapper.rpc", "analyze_rpc", ()),
         ("pcapper.winrm", "analyze_winrm", ()),
-        ("pcapper.wmic", "analyze_wmic", ()),
+        ("pcapper.wmi", "analyze_wmi", ()),
         ("pcapper.powershell", "analyze_powershell", ()),
         ("pcapper.rdp", "analyze_rdp", ()),
         ("pcapper.telnet", "analyze_telnet", ()),

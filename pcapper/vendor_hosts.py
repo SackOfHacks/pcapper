@@ -24,6 +24,8 @@ CDN_DOMAINS = frozenset({
     # Google
     "googleusercontent.com", "googlevideo.com", "gvt1.com", "gvt2.com", "1e100.net", "google.com",
     "googleapis.com", "gstatic.com", "googlesyndication.com", "doubleclick.net",
+    # Yahoo
+    "yahoo.com", "yimg.com", "yahooapis.com", "yahoodns.net",
     # Cloudflare, Fastly and other CDNs
     "cloudflare.net", "cloudflare.com", "fastly.net", "fastlylb.net", "edgecastcdn.net", "llnwd.net",
     "llnw.net", "footprint.net", "cdn77.org", "b-cdn.net", "stackpathdns.com", "incapdns.net",
@@ -74,6 +76,12 @@ def is_vendor_domain(name: str) -> bool:
     labels = [part for part in str(name or "").strip(".").lower().split(":")[0].split(".") if part]
     ends = {".".join(labels[i:]) for i in range(max(0, len(labels) - 1))}
     return bool(ends & (CDN_DOMAINS | SOFTWARE_UPDATE_HOSTS)) and not ends & _RENTED_DOMAINS
+
+
+def is_vendor_address(address: str) -> bool:
+    """Whether an address belongs to such a company whatever its name: Apple
+    has the whole of 17.0.0.0/8 (IANA's registry of IPv4 addresses)."""
+    return address.startswith("17.")
 
 
 # Resolvers that anybody may use, as those who run them publish the addresses.

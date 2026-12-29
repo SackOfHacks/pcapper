@@ -256,10 +256,12 @@ def test_lite_only_plan_streams_instead_of_loading(
 def test_lite_only_plans_stream_scans_and_load_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Above the size floor the head decides: a capture of payload-less
-    segments (a scan) is streamed, one whose packets carry data is loaded."""
+    """With worker processes the head decides above the size floor: a capture
+    of payload-less segments (a scan) is streamed, one whose packets carry
+    data is loaded. In a single process the size alone does."""
     from scapy.all import UDP
 
+    monkeypatch.setattr(sharedpass, "parallel_available", lambda: True)
     scan = tmp_path / "scan.pcap"
     wrpcap(str(scan), [Ether() / IP(src="10.0.0.1", dst=f"10.0.{i // 250}.{i % 250 + 1}") / TCP(sport=40000, dport=i, flags="S") for i in range(1, 2000)])
     data = tmp_path / "data.pcap"
@@ -277,6 +279,12 @@ def test_lite_only_plans_stream_scans_and_load_payloads(
     monkeypatch.setattr(cli, "_LITE_STREAM_MIN_BYTES", 1024)
     cli._LITE_STREAM_DECISIONS.clear()
     assert cli._streams_lite_plan(scan, True) is False
+    monkeypatch.delenv("PCAPPER_LITE_STREAM")
+    monkeypatch.setattr(sharedpass, "parallel_available", lambda: False)
+    for floor, streamed in ((1024, True), (1 << 40, False)):
+        monkeypatch.setattr(cli, "_LITE_STREAM_ALONE_BYTES", floor)
+        cli._LITE_STREAM_DECISIONS.clear()
+        assert cli._streams_lite_plan(data, True) is streamed
     cli._LITE_STREAM_DECISIONS.clear()
 
 

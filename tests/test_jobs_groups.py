@@ -121,8 +121,8 @@ def _fake_plan(specs: list[tuple[str, str]]) -> sharedpass.Plan:
     return plan
 
 
-def test_lite_analyses_gather_where_nothing_is_dissected() -> None:
-    # analyzer 20.5 (packets), then ips 13.8, routing 11.8, beacon 11.4 (lite).
+def test_lite_analyses_gather_where_nothing_is_dissected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sharedpass, "_COSTS", {"analyzer": 20.5, "ips": 13.8, "routing": 11.8, "beacon": 11.4})
     plan = _fake_plan([("analyzer", "packets"), ("ips", "lite"), ("routing", "lite"), ("beacon", "lite")])
     indices = list(range(len(plan)))
     # In memory nothing is dissected: the last lite analysis joins the
@@ -174,3 +174,25 @@ def test_packets_built_from_disk_records_keep_their_layer_lookups(tmp_path: Path
 
 def _dissected(packet):  # type: ignore[no-untyped-def]
     return packet.__class__(bytes(packet))
+
+
+def test_a_plan_is_made_once(tmp_path: Path) -> None:
+    """The progress bar and the run ask for the same one."""
+    from pcapper.http import analyze_http
+
+    path = Path(shutil.copy(DATA / "http.pcap", tmp_path))
+    sharedpass._PLANS.clear()
+    first = sharedpass.discover(path, [(analyze_http, (), {})])
+    assert sharedpass.discover(path, [(analyze_http, (), {"vt_lookup": False, "show_status": True})]) is first  # defaults, and what changes no result
+    assert sharedpass.discover(path, [(analyze_http, (), {"target_ip": "10.0.0.5"})]) is not first
+    port_overrides.register("tcp", 15_020, "modbus")
+    assert sharedpass.discover(path, [(analyze_http, (), {})]) is not first  # its keys would be others
+    for n in range(20):
+        sharedpass.discover(path, [(analyze_http, (), {"target_ip": f"10.0.0.{n}"})])
+    assert len(sharedpass._PLANS) <= sharedpass._MOST_PLANS
+
+
+def test_every_costly_analysis_has_a_cost() -> None:
+    """Without one it counts as an ordinary one, and two of them end up in one worker."""
+    assert {"creds", "secrets", "files", "command_lines", "health", "webrequests", "http2", "carving"} <= set(sharedpass._COSTS)
+    assert min(sharedpass._COSTS.values()) > 0  # the progress bar divides by their sum

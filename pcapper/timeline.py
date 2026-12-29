@@ -62,7 +62,8 @@ from .utils import (
 from .vendor_hosts import is_cdn_domain, is_vendor_domain
 from .voip import analyze_voip
 from .webrequests import analyze_webrequests
-from .winrm import analyze_winrm
+from .winrm import analyze_winrm, shortened
+from .wmi import analyze_wmi
 
 _FOLD = 8  # more ports of one peer, or peers on one port, that went the same way are one event
 _BARS = 100_000  # spans of time counted before they are made twice as long
@@ -360,6 +361,11 @@ def _rpc_acts(summary: Any) -> Iterator[tuple]:
     return ((row.ts, row.packet, row.client, row.server, row.what, row.detail, row.outcome) for row in summary.acts)
 
 
+def _wmi_acts(summary: Any) -> Iterator[tuple]:
+    return ((act.ts, act.packet, act.client, act.server, f"{act.what}, sealed" if act.sealed else act.what, shortened(act.text), act.outcome)
+            for act in summary.acts if not act.asks)
+
+
 def _snmp_changes(summary: Any) -> Iterator[tuple]:
     return ((row.ts, row.packet, row.manager, row.agent, "Setting changed", f"{row.name} = {row.value}" + (f" (was {row.before})" if row.before else ""), row.outcome)
             for row in summary.changes)
@@ -433,7 +439,7 @@ def _shares(summary: Any, host: str) -> Iterator[TimelineEvent]:
                 names = [name for name in names if name not in used]
             if not names or pipes and action not in ("Open", "Write"):
                 continue
-            times = [row.ts for row in rows if row.ts is not None]
+            times = [ts for row in rows for ts in (row.ts, row.last_ts or row.ts) if ts is not None]
             what = "Named pipe used" if pipes else {"Open": "File opened on a share", "Read": "File read from a share", "Write": "File written to a share"}.get(
                 action, f"{action} on a share")
             yield TimelineEvent(min(times, default=None), "SMB", what, peer, inbound, f"{some(names, 3)}" + ("" if pipes or not share else f" on {share}"),
@@ -584,6 +590,7 @@ def analyze_timeline(
         ("FTP", ask("FTP", analyze_ftp), _deeds, (host, "FTP", _ftp_changes)),
         ("LDAP", ask("LDAP", analyze_ldap), _deeds, (host, "LDAP", _ldap_changes)),
         ("RPC", ask("RPC", analyze_rpc), _deeds, (host, "RPC", _rpc_acts)),
+        ("WMI", ask("WMI", analyze_wmi), _deeds, (host, "WMI", _wmi_acts)),
         ("SNMP", ask("SNMP", analyze_snmp), _deeds, (host, "SNMP", _snmp_changes)),
         ("Email", ask("Email", analyze_email), _mails, ()),
         ("VoIP", ask("VoIP", analyze_voip), _calls, ()),

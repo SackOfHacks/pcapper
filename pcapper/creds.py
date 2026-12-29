@@ -24,7 +24,7 @@ from . import ads, authproto, bsap, c1222, cred_sources, dlms, rocplus
 from .cip_names import TAG_WRITES
 from .cip_wire import requests_in
 from .ftp_control import FtpSessions
-from .lite import LitePacket, frame_bytes
+from .lite import WLAN_LINKTYPES, LitePacket, frame_bytes
 from .mail_logins import MailLogin, MailSessions
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
@@ -323,6 +323,8 @@ def _other_payload(pkt: object) -> tuple[str, bytes]:
     """What carries a packet without TCP or UDP, and its data (an ICMP tunnel's,
     say): none where it quotes a packet that went by itself."""
     if type(pkt) is LitePacket:
+        if pkt.linktype in WLAN_LINKTYPES and pkt.headers() == (None, None, None):
+            return "", b""  # a beacon and the like, or encrypted: a Wi-Fi frame's own logons are read from its bytes
         pkt = pkt.materialize()  # type: ignore[attr-defined]
     raw = pkt.getlayer(Raw) if Raw is not None else None  # type: ignore[attr-defined]
     if raw is None or quotes_a_packet(pkt):
@@ -482,7 +484,9 @@ _TEXT_TOKEN_RE = re.compile(rf"(?i)(?<!audit-)\b{TOKEN_KEY_PATTERN}\b{_EQUALS}([
 _JSON_ACCOUNT_RE = re.compile(rf"(?i)\"({USER_KEY_PATTERN})\"\s*:\s*\"([^\"]{{1,128}})\"")
 _JSON_PASSWORD_RE = re.compile(rf"(?i)\"{PASS_KEY_PATTERN}\"\s*:\s*\"([^\"]{{1,128}})\"")
 _JSON_TOKEN_RE = re.compile(rf"(?i)\"{TOKEN_KEY_PATTERN}\"\s*:\s*\"([^\"]{{6,256}})\"")
-_WORTH_READING_RE = re.compile(r"(?i)pass|pwd|\bpin|token|secret|session|api[_-]?key|private|ssh|bearer|login|user")
+# One of these stands in every text with a login. Every payload is asked for them, most are encrypted: as plain words that takes a tenth of the time.
+_LOGIN_SIGNS = ("pass", "pwd", "token", "secret", "session", "apikey", "api_key", "api-key", "private", "ssh", "bearer", "login", "user")
+_PIN_RE = re.compile(r"\bpin")
 _NEAR = 300  # characters between an account and its password
 # "Email:", "Owner=" and the like stand in every whois answer and directory.
 _LOGIN_WORDS = ("login", "user")
@@ -537,11 +541,16 @@ def _extract_kv_creds(text: str, *, kind_prefix: str = "") -> list[Cred]:
     return hits
 
 
+def _worth_reading(text: str) -> bool:
+    text = text.lower()
+    return any(sign in text for sign in _LOGIN_SIGNS) or "pin" in text and _PIN_RE.search(text) is not None
+
+
 def _text_logins(text: str) -> list[Cred]:
     """Logins written out in the text of a protocol without a reader of its
     own. Without a password beside it, an account counts only where the text
     calls it a login or a user."""
-    if not _WORTH_READING_RE.search(text):
+    if not _worth_reading(text):
         return []
     found = [*_extract_kv_creds(text), *_extract_xml_creds(text)]
     found = [hit for hit in found if (hit[2] or "").upper() not in ("YES", "NO")]  # MySQL: "(using password: YES)"

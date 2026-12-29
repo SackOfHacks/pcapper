@@ -165,8 +165,10 @@ def _proof(item: SentFile) -> str:
 class _Judge:
     """The findings about one summary."""
 
-    def __init__(self, summary: ExfilSummary, rows: dict[tuple, tuple[DataFlow, list[DataTalk]]], posts: Iterable[dict[str, Any]]) -> None:
+    def __init__(self, summary: ExfilSummary, rows: dict[tuple, tuple[DataFlow, list[DataTalk]]], posts: Iterable[dict[str, Any]],
+                 fetched: dict[tuple[str, str], int]) -> None:
         self.summary = summary
+        self.fetched = fetched  # by host and whom it serves as a proxy: the bytes it handed on
         self.members = {id(row): members for row, members in rows.values()}
         self.files: dict[tuple[str, str], list[SentFile]] = defaultdict(list)
         for item in summary.files:
@@ -191,6 +193,8 @@ class _Judge:
         asks = row.protocol.startswith(("HTTP", "TLS", "QUIC"))  # request by request; elsewhere a connection may trickle
         if max(talk.longest if asks else talk.sent for talk in talks) < _AT_ONCE:
             return nothing
+        if sent <= 1.2 * self.fetched.get((row.client, row.server), 0):
+            return ("low", large, technique, "what it fetched as the other's proxy (--http)") if much else nothing
         if not any(talk.answered for talk in talks):  # whether more came back can't be told
             return ("low", large, technique, "the server's side is not in the capture") if much else nothing
         drop = drop_site(row.name.partition(":")[0])
@@ -343,7 +347,9 @@ def analyze_exfil(
     summary.internal.sort(key=lambda row: (-row.client_bytes - row.server_bytes, row.client, row.server, row.server_port))
     summary.files = _sent_files(files.artifacts)
 
-    judge, groups = _Judge(summary, rows, http.post_payloads), defaultdict(list)
+    as_proxy = {(item["src"], item["dst"]) for item in http.detections if item.get("type") == "proxy"}
+    fetched = {(row.server_ip, row.client_ip): row.received_bytes for row in http.conversations if (row.server_ip, row.client_ip) in as_proxy}
+    judge, groups = _Judge(summary, rows, http.post_payloads, fetched), defaultdict(list)
     for row in summary.outbound:
         groups[row.client, row.name or row.server, row.server_port, row.protocol].append(row)
     for group in groups.values():

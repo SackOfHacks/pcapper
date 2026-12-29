@@ -114,7 +114,7 @@ from .voip import analyze_voip
 from .vpn import analyze_vpn
 from .winrm import analyze_winrm
 from .wlan import analyze_wlan
-from .wmic import analyze_wmic
+from .wmi import analyze_wmi
 from .yokogawa import analyze_yokogawa
 
 
@@ -166,7 +166,7 @@ _SOURCES = (
     Source("SMB", "--smb", analyze_smb),
     Source("RDP", "--rdp", analyze_rdp),
     Source("WinRM", "--winrm", analyze_winrm),
-    Source("WMI", "--wmic", analyze_wmic),
+    Source("WMI", "--wmi", analyze_wmi),
     Source("PowerShell", "--powershell", analyze_powershell),
     Source("SSH", "--ssh", analyze_ssh),
     Source("FTP", "--ftp", analyze_ftp),
@@ -393,6 +393,10 @@ def analyze_threats(
         # Plain texts are notes of an analysis, not findings.
         found = [told(name, record) for record in records if not isinstance(record, str) and not told_elsewhere(record)]
         rows += [row for row in found if name not in limited or row["summary"] in limited[name]]
+    # A command that a call of WMI carries is told there, with its account and result.
+    by_wmi = [(act.client, act.server, act.ts) for act in getattr(summaries.get("WMI"), "acts", ()) if act.starts and act.ts is not None]
+    rows = [row for row in rows if row["source"] != "Commands" or not any(
+        (row.get("src"), row.get("dst")) == (client, server) and abs((safe_float(row.get("ts")) or 0.0) - ts) < 0.1 for client, server, ts in by_wmi)]
     # A silent server asked on a schedule is told of as a beacon already.
     kept_up = {(row.get("src"), row.get("dst")) for row in rows if row["source"] == "Beacons"}
     rows = [row for row in rows if severity_rank(row["severity"]) > 0 and not (

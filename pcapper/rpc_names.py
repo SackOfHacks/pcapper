@@ -201,13 +201,25 @@ _TABLE = {
         "QueryInterface AddRef Release GetTypeInfoCount GetTypeInfo GetIDsOfNames Invoke"),
     "f309ad18-d86a-11d0-a075-00c04fb68820": ("IWbemLevel1Login", "WMI", "- - - EstablishPosition RequestChallenge WBEMLogin NTLMLogin"),
     "d4781cd6-e5d3-44df-ad94-930efe48a887": ("IWbemLoginClientID", "WMI", "- - - SetClientInfo"),
+    "9f6c78ef-fce5-42fa-abea-3e7df91921dc": ("IWbemLoginClientIDEx", "WMI", "- - - SetClientInfoEx"),
+    "541679ab-2e5f-11d3-b34e-00104bcc4b4a": ("IWbemLoginHelper", "WMI", "- - - SetEvent"),
     "9556dc99-828c-11cf-a37e-00aa003240c7": ("IWbemServices", "WMI",
         "- - - OpenNamespace CancelAsyncCall QueryObjectSink GetObject GetObjectAsync PutClass PutClassAsync DeleteClass DeleteClassAsync "
         "CreateClassEnum CreateClassEnumAsync PutInstance PutInstanceAsync DeleteInstance DeleteInstanceAsync CreateInstanceEnum "
         "CreateInstanceEnumAsync ExecQuery ExecQueryAsync ExecNotificationQuery ExecNotificationQueryAsync ExecMethod ExecMethodAsync"),
-    "027947e1-d731-11ce-a357-000000000001": ("IEnumWbemClassObject", "WMI", ""),
-    "1c1c45ee-4395-11d2-b60b-00104b703efd": ("IWbemFetchSmartEnum", "WMI", ""),
-    "423ec01e-2e35-11d2-b604-00104b703efd": ("IWbemWCOSmartEnum", "WMI", ""),
+    "027947e1-d731-11ce-a357-000000000001": ("IEnumWbemClassObject", "WMI", "- - - Reset Next NextAsync Clone Skip"),
+    "1c1c45ee-4395-11d2-b60b-00104b703efd": ("IWbemFetchSmartEnum", "WMI", "- - - GetSmartEnum"),
+    "423ec01e-2e35-11d2-b604-00104b703efd": ("IWbemWCOSmartEnum", "WMI", "- - - Next"),
+    "7c857801-7381-11cf-884d-00aa004b2e24": ("IWbemObjectSink", "WMI", "- - - Indicate SetStatus"),
+    "44aca675-e8fc-11d0-a07c-00c04fb68820": ("IWbemCallResult", "WMI",
+        "- - - GetResultObject GetResultString GetResultServices GetCallStatus"),
+    "2c9273e0-1dc3-11d3-b364-00105a1f8177": ("IWbemRefreshingServices", "WMI",
+        "- - - AddObjectToRefresher AddObjectToRefresherByTemplate AddEnumToRefresher RemoveObjectFromRefresher GetRemoteRefresher "
+        "ReconnectRemoteRefresher"),
+    "f1e9c5b2-f59b-11d2-b362-00105a1f8177": ("IWbemRemoteRefresher", "WMI", "- - - RemoteRefresh StopRefreshing"),
+    "c49e32c7-bc8b-11d2-85d4-00105a1f8304": ("IWbemBackupRestore", "WMI", "- - - Backup Restore"),
+    "a359dec5-e813-4834-8a2a-ba7f1d777d76": ("IWbemBackupRestoreEx", "WMI", "- - - Backup Restore Pause Resume"),
+    "b7b31df9-d515-11d3-a11c-00105a1f515a": ("IWbemShutdown", "WMI", "- - - Shutdown"),
 }
 INTERFACES = {uuid: Interface(name, purpose, tuple(names.split())) for uuid, (name, purpose, names) in _TABLE.items()}
 WMI_INTERFACES = {uuid: known.name for uuid, known in INTERFACES.items() if known.purpose == "WMI"}

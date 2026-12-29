@@ -59,7 +59,7 @@ def _pipe_rows(summary: SmbSummary) -> list[list[object]]:
     for item in filter(_on_pipe, summary.files):
         entry = pipes.setdefault((item.filename, item.client_ip or "-", item.server_ip or "-"),
                                  {"actions": Counter(), "bytes": 0, "first": item.ts or None})
-        entry["actions"][item.action or "Op"] += 1
+        entry["actions"][item.action or "Op"] += item.count
         entry["bytes"] += int(item.size or 0)
     return [[st.ts(e["first"]), _redact_in_text(name), ", ".join(f"{a} ×{n}" for a, n in e["actions"].items()),
              st.size(e["bytes"]) if e["bytes"] else "-", st.flow(client, server)]
@@ -85,15 +85,15 @@ def _file_rows(summary: SmbSummary) -> list[list[object]]:
             (name, share, item.client_ip or "-", item.server_ip or "-")
         table = unknown if is_unknown else known
         entry = table.setdefault(key, {"actions": Counter(), "bytes": 0, "first": None, "last": None, "ids": set(), "n": 0})
-        entry["actions"][item.action or "Op"] += 1
-        entry["n"] += 1
+        entry["actions"][item.action or "Op"] += item.count
+        entry["n"] += item.count
         entry["bytes"] += int(item.size or 0)
         if item.file_id:
             entry["ids"].add(item.file_id)
         ts = item.ts or None
         if ts:
             entry["first"] = ts if entry["first"] is None else min(entry["first"], ts)
-            entry["last"] = ts if entry["last"] is None else max(entry["last"], ts)
+            entry["last"] = max(entry["last"] or 0.0, ts, item.last_ts)
     rows = []
     verbose = st.verbose()
     for (name, share, client, server), e in sorted(known.items(), key=lambda kv: (kv[1]["bytes"], kv[1]["n"]), reverse=True):

@@ -52,9 +52,13 @@ _NTLM = b"NTLMSSP\0"
 _PIPELINE_RE = re.compile(rb'<S N="Cmd">([^<]*)</S>')  # of a PowerShell pipeline, MS-PSRP 2.2.3.11
 # What a resource's address says that the session is for.
 _RESOURCES = (
-    ("/powershell/", "PowerShell"), ("/windows/shell", "WinRS"), ("/scx_", "OMI"), ("/wmi/", "WMI"), ("/cim-schema/", "CIM"),
+    ("/powershell/", "PowerShell"), ("/windows/shell", "WinRS"), ("/scx_", "OMI"), ("/wmi/", "WMI"), ("/cim-schema/", "CIM"), ("/wscim/", "CIM"),
     ("/windows/eventlog", "event forwarding"), ("/wsman/1/config", "settings"),
 )
+# The address of an object of WMI: as winrm.exe writes it, with the namespace; as PowerShell's CIM cmdlets do, which name that in a selector.
+_WMI_RE = re.compile(r"(?i)/(?:wsman/1/wmi/([\w/-]{1,200})|wscim/1(?:/cim-schema/2)?|cim-xml/2/cim-schema/2)/([\w*]{1,200})$")
+_SELECTOR_RE = re.compile(r'<(?:[\w.-]{1,40}:)?Selector\b[^>]{0,200}\bName="([^"]{0,200})"[^>]{0,200}>([^<]*)<')
+_VALUE_RE = re.compile(r"<(?:[\w.-]{1,40}:)?(\w{1,200})\b[^>]{0,1000}>([^<]+)<")
 
 
 @dataclass
@@ -98,10 +102,30 @@ class RemoteCommand:
 
 
 @dataclass
+class WmiRequest:
+    """A request for objects of WMI that crossed the wire in clear."""
+
+    client: str
+    server: str
+    action: str  # Get, Put, Create, Delete, Enumerate, or the method that it calls
+    name: str  # the class, "*" where a query names it
+    account: str = ""
+    namespace: str = ""
+    is_method: bool = False
+    text: str = ""  # the query, or which object
+    values: dict[str, str] = field(default_factory=dict)  # the parameters of the method
+    results: dict[str, str] = field(default_factory=dict)  # what it gave back
+    outcome: str = "no answer captured"
+    packet: int = 0
+    ts: Optional[float] = None
+
+
+@dataclass
 class WinrmSummary:
     path: Path
     sessions: list[WinrmSession] = field(default_factory=list)
     commands: list[RemoteCommand] = field(default_factory=list)
+    wmi: list[WmiRequest] = field(default_factory=list)  # for --wmi
     request_count: int = 0
     answer_count: int = 0
     detections: list[dict[str, object]] = field(default_factory=list)
@@ -141,6 +165,13 @@ def _logon(header: str) -> tuple[str, str, bool]:
     return scheme[:20], "", True
 
 
+def _body_text(body: bytes, kind: str) -> str:
+    """PowerShell writes UTF-8, winrm.exe UTF-16."""
+    if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return body.decode("utf-16", errors="replace")
+    return body.decode("utf-16-le", errors="replace") if "utf-16" in kind.lower() and b"\0" in body[:4] else text_of(body)
+
+
 def _element(body: str, name: str) -> str:
     """The text of the first XML element of this name, in any name space."""
     found = re.search(rf"<(?:[\w.-]{{1,40}}:)?{name}\b[^>]{{0,1000}}>([^<]*)<", body, re.IGNORECASE)
@@ -163,6 +194,32 @@ def _command(body: str) -> str:
     return html.unescape(" | ".join(text_of(part) for part in pipeline))
 
 
+def _values(body: str, name: str) -> dict[str, str]:
+    """The texts of the elements within the element of this name."""
+    begin = re.search(rf"<(?:[\w.-]{{1,40}}:)?{re.escape(name)}\b[^>]{{0,1000}}>", body)
+    if begin is None:
+        return {}
+    end = re.compile(rf"</(?:[\w.-]{{1,40}}:)?{re.escape(name)}>").search(body, begin.end())
+    inner = body[begin.end() : end.start() if end else len(body)]
+    return {key: html.unescape(text).strip() for key, text in _VALUE_RE.findall(inner)[:100]}
+
+
+def _wmi_request(body: str, client: str, server: str) -> Optional[WmiRequest]:
+    place, action = _WMI_RE.search(_element(body, "resourceuri")), _element(body, "action")
+    if place is None or not action or "/scx_" in body.lower():
+        return None
+    selectors = {name: html.unescape(text) for name, text in _SELECTOR_RE.findall(body)}
+    space = place[1] or selectors.pop("__cimnamespace", "")
+    name = selectors.pop("ClassName", "") if place[2] == "*" and "ClassName" in selectors else place[2]
+    what = action.rpartition("/")[2]
+    if what in ("Pull", "Release"):  # it goes on with what was asked before
+        return None
+    is_method = "/ws/2004/" not in action
+    return WmiRequest(
+        client, server, what, name, namespace=space.strip("/").replace("/", "\\"), is_method=is_method,
+        text=_element(body, "filter") or ", ".join(selectors.values()), values=_values(body, f"{what}_INPUT") if is_method else {})
+
+
 def _output(body: str) -> str:
     """The first line that the command wrote."""
     streams = re.findall(r"<(?:[\w.-]{1,40}:)?Stream\b[^>]{0,1000}>([^<]+)<", body)  # of WinRS
@@ -178,6 +235,7 @@ class _Connection:
         self.judged = False  # it carries a logon that the answer accepts or refuses
         self.answered = 0
         self.command: Optional[RemoteCommand] = None
+        self.wmi: Optional[WmiRequest] = None
 
     def seen(self, ts: Optional[float]) -> None:
         session = self.session
@@ -195,6 +253,7 @@ class _Reader:
     def __init__(self) -> None:
         self.connections: list[_Connection] = []
         self.commands: list[RemoteCommand] = []
+        self.wmi: list[WmiRequest] = []
         self.ports: set[tuple[int, int]] = set()  # of the connections being read
         self.left_out = self.commands_left_out = 0
         self._streams = Directions(lambda: HeadedMessages(_FIRST_LINE_RE.match, _answers_a_head))
@@ -258,7 +317,7 @@ class _Reader:
     def _request(self, connection: _Connection, message: HeadedMessage, packet: int, ts: Optional[float]) -> None:
         session = connection.session
         session.request_count += 1
-        connection.asked, connection.judged, connection.command = message, False, None
+        connection.asked, connection.judged, connection.command, connection.wmi = message, False, None, None
         address = message.first_line.split(" ")[1] if " " in message.first_line else ""
         if version := _VERSION_RE.search(address):
             session.use, session.powershell = "PowerShell", version[1]
@@ -272,6 +331,10 @@ class _Reader:
             session.logon = "none"
         body = self._clear(session, message)
         session.use = session.use or _use(_element(body, "resourceuri"))
+        if body and len(self.wmi) < _MOST_COMMANDS and (asked := _wmi_request(body, session.client, session.server)) is not None:
+            asked.account, asked.packet, asked.ts = session.account, packet, ts
+            connection.wmi = asked
+            self.wmi.append(asked)
         text = _command(body) if body else ""
         if not text:
             return
@@ -293,14 +356,18 @@ class _Reader:
             session.refused_count += connection.judged
         elif connection.judged:
             session.accepted_count += 1
-        command, connection.command, connection.asked = connection.command, None, None
+        why = "" if code == "200" else f"refused ({shortened(_element(body, 'message') or _element(body, 'text')) or code})"
+        if (asked := connection.wmi) is not None:
+            asked.outcome = why or "done"
+            asked.results = _values(body, f"{asked.action}_OUTPUT") if asked.is_method else {}
+        command, connection.command, connection.asked, connection.wmi = connection.command, None, None, None
         if command is not None:
             if code == "200":
                 command.outcome, command.output = "accepted", _output(body)
                 if name := _element(body, "commandid"):
                     self._running[name] = command
             else:
-                command.outcome = f"refused ({shortened(_element(body, 'message') or _element(body, 'text')) or code})"
+                command.outcome = why
         elif (told := _output(body)) and (running := self._running.get(_command_id(body))) is not None:
             running.output = running.output or told
 
@@ -314,7 +381,7 @@ class _Reader:
         if not message.body or "xml" not in kind.lower():
             return ""
         session.clear_count += 1
-        return text_of(message.body)
+        return _body_text(message.body, kind)
 
 
 def _command_id(body: str) -> str:
@@ -421,7 +488,7 @@ def analyze_winrm(
             f"{plural(reader.commands_left_out, 'command')} beyond the first {_MOST_COMMANDS:,} not listed (PCAPPER_MAX_WINRM_COMMANDS).")
     summary.request_count = sum(one.session.request_count for one in reader.connections)
     summary.answer_count = sum(one.answered for one in reader.connections)
-    summary.sessions, summary.commands = _joined(reader.connections), reader.commands
+    summary.sessions, summary.commands, summary.wmi = _joined(reader.connections), reader.commands, reader.wmi
     summary.first_seen = min((row.first_seen for row in summary.sessions if row.first_seen is not None), default=None)
     summary.last_seen = max((row.last_seen for row in summary.sessions if row.last_seen is not None), default=None)
     summary.detections = list(_findings(summary.sessions, summary.commands))

@@ -69,11 +69,23 @@ class TestFiles:
 
 class TestReport:
     def test_reads_and_writes_carry_the_files_name_share_and_size(self, tmp_path) -> None:
-        ops = analyze_smb(t.save(tmp_path / "ops.pcap", _copy()), show_status=False).files
-        assert [(o.action, o.filename, o.share, o.size) for o in ops] == [
-            ("Create", "tool.exe", f"\\\\{SERVER}\\ADMIN$", 0),
-            ("Write", "tool.exe", f"\\\\{SERVER}\\ADMIN$", len(PROGRAM) // 2),
-            ("Write", "tool.exe", f"\\\\{SERVER}\\ADMIN$", len(PROGRAM) - len(PROGRAM) // 2)]
+        summary = analyze_smb(t.save(tmp_path / "ops.pcap", _copy()), show_status=False)
+        # The two writes to the open file are one entry with the size of both.
+        assert [(o.action, o.filename, o.share, o.size, o.count) for o in summary.files] == [
+            ("Create", "tool.exe", f"\\\\{SERVER}\\ADMIN$", 0, 1), ("Write", "tool.exe", f"\\\\{SERVER}\\ADMIN$", len(PROGRAM), 2)]
+        assert summary.files[1].last_ts > summary.files[1].ts and "Write ×2" in render_smb_summary(summary)
+
+    def test_a_long_transfer_takes_one_entry_and_a_refused_call_its_own(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr("pcapper.smb.MAX_SMB_FILES", 6)
+        talk = t.Talk().logged_on().ask(t.create("log.txt", mid=20)).answer(t.created(FID, mid=20))
+        for mid in range(30, 60):
+            talk.ask(t.read(FID, 10, mid=mid)).answer(t.returned(b"x" * 10, mid=mid) if mid != 45 else t.smb2(
+                8, bytes(9), reply=True, status=ACCESS_DENIED, mid=mid, tree=5))
+        talk.ask(t.create("next.txt", mid=70)).answer(t.created(FID, mid=70)).ask(t.read(FID, 10, mid=71)).answer(t.returned(b"y" * 7, mid=71))
+        summary = analyze_smb(t.save(tmp_path / "long.pcap", talk), show_status=False)
+        assert [(o.action, o.filename, o.size, o.count) for o in summary.files] == [
+            ("Open", "log.txt", 0, 1), ("Read", "log.txt", 290, 29), ("Read refused", "log.txt", 0, 1), ("Open", "next.txt", 0, 1), ("Read", "next.txt", 7, 1)]
+        assert not summary.errors
 
     def test_messages_are_counted_not_segments(self, tmp_path) -> None:
         summary = analyze_smb(t.save(tmp_path / "count.pcap", _copy()), show_status=False)

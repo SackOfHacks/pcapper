@@ -46,12 +46,13 @@ except Exception:  # pragma: no cover - older scapy: Ethernet records only
     _LINK_LAYERS = {}
 
 from .confirmed_services import confirmed_tcp_endpoints, moved_ports
-from .lite import _ETHER_NEXT, _VLAN_NEXT, UNSUPPORTED, LitePacket, _ether_next, _vlan_next
+from .lite import _ETHER_NEXT, _VLAN_NEXT, UNSUPPORTED, WLAN_LINKTYPES, LitePacket, _ether_next, _vlan_next
 from .pcap_cache import PcapMeta, iter_packets
 from .rollup import merge_undirected, merge_window, rollup_path
 from .services import ETHERTYPE_PROTOCOLS, ethertype_name, ip_protocol_name, port_name
 from .transport import sender_serves
 from .utils import arp_ends, env_int, memoize_analysis, packet_length, plural, safe_float, transport_payload
+from .wlan import frame_shape
 
 
 @dataclass
@@ -182,6 +183,7 @@ NO_DATA = "without data"  # connections tried, refused or only kept open; empty 
 _TAGS = frozenset({"802.1Q", "802.1AD"})
 _NAMES = {"IP": "IPv4", "cooked linux": "Linux cooked", "Spanning Tree Protocol": "STP"}
 _MAX_LAYERS = 64
+_MOST_SHAPES = 10_000  # of Wi-Fi frames that are remembered
 
 
 @lru_cache(maxsize=1024)
@@ -244,6 +246,18 @@ def _dissected(pkt) -> tuple:  # type: ignore[no-untyped-def]
             path = (*path, ethertype_name(int(number)))
         return tags, path, str(pkt.src), str(pkt.dst), None, True
     return tags, path, "", "", None, True
+
+
+def _in_the_air(pkt: LitePacket, known: dict[tuple, tuple]) -> tuple:
+    """:func:`_dissected` of a Wi-Fi record. Those without a packet in them are
+    many and alike: ``known`` has what came of each shape."""
+    shape = frame_shape(pkt.original, pkt.linktype) if pkt.headers() == (None, None, None) else None
+    found = known.get(shape) if shape is not None else None
+    if found is None:
+        found = _dissected(pkt.materialize())
+        if shape is not None and len(known) < _MOST_SHAPES:
+            known[shape] = found
+    return found
 
 
 def _carried(net) -> str:  # type: ignore[no-untyped-def]
@@ -338,6 +352,7 @@ def analyze_protocols(
     # opened]
     talks: dict[tuple, list] = {}
     connections = left_out = 0
+    known: dict[tuple, tuple] = {}  # Wi-Fi frames by their shape
     moved = moved_ports(path)
 
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
@@ -358,9 +373,12 @@ def analyze_protocols(
             data = pkt.original
             frame_type = (data[12] << 8) | data[13] if classes[0] is Ether else None
         else:
-            if type(pkt) is LitePacket:
-                pkt = pkt.materialize()
-            tags, layers, src, dst, ports, has_data = _dissected(pkt)
+            if type(pkt) is LitePacket and pkt.linktype in WLAN_LINKTYPES:
+                found = _in_the_air(pkt, known)
+            else:
+                pkt = pkt.materialize() if type(pkt) is LitePacket else pkt
+                found = _dissected(pkt)
+            tags, layers, src, dst, ports, has_data = found
             frame_type = int(pkt.type) if type(pkt) is Ether else None
         if frame_type is not None and frame_type in ETHERTYPE_PROTOCOLS:
             ethertypes[ETHERTYPE_PROTOCOLS[frame_type]] += 1
