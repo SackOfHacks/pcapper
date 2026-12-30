@@ -90,31 +90,3 @@ def test_output_does_not_depend_on_hash_seed(capture: str, flags: list[str], pca
         "or dict iteration, or sorting on a key that is not a total order — add "
         "a tiebreaker."
     )
-
-
-def test_compromised_host_sort_is_a_total_order() -> None:
-    """Regression for the specific case found: `compromised_hosts` was sorted on
-    (severity, score) alone. Both are small and tie constantly, and the tie then
-    fell through to insertion order, which is not stable across runs."""
-    from pcapper.compromised import SEVERITY_WEIGHT
-
-    class _Host:
-        def __init__(self, ip: str, severity: str, score: int) -> None:
-            self.ip, self.severity, self.score = ip, severity, score
-
-    hosts = [
-        _Host("192.168.10.50", "high", 10),
-        _Host("192.168.10.10", "high", 10),
-        _Host("10.0.0.1", "critical", 3),
-        _Host("10.0.0.2", "high", 12),
-    ]
-    key = lambda h: (-SEVERITY_WEIGHT.get(h.severity, 0), -h.score, h.ip)  # noqa: E731
-    for permutation in ([0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]):
-        ordered = [hosts[i] for i in permutation]
-        ordered.sort(key=key)
-        assert [h.ip for h in ordered] == [
-            "10.0.0.1",
-            "10.0.0.2",
-            "192.168.10.10",
-            "192.168.10.50",
-        ], "sort result depends on input order — the key is not a total order"

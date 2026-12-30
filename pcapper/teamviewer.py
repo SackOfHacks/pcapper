@@ -1,788 +1,282 @@
+"""TeamViewer: which hosts run it, in which version and under which ID, how it
+reaches its servers -- by its own protocol on port 5938, or inside HTTP or TLS
+where a firewall closes that -- and sessions straight from host to host.
+
+Its commands start with 17 24, a command byte and their length; a session's
+data with 11 30. Text in them is shifted one bit to the right."""
+
 from __future__ import annotations
 
+import base64
 import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import parse_qs, urlsplit
 
+from . import dns_wire
+from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .textscan import SuffixedRun
-from .utils import extract_ascii_strings as _extract_ascii_strings
-from .utils import extract_packet_endpoints, memoize_analysis, packet_length, safe_float
-from .utils import beacon_score as _beaconing_score
+from .tls_wire import analyze_tls_sessions
+from .transport import sender_serves
+from .utils import env_int, format_bytes_as_mb, is_public_ip, memoize_analysis, plural, some, time_of, transport_of
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Ether = None  # type: ignore
-    Raw = None  # type: ignore
+TEAMVIEWER_PORT = 5938
+_COMMAND, _DATA = b"\x17\x24", b"\x11\x30"
+_REQUESTS = (b"GET /din.aspx?", b"GET /dout.aspx?", b"POST /din.aspx?", b"POST /dout.aspx?")
+# Names that the program itself asks for; www.teamviewer.com is a visitor.
+_SERVERS = re.compile(r"^(?:(?:master|router|ping)[\w-]*\.teamviewer\.com|(?:[\w-]+\.)*dyngate\.com)$", re.IGNORECASE)
+_MAX_SESSIONS = env_int("PCAPPER_MAX_TEAMVIEWER_SESSIONS", 20000, minimum=100)
 
 
-TEAMVIEWER_PORTS = {5938}
-# 5938 on the *source* side is the service only when the destination is an
-# ephemeral port; a flow from ephemeral 5938 to 443 is not TeamViewer.
-_EPHEMERAL_MIN = 1024
-TEAMVIEWER_HINT_RE = re.compile(r"teamviewer|tv\[?id\]?", re.IGNORECASE)
+@dataclass
+class TeamviewerSession:
+    """Connections of one kind between two hosts."""
 
-SUSPICIOUS_PLAINTEXT = [
-    (re.compile(r"password\s*[:=]", re.IGNORECASE), "Credential indicator"),
-    (re.compile(r"(?<![\w-])user(name)?\s*[:=]\s*\S", re.IGNORECASE), "User indicator"),
-    (re.compile(r"unattended|easy access", re.IGNORECASE), "Unattended access marker"),
-    (
-        re.compile(r"remote control|file transfer", re.IGNORECASE),
-        "Remote control feature",
-    ),
-]
-
-FILE_NAME_RE = SuffixedRun(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
-    r"\.(?:exe|bin|elf|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
-    re.IGNORECASE,
-)
-
-
-@dataclass(frozen=True)
-class TeamviewerConversation:
-    client_ip: str
-    server_ip: str
+    client: str
+    server: str
     server_port: int
-    client_port: int
-    client_mac: Optional[str]
-    server_mac: Optional[str]
-    packets: int
-    bytes: int
-    client_packets: int
-    server_packets: int
-    client_bytes: int
-    server_bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    udp_detected: bool
-    hints: list[str]
+    way: str  # "own protocol", "HTTP", "TLS", "direct (UDP)"
+    name: str = ""  # of the server
+    session_count: int = 0
+    packets: int = 0
+    sent_bytes: int = 0  # client to server
+    received_bytes: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class TeamviewerHost:
+    """A host that runs the program."""
+
+    address: str
+    versions: Counter[str] = field(default_factory=Counter)
+    systems: Counter[str] = field(default_factory=Counter)  # as the program names it
+    ids: set[str] = field(default_factory=set)  # its number, by which others reach it
+    replies: Counter[str] = field(default_factory=Counter)  # words of its server, such as BLOCKED
+    lookups: Counter[str] = field(default_factory=Counter)
+    unanswered_lookup_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
 @dataclass(frozen=True)
 class TeamviewerSummary:
     path: Path
-    total_packets: int
-    tv_packets: int
-    total_bytes: int
-    client_packets: int
-    server_packets: int
-    client_bytes: int
-    server_bytes: int
-    total_sessions: int
-    tcp_sessions: int
-    udp_sessions: int
-    unique_clients: int
-    unique_servers: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    client_macs: Counter[str]
-    server_macs: Counter[str]
-    ip_to_macs: dict[str, list[str]]
-    server_tcp_ports: Counter[int]
-    server_udp_ports: Counter[int]
-    hints: Counter[str]
-    plaintext_strings: Counter[str]
-    suspicious_plaintext: Counter[str]
-    file_artifacts: Counter[str]
-    conversations: list[TeamviewerConversation]
-    detections: list[dict[str, object]]
-    anomalies: list[dict[str, object]]
-    artifacts: list[str]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "total_packets": self.total_packets,
-            "tv_packets": self.tv_packets,
-            "total_bytes": self.total_bytes,
-            "client_packets": self.client_packets,
-            "server_packets": self.server_packets,
-            "client_bytes": self.client_bytes,
-            "server_bytes": self.server_bytes,
-            "total_sessions": self.total_sessions,
-            "tcp_sessions": self.tcp_sessions,
-            "udp_sessions": self.udp_sessions,
-            "unique_clients": self.unique_clients,
-            "unique_servers": self.unique_servers,
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "client_macs": dict(self.client_macs),
-            "server_macs": dict(self.server_macs),
-            "ip_to_macs": {key: list(value) for key, value in self.ip_to_macs.items()},
-            "server_tcp_ports": dict(self.server_tcp_ports),
-            "server_udp_ports": dict(self.server_udp_ports),
-            "hints": dict(self.hints),
-            "plaintext_strings": dict(self.plaintext_strings),
-            "suspicious_plaintext": dict(self.suspicious_plaintext),
-            "file_artifacts": dict(self.file_artifacts),
-            "conversations": [
-                {
-                    "client_ip": conv.client_ip,
-                    "server_ip": conv.server_ip,
-                    "server_port": conv.server_port,
-                    "client_port": conv.client_port,
-                    "client_mac": conv.client_mac,
-                    "server_mac": conv.server_mac,
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "client_packets": conv.client_packets,
-                    "server_packets": conv.server_packets,
-                    "client_bytes": conv.client_bytes,
-                    "server_bytes": conv.server_bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                    "udp_detected": conv.udp_detected,
-                    "hints": list(conv.hints),
-                }
-                for conv in self.conversations
-            ],
-            "detections": list(self.detections),
-            "anomalies": list(self.anomalies),
-            "artifacts": list(self.artifacts),
-            "errors": list(self.errors),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-        }
-
-
-@dataclass
-class _SessionState:
-    client_ip: str
-    server_ip: str
-    client_port: int
-    server_port: int
-    is_udp: bool
-    client_mac: Optional[str] = None
-    server_mac: Optional[str] = None
-    packets: int = 0
-    bytes: int = 0
-    client_packets: int = 0
-    server_packets: int = 0
-    client_bytes: int = 0
-    server_bytes: int = 0
+    total_packets: int = 0
+    tv_packets: int = 0
+    hosts: list[TeamviewerHost] = field(default_factory=list)
+    sessions: list[TeamviewerSession] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-    hints: Counter[str] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if self.hints is None:
-            self.hints = Counter()
 
 
-def _scan_plaintext(
-    payload: bytes,
-    plaintext_counter: Counter[str],
-    suspicious_counter: Counter[str],
-    file_counter: Counter[str],
-    artifacts: list[str],
-    hints: Counter[str],
-    max_unique: int = 2000,
-) -> None:
-    for item in _extract_ascii_strings(payload):
-        if not item:
-            continue
-        if len(plaintext_counter) < max_unique or item in plaintext_counter:
-            plaintext_counter[item] += 1
-        for pattern, reason in SUSPICIOUS_PLAINTEXT:
-            if pattern.search(item):
-                suspicious_counter[f"{reason}: {item}"] += 1
-        for match in FILE_NAME_RE.findall(item):
-            file_counter[match] += 1
-        if TEAMVIEWER_HINT_RE.search(item):
-            hints[item] += 1
-            artifacts.append(item)
+def _seen(row: object, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen  # type: ignore[attr-defined]
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)  # type: ignore[attr-defined]
 
 
-def _direction(
-    src_ip: str,
-    dst_ip: str,
-    sport: int,
-    dport: int,
-    is_udp: bool,
-) -> tuple[str, str, int, int]:
-    ports = TEAMVIEWER_PORTS
-    if dport in ports:
-        return src_ip, dst_ip, sport, dport
-    if sport in ports and dport >= _EPHEMERAL_MIN:
-        return dst_ip, src_ip, dport, sport
-    if dport < 1024 and sport >= 1024:
-        return src_ip, dst_ip, sport, dport
-    if sport < 1024 and dport >= 1024:
-        return dst_ip, src_ip, dport, sport
-    return src_ip, dst_ip, sport, dport
+def _is_command(data: bytes) -> bool:
+    """A whole command, by its length: Modbus numbers its requests, and gets to
+    17 24 as well."""
+    return len(data) >= 5 and data[:2] == _COMMAND and data[2] != 0 and 5 + int.from_bytes(data[3:5], "little") <= len(data)
+
+
+def _text(data: bytes) -> str:
+    """The text of a command, or of a session's data block."""
+    body = data[24 if data[:2] == _DATA else 5 :]
+    return bytes((byte << 1 | after >> 7) & 0xFF for byte, after in zip(body, body[1:] + b"\0")).decode("latin-1")
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.hosts: dict[str, TeamviewerHost] = {}
+        self.sessions: dict[tuple[str, str, int, str], TeamviewerSession] = {}
+        self.flows: dict[tuple, tuple[TeamviewerSession, str]] = {}  # (address, port, address, port) in both orders -> its row and client
+        self.ports: set[int] = set()  # of the clients of these flows
+        self.unproven: dict[tuple, list] = {}  # on port 5938, until both sides sent data
+        self.packets = 0
+        self.first: Optional[float] = None
+        self.last: Optional[float] = None
+        self.full = False
+
+    def host(self, address: str, ts: Optional[float]) -> TeamviewerHost:
+        row = self.hosts.get(address)
+        if row is None:
+            row = self.hosts[address] = TeamviewerHost(address)
+        _seen(row, ts)
+        return row
+
+    def session(self, client: str, server: str, port: int, way: str, name: str = "") -> TeamviewerSession:
+        key = (client, server, port, way)
+        row = self.sessions.get(key)
+        if row is None:
+            row = TeamviewerSession(client, server, port, way, name)
+            if len(self.sessions) < _MAX_SESSIONS:
+                self.sessions[key] = row
+            else:
+                self.full = True
+        row.name = row.name or name
+        return row
+
+    def seen(self, ts: Optional[float]) -> None:
+        self.packets += 1
+        if ts is not None:
+            self.first = ts if self.first is None else min(self.first, ts)
+            self.last = ts if self.last is None else max(self.last, ts)
+
+    def feed(self, tcp: bool, src: str, dst: str, sport: int, dport: int, data: bytes, ts: Optional[float]) -> None:
+        if 53 in (sport, dport):
+            self._lookup(src, dst, data, ts)
+            return
+        flow = self.flows.get((src, sport, dst, dport))
+        if flow is None:
+            if not data:
+                return
+            request = data.startswith(_REQUESTS) and b"client=DynGate" in data
+            proven = _is_command(data) if tcp else len(data) > 13 and data[0] == 0 and _is_command(data[11:])
+            serves = False if request else sender_serves(sport, dport)
+            client, server, client_port, port = (dst, src, dport, sport) if serves else (src, dst, sport, dport)
+            if not (request or proven) and (port != TEAMVIEWER_PORT or not self._both_sides(src, sport, dst, dport)):
+                return
+            way = "HTTP" if request else "own protocol" if tcp else "direct (UDP)"
+            row = self.session(client, server, port, way, self._host_header(data) if request else "")
+            row.session_count += 1
+            flow = (row, client)
+            self.flows[(src, sport, dst, dport)] = self.flows[(dst, dport, src, sport)] = flow
+            self.ports.add(client_port)
+        row, client = flow
+        row.packets += 1
+        self.seen(ts)
+        _seen(row, ts)
+        host = self.host(client, ts)
+        if src == client:
+            row.sent_bytes += len(data)
+        else:
+            row.received_bytes += len(data)
+        if data:
+            self._told(host, data, src == client)
+
+    def _both_sides(self, src: str, sport: int, dst: str, dport: int) -> bool:
+        """On its port, data of both sides will do: nobody else uses it."""
+        key = (src, sport, dst, dport)
+        if (dst, dport, src, sport) in self.unproven:
+            return True
+        if len(self.unproven) < _MAX_SESSIONS:
+            self.unproven[key] = []
+        return False
+
+    @staticmethod
+    def _host_header(data: bytes) -> str:
+        found = re.search(rb"\r\nHost: *([\w.-]+)", data, re.IGNORECASE)
+        return found[1].decode().lower() if found else ""
+
+    def _told(self, host: TeamviewerHost, data: bytes, by_client: bool) -> None:
+        """What the program says of itself, and what its server answers."""
+        if data.startswith(_REQUESTS):
+            fields = parse_qs(urlsplit(data.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[1]).query)
+            if fields.get("id", ["0"])[0] not in ("0", ""):
+                host.ids.add(fields["id"][0][:12])
+            try:
+                coded = fields.get("data", [""])[0].replace(" ", "+")
+                data = base64.b64decode(coded + "=" * (-len(coded) % 4))
+            except ValueError:
+                return
+        elif data.startswith(b"HTTP/"):
+            data = data.partition(b"\r\n\r\n")[2]
+        if by_client and _is_command(data):
+            fields = parse_qs(_text(data))
+            for name, into in (("V", host.versions), ("OS", host.systems)):
+                if fields.get(name, [""])[0].isprintable() and fields.get(name):
+                    into[fields[name][0][:40]] += 1
+            if fields.get("ID", ["0"])[0].strip("0"):
+                host.ids.add(fields["ID"][0][:12])
+        elif not by_client and data[:2] == _DATA and data[2:3] == b"\x13":
+            word = re.search(r"[A-Z][A-Z_]{3,30}", _text(data))
+            if word:
+                host.replies[word[0]] += 1
+
+    def _lookup(self, src: str, dst: str, data: bytes, ts: Optional[float]) -> None:
+        message = dns_wire.read(data)
+        if message is None:
+            return
+        for name, _kind in message.questions:
+            if _SERVERS.match(name.rstrip(".")):
+                self.seen(ts)
+                host = self.host(dst if message.answers else src, ts)
+                if not message.answers:
+                    host.lookups[name.rstrip(".").lower()] += 1
+                elif not message.records or message.result:
+                    host.unanswered_lookup_count += 1
+
+
+def _findings(read: _Reader) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for host in read.hosts.values():
+        rows = [row for row in read.sessions.values() if row.client == host.address]
+        straight = [row for row in rows if not is_public_ip(row.server) and row.way != "HTTP"]
+        ways = [f"{row.name or row.server} by {row.way}, {format_bytes_as_mb(row.sent_bytes)} sent, {format_bytes_as_mb(row.received_bytes)} received"
+                for row in sorted(rows, key=lambda row: -row.sent_bytes - row.received_bytes)]
+        about = [f"version {some(host.versions, 2)}" if host.versions else "", f"ID {some(sorted(host.ids), 2)}" if host.ids else "",
+                 f"its server answers {some(host.replies, 2)}" if host.replies else "", ways[0] if ways else
+                 f"it looks up {some(host.lookups, 2)}, " + ("in vain" if host.unanswered_lookup_count else "no connection seen")]
+        out.append({
+            "severity": "warning", "summary": "TeamViewer runs on a host", "src": host.address, "dst": rows[0].server if rows else None,
+            "ts": host.first_seen, "attack": "T1219.002", "details": "; ".join(part for part in about if part)
+            + ": whoever holds its ID and password works on that host", "evidence": ways[1:6],
+        })
+        for row in straight:
+            out.append({
+                "severity": "warning", "summary": "TeamViewer session inside the network", "src": row.client, "dst": row.server, "ts": row.first_seen,
+                "attack": "T1219.002", "details": f"{plural(row.session_count, 'connection')} on port {row.server_port}, "
+                f"{format_bytes_as_mb(row.sent_bytes)} sent, {format_bytes_as_mb(row.received_bytes)} received",
+            })
+    return out
 
 
 @memoize_analysis
-def analyze_teamviewer(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> TeamviewerSummary:
-    errors: list[str] = []
-    if (TCP is None and UDP is None) or (IP is None and IPv6 is None):
-        errors.append(
-            "Scapy IP/TCP/UDP layers unavailable; install scapy for TeamViewer analysis."
-        )
-        return TeamviewerSummary(
-            path=path,
-            total_packets=0,
-            tv_packets=0,
-            total_bytes=0,
-            client_packets=0,
-            server_packets=0,
-            client_bytes=0,
-            server_bytes=0,
-            total_sessions=0,
-            tcp_sessions=0,
-            udp_sessions=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            client_macs=Counter(),
-            server_macs=Counter(),
-            ip_to_macs={},
-            server_tcp_ports=Counter(),
-            server_udp_ports=Counter(),
-            hints=Counter(),
-            plaintext_strings=Counter(),
-            suspicious_plaintext=Counter(),
-            file_artifacts=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=errors,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-
-    total_packets = 0
-    tv_packets = 0
-    total_bytes = 0
-    client_packets = 0
-    server_packets = 0
-    client_bytes = 0
-    server_bytes = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    sessions: dict[tuple[str, int, str, int, bool], _SessionState] = {}
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    client_macs: Counter[str] = Counter()
-    server_macs: Counter[str] = Counter()
-    ip_to_macs: dict[str, set[str]] = defaultdict(set)
-    server_tcp_ports: Counter[int] = Counter()
-    server_udp_ports: Counter[int] = Counter()
-    hints: Counter[str] = Counter()
-
-    plaintext_strings: Counter[str] = Counter()
-    suspicious_plaintext: Counter[str] = Counter()
-    file_artifacts: Counter[str] = Counter()
-    artifacts: list[str] = []
-
-    short_session_counts: Counter[tuple[str, str]] = Counter()
-    short_session_by_client: Counter[str] = Counter()
-    short_session_targets: dict[str, set[str]] = defaultdict(set)
-    pair_first_seen: dict[tuple[str, str], list[float]] = defaultdict(list)
-
+def analyze_teamviewer(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> TeamviewerSummary:
+    read, total_packets, errors = _Reader(), 0, []
     try:
-        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
             total_packets += 1
-            pkt_len = packet_length(pkt)
-            total_bytes += pkt_len
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-
-            is_udp = UDP is not None and pkt.haslayer(UDP)  # type: ignore[truthy-bool]
-            is_tcp = TCP is not None and pkt.haslayer(TCP)  # type: ignore[truthy-bool]
-            if not (is_tcp or is_udp):
-                continue
-
-            if is_tcp:
-                tcp = pkt[TCP]  # type: ignore[index]
-                sport = int(getattr(tcp, "sport", 0) or 0)
-                dport = int(getattr(tcp, "dport", 0) or 0)
-            else:
-                udp = pkt[UDP]  # type: ignore[index]
-                sport = int(getattr(udp, "sport", 0) or 0)
-                dport = int(getattr(udp, "dport", 0) or 0)
-
-            payload = b""
-            if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-                try:
-                    payload = bytes(pkt[Raw])  # type: ignore[index]
-                except Exception:
-                    payload = b""
-            else:
-                try:
-                    if is_tcp:
-                        payload = bytes(tcp.payload)
-                    else:
-                        payload = bytes(udp.payload)
-                except Exception:
-                    payload = b""
-
-            payload_prefix = payload[:64] if payload else b""
-            is_tv = (
-                dport in TEAMVIEWER_PORTS
-                or (sport in TEAMVIEWER_PORTS and dport >= _EPHEMERAL_MIN)
-            ) or (
-                payload_prefix
-                and TEAMVIEWER_HINT_RE.search(
-                    payload_prefix.decode("latin-1", errors="ignore")
-                )
-            )
-            if not is_tv:
-                continue
-
-            tv_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
-
-            eth_src = None
-            eth_dst = None
-            if Ether is not None and pkt.haslayer(Ether):  # type: ignore[truthy-bool]
-                try:
-                    eth_layer = pkt[Ether]  # type: ignore[index]
-                    eth_src = str(getattr(eth_layer, "src", "")) or None
-                    eth_dst = str(getattr(eth_layer, "dst", "")) or None
-                except Exception:
-                    eth_src = None
-                    eth_dst = None
-
-            client_ip, server_ip, client_port, server_port = _direction(
-                src_ip, dst_ip, sport, dport, is_udp
-            )
-
-            client_counts[client_ip] += 1
-            server_counts[server_ip] += 1
-            if is_udp:
-                server_udp_ports[server_port] += 1
-            else:
-                server_tcp_ports[server_port] += 1
-
-            if eth_src and src_ip:
-                ip_to_macs[src_ip].add(eth_src.lower())
-            if eth_dst and dst_ip:
-                ip_to_macs[dst_ip].add(eth_dst.lower())
-            if eth_src and src_ip == client_ip:
-                client_macs[eth_src.lower()] += 1
-            if eth_dst and dst_ip == server_ip:
-                server_macs[eth_dst.lower()] += 1
-
-            session_key = (client_ip, client_port, server_ip, server_port, is_udp)
-            session = sessions.get(session_key)
-            if session is None:
-                session = _SessionState(
-                    client_ip=client_ip,
-                    server_ip=server_ip,
-                    client_port=client_port,
-                    server_port=server_port,
-                    is_udp=is_udp,
-                    first_seen=ts,
-                    last_seen=ts,
-                )
-                sessions[session_key] = session
-            if session.client_mac is None and eth_src and src_ip == client_ip:
-                session.client_mac = eth_src.lower()
-            if session.server_mac is None and eth_dst and dst_ip == server_ip:
-                session.server_mac = eth_dst.lower()
-
-            session.packets += 1
-            session.bytes += pkt_len
-            if src_ip == client_ip:
-                session.client_packets += 1
-                session.client_bytes += pkt_len
-                client_packets += 1
-                client_bytes += pkt_len
-            else:
-                session.server_packets += 1
-                session.server_bytes += pkt_len
-                server_packets += 1
-                server_bytes += pkt_len
-
-            if ts is not None:
-                if session.first_seen is None or ts < session.first_seen:
-                    session.first_seen = ts
-                if session.last_seen is None or ts > session.last_seen:
-                    session.last_seen = ts
-
-            if payload:
-                _scan_plaintext(
-                    payload,
-                    plaintext_strings,
-                    suspicious_plaintext,
-                    file_artifacts,
-                    artifacts,
-                    hints,
-                )
-                for hint in _extract_ascii_strings(payload):
-                    if TEAMVIEWER_HINT_RE.search(hint):
-                        session.hints[hint] += 1
-
-    except Exception as exc:
-        errors.append(str(exc))
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    conversations: list[TeamviewerConversation] = []
-    tcp_sessions = 0
-    udp_sessions = 0
-    for session in sessions.values():
-        conversations.append(
-            TeamviewerConversation(
-                client_ip=session.client_ip,
-                server_ip=session.server_ip,
-                server_port=session.server_port,
-                client_port=session.client_port,
-                client_mac=session.client_mac,
-                server_mac=session.server_mac,
-                packets=session.packets,
-                bytes=session.bytes,
-                client_packets=session.client_packets,
-                server_packets=session.server_packets,
-                client_bytes=session.client_bytes,
-                server_bytes=session.server_bytes,
-                first_seen=session.first_seen,
-                last_seen=session.last_seen,
-                udp_detected=session.is_udp,
-                hints=list(session.hints.keys()),
-            )
-        )
-        if session.is_udp:
-            udp_sessions += 1
-        else:
-            tcp_sessions += 1
-        if session.packets <= 6 and session.bytes < 2000:
-            short_session_counts[(session.client_ip, session.server_ip)] += 1
-            short_session_by_client[session.client_ip] += 1
-            short_session_targets[session.client_ip].add(session.server_ip)
-        if session.first_seen is not None:
-            pair_first_seen[(session.client_ip, session.server_ip)].append(
-                session.first_seen
-            )
-
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-
-    # The mere presence of TeamViewer is a hunt-relevant finding: it is remote
-    # access software (ATT&CK T1219) frequently used for unsanctioned access /
-    # adversary remote control, and is a policy concern on corporate and
-    # especially OT networks. Informational so it doesn't over-alarm where the
-    # tool is approved — the analyst confirms whether it is sanctioned.
-    if tv_packets > 0:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "TeamViewer remote-access software in use [T1219]",
-                "details": (
-                    "TeamViewer remote-access traffic observed — confirm it is "
-                    "sanctioned for these hosts; unapproved remote-access tools "
-                    "are an exfiltration / hands-on-keyboard vector (ATT&CK "
-                    "T1219 Remote Access Software)."
-                ),
-            }
-        )
-
-    non_standard_ports = [
-        port for port in server_tcp_ports if port not in TEAMVIEWER_PORTS
-    ]
-    non_standard_ports += [
-        port for port in server_udp_ports if port not in TEAMVIEWER_PORTS
-    ]
-    if non_standard_ports:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "TeamViewer observed on non-standard ports",
-                "details": ", ".join(
-                    str(port) for port in sorted(set(non_standard_ports))
-                ),
-            }
-        )
-
-    if suspicious_plaintext:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Suspicious plaintext strings observed in TeamViewer payloads",
-                "details": "Potential credentials, tooling, or sensitive strings in cleartext.",
-            }
-        )
-
-    for (client_ip, server_ip), count in short_session_counts.items():
-        if count >= 20:
-            anomalies.append(
-                {
-                    "title": "Potential brute force or probing",
-                    "details": f"{client_ip} -> {server_ip} short sessions: {count}",
-                }
-            )
-
-    for client_ip, count in short_session_by_client.items():
-        targets = short_session_targets.get(client_ip, set())
-        if count >= 30 and len(targets) >= 10:
-            anomalies.append(
-                {
-                    "title": "Potential TeamViewer scanning",
-                    "details": f"{client_ip} short sessions: {count} across {len(targets)} servers",
-                }
-            )
-
-    for (client_ip, server_ip), times in pair_first_seen.items():
-        score = _beaconing_score(times)
-        if score:
-            detections.append(
-                {
-                    "severity": "info",
-                    "summary": "Potential TeamViewer beaconing",
-                    "details": f"{client_ip} -> {server_ip} avg interval {score['avg']:.1f}s, stddev {score['stddev']:.1f}s",
-                }
-            )
-
-    for session in sessions.values():
-        if (
-            session.client_bytes >= 50 * 1024 * 1024
-            and session.client_bytes > session.server_bytes * 3
-        ):
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "Potential TeamViewer data upload/exfiltration",
-                    "details": (
-                        f"{session.client_ip} -> {session.server_ip} "
-                        f"client->server {session.client_bytes / (1024 * 1024):.1f} MB"
-                    ),
-                }
-            )
-        if session.last_seen is not None and session.first_seen is not None:
-            duration = session.last_seen - session.first_seen
-            if duration >= 4 * 3600:
-                anomalies.append(
-                    {
-                        "title": "Long-lived TeamViewer session",
-                        "details": f"{session.client_ip} -> {session.server_ip} duration {duration:.0f}s",
-                    }
-                )
-
-    total_sessions = len(conversations)
-
+            if type(pkt) is LitePacket:
+                l4 = pkt.lite_ports()
+                if l4 is None:
+                    continue
+                if l4 is not UNSUPPORTED:
+                    tcp, sport, dport, at = l4[0], l4[1], l4[2], l4[7]
+                    raw = pkt.original
+                    if 53 in (sport, dport):
+                        if tcp or (b"dyngate" not in raw.lower() and b"teamviewer" not in raw.lower()):
+                            continue
+                    elif not (TEAMVIEWER_PORT in (sport, dport) or sport in read.ports or dport in read.ports
+                              or raw.startswith(_COMMAND, at if tcp else at + 11) or (tcp and raw.startswith(_REQUESTS, at))):
+                        continue
+            found = transport_of(pkt)
+            if found is not None:
+                read.feed(found[0], found[1], found[2], found[3], found[4], found[7], time_of(pkt))
+        for tls in analyze_tls_sessions(path, show_status=False, packets=packets, meta=meta).sessions:
+            if tls.name and _SERVERS.match(tls.name):
+                row = read.session(tls.client, tls.server, tls.server_port, "TLS", tls.name)
+                row.session_count += 1
+                row.packets += tls.packets
+                row.sent_bytes += tls.sent
+                row.received_bytes += tls.received
+                for ts in (tls.first, tls.last):
+                    _seen(row, ts)
+                    read.host(tls.client, ts)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    if read.full:
+        errors.append(f"More than {_MAX_SESSIONS:,} connections: only the first are listed (PCAPPER_MAX_TEAMVIEWER_SESSIONS).")
     return TeamviewerSummary(
-        path=path,
-        total_packets=total_packets,
-        tv_packets=tv_packets,
-        total_bytes=total_bytes,
-        client_packets=client_packets,
-        server_packets=server_packets,
-        client_bytes=client_bytes,
-        server_bytes=server_bytes,
-        total_sessions=total_sessions,
-        tcp_sessions=tcp_sessions,
-        udp_sessions=udp_sessions,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        client_macs=client_macs,
-        server_macs=server_macs,
-        ip_to_macs={key: sorted(value) for key, value in ip_to_macs.items()},
-        server_tcp_ports=server_tcp_ports,
-        server_udp_ports=server_udp_ports,
-        hints=hints,
-        plaintext_strings=plaintext_strings,
-        suspicious_plaintext=suspicious_plaintext,
-        file_artifacts=file_artifacts,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-    )
-
-
-def merge_teamviewer_summaries(
-    summaries: list[TeamviewerSummary]
-    | tuple[TeamviewerSummary, ...]
-    | set[TeamviewerSummary],
-) -> TeamviewerSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return TeamviewerSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            tv_packets=0,
-            total_bytes=0,
-            client_packets=0,
-            server_packets=0,
-            client_bytes=0,
-            server_bytes=0,
-            total_sessions=0,
-            tcp_sessions=0,
-            udp_sessions=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            client_macs=Counter(),
-            server_macs=Counter(),
-            ip_to_macs={},
-            server_tcp_ports=Counter(),
-            server_udp_ports=Counter(),
-            hints=Counter(),
-            plaintext_strings=Counter(),
-            suspicious_plaintext=Counter(),
-            file_artifacts=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = 0
-    tv_packets = 0
-    total_bytes = 0
-    client_packets = 0
-    server_packets = 0
-    client_bytes = 0
-    server_bytes = 0
-    total_sessions = 0
-    tcp_sessions = 0
-    udp_sessions = 0
-
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    client_macs: Counter[str] = Counter()
-    server_macs: Counter[str] = Counter()
-    ip_to_macs: dict[str, set[str]] = defaultdict(set)
-    server_tcp_ports: Counter[int] = Counter()
-    server_udp_ports: Counter[int] = Counter()
-    hints: Counter[str] = Counter()
-    plaintext_strings: Counter[str] = Counter()
-    suspicious_plaintext: Counter[str] = Counter()
-    file_artifacts: Counter[str] = Counter()
-    conversations: list[TeamviewerConversation] = []
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    artifacts: list[str] = []
-    errors: list[str] = []
-
-    for summary in summary_list:
-        total_packets += summary.total_packets
-        tv_packets += summary.tv_packets
-        total_bytes += summary.total_bytes
-        client_packets += summary.client_packets
-        server_packets += summary.server_packets
-        client_bytes += summary.client_bytes
-        server_bytes += summary.server_bytes
-        total_sessions += summary.total_sessions
-        tcp_sessions += summary.tcp_sessions
-        udp_sessions += summary.udp_sessions
-
-        if summary.first_seen is not None:
-            first_seen = (
-                summary.first_seen
-                if first_seen is None
-                else min(first_seen, summary.first_seen)
-            )
-        if summary.last_seen is not None:
-            last_seen = (
-                summary.last_seen
-                if last_seen is None
-                else max(last_seen, summary.last_seen)
-            )
-
-        client_counts.update(summary.client_counts)
-        server_counts.update(summary.server_counts)
-        client_macs.update(summary.client_macs)
-        server_macs.update(summary.server_macs)
-        for ip_value, macs in summary.ip_to_macs.items():
-            ip_to_macs[ip_value].update(macs)
-        server_tcp_ports.update(summary.server_tcp_ports)
-        server_udp_ports.update(summary.server_udp_ports)
-        hints.update(summary.hints)
-        plaintext_strings.update(summary.plaintext_strings)
-        suspicious_plaintext.update(summary.suspicious_plaintext)
-        file_artifacts.update(summary.file_artifacts)
-        conversations.extend(summary.conversations)
-        detections.extend(summary.detections)
-        anomalies.extend(summary.anomalies)
-        artifacts.extend(summary.artifacts)
-        errors.extend(summary.errors)
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    return TeamviewerSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        tv_packets=tv_packets,
-        total_bytes=total_bytes,
-        client_packets=client_packets,
-        server_packets=server_packets,
-        client_bytes=client_bytes,
-        server_bytes=server_bytes,
-        total_sessions=total_sessions,
-        tcp_sessions=tcp_sessions,
-        udp_sessions=udp_sessions,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        client_macs=client_macs,
-        server_macs=server_macs,
-        ip_to_macs={key: sorted(value) for key, value in ip_to_macs.items()},
-        server_tcp_ports=server_tcp_ports,
-        server_udp_ports=server_udp_ports,
-        hints=hints,
-        plaintext_strings=plaintext_strings,
-        suspicious_plaintext=suspicious_plaintext,
-        file_artifacts=file_artifacts,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
+        path=path, total_packets=total_packets, tv_packets=read.packets, hosts=sorted(read.hosts.values(), key=lambda row: row.first_seen or 0.0),
+        sessions=sorted(read.sessions.values(), key=lambda row: -row.sent_bytes - row.received_bytes), detections=_findings(read), errors=errors,
+        first_seen=read.first, last_seen=read.last,
     )

@@ -8,8 +8,7 @@ from __future__ import annotations
 
 from scapy.all import IP, TCP, Ether, Raw, wrpcap  # type: ignore
 
-from pcapper.compromised import _classify_stage
-from pcapper.threats import _curate_threat_detections
+from pcapper.compromised import judge
 from pcapper.vnc import _guessable_id, analyze_vnc
 
 DESKTOP, REPEATER = "172.16.5.25", "172.16.5.244"
@@ -93,18 +92,16 @@ def test_repeater_standby_link(tmp_path) -> None:
     [finding] = [d for d in summary.detections if "Reverse VNC" in str(d.get("summary"))]
     assert finding["severity"] == "warning" and finding["attack"] == "T1219"
     assert finding["src"] == DESKTOP and finding["dst"] == REPEATER
-    details = str(finding["details"])
-    assert "1234567" in details and "no viewer attached" in details
-    assert "re-dialled within" in details and "auto-reconnect" in details
+    details, evidence = str(finding["details"]), "\n".join(finding["evidence"])
+    assert "1234567" in details and "no viewer attached" in details and "2 times" in details
+    assert "easy to guess (sequential digits)" in evidence and "one every 10.0 s" in evidence
     # Measured from the repeater's FIN, not the desktop's late one.
-    assert "re-dialled within 21.50 s" in details
-    assert not any(a.get("title") == "Long-lived VNC session" for a in summary.anomalies)
+    assert "re-dialled within 21.5 s (auto-reconnect)" in evidence
+    assert len(summary.detections) == 1
 
-    # --threats keeps it (it used to be curated away as context-free noise),
-    # and --compromised does not call an auto-reconnect "recon".
-    kept = _curate_threat_detections([dict(finding)])
-    assert kept and kept[0]["summary"] == finding["summary"]
-    assert _classify_stage(str(finding["summary"]), details, "VNC") == "c2"
+    # --compromised takes it for a sign about the desktop, not for reconnaissance.
+    judged = judge([{**finding, "source": "VNC"}], DESKTOP)
+    assert judged is not None and judged.roles == ["infected"] and not judged.is_convincing
 
 
 def test_guessable_repeater_ids() -> None:

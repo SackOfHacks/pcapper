@@ -1,7 +1,6 @@
 """The services, routing, ICMP and ARP analyses read lite records from disk:
-they dissect only the packets they look at (services also counts plain TCP/UDP
-records from their bytes), and their results must equal the ones computed
-over scapy packets in memory, record for record."""
+they dissect only the packets they look at, and their results must equal the
+ones computed over scapy packets in memory, record for record."""
 
 from __future__ import annotations
 
@@ -43,9 +42,8 @@ from scapy.all import (  # noqa: E402
     UDPerror,
     wrpcap,
 )
-from scapy.fields import FlagValue  # noqa: E402
 
-from pcapper import arp, icmp, pcap_cache, routing, services, utils  # noqa: E402
+from pcapper import arp, icmp, pcap_cache, utils  # noqa: E402
 from pcapper.arp import analyze_arp  # noqa: E402
 from pcapper.icmp import analyze_icmp  # noqa: E402
 from pcapper.lite import UNSUPPORTED, LitePacket  # noqa: E402
@@ -306,11 +304,11 @@ def test_the_edge_captures_reach_every_path(edge: list[Path]) -> None:
         for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
             l3 = record.headers()[1]
             l4 = record.lite_l4()
-            mine = services._lite_l4(record)
             if l4 is UNSUPPORTED:
                 kinds.add("unsupported")
             elif l4 is None:
-                kinds.add("icmpv6" if mine is UNSUPPORTED else "no-l4")
+                icmpv6 = l3 is not None and l3 is not UNSUPPORTED and l3[0] == 6 and record.original[l3[1] - 2] == 58
+                kinds.add("icmpv6" if icmpv6 else "no-l4")
                 if l3 is not None and l3 is not UNSUPPORTED:
                     kinds.add({4: "ipv4-no-l4", 6: "ipv6-no-l4", 1: "arp"}[l3[0]])
             elif l4[5] < 0:
@@ -329,140 +327,28 @@ def test_the_edge_captures_reach_every_path(edge: list[Path]) -> None:
                         kinds.add("ip-len-past-capture")
                 if l4[0] and l3[0] == 6 and len(record.original) > l4[6]:
                     kinds.add("ipv6-tcp+padding")
-            if not routing._lite_not_routing(record):
-                kinds.add("routing-dissected")
     assert {
         "unsupported", "no-l4", "icmpv6", "ipv4-no-l4", "ipv6-no-l4", "arp", "app-layer",
         "tcp", "tcp+padding", "udp", "udp+padding", "ip-len-0", "ip-len-short",
-        "ip-len-past-capture", "ipv6-tcp+padding", "routing-dissected",
+        "ip-len-past-capture", "ipv6-tcp+padding",
     } <= kinds, kinds
 
 
-def _tcp_flags_field_value(value: int) -> object:
-    return TCP(bytes(TCP(sport=1, dport=2, flags=value))).flags
-
-
-def test_flags_rebuilt_from_the_int_are_scapys() -> None:
-    """services hands the four handshake tests a FlagValue built from the
-    record's 9-bit flags: for every value it is the one scapy dissects."""
-    letters = "FSRPAUECN"
-    for value in range(512):
-        theirs = _tcp_flags_field_value(value)
-        mine = FlagValue(value, services._TCP_FLAG_NAMES)
-        assert type(mine) is type(theirs)
-        assert mine == theirs and int(mine) == int(theirs) == value
-        assert str(mine) == str(theirs) and repr(mine) == repr(theirs)
-        assert mine.names == theirs.names
-        assert [c in mine for c in letters] == [c in theirs for c in letters]
-        assert utils.tcp_flags_int(mine) == utils.tcp_flags_int(theirs) == value
-        for test in (
-            services._tcp_is_syn,
-            services._tcp_is_synack,
-            services._tcp_is_rst,
-            services._tcp_is_final_handshake_ack,
-        ):
-            assert test(mine) == test(theirs), (value, test.__name__)
-
-
-def _services_view(pkt: object) -> object:
-    """What analyze_services' loop reads off a scapy packet, its own way."""
-    if IP in pkt:
-        ip_layer = pkt[IP]
-    elif IPv6 in pkt:
-        ip_layer = pkt[IPv6]
-    else:
-        return None
-    if TCP in pkt:
-        tcp = pkt[TCP]
-        payload = services._tcp_payload_bytes(ip_layer, tcp)
-        return (True, int(tcp.sport or 0), int(tcp.dport or 0), tcp.flags, payload)
-    if UDP in pkt:
-        udp = pkt[UDP]
-        return (False, udp.sport, udp.dport, None, bytes(udp.payload))
-    return None
-
-
-def _routing_may_record(pkt: object) -> bool:
-    """Every test analyze_routing's loop records something behind."""
-    ip = pkt.getlayer(IP)
-    ip6 = pkt.getlayer(IPv6) if ip is None else None
-    proto = int(ip.proto) if ip is not None else int(ip6.nh) if ip6 is not None else None
-    if proto in routing.ROUTING_IP_PROTOS or proto in routing._ROUTING_IGP_PROTOS:
-        return True
-    if pkt.haslayer(ICMP) and int(pkt[ICMP].type) == 5:
-        return True
-    if pkt.haslayer(Ether) and int(pkt[Ether].type or 0) == 0xFEFE:
-        return True
-    if pkt.haslayer(LLC) and (int(pkt[LLC].dsap), int(pkt[LLC].ssap)) == (0xFE, 0xFE):
-        return True
-    if not (pkt.haslayer(IP) or pkt.haslayer(IPv6)) and pkt.haslayer(Raw):
-        if bytes(pkt[Raw])[:1] == b"\x83":
-            return True
-    if pkt.haslayer(TCP):
-        sport, dport = int(pkt[TCP].sport), int(pkt[TCP].dport)
-        if dport in routing.ROUTING_PORTS or (sport in routing.ROUTING_PORTS and dport >= 1024):
-            return True
-    if pkt.haslayer(UDP):
-        sport, dport = int(pkt[UDP].sport), int(pkt[UDP].dport)
-        if sport in routing.ROUTING_PORTS or dport in routing.ROUTING_PORTS:
-            return True
-    return False
-
-
-def _icmp_reads(pkt: object) -> bool:
-    """analyze_icmp's own test for an ICMP/ICMPv6 packet."""
-    ip = pkt.getlayer(IP)
-    if ip is not None and getattr(ip, "proto", None) == 1:
-        return True
-    ip6 = pkt.getlayer(IPv6)
-    return ip6 is not None and (getattr(ip6, "nh", None) == 58 or icmp._icmpv6_layer(ip6) is not None)
-
-
 def test_lite_answers_match_scapy_record_for_record(tmp_path: Path, edge: list[Path]) -> None:
-    """Every value services reads from a record's bytes is scapy's (ports,
-    flags, endpoints, the header lengths and payloads), and a record the
-    routing, ICMP or ARP analysis skips is one its scapy path ignores."""
-    names = services._TCP_FLAG_NAMES
-    counts = {"bytes": 0, "routing": 0, "icmp": 0, "arp": 0}
+    """What a record's bytes say of its TCP or UDP layer is what scapy's packet
+    says, so is every ICMP message, and a record the ICMP or ARP analysis
+    skips is one its scapy path ignores."""
+    counts = {"transport": 0, "icmp": 0, "arp": 0}
     for path in _captures(tmp_path, edge):
         for record in pcap_cache.iter_packets(path, show_status=False, lite=True):
             pkt = record.materialize()
-            l4 = services._lite_l4(record)
-            if l4 is None:
-                assert TCP not in pkt and UDP not in pkt, path.name
-            elif l4 is not UNSUPPORTED:
-                counts["bytes"] += 1
-                assert l4[5] >= 0
-                if l4[0]:
-                    view = (True, l4[1], l4[2], FlagValue(l4[4], names), services._lite_tcp_payload(record, l4))
-                else:
-                    view = (False, l4[1], l4[2], None, record.original[l4[7] :])
-                theirs = _services_view(pkt)
-                assert view == theirs, path.name
-                assert [type(v) for v in view] == [type(v) for v in theirs]
-                assert str(view[3]) == str(theirs[3])
-                assert utils.extract_packet_endpoints(record, include_arp=False) == utils.extract_packet_endpoints(
-                    pkt, include_arp=False
-                )
-                # The header fields _lite_tcp_payload reads are scapy's.
-                kind, off = record.headers()[1]
-                data = record.original
-                if kind == 4:
-                    assert IP in pkt and pkt[IP].ihl == 5
-                    assert pkt[IP].len == int.from_bytes(data[off - 10 : off - 8], "big")
-                    tcp_start = off + 8
-                else:
-                    assert IP not in pkt and IPv6 in pkt
-                    assert pkt[IPv6].plen == int.from_bytes(data[off - 4 : off - 2], "big")
-                    tcp_start = off + 32
-                if l4[0]:
-                    assert pkt[TCP].dataofs * 4 == l4[7] - tcp_start
-            if routing._lite_not_routing(record):
-                counts["routing"] += 1
-                assert not _routing_may_record(pkt), path.name
+            found = utils.transport_of(record)
+            counts["transport"] += found is not None
+            assert found == utils.transport_of(pkt), path.name
+            assert icmp.icmp_message(record) == icmp.icmp_message(pkt), path.name
             if icmp._lite_not_icmp(record):
                 counts["icmp"] += 1
-                assert not _icmp_reads(pkt), path.name
+                assert icmp.icmp_message(pkt) is None, path.name
             if arp._lite_no_arp(record):
                 counts["arp"] += 1
                 assert pkt.getlayer(ARP) is None, path.name
@@ -478,8 +364,6 @@ def test_icmpv6_records_are_dissected_whatever_lite_says(edge: list[Path]) -> No
         pkt = record.materialize()
         if pkt.haslayer(ICMPv6NDOptRedirectedHdr):
             hidden += 1
-            assert services._lite_l4(record) is UNSUPPORTED
-            assert not routing._lite_not_routing(record)
             assert not icmp._lite_not_icmp(record)
             assert not arp._lite_no_arp(record)
     assert hidden == 7

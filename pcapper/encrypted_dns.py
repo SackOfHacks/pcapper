@@ -1,141 +1,134 @@
+"""Lookups that --dns can't show, because they are encrypted: DNS over HTTPS,
+over TLS and over QUIC. Which host asks which resolver that way, how much, and
+whether that goes past the name server the host uses otherwise.
+
+What gives them away: the application that the client names in its hello
+("dot", "doq"), port 853, which is for nothing else (RFC 7858, RFC 9250), the
+name or the address of a resolver that anybody may use, and in clear text the
+path or the type of the request (RFC 8484)."""
+
 from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .dns import analyze_dns_traffic
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .quic import _looks_like_quic
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .quic import analyze_quic
+from .tls_wire import analyze_tls_sessions
+from .utils import format_bytes_as_mb as size_of
+from .utils import is_public_ip, memoize_analysis, plural, some, time_of, transport_of
+from .vendor_hosts import PUBLIC_RESOLVERS
 
-try:
-    from scapy.layers.inet import TCP, UDP  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    Raw = None  # type: ignore
-
-
-DOT_PORT = 853
-DOQ_PORT = 853
-# A packet *from* port 853 is a resolver's reply only when it goes back to a
-# client's ephemeral port; otherwise a flow whose ephemeral source port happens
-# to be 853 would be reported as DoT/DoQ with the roles inverted.
-_EPHEMERAL_PORT_MIN = 1024
-
-# Cleartext DoH: the request line of an HTTP/1.x request to a resolver path
-# (RFC 8484 /dns-query, Google's JSON API /resolve). Only the request line is
-# consulted — the old substring test matched "/resolve" anywhere in any
-# payload (/resolver, /resolve-ticket, a JSON body) and counted it as DoH.
-_HTTP_REQUEST_LINE_RE = re.compile(rb"\A(GET|POST) (\S+) HTTP/1\.[01]\r\n")
-_DOH_CONTENT_TYPE_RE = re.compile(rb"(?im)^content-type:[ \t]*application/dns-message")
+_REQUEST = re.compile(rb"(?:GET|POST) (?P<path>/[^\s?]*)(?P<query>\?\S*)? HTTP/1\.[01]\r\n")
+_DNS_MESSAGE = re.compile(rb"^(?:content-type|accept):[ \t]*application/dns-message", re.IGNORECASE | re.MULTILINE)
+# Resolvers for everybody that are asked over HTTPS under these names.
+_RESOLVER_NAMES = {
+    "cloudflare-dns.com": "Cloudflare", "dns.cloudflare.com": "Cloudflare", "one.one.one.one": "Cloudflare", "dns.google": "Google",
+    "dns.google.com": "Google", "dns.quad9.net": "Quad9", "doh.opendns.com": "OpenDNS", "doh.cleanbrowsing.org": "CleanBrowsing",
+    "dns.adguard.com": "AdGuard", "dns.adguard-dns.com": "AdGuard", "dns.nextdns.io": "NextDNS", "doh.dns.sb": "DNS.SB", "doh.pub": "DNSPod",
+    "dns.alidns.com": "Alibaba",
+}
 
 
-def _is_doh_request(payload: bytes) -> bool:
-    match = _HTTP_REQUEST_LINE_RE.match(payload[:512])
-    if not match:
-        return False
-    target = match.group(2)
-    path = target.split(b"?", 1)[0].lower()
-    query = target[len(path):].lower()
-    if path == b"/dns-query" or path.startswith(b"/dns-query/"):
-        return True
-    if path == b"/resolve" and b"name=" in query:
-        return True
-    return bool(_DOH_CONTENT_TYPE_RE.search(payload[:4096]))
+@dataclass
+class EncryptedResolver:
+    """What one client had with one resolver in one way."""
+
+    client: str
+    server: str
+    server_port: int
+    way: str  # HTTPS, HTTP/3, TLS, QUIC or HTTP
+    name: str = ""  # that the client asked for
+    owner: str = ""
+    connection_count: int = 0
+    answered_count: int = 0
+    client_bytes: int = 0
+    server_bytes: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _is_tls_record(payload: bytes) -> bool:
-    return (
-        len(payload) >= 5
-        and payload[0] in {20, 21, 22, 23}
-        and payload[1] == 0x03
-        and 0 < int.from_bytes(payload[3:5], "big") <= 0x4800
-    )
-
-
-# Public DoH resolvers. Real DoH rides TLS/443 so the cleartext /dns-query path
-# never appears -- the network-visible signal is the TLS SNI of a known DoH
-# endpoint. DoH to one of these bypasses DNS monitoring (a common C2/exfil
-# evasion), so surface it as a hunt lead.
-DOH_PROVIDER_HOSTS = (
-    "cloudflare-dns.com",
-    "mozilla.cloudflare-dns.com",
-    "dns.google",
-    "dns.google.com",
-    "dns.quad9.net",
-    "doh.opendns.com",
-    "doh.cleanbrowsing.org",
-    "dns.adguard.com",
-    "dns.adguard-dns.com",
-    "dns.nextdns.io",
-    "doh.dns.sb",
-    "dns.cloudflare.com",
-    "chrome.cloudflare-dns.com",
-    "doh.pub",
-    "dns.alidns.com",
-)
-
-
-def _is_doh_provider_sni(sni: str) -> bool:
-    low = sni.lower().strip(".")
-    return any(low == h or low.endswith("." + h) for h in DOH_PROVIDER_HOSTS)
-
-
-@dataclass(frozen=True)
+@dataclass
 class EncryptedDnsSummary:
     path: Path
-    total_packets: int
-    dot_packets: int
-    doh_packets: int
-    doq_packets: int
-    clients: Counter[str]
-    servers: Counter[str]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
+    total_packets: int = 0
+    resolvers: list[EncryptedResolver] = field(default_factory=list)
+    clients: Counter[str] = field(default_factory=Counter)  # connections of each
+    own_servers: dict[str, str] = field(default_factory=dict)  # the name server in the network that a client asks in clear text
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-def _resolver_roles(
-    src_ip: str, dst_ip: str, sport: int, dport: int, port: int
-) -> Optional[tuple[str, str]]:
-    """(client, resolver) when ``port`` is on the server side, else None."""
-    if dport == port:
-        return src_ip, dst_ip
-    if sport == port and dport >= _EPHEMERAL_PORT_MIN:
-        return dst_ip, src_ip
-    return None
+def _owner(name: str, server: str) -> str:
+    """Who runs a resolver, by its name (or what is above it) or its address."""
+    labels = name.lower().strip(".").split(".")
+    return next((_RESOLVER_NAMES[known] for at in range(len(labels)) if (known := ".".join(labels[at:])) in _RESOLVER_NAMES), "") \
+        or PUBLIC_RESOLVERS.get(server, "")
 
 
-def _lite_not_encrypted_dns(record: LitePacket, src_ip: str, dst_ip: str) -> bool:
-    """True when the loop of :func:`analyze_encrypted_dns` records nothing
-    for ``record`` (whose endpoints it already has), read from its bytes: no
-    TCP/UDP layer, a TCP segment without a ``Raw`` layer or whose load is
-    neither DoT on 853 nor a DoH request, a UDP datagram that is not QUIC on
-    853. A payload scapy dissects further is left to scapy."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True
-    if l4 is UNSUPPORTED or l4[5] < 0:
+def is_dns_request(payload: bytes) -> bool:
+    """An HTTP request in clear text that carries a DNS query: as RFC 8484 has
+    it, or as Google's JSON service does."""
+    request = _REQUEST.match(payload[:2048])
+    if not request:
         return False
-    is_tcp, sport, dport, pstart, pend = l4[0], l4[1], l4[2], l4[5], l4[6]
-    data = record.original
-    if is_tcp:
-        if pend <= pstart:
-            return True  # pkt.getlayer(Raw) is None: Padding is not Raw
-        load = data[pstart:pend]
-        if _resolver_roles(src_ip, dst_ip, sport, dport, DOT_PORT) is not None:
-            return not _is_tls_record(load)
-        return not _is_doh_request(load)
-    # bytes(udp.payload): the payload and any padding behind it
-    roles = _resolver_roles(src_ip, dst_ip, sport, dport, DOQ_PORT)
-    return roles is None or not _looks_like_quic(data[l4[7] :])
+    path = request["path"].lower()
+    return path == b"/dns-query" or path.startswith(b"/dns-query/") or path == b"/resolve" and b"name=" in (request["query"] or b"").lower() \
+        or _DNS_MESSAGE.search(payload[:4096]) is not None
+
+
+class _Rows:
+    def __init__(self) -> None:
+        self.rows: dict[tuple, EncryptedResolver] = {}
+        self.packets: dict[tuple, int] = {}  # the first of each; a row that named it could not be merged with other captures' rows
+
+    def add(self, client: str, server: str, port: int, way: str, name: str, sent: int, received: int, answered: bool, packet: int,
+            first: Optional[float], last: Optional[float], count: int = 1) -> None:
+        key = (client, server, port, way, name)
+        row = self.rows.setdefault(key, EncryptedResolver(*key, _owner(name, server)))
+        self.packets.setdefault(key, packet)
+        row.connection_count += count
+        row.answered_count += answered
+        row.client_bytes += sent
+        row.server_bytes += received
+        for ts in (first, last):
+            if ts is not None:
+                row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+                row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
+
+
+def _findings(summary: EncryptedDnsSummary, packets: dict[tuple, int]) -> list[dict[str, object]]:
+    """Hosts that ask a name server in the network, and past it one outside
+    that nobody can listen to."""
+    out = []
+    for client, own in summary.own_servers.items():
+        rows = [row for row in summary.resolvers if row.client == client and is_public_ip(row.server) and row.answered_count]
+        if not rows:
+            continue
+        first = min(rows, key=lambda row: row.first_seen or 0.0)
+        asked = some(dict.fromkeys(row.name or row.owner or row.server for row in rows), 3)
+        amount = plural(sum(row.connection_count for row in rows), "connection")
+        moved = f"{size_of(sum(row.client_bytes for row in rows))} out, {size_of(sum(row.server_bytes for row in rows))} in"
+        servers = Counter({row.server: 0 for row in rows})
+        for row in rows:
+            servers[row.server] += row.connection_count
+        item: dict[str, object] = {
+            "severity": "low", "summary": "Encrypted DNS past the network's name server", "src": client, "dst": first.server, "ts": first.first_seen,
+            "packet": packets[first.client, first.server, first.server_port, first.way, first.name],
+            "details": f"{asked} over {' and '.join(dict.fromkeys(row.way for row in rows))}, {amount}, {moved}: {own} and its logs don't see these lookups",
+        }
+        if len(servers) > 1:
+            item["top_destinations"] = servers.most_common(10)
+        out.append(item)
+    return out
 
 
 @memoize_analysis
@@ -145,151 +138,45 @@ def analyze_encrypted_dns(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> EncryptedDnsSummary:
-    total_packets = 0
-    dot_packets = 0
-    doh_packets = 0
-    doq_packets = 0
-    clients: Counter[str] = Counter()
-    servers: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    def _note(pkt: object, client: str, resolver: str) -> None:
-        nonlocal first_seen, last_seen
-        clients[client] += 1
-        servers[resolver] += 1
-        # The report window spans encrypted-DNS traffic, not every packet.
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-
-    for pkt in iter_packets(
-        path, packets=packets, meta=meta, show_status=show_status, lite=True
-    ):
-        total_packets += 1
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-        if not src_ip or not dst_ip:
-            continue
+    summary = EncryptedDnsSummary(path)
+    found = _Rows()
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+        summary.total_packets += 1
         if type(pkt) is LitePacket:
-            if _lite_not_encrypted_dns(pkt, src_ip, dst_ip):
+            l4 = pkt.lite_ports()
+            if l4 is None or (l4 is not UNSUPPORTED and not (l4[0] and pkt.original.startswith((b"GET /", b"POST /"), l4[7]))):
                 continue
-            pkt = pkt.materialize()
+        segment = transport_of(pkt)
+        if segment is not None and segment[0] and is_dns_request(segment[7]):
+            ts = time_of(pkt)
+            found.add(segment[1], segment[2], segment[4], "HTTP", "", len(segment[7]), 0, True, frame_number(pkt, summary.total_packets), ts, ts)
 
-        tcp = pkt.getlayer(TCP) if TCP is not None else None  # type: ignore[arg-type]
-        if tcp is not None:
-            sport = int(getattr(tcp, "sport", 0) or 0)
-            dport = int(getattr(tcp, "dport", 0) or 0)
-            roles = _resolver_roles(src_ip, dst_ip, sport, dport, DOT_PORT)
-            raw = pkt.getlayer(Raw) if Raw is not None else None  # type: ignore[arg-type]
-            if roles is not None and raw is not None:
-                try:
-                    payload = bytes(raw.load)
-                except Exception:
-                    payload = b""
-                if not _is_tls_record(payload):
-                    continue
-                dot_packets += 1
-                _note(pkt, *roles)
-                continue
-            if raw is not None:
-                try:
-                    payload = bytes(raw.load)
-                except Exception:
-                    payload = b""
-                if payload and _is_doh_request(payload):
-                    doh_packets += 1
-                    _note(pkt, src_ip, dst_ip)
-            continue
+    view = {"show_status": False, "packets": packets, "meta": meta}
+    tls, quic, dns = analyze_tls_sessions(path, **view), analyze_quic(path, **view), analyze_dns_traffic(path, **view)
+    for session in tls.sessions:
+        offered = session.hello.alpn if session.hello else ()
+        way = "TLS" if "dot" in offered or session.server_port == 853 else "HTTPS" if _owner(session.name, session.server) else ""
+        if way:
+            found.add(session.client, session.server, session.server_port, way, session.name, session.sent, session.received, session.established,
+                      session.packet, session.first, session.last)
+    for row in quic.connections:
+        way = "QUIC" if any(name.startswith("doq") for name in row["alpn"]) else "HTTP/3" if _owner(row["sni"], row["server"]) else ""
+        if way:
+            found.add(row["client"], row["server"], row["server_port"], way, row["sni"], row["client_bytes"], row["server_bytes"],
+                      row["outcome"] == "answered", row["packet"], row["first_seen"], row["last_seen"])
 
-        udp = pkt.getlayer(UDP) if UDP is not None else None  # type: ignore[arg-type]
-        if udp is not None:
-            sport = int(getattr(udp, "sport", 0) or 0)
-            dport = int(getattr(udp, "dport", 0) or 0)
-            roles = _resolver_roles(src_ip, dst_ip, sport, dport, DOQ_PORT)
-            payload = bytes(getattr(udp, "payload", b""))
-            if roles is not None and _looks_like_quic(payload):
-                doq_packets += 1
-                _note(pkt, *roles)
-
-    if dot_packets:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "DNS over TLS observed",
-                "details": f"{dot_packets} packets on TCP/853",
-            }
-        )
-    if doh_packets:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "DNS over HTTPS indicators observed",
-                "details": f"{doh_packets} cleartext HTTP requests to a DoH resolver path",
-            }
-        )
-    if doq_packets:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "DNS over QUIC observed",
-                "details": f"{doq_packets} packets on UDP/853",
-            }
-        )
-
-    # DoH-over-TLS detection via SNI of a known public DoH resolver (the real
-    # DoH case -- the /dns-query path above only catches cleartext DoH proxies).
-    try:
-        from .tls import analyze_tls
-
-        tls_summary = analyze_tls(path, show_status=False, packets=packets, meta=meta)
-        doh_snis = {
-            sni: int(count)
-            for sni, count in getattr(tls_summary, "sni_counts", {}).items()
-            if _is_doh_provider_sni(str(sni))
-        }
-        if doh_snis:
-            evidence = [
-                f"{sni} ({count} TLS session(s))"
-                for sni, count in sorted(
-                    doh_snis.items(), key=lambda kv: (-kv[1], kv[0])
-                )[:8]
-            ]
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "DNS over HTTPS to public resolver (TLS SNI)",
-                    "details": (
-                        "Encrypted DoH to known public resolver(s) observed via TLS "
-                        "SNI; DoH bypasses local DNS monitoring and is a common "
-                        "C2/exfil evasion channel. Confirm it is sanctioned."
-                    ),
-                    "evidence": evidence,
-                }
-            )
-    except Exception as exc:  # pragma: no cover - defensive
-        errors.append(f"DoH SNI check unavailable: {type(exc).__name__}: {exc}")
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return EncryptedDnsSummary(
-        path=path,
-        total_packets=total_packets,
-        dot_packets=dot_packets,
-        doh_packets=doh_packets,
-        doq_packets=doq_packets,
-        clients=clients,
-        servers=servers,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+    summary.resolvers = sorted(found.rows.values(), key=lambda row: (-row.connection_count, -row.client_bytes, row.client, row.server))
+    for row in summary.resolvers:
+        summary.clients[row.client] += row.connection_count
+    in_clear = {server.address for server in dns.summary.servers if server.answered_count and not is_public_ip(server.address)}
+    for asker in dns.summary.clients:
+        own = next((server for server, _n in asker.servers.most_common() if server in in_clear), "")
+        if own and asker.address in summary.clients:
+            summary.own_servers[asker.address] = own
+    summary.detections = _findings(summary, found.packets)
+    summary.errors = list(dict.fromkeys([*tls.errors, *quic.errors, *dns.errors]))
+    times = [ts for row in summary.resolvers for ts in (row.first_seen, row.last_seen) if ts is not None]
+    if times:
+        summary.first_seen, summary.last_seen = min(times), max(times)
+        summary.duration_seconds = summary.last_seen - summary.first_seen
+    return summary

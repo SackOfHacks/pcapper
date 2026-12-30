@@ -1,39 +1,36 @@
 
 VOIP · voip_multiproto.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  HIGH      3 findings · high-severity VoIP activity: treat recovered credentials, keys and digits as evidence
-            1 call · 1 registration · 10 signalling / 0 RTP packets · 0.24s
-            SCCP/Skinny (7), IAX2 (3), MGCP (2), H.323 (H.225) (1)
+  LOW       1 finding · low severity only
+            2 calls · 1 registration · 240.0 ms · 2021-01-01T00:01:40Z
+            Messages: Skinny (7), IAX2 (3), MGCP (2), H.323 (1) · calls no answer captured (2)
 
 Findings ───────────────────────────────────────────────────────────────────────
-  HIGH      VoIP credentials recovered (offline-crackable)
-            1 credential(s) across IAX2 x1 for 1 account(s): trunk1. SIP Digest lines are hashcat -m 11400 candidates…
-  MEDIUM    Calls to international / premium-rate destinations
-            1 call(s), e.g. 1001 -> 442079460000 (international-format destination). Confirm against the expected…
-  MEDIUM    DTMF keypad digits recovered
-            12 digit(s) across 2 stream(s) via MGCP, SCCP, e.g. '5551212'. These are unencrypted here; IVR PINs…
-
-Credentials ────────────────────────────────────────────────────────────────────
-  1 credential recovered from cleartext signalling
-  TIME                  PROTOCOL  CONTEXT  USER    REALM  FLOW
-  2021-01-01T00:01:40Z  IAX2      AUTHREP  trunk1  -      192.168.10.5 -> 192.168.10.8
-  Crack-ready IAX2: 1 line (-v prints them; --creds collects every secret)
+  LOW       Keys pressed in a call sent in clear  192.168.10.60 -> 192.168.10.5 +1  ×2
+            2021-01-01T00:01:40Z  5 keys by Skinny: people type PINs and card numbers so
 
 Calls ──────────────────────────────────────────────────────────────────────────
-  TIME                  PROTOCOL  FROM  TO            DISPOSITION  DURATION  AUTH
-  2021-01-01T00:01:40Z  IAX2      1001  442079460000  IAX2 new         0.0s  no
+  TIME                  FROM  TO            RESULT              LOGON      PROTOCOL
+  2021-01-01T00:01:40Z  1001  442079460000  no answer captured  asked for  IAX2
+    packet 10 · 192.168.10.5 -> 192.168.10.8
+  2021-01-01T00:01:40Z  1001  442079460000  no answer captured  -          H.323
+    packet 13 · 192.168.10.60 -> 192.168.10.5
 
 Registrations ──────────────────────────────────────────────────────────────────
-  PROTOCOL  ACCOUNT          ATTEMPTS  OK  CHALLENGED  FAILED  SOURCES
-  SCCP      SEP020000000003         1   0           0       0  192.168.10.60
+  ACCOUNT          PHONE          SERVER        PROTOCOL  ACCEPTED
+  SEP020000000003  192.168.10.60  192.168.10.5  Skinny           1
 
-Keypad digits (DTMF) ───────────────────────────────────────────────────────────
-  Often IVR PINs, calling-card, account or card numbers.
-  CARRIER  SOURCE         DESTINATION   STREAM          DIGITS
-  MGCP     192.168.10.7   192.168.10.5  aaln/1@gw1.ex…  5551212
-  SCCP     192.168.10.60  192.168.10.5  keypad          91123
+Keys pressed ───────────────────────────────────────────────────────────────────
+  TIME                  FLOW                           BY      KEYS
+  2021-01-01T00:01:40Z  192.168.10.60 -> 192.168.10.5  Skinny  91123
+  2021-01-01T00:01:40Z  192.168.10.7 -> 192.168.10.5   MGCP    5551212
 
-Devices and software ───────────────────────────────────────────────────────────
-  Devices:  H.323 alias: 1001p (1), MGCP endpoint: aaln/1@gw1.example.com (1), +1 more
+Hosts ──────────────────────────────────────────────────────────────────────────
+  HOST           SPEAKS              MESSAGES  NAMES
+  192.168.10.60  Skinny, H.323              7  1001, SEP020000000003
+  192.168.10.5   IAX2, MGCP, Skinny         4  trunk1
+  192.168.10.7   MGCP                       1  aaln/1@gw1.example.com
+  192.168.10.8   IAX2                       1  -
 
-  -v adds  traffic · parties · threat hypotheses · false-positive context
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --creds  the logons that can be guessed offline

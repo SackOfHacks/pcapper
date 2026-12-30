@@ -106,20 +106,12 @@ def warn(text: str, enabled: bool | None = None) -> str:
     return colorize(text, ANSI_YELLOW, enabled)
 
 
-def danger(text: str, enabled: bool | None = None) -> str:
-    return colorize(text, ANSI_RED, enabled, bold=True)
-
-
 def orange(text: str, enabled: bool | None = None) -> str:
     return colorize(text, ANSI_YELLOW, enabled, bold=True)
 
 
 def muted(text: str, enabled: bool | None = None) -> str:
     return colorize(text, ANSI_WHITE, enabled, dim=True)
-
-
-def highlight(text: str, enabled: bool | None = None) -> str:
-    return colorize(text, ANSI_WHITE, enabled, bold=True)
 
 
 def reverse_header(text: str, enabled: bool | None = None) -> str:
@@ -132,12 +124,6 @@ def danger_bg(text: str, enabled: bool | None = None) -> str:
     if not use_color(enabled):
         return text
     return f"{ANSI_RED_BG}{ANSI_WHITE}{ANSI_BOLD}{text}{ANSI_RESET}"
-
-
-def suspicious_bg(text: str, enabled: bool | None = None) -> str:
-    if not use_color(enabled):
-        return text
-    return f"{ANSI_YELLOW_BG}{ANSI_BLACK}{ANSI_BOLD}{text}{ANSI_RESET}"
 
 
 # Canonical severity → color/label mapping. Analyzer modules emit severities in
@@ -163,17 +149,3 @@ def normalize_severity(value: object) -> str:
 
 def severity_rank(value: object) -> int:
     return _SEVERITY_RANK.get(normalize_severity(value), 0)
-
-
-def severity_label(value: object) -> str:
-    text = str(value if value is not None else "").strip()
-    return text.upper() if text else "INFO"
-
-
-def severity_color(text: str, value: object, enabled: bool | None = None) -> str:
-    rank = severity_rank(value)
-    if rank >= 3:  # high / critical
-        return danger(text, enabled)
-    if rank == 2:  # medium / warning
-        return warn(text, enabled)
-    return muted(text, enabled)  # low / info / unknown

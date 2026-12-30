@@ -1,132 +1,98 @@
-"""Rendered output for hostname analysis.
-
-Split out of the former 30,000-line ``reporting.py``; the code is
-verbatim, only its location changed.
-"""
+"""Rendered output for host names: which name belongs to which address, and who
+says so."""
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
+from typing import Dict, List
 
-from ..hostname import HostnameSummary
+from ..hostname import LOOKUP, HostnameFinding, HostnameSummary, names_by_address
+from ..utils import is_private_ip
 from . import _style as st
-from ._common import (
-    _redact_in_text,
-    _verbose_output,
-    set_verbose_output,
-)
+from ._common import _verbose_output, set_verbose_output
 from ._kv import counter_line
 
 
-def render_hostname_summary(summary: HostnameSummary, limit: int = 25, verbose: bool = False) -> str:
-    """Hostname discovery: which names each IP used or was given (DNS,
-    NetBIOS, NTLM, HTTP Host, TLS SNI, DHCP ...), with naming conflicts,
-    drift and suspicious names first. A query for one IP or hostname shows
-    everything, as -v does."""
-    focused = bool(summary.target_ip) or bool(str(getattr(summary, "hostname_query", "") or "").strip())
-    restore = None
-    if focused and not _verbose_output():
-        restore = _verbose_output()
-        set_verbose_output(True)
+def render_hostname_summary(summary: HostnameSummary) -> str:
+    """The hosts of the network first, then the public ones. A question for one
+    address or name is answered with every piece of evidence, as -v does."""
+    asked = bool(summary.target_ip or summary.hostname_query)
+    if not asked or _verbose_output():
+        return _render(summary)
+    set_verbose_output(True)
     try:
-        return _render(summary, limit)
+        return _render(summary)
     finally:
-        if restore is not None:
-            set_verbose_output(restore)
+        set_verbose_output(False)
 
 
-def _render(summary: HostnameSummary, limit: int) -> str:
-    rep = st.Report("Hostnames", summary.path)
-    findings = list(summary.findings or [])
-    names = {f.hostname for f in findings}
-    rep.headline(False, st.plural(len(names), "hostname"), st.join([
-        st.plural(sum(f.count for f in findings), "evidence row"),
-        f"{st.count(summary.relevant_packets)} of {st.count(summary.total_packets)} packets relevant",
+def _render(summary: HostnameSummary) -> str:
+    rep = st.Report("Host names", summary.path)
+    rows: Dict[str, List[HostnameFinding]] = defaultdict(list)
+    for row in summary.findings:
+        if row.mapped_ip:
+            rows[row.mapped_ip].append(row)
+    lookups = [row for row in summary.findings if row.basis == LOOKUP]
+    limits = st.join([
+        f"address {summary.target_ip}" if summary.target_ip else "", f"name {summary.hostname_query}" if summary.hostname_query else "",
+        f"port {summary.port_filter}" if summary.port_filter else "", f"text {summary.search_query!r}" if summary.search_query else "",
+    ])
+    if not summary.findings:
+        return rep.absent("host names" + (f" for {limits}" if limits else ""), summary.errors)
+    met = [address for address in rows if any(row.in_traffic for row in rows[address])]
+    inside, outside = [a for a in met if is_private_ip(a)], [a for a in met if not is_private_ip(a)]
+    rep.headline(False, f"{st.plural(len(inside), 'host')} of the network and {st.plural(len(outside), 'other')} named", st.join([
+        st.plural(len({row.hostname for row in summary.findings}), "name"),
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
     rep.scope(st.join([
-        f"target {summary.target_ip}" if summary.target_ip else "",
-        f"hostname {summary.hostname_query}" if str(getattr(summary, "hostname_query", "") or "").strip() else "",
-        f"port {summary.port_filter}" if getattr(summary, "port_filter", None) else "",
-        f"search {summary.search_query!r}" if str(getattr(summary, "search_query", "") or "").strip() else "",
+        f"only {limits}" if limits else "",
+        f"{st.plural(len(rows) - len(met), 'more address', 'more addresses')} named that the capture has no traffic with" if len(rows) > len(met) else "",
+        f"{st.plural(len(lookups), 'name')} without an address" if lookups else "",
     ]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.errors(summary.errors)
+    names = names_by_address(summary.findings)
 
-    def _list(value: object, n: int = 6) -> str:
-        items = [str(v) for v in value] if isinstance(value, (list, tuple, set)) else [str(value)] if value else []
-        return ", ".join(items if st.verbose() else items[:n]) + (st.dim(f", +{len(items) - n}") if len(items) > n and not st.verbose() else "")
+    def _list(items: List[str], most: int) -> str:
+        return ", ".join(items if st.verbose() else items[:most]) + (st.dim(f" +{len(items) - most}") if len(items) > most and not st.verbose() else "")
 
-    suspicious = [p for p in (getattr(summary, "suspicious_name_profiles", None) or []) if isinstance(p, dict)]
-    rep.section("Suspicious names", st.table(
-        ["Hostname", "Reasons", "Entropy", "Evidence", "Addresses"],
-        [[p.get("hostname", "-"), _list(p.get("reasons", [])), p.get("entropy", "-"), p.get("evidence", "-"), _list(p.get("ips", []))]
-         for p in suspicious], max_rows=12, noun="name",
-    ))
-    conflicts = [p for p in (getattr(summary, "conflict_profiles", None) or []) if isinstance(p, dict)]
-    rep.section("Conflicts", st.table(
-        ["Type", "Name / IP", "Scope", "Evidence", "Methods"],
-        [[p.get("type", "-"), p.get("hostname", "-") if p.get("type") == "hostname_to_many_ips" else p.get("ip", "-"),
-          f"{int(p.get('ip_count', 0) or 0)} IPs" if p.get("type") == "hostname_to_many_ips" else f"{int(p.get('host_count', 0) or 0)} names",
-          p.get("evidence", "-"), _list(p.get("methods", []), 4)] for p in conflicts],
-        max_rows=12, noun="conflict",
-    ))
-    drift = [p for p in (getattr(summary, "drift_profiles", None) or []) if isinstance(p, dict)]
-    rep.section("Drift", st.table(
-        ["Hostname", "First", "Last", "Addresses"],
-        [[p.get("hostname", "-"), st.ts(p.get("first_seen")), st.ts(p.get("last_seen")), _list(p.get("ips", []), 5)] for p in drift],
-        max_rows=10, noun="name",
-    ))
-    ip_hosts: dict[str, set[str]] = defaultdict(set)
-    ip_evidence: Counter[str] = Counter()
-    for f in findings:
-        if f.mapped_ip:
-            ip_hosts[f.mapped_ip].add(f.hostname)
-            ip_evidence[f.mapped_ip] += f.count
-    rep.section("Addresses", st.table(
-        ["IP", "Hostnames", "Evidence"],
-        [[ip, _list(sorted(ip_hosts[ip]), 4), st.count(n)] for ip, n in ip_evidence.most_common()],
-        align="llr", widths=(None, 88), noun="address", **({"max_rows": None} if limit is None else {"max_rows": st.TOP_ROWS, "tail": st.TOP_ROWS}),
-    ))
+    def _sources(address: str) -> str:
+        methods = list(dict.fromkeys(row.method for row in sorted(rows[address], key=lambda row: (row.basis != "itself", -row.count))))
+        return _list(methods, 3)
 
-    def _conf(value: str) -> str:
-        return st.good(value) if value == "HIGH" else st.caution(value) if value == "MEDIUM" else st.dim(value)
+    def _weight(address: str) -> int:
+        return sum(row.count for row in rows[address])
 
-    wide = st.verbose()
+    rep.section("Hosts of the network", st.ranked(
+        ["Address", "Names", "Told by"],
+        [[address, _list(names[address], 3), _sources(address)] for address in sorted(inside, key=lambda a: (-_weight(a), a))],
+        noun="host",
+    ))
+    rep.section("Other hosts", st.ranked(
+        ["Address", "Names", "Told by", "Seen"],
+        [[address, _list(names[address], 2), _sources(address), st.count(_weight(address))] for address in sorted(outside, key=lambda a: (-_weight(a), a))],
+        align="lllr", noun="host",
+    ))
+    lookups.sort(key=lambda row: (-row.count, row.hostname))
+    rep.section("Names without an address", st.table(
+        ["Name", "Asked by", "At", "Times", "Result"],
+        [[row.hostname, row.src_ip, row.protocol, st.count(row.count), row.details or "-"] for row in lookups],
+        align="lllrl", max_rows=5, noun="name",
+    ))
     rep.section("Evidence", st.table(
-        ["Hostname", "IP", "Method", "Protocol", "Confidence", "Seen"] + (["Flow", "Details"] if wide else []),
-        [[f.hostname, f.mapped_ip or "-", f.method, f.protocol, _conf(str(f.confidence)), st.count(f.count)]
-         + ([st.flow(f.src_ip, f.dst_ip), _redact_in_text(str(f.details))] if wide else []) for f in findings],
-        align="lllllr" + ("ll" if wide else ""), widths=(None if wide else 32, None, None if wide else 28, None, None, None, None, 60),
-        max_rows=15, noun="row",
-    ))
-
-    rep.section("Sources", st.kv([counter_line("Protocols", summary.protocol_counts, None),
-                                  counter_line("Methods", summary.method_counts, None)]), detail=True)
-    corroboration = [p for p in (getattr(summary, "cross_protocol_corroboration", None) or []) if isinstance(p, dict)]
-    rep.section("Corroboration", st.table(
-        ["Hostname", "Protocols", "Methods", "Confidence", "Evidence"],
-        [[p.get("hostname", "-"), _list(p.get("protocols", []), 4), _list(p.get("methods", []), 3), p.get("confidence", "-"),
-          p.get("evidence", "-")] for p in corroboration], max_rows=None,
+        ["Name", "Address", "Told by", "Who says so", "Confidence", "Seen", "Packet", "First", "Details"],
+        [[row.hostname, row.mapped_ip or "-", row.method, row.basis, row.confidence, st.count(row.count),
+          st.count(row.first_packet) if row.first_packet else "-", st.ts(row.first_seen), row.details or "-"] for row in summary.findings],
+        align="lllllrrll", max_rows=None,
     ), detail=True)
-    macs = getattr(summary, "ip_to_macs", None) or {}
-    rep.section("MAC addresses", st.table(["IP", "MACs"], [[ip, ", ".join(sorted(m))] for ip, m in sorted(macs.items())], max_rows=None),
+    rep.section("Sources", st.kv([counter_line("Protocols", summary.protocol_counts, None), counter_line("Methods", summary.method_counts, None)]),
                 detail=True)
-    rep.section("Assessment", st.kv([("Verdict", str(summary.analyst_verdict or "")),
-                                     ("Confidence", str(getattr(summary, "analyst_confidence", "") or ""))])
-                + st.bullets([_redact_in_text(str(r)) for r in (getattr(summary, "analyst_reasons", None) or [])], max_items=None),
-                detail=True)
-    rep.section("False-positive context", st.bullets(
-        [_redact_in_text(str(v)) for v in (getattr(summary, "false_positive_context", None) or []) if str(v).strip()],
-        max_items=None), detail=True)
-    rep.section("Method", st.bullets([
-        "DNS A/AAAA and PTR mappings are the strongest hostname-to-IP attribution evidence.",
-        "HTTP Host and TLS SNI name the server a client intended and can reveal virtual-host targeting.",
-        "NTLM/NetBIOS names are contextual and may reflect client/workstation naming.",
-    ], max_items=None), detail=True)
-    protocols = {str(f.protocol).upper() for f in findings}
+    protocols = {row.protocol for row in summary.findings}
+    client = next((row.mapped_ip for row in summary.findings if row.basis == "itself" and is_private_ip(row.mapped_ip)), "")
     rep.chain(
-        ("--dnsqueries", "every lookup, answered or not"),
-        ("--netbios", "the names hosts claimed on the segment") if "NETBIOS" in protocols else None,
-        ("--dhcp", "the names hosts gave the DHCP server") if "DHCP" in protocols else None,
+        (f"--hostdetails -ip {client}", "everything about one host") if client and not summary.target_ip else None,
+        ("--dnsqueries", "every lookup, answered or not") if protocols & {"DNS", "mDNS", "LLMNR"} else None,
+        ("--certificates", "whose certificates the servers showed") if "TLS" in protocols else None,
+        ("--dhcp", "the addresses that hosts were given") if "DHCP" in protocols else None,
     )
     return rep.render()

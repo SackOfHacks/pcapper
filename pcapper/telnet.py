@@ -1,997 +1,620 @@
+"""Telnet: the dialogs with the option negotiation taken out of them: who logged
+on where and how that went, the commands that were typed, what the devices say
+they are, and what attacks the service itself. Whoever is on the way reads it
+all; ``--creds`` lists the passwords.
+
+RFC 854 and 855, 1572 (environment), 2946 (encryption)."""
+
 from __future__ import annotations
 
 import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
 
-from .device_detection import device_fingerprints_from_text
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .textscan import SuffixedRun
-from .utils import extract_ascii_strings as _extract_ascii_strings
-from .utils import (
-    counter_inc,
-    extract_packet_endpoints,
-    memoize_analysis,
-    packet_length,
-    safe_float,
-    setdict_add,
-    tcp_segment_length,
-)
-from .utils import beacon_score as _beaconing_score
+from .command_lines import CommandLine, command_findings, commands_in
+from .logon_tries import Try, guessing_findings
+from .pcap_cache import PcapMeta
+from .talks import End, Origin, OtherService, Talk, finding, others_of, read_talks, seen
+from .utils import env_int, is_outside, is_public_ip, memoize_analysis, plural, text_of
+from .utils import format_bytes_as_mb as size_of
 
-try:
-    from scapy.layers.inet import IP, TCP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Ether = None  # type: ignore
-    Raw = None  # type: ignore
+TELNET_PORTS = frozenset({23, 2323, 9923})
+_MAX_SESSIONS = env_int("PCAPPER_MAX_TELNET_SESSIONS", 50_000, minimum=1)
+_MAX_COMMANDS = env_int("PCAPPER_MAX_TELNET_COMMANDS", 20_000, minimum=1)
 
+_IAC, _SE, _SB = 0xFF, 0xF0, 0xFA
+_VERBS = {251: "WILL", 252: "WON'T", 253: "DO", 254: "DON'T"}
+_TERMINAL, _OLD_ENVIRON, _ENCRYPT, _ENVIRON, _START_TLS = 24, 36, 38, 39, 46
+_OPTIONS = {
+    0: "binary", 1: "echo", 3: "suppress go ahead", 5: "status", 6: "timing mark", 24: "terminal type", 25: "end of record", 31: "window size",
+    32: "terminal speed", 33: "flow control", 34: "line mode", 35: "X display", 36: "environment", 37: "authentication", 38: "encryption",
+    39: "new environment", 40: "TN3270E", 42: "charset", 44: "serial port control", 45: "suppress local echo", 46: "START_TLS",
+}
+_KEY_ID = (7, 8)  # ENC_KEYID and DEC_KEYID; telnetd copied them into 64 bytes
+_LONGEST_KEY_ID = 64
+_MAX_LOOKS = 500  # packets from the server in which the answer to a logon is looked for
 
-TELNET_PORTS = {23, 2323, 9923}
-MAX_TELNET_SESSIONS = 50_000
-MAX_TELNET_TRANSCRIPT_BYTES = 64 * 1024 * 1024
-MAX_TELNET_TRANSCRIPT_PER_SESSION = 64 * 1024
-# A Telnet port on the *source* side is the service only when the destination
-# is an ephemeral port; a flow from ephemeral 23 to 443 is not Telnet.
-_EPHEMERAL_MIN = 1024
-
-# Negative lookbehind on "last " avoids the ubiquitous "Last login: <weekday>"
-# MOTD banner being mistaken for a login prompt (captured "Thu", "Mon", ...).
-USERNAME_RE = re.compile(
-    r"(?<!last )\b(?:login|user(name)?|username)\s*[:=]\s*(\S+)", re.IGNORECASE
-)
-PASSWORD_RE = re.compile(
-    r"\b(?:password|passwd|pass)\s*[:=]\s*(\S+)", re.IGNORECASE
-)
-# What a server prints after refusing a login; searched only between one
-# password and the next prompt.
-# The server letting a login in: the "Last login" banner, or a shell prompt
-# ($ # % >) ending a line of its own.
-LOGIN_ACCEPTED_RE = re.compile(r"(?im)\blast login\b|^[^\r\n]{0,60}[$#%>] ?$")
-LOGIN_REJECTED_RE = re.compile(
-    r"\b(?:login incorrect|incorrect|invalid|denied|failed|failure|bad password)\b",
-    re.IGNORECASE,
-)
-
-SUSPICIOUS_PLAINTEXT = [
-    (re.compile(r"password\s*[:=]", re.IGNORECASE), "Credential indicator"),
-    (re.compile(r"(?<![\w-])user(name)?\s*[:=]\s*\S", re.IGNORECASE), "User indicator"),
-    (re.compile(r"enable\s*$", re.IGNORECASE), "Privilege escalation prompt"),
-    (re.compile(r"conf t|configure terminal", re.IGNORECASE), "Config mode entry"),
-    (re.compile(r"wget\s+|curl\s+|tftp\s+", re.IGNORECASE), "File transfer tooling"),
-    (re.compile(r"busybox|dropbear|mirai", re.IGNORECASE), "IoT malware marker"),
-]
-
-FILE_NAME_RE = SuffixedRun(
-    r"[\w\-.()\[\]/](?:[\w\-.()\[\]/]| (?! ))*",
-    r"\.(?:exe|bin|elf|dll|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|7z|tar|gz|tgz|txt|csv|log|ps1|sh|bat|py|js|jar|apk|iso|img)\b",
-    re.IGNORECASE,
-)
-
-
-@dataclass(frozen=True)
-class TelnetConversation:
-    client_ip: str
-    server_ip: str
-    server_port: int
-    client_port: int
-    client_mac: Optional[str]
-    server_mac: Optional[str]
-    packets: int
-    bytes: int
-    client_packets: int
-    server_packets: int
-    client_bytes: int
-    server_bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    usernames: list[str]
-    passwords: int
-    password_values: tuple[str, ...] = ()
-    # Every login attempt in the session, in order: (user, password, rejected).
-    logins: tuple[tuple[Optional[str], Optional[str], bool], ...] = ()
-    # Per login, as ``logins``: "ok", "failed" or "" (transcript_attempts).
-    login_outcomes: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class TelnetSummary:
-    path: Path
-    total_packets: int
-    telnet_packets: int
-    total_bytes: int
-    client_packets: int
-    server_packets: int
-    client_bytes: int
-    server_bytes: int
-    total_sessions: int
-    unique_clients: int
-    unique_servers: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    client_macs: Counter[str]
-    server_macs: Counter[str]
-    ip_to_macs: dict[str, list[str]]
-    server_ports: Counter[int]
-    usernames: Counter[str]
-    passwords: Counter[str]
-    commands: Counter[str]
-    plaintext_strings: Counter[str]
-    suspicious_plaintext: Counter[str]
-    file_artifacts: Counter[str]
-    device_fingerprints: Counter[str]
-    conversations: list[TelnetConversation]
-    detections: list[dict[str, object]]
-    anomalies: list[dict[str, object]]
-    artifacts: list[str]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "total_packets": self.total_packets,
-            "telnet_packets": self.telnet_packets,
-            "total_bytes": self.total_bytes,
-            "client_packets": self.client_packets,
-            "server_packets": self.server_packets,
-            "client_bytes": self.client_bytes,
-            "server_bytes": self.server_bytes,
-            "total_sessions": self.total_sessions,
-            "unique_clients": self.unique_clients,
-            "unique_servers": self.unique_servers,
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "client_macs": dict(self.client_macs),
-            "server_macs": dict(self.server_macs),
-            "ip_to_macs": {key: list(value) for key, value in self.ip_to_macs.items()},
-            "server_ports": dict(self.server_ports),
-            "usernames": dict(self.usernames),
-            "passwords": dict(self.passwords),
-            "commands": dict(self.commands),
-            "plaintext_strings": dict(self.plaintext_strings),
-            "suspicious_plaintext": dict(self.suspicious_plaintext),
-            "file_artifacts": dict(self.file_artifacts),
-            "device_fingerprints": dict(self.device_fingerprints),
-            "conversations": [
-                {
-                    "client_ip": conv.client_ip,
-                    "server_ip": conv.server_ip,
-                    "server_port": conv.server_port,
-                    "client_port": conv.client_port,
-                    "client_mac": conv.client_mac,
-                    "server_mac": conv.server_mac,
-                    "packets": conv.packets,
-                    "bytes": conv.bytes,
-                    "client_packets": conv.client_packets,
-                    "server_packets": conv.server_packets,
-                    "client_bytes": conv.client_bytes,
-                    "server_bytes": conv.server_bytes,
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                    "usernames": list(conv.usernames),
-                    "passwords": conv.passwords,
-                }
-                for conv in self.conversations
-            ],
-            "detections": list(self.detections),
-            "anomalies": list(self.anomalies),
-            "artifacts": list(self.artifacts),
-            "errors": list(self.errors),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-        }
+_ACCOUNT_PROMPT = re.compile(r"(?i)(?:^|[^a-z])(?:log ?[io]n(?: ?name| ?id)?|user(?: ?name| ?id)?|account)\s*[:>?]\s*$")
+_PASSWORD_PROMPT = re.compile(r"(?i)(?:pass(?:word|wd|code|phrase)?|passwort|kennwort|mot de passe|contrase..?a|senha|\bpin)\b[^:>?]{0,40}[:>?]\s*$")
+_NEW_PASSWORD = re.compile(r"(?i)\b(?:new|retype|re-enter|confirm|verify|again|change)\b")
+_NO_SIGN = re.compile(r"[\x00-\x07\x09-\x1f\x7f]+")
+_SHELL_PROMPT = re.compile(r"[$#%>\]]\s?$")
+_LAST_LOGON = re.compile(r"(?i)\blast (?:successful |failed |unsuccessful )?log[io]n\b")
+_REFUSAL = re.compile(
+    r"(?i)log[io]n incorrect|(?:log[io]n|authentication|authorization|access|password|permission|user ?name)[^\r\n]{0,24}"
+    r"(?:fail|denied|invalid|incorrect|refused|reject|not (?:valid|correct|recogni))"
+    r"|(?:invalid|bad|wrong|unknown|incorrect)[^\r\n]{0,12}(?:log[io]n|password|user|account|credential)|not authori[sz]ed|none set")
+_ESCAPE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
+_ANOTHER_LOGON = re.compile(r"(?:su|sudo|enable|en|ena|telnet|ssh|rlogin|ftp|login)\b")
+# Only bots ask a device's busybox for an applet that no build has: the answer
+# "applet not found" tells them that their shell works (Mirai's scanner.c).
+_BOT_PROBE = re.compile(r"/bin/busybox\s+[A-Z]{3,12}\b")
 
 
 @dataclass
-class _SessionState:
-    client_ip: str
-    server_ip: str
+class TelnetLogin:
+    """An account and a password as they were typed."""
+
+    packet: int  # in which the password was complete
+    ts: Optional[float]
+    client: str
     client_port: int
+    server: str
     server_port: int
-    client_mac: Optional[str] = None
-    server_mac: Optional[str] = None
-    packets: int = 0
-    bytes: int = 0
-    client_packets: int = 0
-    server_packets: int = 0
+    account: str
+    secret: Optional[str] = field(repr=False, metadata={"export": False})  # for --creds; None: the capture ends before it
+    accepted: Optional[bool] = None  # None: the capture has no answer
+    about: str = ""  # the command that asked for it, such as "enable" or "su -"
+
+
+@dataclass
+class TelnetCommand:
+    packet: int
+    ts: Optional[float]
+    client: str
+    server: str
+    account: str
+    command: str
+
+
+@dataclass
+class TelnetLogon:
+    """The sessions of one client at one server under one account."""
+
+    client: str
+    server: str
+    server_port: int
+    account: str
+    logon: str  # accepted, refused, no answer, none
+    session_count: int = 0
+    attempt_count: int = 0
+    command_count: int = 0
     client_bytes: int = 0
     server_bytes: int = 0
+    max_seconds: float = 0.0  # of the longest session
+    terminals: Counter[str] = field(default_factory=Counter)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-    usernames: Counter[str] = None  # type: ignore[assignment]
-    passwords: Counter[str] = None  # type: ignore[assignment]
-    # Reassembled chronological transcript (both directions, in packet order).
-    # Interactive (character-mode) telnet sends one keystroke per packet with the
-    # server echoing it back, so a login prompt + typed value never appears whole
-    # in any single packet — it must be reassembled, Wireshark-Follow-Stream
-    # style, to pair the server's "login:"/"Password:" prompt with the client's
-    # typed value.
-    transcript_parts: bytearray = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if self.usernames is None:
-            self.usernames = Counter()
-        if self.passwords is None:
-            self.passwords = Counter()
-        if self.transcript_parts is None:
-            self.transcript_parts = bytearray()
 
 
-def _maybe_dedouble(value: str) -> str:
-    """Character-mode telnet interleaves each typed key with the server's echo,
-    so a reassembled transcript shows every character doubled ("ffaakkee" for
-    "fake"). When a token is fully pair-doubled, collapse it; otherwise leave it
-    untouched (line-mode telnet is not doubled, and we must not mangle it)."""
-    v = value.strip()
-    if len(v) >= 4 and len(v) % 2 == 0 and all(v[i] == v[i + 1] for i in range(0, len(v), 2)):
-        return v[::2]
-    return v
+@dataclass
+class TelnetServer:
+    address: str
+    port: int
+    banner: str = ""  # what it says before the logon
+    welcome: str = ""  # and after it
+    session_count: int = 0
+    clients: Counter[str] = field(default_factory=Counter)
+    options: Counter[str] = field(default_factory=Counter)  # that both sides named
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _extract_transcript_logins(
-    transcript: str,
-) -> list[tuple[Optional[str], Optional[str], bool]]:
-    """Every login attempt in a reassembled telnet transcript, in order, as
-    (user, password, rejected): ``transcript_attempts`` without the success."""
-    return [(user, password, outcome == "failed") for user, password, outcome in transcript_attempts(transcript)]
+@dataclass
+class TelnetSummary:
+    path: Path
+    total_packets: int = 0
+    telnet_packets: int = 0  # with something in them
+    session_count: int = 0
+    client_bytes: int = 0
+    server_bytes: int = 0
+    logons: List[TelnetLogon] = field(default_factory=list)
+    logins: List[TelnetLogin] = field(default_factory=list)
+    commands: List[TelnetCommand] = field(default_factory=list)
+    servers: List[TelnetServer] = field(default_factory=list)
+    others: List[OtherService] = field(default_factory=list)
+    client_counts: Counter[str] = field(default_factory=Counter)  # sessions
+    server_counts: Counter[str] = field(default_factory=Counter)
+    detections: List[dict] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def transcript_attempts(transcript: str) -> list[tuple[Optional[str], Optional[str], str]]:
-    """Every login attempt in a reassembled telnet transcript, in order, as
-    (user, password, outcome): "failed" when the server rejected it, "ok" when
-    a "Last login" banner or a shell prompt followed, "" when neither did. The
-    server's "login:"/"Password:" prompt and the client's typed value only sit
-    next to each other once both directions are merged in order. A session
-    often holds a failed attempt before the one that works, so keeping only
-    the first match loses the account that got in."""
-    events: list[tuple[int, int, str, str]] = []
-    for match in USERNAME_RE.finditer(transcript):
-        # Strip trailing CR/LF debris and reject prompt-only / empty captures.
-        candidate = _maybe_dedouble(match.group(2)).strip().strip("\r\n")
-        if candidate and candidate.lower() not in {"login", "user", "username"}:
-            events.append((match.start(), match.end(), "user", candidate))
-    for match in PASSWORD_RE.finditer(transcript):
-        candidate = _maybe_dedouble(match.group(1)).strip().strip("\r\n")
-        if candidate and candidate.lower() not in {"password", "passwd", "pass"}:
-            events.append((match.start(), match.end(), "pass", candidate))
-    events.sort()
-    logins: list[tuple[Optional[str], Optional[str], str]] = []
-    user: Optional[str] = None
-    for index, (_start, end, kind, value) in enumerate(events):
-        if kind == "user":
-            if user is not None:
-                logins.append((user, None, ""))
-            user = value
-            continue
-        following = events[index + 1][0] if index + 1 < len(events) else len(transcript)
-        if LOGIN_REJECTED_RE.search(transcript, end, following) is not None:
-            outcome = "failed"
-        elif LOGIN_ACCEPTED_RE.search(transcript, end, following) is not None:
-            outcome = "ok"
-        else:
-            outcome = ""
-        logins.append((user, value, outcome))
-        user = None
-    if user is not None:
-        logins.append((user, None, ""))
-    return logins
+# ---- the negotiation ------------------------------------------------------
 
 
-def _extract_transcript_credentials(transcript: str) -> tuple[Optional[str], Optional[str]]:
-    """The first username and the first password in a reassembled transcript."""
-    logins = _extract_transcript_logins(transcript)
-    user = next((u for u, _p, _r in logins if u), None)
-    pwd = next((p for _u, p, _r in logins if p), None)
-    return user, pwd
+class _Cutter:
+    """Takes the commands out of what one side sends."""
 
+    _LONGEST = 1 << 14
 
-def _strip_telnet_iac(payload: bytes) -> bytes:
-    if not payload:
-        return payload
-    out = bytearray()
-    i = 0
-    length = len(payload)
-    while i < length:
-        b = payload[i]
-        if b == 255:  # IAC
-            if i + 1 >= length:
+    def __init__(self) -> None:
+        self.rest = b""  # a command that the last segment cut
+        self._looked = 0  # how much of it was searched for its end
+
+    def cut(self, data: bytes) -> List[Tuple[str, int, bytes]]:
+        """("text", 0, bytes), ("WILL", option, b""), ("SB", option, what it
+        says) or ("signal", code, b"")."""
+        data, self.rest = self.rest + data, b""
+        looked, self._looked = self._looked, 0
+        out: List[Tuple[str, int, bytes]] = []
+        text, at = bytearray(), 0
+        while at < len(data):
+            mark = data.find(b"\xff", at)
+            if mark < 0:
+                text += data[at:]
                 break
-            cmd = payload[i + 1]
-            if cmd in {251, 252, 253, 254}:  # WILL/WONT/DO/DONT
-                i += 3
+            text += data[at:mark]
+            code = data[mark + 1] if mark + 1 < len(data) else -1
+            if code == _IAC:  # an escaped 255
+                text.append(_IAC)
+                at = mark + 2
                 continue
-            if cmd == 250:  # SB
-                i += 2
-                while i + 1 < length:
-                    if payload[i] == 255 and payload[i + 1] == 240:
-                        i += 2
-                        break
-                    i += 1
+            if code == _SB:
+                end, upto = self._end(data, max(mark + 2, looked))
+                looked = 0
+                if end < 0 and len(data) - mark < self._LONGEST:
+                    self.rest, self._looked = data[mark:], upto - mark
+                    break
+                end = len(data) if end < 0 else end
+                item = ("SB", data[mark + 2] if end > mark + 2 else -1, data[mark + 3:end].replace(b"\xff\xff", b"\xff"))
+                at = end + 2
+            elif code in _VERBS:
+                if mark + 2 >= len(data):
+                    self.rest = data[mark:]
+                    break
+                item = (_VERBS[code], data[mark + 2], b"")
+                at = mark + 3
+            elif code < 0:
+                self.rest = data[mark:]
+                break
+            else:
+                item = ("signal", code, b"")
+                at = mark + 2
+            if text:
+                out.append(("text", 0, bytes(text)))
+                text.clear()
+            out.append(item)
+        if text:
+            out.append(("text", 0, bytes(text)))
+        return out
+
+    @staticmethod
+    def _end(data: bytes, at: int) -> Tuple[int, int]:
+        """Where the IAC SE of a subnegotiation stands, -1 if it is still to
+        come, and up to where that is settled."""
+        while (mark := data.find(b"\xff", at)) >= 0:
+            following = data[mark + 1:mark + 2]
+            if following == b"\xf0":
+                return mark, mark
+            if not following:
+                return -1, mark
+            at = mark + (2 if following == b"\xff" else 1)
+        return -1, len(data)
+
+
+def _is_text(data: bytes) -> bool:
+    odd = sum(1 for byte in data if byte < 32 and byte not in b"\x00\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x1b" or byte == 127)
+    return odd * 20 <= len(data) and sum(1 for byte in data if byte > 126) * 4 <= len(data)
+
+
+def negotiates(data: bytes, _sport: int = 0, _dport: int = 0) -> bool:
+    """Whether a side opens with Telnet's negotiation: commands about options
+    that exist, and nothing but text behind them. The two bytes alone also
+    start the frames of an MP3 file."""
+    items = _Cutter().cut(data[:2048]) if data[:1] == b"\xff" else []
+    named = [option for kind, option, _content in items if kind != "text"]
+    return bool(named) and items[0][0] != "text" and all(option in _OPTIONS for option in named) and all(
+        kind != "signal" and _is_text(content) for kind, _option, content in items if kind != "SB")
+
+
+# ---- the dialog -----------------------------------------------------------
+
+
+def _screen_line(text: str) -> str:
+    """The line on which the cursor stands, as a terminal shows it."""
+    shown = _ESCAPE.sub("", text[text.rfind("\n") + 1:])
+    shown = _NO_SIGN.sub("", shown[shown.rfind("\r") + 1:])
+    if "\b" not in shown:
+        return shown
+    line: List[str] = []
+    for char in shown:
+        if char != "\b":
+            line.append(char)
+        elif line:
+            line.pop()
+    return "".join(line)
+
+
+def _asked(prompt: str) -> str:
+    """What a prompt asks for: "account", "password" or, empty, a command."""
+    return "password" if _PASSWORD_PROMPT.search(prompt) else "account" if _ACCOUNT_PROMPT.search(prompt) else ""
+
+
+class _Dialog(Talk):
+    """One Telnet connection."""
+
+    def __init__(self, client: End, server: End) -> None:
+        super().__init__(client, server)
+        self._cutters = {True: _Cutter(), False: _Cutter()}  # the client's and the server's
+        self._first = {True: b"", False: b""}  # text of the client and of the server
+        self.named: dict[bool, set[int]] = {True: set(), False: set()}  # options
+        self.logins: List[TelnetLogin] = []
+        self.commands: List[TelnetCommand] = []
+        self.whole: set[int] = set()  # packets that brought a command in one piece
+        self.terminal = self.account = ""
+        self.sealed = False  # encrypted from here on
+        self.overflow: Optional[Tuple[Origin, int]] = None  # a key ID too long, and its length
+        self.after = {True: 0, False: 0}  # bytes that came behind it
+        self.bypass: Optional[Tuple[Origin, str]] = None  # the account name that is an option of login(1)
+        self.let_in = False  # a shell without a password
+        self.banner = self.welcome = ""
+        self._shown = ""  # on the screen when the line was begun
+        self._screen = ""  # what the server wrote since the last Enter
+        self._read = ("", "")  # a screen and the line its cursor stands on
+        self._looks = 0  # at the answers to one logon
+        self._waiting: Optional[TelnetLogin] = None  # for the server's answer
+        self._inside = False  # a logon was accepted
+        self._line: List[str] = []
+        self._begun: Optional[Origin] = None
+        self._pieces: set[int] = set()  # the packets that the line came in
+        self._edited = False  # by keys whose effect only the server knows
+        self._escape = ""
+        self._after_return = False
+        self._user: Optional[str] = None  # typed at the last account prompt
+        self._last_command = ""
+
+    @property
+    def is_telnet(self) -> bool:
+        """Both sides negotiate, or one does or the port is Telnet's and the
+        server writes text."""
+        if self.named[True] and self.named[False]:
+            return True
+        said = self._first[False]
+        return bool(self.named[True] or self.named[False] or self.server_port in TELNET_PORTS) and len(said) > 1 and _is_text(said) and (
+            _is_text(self._first[True]))
+
+    # what comes
+
+    def says(self, end: End, data: bytes, origin: Origin) -> None:
+        by_client = self.by_client(end)
+        if self.sealed:
+            return
+        for kind, option, content in self._cutters[by_client].cut(data):
+            if kind == "text":
+                if len(self._first[by_client]) < 256:
+                    self._first[by_client] += content[:256]
+                if self.overflow:
+                    self.after[by_client] += len(content)
+                    continue
+                if by_client:
+                    self._typed(content.decode("latin-1"), origin)
+                else:
+                    self._heard(content.decode("latin-1"))
+            elif kind != "signal":
+                self.named[by_client].add(option)
+                if kind == "SB":
+                    self._told(by_client, option, content, origin)
+
+    def misses(self, end: End, count: int, origin: Origin) -> None:
+        self._cutters[self.by_client(end)] = _Cutter()
+        self._edited = True
+
+    def over(self) -> None:
+        self._greeted(self._screen if self._begun is None else self._shown)
+        if self._user is not None:
+            self._add_login(self._user, None, self._begun or (self.packet, self.first))
+
+    def _told(self, by_client: bool, option: int, content: bytes, origin: Origin) -> None:
+        if option == _TERMINAL and by_client and content[:1] == b"\0":
+            self.terminal = self.terminal or text_of(content[1:])[:40]
+        elif option == _ENCRYPT:
+            if content[:1] and content[0] in _KEY_ID and len(content) - 1 > _LONGEST_KEY_ID:
+                self.overflow = self.overflow or (origin, len(content) - 1)
+            elif content[:1] == b"\x03":  # START
+                self.sealed = True
+        elif option == _START_TLS and content[:1] == b"\x01":
+            self.sealed = True
+        elif option in (_ENVIRON, _OLD_ENVIRON) and by_client and content[:1] in (b"\0", b"\x02"):
+            for name, value in re.findall(rb"[\x00\x03]([^\x00-\x03]*)\x01([^\x00\x01\x03]*)", content[1:]):
+                if name == b"USER" and value:
+                    account = text_of(value)[:120]
+                    self.account = self.account or account
+                    if account.startswith("-f"):
+                        self.bypass = self.bypass or (origin, account)
+
+    def _greeted(self, shown: str) -> None:
+        """What the server wrote between the logon and the first command."""
+        if self._inside and not self.welcome and not self.commands:
+            self.welcome = shown
+
+    @property
+    def turned_away(self) -> bool:
+        """The server lets nobody log on ("Password required, but none set")."""
+        return not self.logins and not self.commands and bool(_REFUSAL.search(self.banner))
+
+    @property
+    def _cursor_line(self) -> str:
+        if self._read[0] is not self._screen:
+            self._read = self._screen, _screen_line(self._screen)
+        return self._read[1]
+
+    def _heard(self, text: str) -> None:
+        if len(self.banner) < 2000 and not self.commands and not self.logins and self._begun is None and self._user is None:
+            self.banner += text
+        self._screen = (self._screen + text)[-8000:]
+        self._looks += 1
+        if self._looks > _MAX_LOOKS:
+            return
+        if self._waiting:
+            self._answered()
+        elif self.bypass and not self.logins and _SHELL_PROMPT.search(self._cursor_line):
+            self.let_in = True
+
+    def _answered(self, more: bool = False) -> None:
+        """Whether the server took the password, once its answer tells;
+        ``more``: the client went on to something else."""
+        login, shown = self._waiting, _ESCAPE.sub("", self._screen)
+        line = self._cursor_line
+        shell = bool(_SHELL_PROMPT.search(line)) and not _asked(line)
+        assert login is not None
+        if _LAST_LOGON.search(shown):
+            login.accepted = True
+        elif _REFUSAL.search(shown) and not (shell and shown.count("\n") > 6) or _asked(line):
+            login.accepted = False
+        elif shell or more and shown.strip():
+            login.accepted = True
+        else:
+            return
+        self._waiting = None
+        self._inside = self._inside or login.accepted
+        if login.accepted and not login.about:
+            self.account = login.account
+
+    # what is typed
+
+    def _typed(self, text: str, origin: Origin) -> None:
+        for char in text:
+            if self._escape:
+                self._escape += char
+                if _ESCAPE.fullmatch(self._escape) or len(self._escape) > 12:
+                    self._escape = ""
                 continue
-            i += 2
-            continue
-        out.append(b)
-        i += 1
-    return bytes(out)
+            if char in "\n\0" and self._after_return:  # Enter is CR LF or CR NUL
+                self._after_return = False
+                continue
+            self._after_return = char == "\r"
+            if char in "\r\n":
+                self._entered(origin)
+                continue
+            if self._begun is None:
+                self._begun, self._shown = origin, self._screen
+            self._pieces.add(origin[0])
+            if char == "\x1b":
+                self._escape, self._edited = char, True
+            elif char in "\b\x7f":
+                if self._line:
+                    self._line.pop()
+            elif char == "\x15":  # Ctrl-U
+                self._line.clear()
+            elif char == "\x03":  # Ctrl-C
+                self._line.clear()
+                self._begun, self._edited = None, False
+            elif char == "\t" or char < " ":
+                self._edited = True
+            elif len(self._line) < 4096:
+                self._line.append(char)
+
+    def _entered(self, origin: Origin) -> None:
+        typed, prompt = "".join(self._line), _screen_line(self._shown) if self._begun else self._cursor_line
+        begun, pieces, edited = self._begun or origin, self._pieces, self._edited
+        shown = self._cursor_line
+        if edited and shown.startswith(prompt):
+            typed = shown[len(prompt):]  # as the server completed or recalled it
+        self._line, self._pieces, self._edited, self._begun = [], set(), False, None
+        kind = _asked(prompt)
+        if self._waiting and kind != "password":
+            self._answered(more=kind == "")
+        self._greeted(self._shown if edited or typed else self._screen)
+        if kind == "account":
+            if self._user is not None:
+                self._add_login(self._user, None, begun)
+            self._user = text_of(typed.encode("latin-1")).strip()[:200]
+        elif kind == "password" and _NEW_PASSWORD.search(prompt):
+            self._command("(a new password)", begun, pieces)
+        elif kind == "password":
+            about = self._last_command if _ANOTHER_LOGON.match(self._last_command) else ""
+            self._waiting = self._add_login(self._user if self._user is not None else _account_of(about) or self.account, typed, origin, about)
+            self._user = None
+        elif typed.strip():
+            # In a shell that echoes, a line that never showed is a secret.
+            hidden = 1 in self.named[False] and len(pieces) > 3 and not edited and shown == prompt
+            self._command("(typed without an echo)" if hidden else text_of(typed.encode("latin-1")).strip(), begun, pieces)
+        self._screen = ""
+
+    def _add_login(self, account: str, secret: Optional[str], origin: Origin, about: str = "") -> TelnetLogin:
+        login = TelnetLogin(origin[0], origin[1], self.client, self.client_port, self.server, self.server_port, account,
+                            None if secret is None else text_of(secret.encode("latin-1")), about=about)
+        self.logins.append(login)
+        self._looks = 0
+        return login
+
+    def _command(self, text: str, origin: Origin, pieces: set[int]) -> None:
+        self._last_command = text
+        if self.terminal.upper().startswith("IBM-"):
+            return  # a screen of a mainframe, not lines
+        self.commands.append(TelnetCommand(origin[0], origin[1], self.client, self.server, self.account, text[:1000]))
+        if len(pieces) == 1:
+            self.whole.add(origin[0])
 
 
-def _scan_plaintext(
-    payload: bytes,
-    plaintext_counter: Counter[str],
-    suspicious_counter: Counter[str],
-    file_counter: Counter[str],
-    artifacts: list[str],
-    commands: Counter[str],
-    max_unique: int = 2000,
-) -> None:
-    for item in _extract_ascii_strings(payload):
-        if not item:
-            continue
-        counter_inc(plaintext_counter, item, max_keys=max_unique)
-        for pattern, reason in SUSPICIOUS_PLAINTEXT:
-            if pattern.search(item):
-                counter_inc(
-                    suspicious_counter,
-                    f"{reason}: {item}",
-                    max_keys=max_unique,
-                )
-        for match in FILE_NAME_RE.findall(item):
-            counter_inc(file_counter, match, max_keys=max_unique)
-        if item.strip().startswith(("$", "#", ">")) or "whoami" in item.lower():
-            counter_inc(commands, item.strip(), max_keys=max_unique)
-        if "login:" in item.lower() or "password:" in item.lower():
-            if len(artifacts) < max_unique:
-                artifacts.append(item)
+def _account_of(command: str) -> str:
+    """Whose password a command asks for."""
+    words = [word for word in command.split()[1:] if not word.startswith("-")]
+    if command.startswith("su") and not command.startswith("sudo"):
+        return words[0] if words else "root"
+    return "enable" if command.startswith("en") else ""
 
 
-def _tcp_payload_bytes(pkt: object, tcp: object) -> bytes:
-    """TCP application data without scapy's trailing Ethernet ``Padding``.
-
-    Short frames are padded to 60 bytes and scapy hangs the pad under TCP, so
-    ``bytes(tcp.payload)`` of a one-keystroke segment is the keystroke plus
-    NULs. The IP total length is immune to padding.
-    """
-    try:
-        raw = bytes(getattr(tcp, "payload", b"") or b"")
-    except Exception:
-        return b""
-    if not raw:
-        return b""
-    ip_layer = pkt.getlayer(IP) if IP is not None else None  # type: ignore[attr-defined]
-    if ip_layer is None and IPv6 is not None:
-        ip_layer = pkt.getlayer(IPv6)  # type: ignore[attr-defined]
-    length = tcp_segment_length(tcp, ip_layer)
-    return raw if length is None else raw[:length]
+def _banner(text: str) -> str:
+    """The lines that say something, without the prompt behind them."""
+    lines = [" ".join(re.split(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", line)[0].split())
+             for line in _ESCAPE.sub("", text).replace("\r", "\n").replace("\0", "").split("\n")]
+    lines = [line for line in lines if sum(char.isalnum() for char in line) > 1]
+    if lines and (_asked(lines[-1] + " ") or _asked(lines[-1]) or _SHELL_PROMPT.search(lines[-1])):
+        lines.pop()
+    return " / ".join(line for line in lines if not _LAST_LOGON.search(line))[:400]
 
 
-def _lite_not_telnet(record: LitePacket) -> bool:
-    """True when the record is certainly not telnet, read from its bytes: no
-    TCP layer, or a segment off the telnet ports whose payload does not open
-    with a WILL/DO. The payload checked runs on into any Ethernet padding, so
-    it starts with the option only if the padding-stripped one might: a
-    record kept here is decided by the scapy path."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True
-    if l4 is UNSUPPORTED:
-        return False
-    if not l4[0]:
-        return True  # UDP only
-    sport, dport = l4[1], l4[2]
-    if dport in TELNET_PORTS or (sport in TELNET_PORTS and dport >= _EPHEMERAL_MIN):
-        return False
-    if l4[5] < 0:
-        return False  # scapy dissects the payload further: let it decide
-    head = record.original[l4[5] : l4[5] + 2]
-    return head != b"\xff\xfb" and head != b"\xff\xfd"
+# ---- what it amounts to ---------------------------------------------------
 
 
-def _direction(
-    src_ip: str, dst_ip: str, sport: int, dport: int
-) -> tuple[str, str, int, int]:
-    if dport in TELNET_PORTS:
-        return src_ip, dst_ip, sport, dport
-    if sport in TELNET_PORTS and dport >= _EPHEMERAL_MIN:
-        return dst_ip, src_ip, dport, sport
-    if dport < 1024 and sport >= 1024:
-        return src_ip, dst_ip, sport, dport
-    if sport < 1024 and dport >= 1024:
-        return dst_ip, src_ip, dport, sport
-    return src_ip, dst_ip, sport, dport
+def _logon_of(dialog: _Dialog) -> Tuple[str, str]:
+    """The account of a session and how its logon went."""
+    own = [login for login in dialog.logins if not login.about]
+    login = next((one for one in reversed(own) if one.accepted), own[-1] if own else None)
+    if login is None:
+        return dialog.account, "refused" if dialog.turned_away else "none"
+    return login.account, {True: "accepted", False: "refused", None: "no answer"}[login.accepted]
+
+
+def _attacks(dialog: _Dialog) -> List[dict]:
+    """What was done to the service rather than with it."""
+    out = []
+    technique = "T1190" if is_outside(dialog.client, dialog.server) or is_outside(dialog.server, dialog.client) else "T1210"
+    if dialog.overflow:
+        origin, size = dialog.overflow
+        sent, back = dialog.after[True], dialog.after[False]
+        worked = sent > 0 and back > 0
+        out.append(finding(
+            "critical" if worked else "high", "Telnet key overflow answered" if worked else "Telnet key overflow", [dialog],
+            f"an encryption key ID of {size:,} bytes, telnetd has room for {_LONGEST_KEY_ID} (CVE-2011-4862)"
+            + (f"; the connection went on with {size_of(sent)} to the server and {size_of(back)} back that are not Telnet" if worked else ""),
+            technique, origin=origin))
+    if dialog.bypass:
+        origin, name = dialog.bypass
+        out.append(finding(
+            "critical" if dialog.let_in else "high", "Telnet logon bypassed" if dialog.let_in else "Telnet logon bypass tried", [dialog],
+            f'the account name "{name[:30]}" is an option by which login asks for no password (CVE-2026-24061, CVE-2007-0882): '
+            + ("a command prompt came without one" if dialog.let_in else "no command prompt came"), technique, origin=origin))
+    return out
+
+
+def _typed_commands(dialogs: Sequence[_Dialog]) -> List[dict]:
+    """Commands with a meaning of their own. Where a line went in one piece,
+    the command analysis finds it, too, and tells of it."""
+    out: List[dict] = []
+    for in_one_piece in (False, True):
+        lines = []
+        for dialog in dialogs:
+            for row in dialog.commands:
+                if (row.packet in dialog.whole) == in_one_piece:
+                    lines += [CommandLine(*item, src=row.client, dst=row.server, protocol="TCP", src_port=dialog.client_port,
+                                          dst_port=dialog.server_port, packet=row.packet, ts=row.ts) for item in commands_in(row.command)[:1]]
+        for item in command_findings(lines):
+            item.pop("source")
+            out.append({**item, "from": "Commands"} if in_one_piece else item)
+    probes: dict[tuple[str, str], List[TelnetCommand]] = {}
+    for dialog in dialogs:
+        for row in dialog.commands:
+            if _BOT_PROBE.search(row.command):
+                probes.setdefault((row.client, row.server), []).append(row)
+    for (client, server), rows in probes.items():
+        out.append({
+            "severity": "high", "summary": "Botnet probe over Telnet", "src": client, "dst": server, "ts": rows[0].ts, "packet": rows[0].packet,
+            "attack": "T1059.004", "details": f"{rows[0].command[:70]}: bots of the Mirai kind ask so whether their shell works",
+            "evidence": [f"packet {row.packet:,}: {row.command[:100]}" for row in rows[:8]]})
+    return out
+
+
+def _exposure(dialogs: Sequence[_Dialog]) -> List[dict]:
+    """Servers that let the internet in, and dialogs that anyone can read."""
+    out = []
+    groups: dict[tuple[str, str], List[_Dialog]] = {}
+    for dialog in dialogs:
+        if is_public_ip(dialog.client) and not is_public_ip(dialog.server) and dialog.received:
+            groups.setdefault((dialog.client, dialog.server), []).append(dialog)
+    for group in groups.values():
+        inside = [dialog for dialog in group if _logon_of(dialog)[1] == "accepted"]
+        out.append(finding("high" if inside else "warning", "Telnet logon from the internet" if inside else "Telnet answers the internet",
+                           inside or group, f"{plural(len(group), 'session')} on port {group[0].server_port}"
+                           + (f", let in as {_logon_of(inside[0])[0]}" if inside else ""), "T1133" if inside else ""))
+    servers: dict[str, List[_Dialog]] = {}
+    for dialog in dialogs:
+        if not dialog.sealed and (dialog.commands or dialog.logins):
+            servers.setdefault(dialog.server, []).append(dialog)
+    for group in servers.values():
+        count = sum(len(dialog.commands) for dialog in group)
+        out.append(finding("low", "Session without encryption", group, f"{plural(len(group), 'Telnet session')}"
+                           + (f", {plural(count, 'command')}" if count else "") + ": whoever is on the way reads the passwords and the output"))
+    return out
 
 
 @memoize_analysis
-def analyze_telnet(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> TelnetSummary:
-    errors: list[str] = []
-    if TCP is None or (IP is None and IPv6 is None):
-        errors.append(
-            "Scapy IP/TCP layers unavailable; install scapy for Telnet analysis."
-        )
-        return TelnetSummary(
-            path=path,
-            total_packets=0,
-            telnet_packets=0,
-            total_bytes=0,
-            client_packets=0,
-            server_packets=0,
-            client_bytes=0,
-            server_bytes=0,
-            total_sessions=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            client_macs=Counter(),
-            server_macs=Counter(),
-            ip_to_macs={},
-            server_ports=Counter(),
-            usernames=Counter(),
-            passwords=Counter(),
-            commands=Counter(),
-            plaintext_strings=Counter(),
-            suspicious_plaintext=Counter(),
-            file_artifacts=Counter(),
-            device_fingerprints=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=errors,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-
-    total_packets = 0
-    telnet_packets = 0
-    total_bytes = 0
-    client_packets = 0
-    server_packets = 0
-    client_bytes = 0
-    server_bytes = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    sessions: dict[tuple[str, int, str, int], _SessionState] = {}
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    client_macs: Counter[str] = Counter()
-    server_macs: Counter[str] = Counter()
-    ip_to_macs: dict[str, set[str]] = defaultdict(set)
-    server_ports: Counter[int] = Counter()
-    usernames: Counter[str] = Counter()
-    passwords: Counter[str] = Counter()
-    commands: Counter[str] = Counter()
-
-    plaintext_strings: Counter[str] = Counter()
-    suspicious_plaintext: Counter[str] = Counter()
-    file_artifacts: Counter[str] = Counter()
-    device_fingerprints: Counter[str] = Counter()
-    artifacts: list[str] = []
-
-    short_session_counts: Counter[tuple[str, str]] = Counter()
-    short_session_by_client: Counter[str] = Counter()
-    short_session_targets: dict[str, set[str]] = defaultdict(set)
-    pair_first_seen: dict[tuple[str, str], list[float]] = defaultdict(list)
-    transcript_bytes = 0
-    session_limit_reported = False
-    transcript_limit_reported = False
-
-    try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            total_packets += 1
-            pkt_len = packet_length(pkt)
-            total_bytes += pkt_len
-
-            if type(pkt) is LitePacket:
-                if _lite_not_telnet(pkt):
-                    continue
-                pkt = pkt.materialize()
-
-            if TCP is None or not pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                continue
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-
-            tcp = pkt[TCP]  # type: ignore[index]
-            sport = int(getattr(tcp, "sport", 0) or 0)
-            dport = int(getattr(tcp, "dport", 0) or 0)
-
-            payload = _tcp_payload_bytes(pkt, tcp)
-
-            payload_prefix = payload[:16] if payload else b""
-            is_telnet = (
-                dport in TELNET_PORTS
-                or (sport in TELNET_PORTS and dport >= _EPHEMERAL_MIN)
-                or payload_prefix.startswith(b"\xff\xfb")
-                or payload_prefix.startswith(b"\xff\xfd")
-            )
-            if not is_telnet:
-                continue
-
-            telnet_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
-
-            eth_src = None
-            eth_dst = None
-            if Ether is not None and pkt.haslayer(Ether):  # type: ignore[truthy-bool]
-                try:
-                    eth_layer = pkt[Ether]  # type: ignore[index]
-                    eth_src = str(getattr(eth_layer, "src", "")) or None
-                    eth_dst = str(getattr(eth_layer, "dst", "")) or None
-                except Exception:
-                    eth_src = None
-                    eth_dst = None
-
-            client_ip, server_ip, client_port, server_port = _direction(
-                src_ip, dst_ip, sport, dport
-            )
-
-            session_key = (client_ip, client_port, server_ip, server_port)
-            session = sessions.get(session_key)
-            if session is None:
-                if len(sessions) >= MAX_TELNET_SESSIONS:
-                    if not session_limit_reported:
-                        errors.append(
-                            "Telnet session tracking limit reached; additional "
-                            "sessions are not decoded."
-                        )
-                        session_limit_reported = True
-                    continue
-                session = _SessionState(
-                    client_ip=client_ip,
-                    server_ip=server_ip,
-                    client_port=client_port,
-                    server_port=server_port,
-                    packets=0,
-                    bytes=0,
-                    first_seen=ts,
-                    last_seen=ts,
-                )
-                sessions[session_key] = session
-
-            counter_inc(server_ports, server_port)
-            counter_inc(client_counts, client_ip)
-            counter_inc(server_counts, server_ip)
-            if eth_src and src_ip:
-                setdict_add(ip_to_macs, src_ip, eth_src.lower(), max_values=32)
-            if eth_dst and dst_ip:
-                setdict_add(ip_to_macs, dst_ip, eth_dst.lower(), max_values=32)
-            if eth_src and src_ip == client_ip:
-                counter_inc(client_macs, eth_src.lower())
-            if eth_dst and dst_ip == server_ip:
-                counter_inc(server_macs, eth_dst.lower())
-
-            if session.client_mac is None and eth_src and src_ip == client_ip:
-                session.client_mac = eth_src.lower()
-            if session.server_mac is None and eth_dst and dst_ip == server_ip:
-                session.server_mac = eth_dst.lower()
-
-            session.packets += 1
-            session.bytes += pkt_len
-            if src_ip == client_ip:
-                session.client_packets += 1
-                session.client_bytes += pkt_len
-                client_packets += 1
-                client_bytes += pkt_len
-            else:
-                session.server_packets += 1
-                session.server_bytes += pkt_len
-                server_packets += 1
-                server_bytes += pkt_len
-
-            if ts is not None:
-                if session.first_seen is None or ts < session.first_seen:
-                    session.first_seen = ts
-                if session.last_seen is None or ts > session.last_seen:
-                    session.last_seen = ts
-
-            clean_payload = _strip_telnet_iac(payload)
-            text = ""
-            if clean_payload:
-                try:
-                    text = clean_payload.decode("latin-1", errors="ignore")
-                except Exception:
-                    text = ""
-
-            if text:
-                # Accumulate the reassembled chronological transcript for a
-                # post-loop credential pass (catches character-mode telnet that
-                # the per-packet regex below cannot see).
-                transcript_room = min(
-                    MAX_TELNET_TRANSCRIPT_PER_SESSION - len(session.transcript_parts),
-                    MAX_TELNET_TRANSCRIPT_BYTES - transcript_bytes,
-                )
-                if transcript_room > 0:
-                    transcript = clean_payload[:transcript_room]
-                    session.transcript_parts.extend(transcript)
-                    transcript_bytes += len(transcript)
-                if len(clean_payload) > transcript_room and not transcript_limit_reported:
-                    errors.append(
-                        "Telnet transcript retention limit reached; extracted "
-                        "credentials may be incomplete."
-                    )
-                    transcript_limit_reported = True
-                user_match = USERNAME_RE.search(text)
-                if user_match:
-                    value = user_match.group(2)
-                    counter_inc(session.usernames, value, max_keys=2000)
-                    counter_inc(usernames, value)
-                pass_match = PASSWORD_RE.search(text)
-                if pass_match:
-                    value = pass_match.group(1)
-                    counter_inc(session.passwords, value, max_keys=2000)
-                    counter_inc(passwords, value)
-                _scan_plaintext(
-                    clean_payload,
-                    plaintext_strings,
-                    suspicious_plaintext,
-                    file_artifacts,
-                    artifacts,
-                    commands,
-                )
-
-    except Exception as exc:
-        errors.append(str(exc))
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    for text, count in plaintext_strings.most_common(50):
-        for detail in device_fingerprints_from_text(text, source="Telnet plaintext"):
-            device_fingerprints[detail] += count
-
-    conversations: list[TelnetConversation] = []
-    for session in sessions.values():
-        # Reassembled-transcript credential pass: recovers interactive
-        # (character-mode) logins the per-packet regex above cannot see.
-        logins: list[tuple[Optional[str], Optional[str], bool]] = []
-        outcomes: tuple[str, ...] = ()
-        if session.transcript_parts:
-            transcript = session.transcript_parts.decode("latin-1")
-            attempts = transcript_attempts(transcript)
-            logins = [(u, pw, outcome == "failed") for u, pw, outcome in attempts]
-            outcomes = tuple(outcome for _u, _pw, outcome in attempts)
-            for t_user, t_pass, _rejected in logins:
-                if t_user and t_user not in session.usernames:
-                    counter_inc(session.usernames, t_user, max_keys=2000)
-                    counter_inc(usernames, t_user)
-                if t_pass and t_pass not in session.passwords:
-                    counter_inc(session.passwords, t_pass, max_keys=2000)
-                    counter_inc(passwords, t_pass)
-        conversations.append(
-            TelnetConversation(
-                client_ip=session.client_ip,
-                server_ip=session.server_ip,
-                server_port=session.server_port,
-                client_port=session.client_port,
-                client_mac=session.client_mac,
-                server_mac=session.server_mac,
-                packets=session.packets,
-                bytes=session.bytes,
-                client_packets=session.client_packets,
-                server_packets=session.server_packets,
-                client_bytes=session.client_bytes,
-                server_bytes=session.server_bytes,
-                first_seen=session.first_seen,
-                last_seen=session.last_seen,
-                usernames=list(session.usernames.keys()),
-                passwords=sum(session.passwords.values()),
-                password_values=tuple(session.passwords.keys()),
-                logins=tuple(logins),
-                login_outcomes=outcomes,
-            )
-        )
-        if session.packets <= 6 and session.bytes < 2000:
-            short_session_counts[(session.client_ip, session.server_ip)] += 1
-            short_session_by_client[session.client_ip] += 1
-            short_session_targets[session.client_ip].add(session.server_ip)
-        if session.first_seen is not None:
-            pair_first_seen[(session.client_ip, session.server_ip)].append(
-                session.first_seen
-            )
-
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-
-    non_standard_ports = [port for port in server_ports if port not in TELNET_PORTS]
-    if non_standard_ports:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "Telnet observed on non-standard ports",
-                "details": ", ".join(str(port) for port in sorted(non_standard_ports)),
-            }
-        )
-
-    if usernames or passwords:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Cleartext Telnet credentials observed",
-                "details": "Usernames and/or passwords were extracted from Telnet sessions.",
-            }
-        )
-
-    if suspicious_plaintext:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Suspicious plaintext strings observed in Telnet payloads",
-                "details": "Potential credentials, tooling, or sensitive strings in cleartext.",
-            }
-        )
-
-    for (client_ip, server_ip), count in short_session_counts.items():
-        if count >= 20:
-            anomalies.append(
-                {
-                    "title": "Potential brute force or probing",
-                    "details": f"{client_ip} -> {server_ip} short sessions: {count}",
-                }
-            )
-
-    for client_ip, count in short_session_by_client.items():
-        targets = short_session_targets.get(client_ip, set())
-        if count >= 30 and len(targets) >= 10:
-            anomalies.append(
-                {
-                    "title": "Potential Telnet scanning",
-                    "details": f"{client_ip} short sessions: {count} across {len(targets)} servers",
-                }
-            )
-
-    for (client_ip, server_ip), times in pair_first_seen.items():
-        score = _beaconing_score(times)
-        if score:
-            detections.append(
-                {
-                    "severity": "info",
-                    "summary": "Potential Telnet beaconing",
-                    "details": f"{client_ip} -> {server_ip} avg interval {score['avg']:.1f}s, stddev {score['stddev']:.1f}s",
-                }
-            )
-
-    for session in sessions.values():
-        if (
-            session.client_bytes >= 50 * 1024 * 1024
-            and session.client_bytes > session.server_bytes * 3
-        ):
-            detections.append(
-                {
-                    "severity": "warning",
-                    "summary": "Potential Telnet data upload/exfiltration",
-                    "details": (
-                        f"{session.client_ip} -> {session.server_ip} "
-                        f"client->server {session.client_bytes / (1024 * 1024):.1f} MB"
-                    ),
-                }
-            )
-        if session.last_seen is not None and session.first_seen is not None:
-            duration = session.last_seen - session.first_seen
-            if duration >= 4 * 3600:
-                anomalies.append(
-                    {
-                        "title": "Long-lived Telnet session",
-                        "details": f"{session.client_ip} -> {session.server_ip} duration {duration:.0f}s",
-                    }
-                )
-
-    total_sessions = len(conversations)
-
-    return TelnetSummary(
-        path=path,
-        total_packets=total_packets,
-        telnet_packets=telnet_packets,
-        total_bytes=total_bytes,
-        client_packets=client_packets,
-        server_packets=server_packets,
-        client_bytes=client_bytes,
-        server_bytes=server_bytes,
-        total_sessions=total_sessions,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        client_macs=client_macs,
-        server_macs=server_macs,
-        ip_to_macs={key: sorted(value) for key, value in ip_to_macs.items()},
-        server_ports=server_ports,
-        usernames=usernames,
-        passwords=passwords,
-        commands=commands,
-        plaintext_strings=plaintext_strings,
-        suspicious_plaintext=suspicious_plaintext,
-        file_artifacts=file_artifacts,
-        device_fingerprints=device_fingerprints,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-    )
-
-
-def merge_telnet_summaries(
-    summaries: list[TelnetSummary] | tuple[TelnetSummary, ...] | set[TelnetSummary],
-) -> TelnetSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return TelnetSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            telnet_packets=0,
-            total_bytes=0,
-            client_packets=0,
-            server_packets=0,
-            client_bytes=0,
-            server_bytes=0,
-            total_sessions=0,
-            unique_clients=0,
-            unique_servers=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            client_macs=Counter(),
-            server_macs=Counter(),
-            ip_to_macs={},
-            server_ports=Counter(),
-            usernames=Counter(),
-            passwords=Counter(),
-            commands=Counter(),
-            plaintext_strings=Counter(),
-            suspicious_plaintext=Counter(),
-            file_artifacts=Counter(),
-            device_fingerprints=Counter(),
-            conversations=[],
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            errors=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = 0
-    telnet_packets = 0
-    total_bytes = 0
-    client_packets = 0
-    server_packets = 0
-    client_bytes = 0
-    server_bytes = 0
-    total_sessions = 0
-
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    client_macs: Counter[str] = Counter()
-    server_macs: Counter[str] = Counter()
-    ip_to_macs: dict[str, set[str]] = defaultdict(set)
-    server_ports: Counter[int] = Counter()
-    usernames: Counter[str] = Counter()
-    passwords: Counter[str] = Counter()
-    commands: Counter[str] = Counter()
-    plaintext_strings: Counter[str] = Counter()
-    suspicious_plaintext: Counter[str] = Counter()
-    file_artifacts: Counter[str] = Counter()
-    device_fingerprints: Counter[str] = Counter()
-    conversations: list[TelnetConversation] = []
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    artifacts: list[str] = []
-    errors: list[str] = []
-
-    for summary in summary_list:
-        total_packets += summary.total_packets
-        telnet_packets += summary.telnet_packets
-        total_bytes += summary.total_bytes
-        client_packets += summary.client_packets
-        server_packets += summary.server_packets
-        client_bytes += summary.client_bytes
-        server_bytes += summary.server_bytes
-        total_sessions += summary.total_sessions
-
-        if summary.first_seen is not None:
-            first_seen = (
-                summary.first_seen
-                if first_seen is None
-                else min(first_seen, summary.first_seen)
-            )
-        if summary.last_seen is not None:
-            last_seen = (
-                summary.last_seen
-                if last_seen is None
-                else max(last_seen, summary.last_seen)
-            )
-
-        client_counts.update(summary.client_counts)
-        server_counts.update(summary.server_counts)
-        client_macs.update(summary.client_macs)
-        server_macs.update(summary.server_macs)
-        for ip_value, macs in summary.ip_to_macs.items():
-            ip_to_macs[ip_value].update(macs)
-        server_ports.update(summary.server_ports)
-        usernames.update(summary.usernames)
-        passwords.update(summary.passwords)
-        commands.update(summary.commands)
-        plaintext_strings.update(summary.plaintext_strings)
-        suspicious_plaintext.update(summary.suspicious_plaintext)
-        file_artifacts.update(summary.file_artifacts)
-        device_fingerprints.update(summary.device_fingerprints)
-        conversations.extend(summary.conversations)
-        detections.extend(summary.detections)
-        anomalies.extend(summary.anomalies)
-        artifacts.extend(summary.artifacts)
-        errors.extend(summary.errors)
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    return TelnetSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        telnet_packets=telnet_packets,
-        total_bytes=total_bytes,
-        client_packets=client_packets,
-        server_packets=server_packets,
-        client_bytes=client_bytes,
-        server_bytes=server_bytes,
-        total_sessions=total_sessions,
-        unique_clients=len(client_counts),
-        unique_servers=len(server_counts),
-        client_counts=client_counts,
-        server_counts=server_counts,
-        client_macs=client_macs,
-        server_macs=server_macs,
-        ip_to_macs={key: sorted(value) for key, value in ip_to_macs.items()},
-        server_ports=server_ports,
-        usernames=usernames,
-        passwords=passwords,
-        commands=commands,
-        plaintext_strings=plaintext_strings,
-        suspicious_plaintext=suspicious_plaintext,
-        file_artifacts=file_artifacts,
-        device_fingerprints=device_fingerprints,
-        conversations=conversations,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-    )
+def analyze_telnet(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> TelnetSummary:
+    reading = read_talks(path, _Dialog, TELNET_PORTS, negotiates, limit=_MAX_SESSIONS, limit_name="PCAPPER_MAX_TELNET_SESSIONS", name="Telnet",
+                         packets=packets, meta=meta, show_status=show_status)
+    summary = TelnetSummary(path, reading.total_packets, errors=reading.errors)
+    dialogs: List[_Dialog] = [talk for talk in reading.talks if talk.is_telnet]
+    logons: dict[tuple, TelnetLogon] = {}
+    servers: dict[tuple, TelnetServer] = {}
+    tries: List[Try] = []
+    left_out = 0
+    for dialog in dialogs:
+        account, logon = _logon_of(dialog)
+        key = (dialog.client, dialog.server, dialog.server_port, account, logon)
+        row = logons.setdefault(key, TelnetLogon(*key))
+        row.session_count += 1
+        row.attempt_count += len(dialog.logins)
+        row.command_count += len(dialog.commands)
+        row.client_bytes += dialog.sent
+        row.server_bytes += dialog.received
+        row.max_seconds = max(row.max_seconds, (dialog.last or 0.0) - (dialog.first or 0.0))
+        if dialog.terminal:
+            row.terminals[dialog.terminal] += 1
+        place = (dialog.server, dialog.server_port)
+        server = servers.setdefault(place, TelnetServer(*place))
+        server.banner = server.banner or _banner(dialog.banner)
+        server.welcome = server.welcome or _banner(dialog.welcome)
+        server.session_count += 1
+        server.clients[dialog.client] += 1
+        server.options.update(_OPTIONS[option] for option in dialog.named[True] & dialog.named[False] if option in _OPTIONS)
+        for one in (row, server, summary):
+            seen(one, dialog.first, dialog.last)
+        summary.client_counts[dialog.client] += 1
+        summary.server_counts[dialog.server] += 1
+        summary.telnet_packets += dialog.packets
+        summary.client_bytes += dialog.sent
+        summary.server_bytes += dialog.received
+        summary.logins += dialog.logins
+        room = _MAX_COMMANDS - len(summary.commands)
+        summary.commands += dialog.commands[:room]
+        left_out += max(0, len(dialog.commands) - room)
+        tries += [Try(login.client, login.server, login.accepted, login.account, login.secret, login.packet, login.ts)
+                  for login in dialog.logins if login.secret is not None]
+    if left_out:
+        summary.errors.append(f"{plural(left_out, 'command')} beyond the first {_MAX_COMMANDS:,} not listed (PCAPPER_MAX_TELNET_COMMANDS).")
+    summary.session_count = len(dialogs)
+    summary.logons = sorted(logons.values(), key=lambda row: (row.first_seen or 0.0, row.client, row.server))
+    summary.servers = sorted(servers.values(), key=lambda row: (-row.session_count, row.address))
+    summary.logins.sort(key=lambda login: login.packet)
+    summary.commands.sort(key=lambda row: row.packet)
+    summary.detections = guessing_findings("Telnet", tries)
+    for dialog in dialogs:
+        summary.detections += _attacks(dialog)
+    summary.others, strange = others_of([talk for talk in reading.talks if not talk.is_telnet], 23, "Telnet")
+    summary.detections += _typed_commands(dialogs) + _exposure(dialogs) + strange
+    return summary

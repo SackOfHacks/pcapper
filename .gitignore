@@ -38,9 +38,9 @@
 #    by name (a `pcapper/*.json` rule would also let a JSON report through)
 !/pcapper/*.py
 !/pcapper/reporting/*.py
-!/pcapper/codesys_opcodes.json
+!/pcapper/attack_techniques.json
+!/pcapper/bacnet_vendors.json
 !/pcapper/enip_mappings.json
-!/pcapper/niagara_opcodes.json
 !/pcapper/siemens_mappings.json
 
 # 5. Tests: code, golden output, and the SYNTHETIC capture fixtures generated

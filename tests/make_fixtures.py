@@ -482,8 +482,8 @@ def build_voip() -> list:
         timestamp += 800
 
     # 5. RTCP sender report with an SDES CNAME.
-    sdes = b"\x81\xca\x00\x06" + ssrc_a.to_bytes(4, "big") + bytes([1, 18]) + \
-        b"1001@192.168.10.60" + b"\x00\x00"
+    sdes = b"\x81\xca\x00\x07" + ssrc_a.to_bytes(4, "big") + bytes([1, 18]) + \
+        b"1001@192.168.10.60" + bytes(4)
     packets.append(
         Ether(src=PHONE_MAC, dst=PBX_MAC)
         / IP(src=PHONE_IP, dst=PBX_IP)
@@ -611,7 +611,7 @@ def build_voip_multiproto() -> list:
         Ether(src=PHONE_MAC, dst=PBX_MAC)
         / IP(src="192.168.10.8", dst=PBX_IP)
         / UDP(sport=4569, dport=4569)
-        / Raw(load=_iax_full(2, 1, 0x08, _ie(0x0F, b"\x00\x02") + _ie(0x10, b"483920175")))
+        / Raw(load=_iax_full(2, 1, 0x08, _ie(0x0E, b"\x00\x02") + _ie(0x0F, b"483920175")))
     )
     packets.append(
         Ether(src=PBX_MAC, dst=PHONE_MAC)
@@ -619,7 +619,7 @@ def build_voip_multiproto() -> list:
         / UDP(sport=4569, dport=4569)
         / Raw(load=_iax_full(1, 2, 0x09,
                              _ie(0x06, b"trunk1")
-                             + _ie(0x11, b"5f4dcc3b5aa765d61d8327deb882cf99")))
+                             + _ie(0x10, b"5f4dcc3b5aa765d61d8327deb882cf99")))
     )
 
     # H.323: a Q.931 SETUP inside TPKT on 1720.

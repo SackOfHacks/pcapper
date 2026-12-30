@@ -24,7 +24,7 @@ def render_ip_lookup_summary(summary: IpLookupSummary) -> str:
     rep = st.Report("MAC -> IP", summary.path)
     inv = l2_inventory(list(summary.associations or []))
     names = summary.ip_hostnames or {}
-    searched = f"{st.count(summary.total_packets)} packets searched"
+    searched = f"{st.plural(summary.total_packets, 'packet')} searched"
     query = summary.query_mac
 
     if query:
@@ -40,8 +40,7 @@ def render_ip_lookup_summary(summary: IpLookupSummary) -> str:
             pairs = [p for p in inv.hosts if p.mac == query]
             rep.headline(False, f"{label}: {st.plural(len(pairs), 'address', 'addresses')}" if pairs else f"no address seen for {query}",
                          searched)
-        if summary.errors:
-            rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+        rep.errors(summary.errors)
         if gateway is not None:
             rep.section("Behind it", st.ranked(
                 ["IP", "Names", "Frames"],
@@ -77,8 +76,7 @@ def render_ip_lookup_summary(summary: IpLookupSummary) -> str:
         rows.append((frames, [mac, st.cut(mac_manufacturer(mac), 20), st.cut(addresses, 34), _names(names, ips), st.count(frames)]))
     rows.sort(key=lambda r: -r[0])
     rep.headline(False, st.join([st.plural(len(by_mac), "MAC"), st.plural(len(inv.gateways), "gateway")]), searched)
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.errors(summary.errors)
     rep.section("MACs", st.table(["MAC", "Manufacturer", "Addresses", "Names", "Frames"], [r for _, r in rows],
                                  align="llllr", noun="MAC"))
     rep.chain(*([(f"--ip -mac {inv.gateways[0].mac}", "the addresses behind the gateway, with their names")]

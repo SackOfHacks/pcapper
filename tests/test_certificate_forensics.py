@@ -2,20 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scapy.all import rdpcap, wrpcap
 
 import pcapper.certificates as certificates
+from pcapper.utils import clear_analysis_memo
 
 
-def test_certificate_flow_buffer_limit_is_reported(tmp_path, monkeypatch) -> None:
-    source = Path(__file__).parent / "data" / "tls.pcap"
-    capture = tmp_path / "tls_certificate_flows.pcap"
-    wrpcap(str(capture), rdpcap(str(source)))
-    monkeypatch.setattr(certificates, "MAX_CERTIFICATE_FLOWS", 1)
-
-    result = certificates.analyze_certificates(capture, show_status=False)
-
-    assert any("Certificate flow limit reached" in error for error in result.errors)
+def test_certificates_beyond_the_limit_are_told(monkeypatch) -> None:
+    monkeypatch.setattr(certificates, "MAX_CERTIFICATES", 0)
+    clear_analysis_memo()
+    result = certificates.analyze_certificates(Path(__file__).parent / "data" / "tls.pcap", show_status=False)
+    clear_analysis_memo()
+    assert not result.artifacts and any("PCAPPER_MAX_CERTIFICATES" in error for error in result.errors)
 
 
 def test_expiry_is_judged_at_capture_time(tmp_path) -> None:
@@ -54,6 +51,25 @@ def test_expiry_is_judged_at_capture_time(tmp_path) -> None:
         capture = tmp_path / f"{label}.pcap"
         wrpcap(str(capture), [pkt])
         summary = analyze_certificates(capture, show_status=False)
-        assert summary.cert_count == 1, label
-        results[label] = [e["reason"] for e in summary.expired]
-    assert results == {"valid-then": [], "lapsed-then": ["expired"]}
+        (shown,) = summary.artifacts
+        results[label] = any("expired" in flag for flag in shown.flags)
+    assert results == {"valid-then": False, "lapsed-then": True}
+
+
+def test_the_kind_of_a_key_is_told_without_a_warning() -> None:
+    """cryptography warns whoever mentions its DSA classes, and will drop them:
+    neither may reach the user."""
+    import warnings
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    from pcapper.certificates import _key_of
+
+    old = type("DSAPublicKey", (), {"key_size": 1024})()
+    keys = [rsa.generate_private_key(65537, 2048).public_key(), ec.generate_private_key(ec.SECP256R1()).public_key(),
+            ed25519.Ed25519PrivateKey.generate().public_key(), old]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        told = [_key_of(SimpleNamespace(public_key=lambda key=key: key)) for key in keys]  # type: ignore[arg-type]
+    assert told == [("RSA", 2048), ("EC", 256), ("Ed25519", 0), ("DSA", 1024)]

@@ -13,8 +13,8 @@ Every port an OT analyzer decodes as that protocol belongs here, with that
 analyzer's label. Left out on purpose: UDP/1234 (bsap.py claims it by port
 alone, with no frame check, and it is the default port of IPTV/VLC multicast
 streams), TCP/10001 (genisys.py matches the Genisys frame on any port; 10001
-is not Genisys-specific), 1500-1501 (safety.py counts Triconex TSAA by port
-without decoding it) and MQTT 1883/8883 (IoT messaging, not OT).
+is not Genisys-specific), UDP/1500 (Triconex's TSAA, which safety.py knows by
+the shape of its messages) and MQTT 1883/8883 (IoT messaging, not OT).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ OT_PORT_PROTOCOLS: dict[int, str] = {
     789: "Crimson",
     1200: "CODESYS",  # V2 runtime (Redpoint codesys-v2-discover)
     1217: "CODESYS",
-    1502: "Triconex/SIS",
+    1502: "Triconex",
     1911: "Niagara Fox",
     1962: "PCWorx",
     2221: "CIP Security",
@@ -55,6 +55,7 @@ OT_PORT_PROTOCOLS: dict[int, str] = {
     34962: "PROFINET",
     34963: "PROFINET",
     34964: "PROFINET",
+    34980: "EtherCAT",
     44818: "ENIP",
     47808: "BACnet",
     1153: "C12.22",
@@ -103,3 +104,28 @@ def foreign_service_reply(sport: int, server_ports) -> bool:
     slave on 502 answering a master whose source port is 2222, 3671 or 20000
     is not EtherNet/IP, KNXnet/IP or DNP3."""
     return sport not in server_ports and (sport < 1024 or sport in OT_PORT_PROTOCOLS)
+
+
+# Server ports above 1023 that IT traffic uses: a destination port on this
+# list is a service, not the client port of the OT flow being matched.
+_IT_SERVICE_PORTS = frozenset({
+    1080, 1194, 1352, 1433, 1434, 1521, 1701, 1723, 1812, 1813, 1883, 1900, 2049, 2181, 2375, 2376, 3128, 3268, 3269,
+    3306, 3389, 3478, 5060, 5061, 5222, 5353, 5355, 5432, 5601, 5672, 5900, 5901, 5938, 5985, 5986, 6379, 6443, 6667,
+    8000, 8008, 8080, 8081, 8443, 8883, 8888, 9000, 9090, 9092, 9200, 9300, 11211, 27017,
+})
+
+
+def on_server_port(sport: int, dport: int, server_ports) -> bool:
+    """Whether a packet belongs to the service on ``server_ports``, by port
+    alone: a request to it, or its reply to a client port.
+
+    A client port is anything from 1024 up, not only the modern 32768+ range:
+    the Windows 2000/XP/2003 stations that run older HMIs count up from 1025,
+    and a PLC's replies to them were dropped as "not ephemeral". A source port
+    above 1023 may itself be a client port that equals an OT port by
+    coincidence, so there the destination must not be another service."""
+    if dport in server_ports:
+        return not foreign_service_reply(sport, server_ports)
+    if sport not in server_ports or dport < 1024:
+        return False
+    return sport < 1024 or dport >= 32768 or not (dport in OT_PORT_PROTOCOLS or dport in _IT_SERVICE_PORTS)

@@ -34,42 +34,42 @@ class OtAnalyzerSpec:
 OT_EXTRA: tuple[OtAnalyzerSpec, ...] = (
     OtAnalyzerSpec(
         "knx", "--knx", "KNXnet/IP", "KNXNET/IP ANALYSIS",
-        "Include KNXnet/IP building-automation analysis (group writes, bus/net scans, device resets, fuzzing).",
+        "KNXnet/IP (building automation): group addresses with their values and who wrote them, devices programmed or restarted, scans of the bus.",
         (3671,), ("knx", "knxnet", "knxip", "eib"), "knx", "analyze_knx",
     ),
     OtAnalyzerSpec(
         "xgt", "--xgt", "XGT FEnet", "LS XGT FEnet ANALYSIS",
-        "Include LS ELECTRIC XGT FEnet analysis (variable reads/writes, written values).",
+        "LS ELECTRIC XGT FEnet: variables read and written, with the values and the answer.",
         (2004, 2005), ("xgt", "fenet", "lsis"), "xgt", "analyze_xgt",
     ),
     OtAnalyzerSpec(
         "rocplus", "--rocplus", "ROC Plus", "ROC PLUS ANALYSIS",
-        "Include Emerson ROC Plus analysis (opcodes, cleartext logins, parameter writes, file transfer).",
+        "Emerson ROC Plus: logons, parameters written, outputs switched, restarts, files, with the device's answer.",
         (4000,), ("roc plus", "rocplus", "roc800"), "rocplus", "analyze_rocplus",
     ),
     OtAnalyzerSpec(
         "ads", "--ads", "ADS/AMS", "BECKHOFF ADS/AMS ANALYSIS",
-        "Include Beckhoff ADS/AMS analysis (TwinCAT commands, AddRoute credentials, state changes).",
+        "Beckhoff TwinCAT (ADS/AMS): devices, values read and written, state changes, routes added.",
         (48898, 48899), ("ads/ams", "beckhoff", "twincat", "ams"), "ads", "analyze_ads",
     ),
     OtAnalyzerSpec(
         "dlms", "--dlms", "DLMS/COSEM", "DLMS/COSEM ANALYSIS",
-        "Include DLMS/COSEM smart-meter analysis (OBIS objects, LLS passwords, disconnect, firmware).",
+        "DLMS/COSEM smart meters: associations, objects read and written, supply disconnected, firmware, with the meter's answer.",
         (4059,), ("dlms", "cosem"), "dlms", "analyze_dlms",
     ),
     OtAnalyzerSpec(
         "c1222", "--c1222", "C12.22", "ANSI C12.22 ANALYSIS",
-        "Include ANSI C12.22 smart-meter analysis (EPSEM services, cleartext logon/security, table writes).",
+        "ANSI C12.22 smart meters: logons, tables read and written, procedures run, with the meter's answer.",
         (1153,), ("c12.22", "c1222"), "c1222", "analyze_c1222",
     ),
     OtAnalyzerSpec(
         "lontalk", "--lontalk", "LonTalk", "LONTALK (CN/IP) ANALYSIS",
-        "Include LonTalk/CN-IP building-automation analysis (NV updates, network management writes).",
+        "LonTalk over IP (building automation): network variables and which nodes update them, nodes programmed or restarted.",
         (1628, 1629), ("lontalk", "lonworks", "cn/ip", "cnip"), "lontalk", "analyze_lontalk",
     ),
     OtAnalyzerSpec(
         "powerlink", "--powerlink", "POWERLINK", "ETHERNET POWERLINK ANALYSIS",
-        "Include Ethernet POWERLINK analysis (cycle frames, NMT stop/reset, SDO writes, rogue MN).",
+        "Ethernet POWERLINK: nodes, cycles, states ordered, objects written, a second managing node.",
         (3819,), ("powerlink", "epl", "0x88ab"), "powerlink", "analyze_powerlink",
     ),
 )

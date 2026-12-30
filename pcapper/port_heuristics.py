@@ -7,12 +7,13 @@ CTF 2024) or tcp/5678 (CISA ICSNPP ``s7comm_plus_port_change``) was invisible:
 Counting packets that "decode" is not evidence. Weakly framed protocols
 (Modbus, IEC-104) parse fragments of SSH, OPC UA or MELSOFT traffic if every
 hit counts; the ICS-PCAP-Challenges classifier measured exactly that. So a
-port is assigned to a protocol only when, over that port's payload packets:
+port is assigned to a protocol only when, over the payloads sent on that port
+(full segments that TCP cut from one are put together again):
 
-* each counted packet is *structurally* framed by the protocol's own length
+* each counted payload is *structurally* framed by the protocol's own length
   fields (the PDU lengths must account for the payload exactly - SSH forced
   through the IEC-104 test passes 1 packet in 154; real IEC-104 passes all);
-* at least ``MIN_RATIO`` (60 %) of the port's payload packets frame cleanly;
+* at least ``MIN_RATIO`` (60 %) of the port's payloads frame cleanly;
 * at least ``MIN_HITS`` (3) carry protocol-specific content (an S7 PDU, not
   just TPKT; a valid Modbus function code, not just an MBAP header).
 
@@ -29,9 +30,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import niagara, triconex_wire
 from .industrial_helpers import _record_payload, _tcp_seq_flags, _transport_record
 from .pcap_cache import PcapMeta, iter_packets
 from .port_overrides import register, scope_key
+from .utils import plural
 
 try:
     from scapy.layers.inet import TCP, UDP  # type: ignore
@@ -43,6 +46,7 @@ MIN_RATIO = 0.6
 MIN_PACKETS = 3
 SAMPLE_CAP = 64
 SAMPLE_BYTES = 512
+FULL_SEGMENT = 536  # the least that TCP calls one (RFC 9293); a shorter one ends what was sent
 MAX_PACKETS = 50_000
 MAX_PORTS = 1024
 CANDIDATES_PER_TRANSPORT = 12
@@ -130,10 +134,16 @@ def _mbap_size(data: bytes, pos: int) -> int | None:
     if _u16be(data, pos + 2) != 0:
         return None
     size = _u16be(data, pos + 4)
-    return size + 6 if 2 <= size <= 254 else None
+    longest = 4096 if data[pos + 7:pos + 8] == b"\x5a" else 254  # UMAS sends more than Modbus allows
+    return size + 6 if 2 <= size <= longest else None
 
 
 def _modbus_frame(data: bytes, length: int) -> bool:
+    # Active Directory writes an LDAP message as SEQUENCE + four length bytes,
+    # then INTEGER messageID: 30 84 00 00 00 4a 02 reads as a perfect MBAP
+    # header (transaction 0x3084, protocol 0, the right length, unit 2).
+    if data[:2] == b"\x30\x84" and data[6:7] == b"\x02":
+        return False
     return length >= 8 and _walk(data, length, _mbap_size, 6)
 
 
@@ -150,15 +160,11 @@ def _modbus_hit(data: bytes, length: int) -> bool:
 
 
 def _dnp3_frame(data: bytes, length: int) -> bool:
-    from .dnp3 import _check_crc
+    from .dnp3_wire import frame_size, opens_frame
 
     def size(buf: bytes, pos: int) -> int | None:
-        if buf[pos] != 0x05 or buf[pos + 1] != 0x64 or buf[pos + 2] < 5:
-            return None
-        if pos + 10 <= len(buf) and not _check_crc(buf[pos:pos + 8], buf[pos + 8:pos + 10]):
-            return None
-        user = buf[pos + 2] - 5
-        return 10 + user + 2 * ((user + 15) // 16)
+        whole = pos + 10 <= len(buf)
+        return frame_size(buf[pos:pos + 3]) or None if not whole or opens_frame(buf[pos:pos + 10]) else None
 
     return length >= 10 and _walk(data, length, size, 10)
 
@@ -200,14 +206,14 @@ def _iec104_frame(data: bytes, length: int) -> bool:
 
 
 def _iec104_hit(data: bytes, length: int) -> bool:
-    from .iec104 import ASDU_TYPES
+    from .iec_wire import type_name
 
     if len(data) < 6:
         return False
     control = data[2]
     if data[1] == 4:
         return control in _U_FORMAT or control == 0x01
-    return control & 0x01 == 0 and len(data) > 6 and data[6] in ASDU_TYPES
+    return control & 0x01 == 0 and len(data) > 6 and not type_name(data[6]).startswith("ASDU")
 
 
 # --- OPC UA binary ------------------------------------------------------------------
@@ -295,7 +301,19 @@ def _melsec_frame(data: bytes, length: int) -> bool:
         return _u16le(data, 7) + 9 == length
     if data[:2] in (b"\x54\x00", b"\xd4\x00") and len(data) >= 15:
         return _u16le(data, 11) + 13 == length
+    if data[0] in (0x57, 0xD7) and len(data) >= 24:  # MELSOFT
+        return data[21] in (0x1C, 0x9C) and _u16le(data, 19) + 21 == length
     return False
+
+
+def _codesys_size(data: bytes, pos: int) -> int | None:
+    from .codesys_wire import size
+
+    return size(data[pos : pos + 8]) if data[pos] == 0 else None
+
+
+def _codesys_frame(data: bytes, length: int) -> bool:
+    return length >= 14 and _walk(data, length, _codesys_size, 8)
 
 
 def _hartip_frame(data: bytes, length: int) -> bool:
@@ -355,6 +373,26 @@ def _dlms_frame(data: bytes, length: int) -> bool:
     return parse_dlms(data) is not None
 
 
+# --- TriStation (Triconex safety controllers) ----------------------------------
+
+
+def _tristation_frame(data: bytes, length: int) -> bool:
+    return length >= 6 and data[0] in triconex_wire.LINKS and 6 + _u16le(data, 2) == length and (
+        data[0] == triconex_wire.COMMAND) == (length > 6)
+
+
+def _tristation_hit(data: bytes, length: int) -> bool:
+    """A command or an answer: its block says its length once more, and its
+    code has a name."""
+    if length < 16 or data[0] != triconex_wire.COMMAND or data[4] > 1 or _u16le(data, 12) != length - 6:
+        return False
+    return data[6] in triconex_wire.ANSWERS or data[6] in triconex_wire.REJECTS if data[4] else data[6] in triconex_wire.COMMANDS
+
+
+def _fox_frame(data: bytes, _length: int) -> bool:
+    return niagara.opens(data)
+
+
 @dataclass(frozen=True)
 class ProtocolProbe:
     step: str
@@ -376,13 +414,16 @@ PROBES: tuple[ProtocolProbe, ...] = (
     ProtocolProbe("bacnet", "BACnet/IP (BVLC)", ("udp",), frozenset({47808}), _bacnet_frame, _bacnet_hit),
     ProtocolProbe("knx", "KNXnet/IP", ("udp", "tcp"), frozenset({3671}), _knx_frame, _knx_frame),
     ProtocolProbe("ads", "Beckhoff ADS/AMS", ("tcp",), frozenset({48898}), _ads_frame, _ads_frame),
-    ProtocolProbe("xgt", "LS XGT FEnet", ("tcp", "udp"), frozenset({2004, 2005}), _xgt_frame, _xgt_frame),
+    ProtocolProbe("xgt", "XGT FEnet", ("tcp", "udp"), frozenset({2004, 2005}), _xgt_frame, _xgt_frame),
     ProtocolProbe("fins", "Omron FINS/TCP", ("tcp",), frozenset({9600}), _fins_tcp_frame, _fins_tcp_frame),
-    ProtocolProbe("melsec", "MELSEC SLMP/MC (3E/4E)", ("tcp", "udp"), frozenset({5006, 5007}), _melsec_frame, _melsec_frame),
+    ProtocolProbe("melsec", "MELSEC (SLMP or MELSOFT)", ("tcp", "udp"), frozenset({5006, 5007, 5560, 5562}), _melsec_frame, _melsec_frame),
+    ProtocolProbe("codesys", "CODESYS version 3", ("tcp",), frozenset(range(11740, 11744)), _codesys_frame, _codesys_frame),
     ProtocolProbe("hart", "HART-IP", ("tcp", "udp"), frozenset({5094}), _hartip_frame, _hartip_frame),
     ProtocolProbe("rocplus", "ROC Plus", ("tcp", "udp"), frozenset({4000}), _roc_frame, _roc_frame),
     ProtocolProbe("c1222", "ANSI C12.22", ("tcp", "udp"), frozenset({1153}), _c1222_frame, _c1222_frame),
     ProtocolProbe("dlms", "DLMS/COSEM wrapper", ("tcp", "udp"), frozenset({4059}), _dlms_frame, _dlms_frame),
+    ProtocolProbe("safety", "TriStation (Triconex)", ("udp",), frozenset({1500, 1502}), _tristation_frame, _tristation_hit),
+    ProtocolProbe("niagara", "Niagara Fox", ("tcp",), niagara.NIAGARA_PORTS, _fox_frame, _fox_frame),
     # The GOOSE analyzer finds R-GOOSE on any UDP port by itself; the probe
     # exists so --overview knows to run it. UDP 102 is R-GOOSE's own port.
     ProtocolProbe("goose", "IEC 61850-90-5 R-GOOSE", ("udp",), frozenset(), _rgoose_frame, _rgoose_hit),
@@ -406,8 +447,8 @@ class PortDetection:
     @property
     def basis(self) -> str:
         return (
-            f"{self.clean}/{self.total} payload packets frame as {self.label}, "
-            f"{self.hits} with {self.step} content"
+            f"{self.clean}/{plural(self.total, 'payload')} frame as {self.label}"
+            + ("" if self.hits == self.clean else f", {self.hits} of them with content of its own")
         )
 
     def describe(self) -> str:
@@ -432,6 +473,7 @@ def detect_nonstandard_ports(
     syn_servers: set[tuple[str, int]] = set()
     counts: Counter[tuple[str, int]] = Counter()
     samples: dict[tuple[str, int], list[tuple[bytes, int]]] = {}
+    goes_on: dict[tuple[int, int, int], tuple[list[tuple[bytes, int]], int]] = {}  # by ports and next sequence number: which payload
 
     head = None
     if packets is None:
@@ -453,11 +495,9 @@ def detect_nonstandard_ports(
             continue
         transport = "tcp" if record[0] else "udp"
         sport, dport = record[1], record[2]
-        if transport == "tcp":
-            seq_flags = _tcp_seq_flags(pkt)
-            flags = seq_flags[1] if seq_flags is not None else 0
-            if flags & 0x02 and not flags & 0x10:
-                syn_servers.add(("tcp", dport))
+        seq, flags = (_tcp_seq_flags(pkt) or (0, 0)) if record[0] else (0, 0)
+        if flags & 0x02 and not flags & 0x10:
+            syn_servers.add(("tcp", dport))
         payload = _record_payload(pkt, record)
         if not payload:
             continue
@@ -482,9 +522,15 @@ def detect_nonstandard_ports(
         if key not in counts and len(counts) >= MAX_PORTS:
             continue
         counts[key] += 1
-        bucket = samples.setdefault(key, [])
-        if len(bucket) < SAMPLE_CAP:
+        bucket, place = goes_on.pop((sport, dport, seq), None) or (samples.setdefault(key, []), -1)
+        if place >= 0:
+            data, length = bucket[place]
+            bucket[place] = data, length + len(payload)
+        elif len(bucket) < SAMPLE_CAP:
+            place = len(bucket)
             bucket.append((bytes(payload[:SAMPLE_BYTES]), len(payload)))
+        if place >= 0 and transport == "tcp" and len(payload) >= FULL_SEGMENT and not flags & 0x08:
+            goes_on[sport, dport, (seq + len(payload)) & 0xFFFFFFFF] = bucket, place
     if head is not None:
         head.close()  # type: ignore[attr-defined]  # stores the kept records
 
@@ -539,6 +585,8 @@ def _known_server_ports() -> frozenset[int]:
 _KNOWN_SERVER_PORTS = _known_server_ports()
 
 
+# What else a protocol's connections may carry: that analyzer reads the port, too.
+_CARRIES = {"enip": "cip", "modbus": "modicon", "mms": "iccp"}
 _DETECTED: dict[str, list[PortDetection]] = {}
 _ENABLED = True
 
@@ -585,9 +633,8 @@ def auto_decode(
             origin=f"auto: {detection.basis}",
             scope=path,
         )
-        # EtherNet/IP encapsulation carries CIP: both analyzers read the port.
-        if detection.step == "enip":
-            register(detection.transport, detection.port, "cip", origin=f"auto: {detection.basis}", scope=path)
+        if detection.step in _CARRIES:
+            register(detection.transport, detection.port, _CARRIES[detection.step], origin=f"auto: {detection.basis}", scope=path)
     _DETECTED[key] = detections
     return detections
 

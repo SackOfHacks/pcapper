@@ -1,253 +1,277 @@
-"""ANSI C12.22 (smart-meter communications, TCP/UDP 1153).
+"""ANSI C12.22, how utilities read and set smart meters: who logs on, which
+tables are read and written, which procedures run, and what the meter answers.
 
-C12.22 wraps C12.19 table services (EPSEM) in an ACSE association PDU:
-``0x60`` + BER length, then context-tagged elements - called/calling AP titles
-(0xA2/0xA6, OIDs), calling authentication value (0xAC), user information
-(0xBE -> EXTERNAL -> octet-aligned EPSEM). EPSEM: control byte (bits 2-3
-security mode: 0 clear, 1 clear + authenticated, 2 ciphered; bit 4 ED-class
-present) [ED class (4)], then service length (BER) + service code + data.
-
-Service codes (C12.18/C12.19/C12.22), confirmed against the CISA ICSNPP
-per-service test traces: 0x20 Identify, 0x50 Logon (user ID + user name in
-clear), 0x51 Security (password in clear), 0x27 Registration, 0x25 Resolve,
-0x26 Trace, 0x70 Wait, 0x30-0x3F reads, 0x40-0x4F writes. Responses reuse
-the code byte as a status (0x00 OK).
-"""
+The message is an association PDU (ACSE, BER): titles and numbers of both
+ends, then the services (EPSEM), in the clear, authenticated or ciphered.
+Names of services and answers are Wireshark's, those of the C12.19 tables and
+procedures Termineter's (https://github.com/rsmusllp/termineter)."""
 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Optional
 
-from .industrial_helpers import (
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-    append_public_exposure_anomaly,
-)
-from .utils import memoize_analysis
+from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
+from .ot_acts import SENT, Act, Exchanges, Identities, Password, Tally, Talk
+from .utils import memoize_analysis, plural
 
-PROTOCOL_NAME = "ANSI C12.22"
+PROTOCOL_NAME = "C12.22"
 C1222_PORT = 1153
+_LONGEST = 1 << 16
+_CIPHERED, _SILENT = 2, 2  # security mode; response control
+_TITLES = 5  # of the meters behind an address that are listed
 
 SERVICES = {
-    0x20: "Identify", 0x21: "Terminate", 0x22: "Disconnect", 0x24: "Deregistration",
-    0x25: "Resolve", 0x26: "Trace", 0x27: "Registration", 0x30: "Full Read",
-    0x3E: "Default Read", 0x3F: "Partial Read (offset)", 0x40: "Full Write",
-    0x4F: "Partial Write (offset)", 0x50: "Logon", 0x51: "Security", 0x52: "Logoff",
-    0x60: "Negotiate", 0x70: "Wait",
+    0x20: "Identify", 0x21: "Terminate", 0x22: "Disconnect", 0x24: "Deregister", 0x25: "Resolve", 0x26: "Trace", 0x27: "Register", 0x30: "Read table",
+    **dict.fromkeys(range(0x31, 0x3E), "Read part of table"), 0x3E: "Read default table", 0x3F: "Read part of table", 0x40: "Write table",
+    **dict.fromkeys(range(0x41, 0x4E), "Write part of table"), 0x4E: "Write default table", 0x4F: "Write part of table", 0x50: "Logon",
+    0x51: "Security", 0x52: "Logoff", 0x53: "Authenticate", **dict.fromkeys(range(0x60, 0x6C), "Negotiate"), 0x70: "Wait", 0x71: "Set timing",
 }
-for _code in range(0x31, 0x3A):
-    SERVICES[_code] = "Partial Read (index)"
-for _code in range(0x41, 0x4A):
-    SERVICES[_code] = "Partial Write (index)"
 RESPONSES = {
-    0x00: "OK", 0x01: "Error", 0x02: "Service Not Supported", 0x03: "Insufficient Security Clearance",
-    0x04: "Operation Not Possible", 0x05: "Inappropriate Action Requested", 0x06: "Device Busy",
-    0x07: "Data Not Ready", 0x08: "Data Locked", 0x09: "Renegotiate Request",
-    0x0A: "Invalid Service Sequence State", 0x0B: "Security Mechanism Error",
-    0x0C: "Unknown Application Title", 0x0D: "Network Timeout", 0x0E: "Network Not Reachable",
-    0x0F: "Request Too Large", 0x10: "Response Too Large", 0x11: "Segmentation Not Possible",
-    0x12: "Segmentation Error",
+    0x00: "", 0x01: "error", 0x02: "service not supported", 0x03: "insufficient security clearance", 0x04: "operation not possible",
+    0x05: "inappropriate action requested", 0x06: "device busy", 0x07: "data not ready", 0x08: "data locked", 0x09: "renegotiate request",
+    0x0A: "invalid service sequence state", 0x0B: "security mechanism error", 0x0C: "unknown application title", 0x0D: "network timeout",
+    0x0E: "network not reachable", 0x0F: "request too large", 0x10: "response too large", 0x11: "segmentation not possible",
+    0x12: "segmentation error",
 }
-WRITE_CODES = {0x40, 0x4F} | set(range(0x41, 0x4A))
+_TABLES = {
+    0: "general configuration", 1: "manufacturer identification", 2: "nameplate", 3: "mode and status", 4: "pending status",
+    5: "device identification", 6: "utility information", 7: "procedure", 8: "procedure response", 12: "units of measure", 13: "demand control",
+    14: "data control", 15: "constants", 16: "sources", 22: "data selection", 23: "register data", 24: "previous season", 25: "previous demand reset",
+    26: "self read", 27: "present register selection", 28: "present register data", 33: "primary display list", 34: "secondary display list",
+    42: "security", 43: "default access control", 44: "access control", 45: "keys", 51: "time of use", 52: "clock", 53: "time offset", 54: "calendar",
+    55: "clock state", 62: "load profile control", 63: "load profile status", 64: "load profile 1", 65: "load profile 2", 66: "load profile 3",
+    67: "load profile 4", 72: "events", 73: "history log control", 74: "history log", 75: "event log control", 76: "event log",
+    112: "load control status", 113: "load control configuration", 114: "load control schedule", 115: "load control conditions",
+    116: "prepayment status", 117: "prepayment control", 118: "billing control",
+}
+_PROCEDURES = (
+    "cold start", "warm start", "save configuration", "clear data", "reset list pointers", "update last read entry", "change mode",
+    "clear standard status flags", "clear manufacturer flags", "remote reset", "set date and time", "run diagnostics", "activate all pending tables",
+    "activate pending tables", "clear all pending tables", "clear pending tables", "start load profile", "stop load profile", "log in", "log out",
+    "initiate a call", "direct load control", "modify credit", "", "", "", "", "clear pending call status", "start quality monitors",
+    "stop quality monitors", "start secured registers", "stop secured registers", "set precise date and time")
+
+_WRITTEN = Act("MEDIUM", "Meter tables written over C12.22", "Tables written", "T0836")
+_SECURITY = Act("HIGH", "Security tables written over C12.22", "Security tables written", "T0892")
+_SECRETS = Act("MEDIUM", "Security tables read over C12.22", "", "T0893")
+_RUN = Act("MEDIUM", "Meter procedures run over C12.22", "Procedure run", "T1692.001")
+_CLOCK, _RESTART, _FLAGS = Act("LOW", "Meter clock set over C12.22", "Clock set"), Act("HIGH", "Meter restarted over C12.22", "Meter restarted",
+    "T0816"), Act(
+    "MEDIUM", "Meter status flags cleared over C12.22", "Status flags cleared", "T0872")
+_PROCEDURE_ACTS = {
+    0: _RESTART, 1: _RESTART, 3: Act("HIGH", "Meter data cleared over C12.22", "Data cleared", "T0809"),
+    6: Act("HIGH", "Meter mode changed over C12.22", "Mode changed", "T0858"), 7: _FLAGS, 8: _FLAGS, 10: _CLOCK, 32: _CLOCK,
+    21: Act("HIGH", "Load switched over C12.22", "Load switched", "T0831"),
+}
 
 
-def _ber_len(data: bytes, pos: int) -> tuple[int, int]:
-    first = data[pos]
+def _length(data: bytes, at: int) -> tuple[int, int]:
+    """A BER length, and where what it measures begins."""
+    first = data[at]
     if first < 0x80:
-        return first, pos + 1
+        return first, at + 1
     count = first & 0x7F
-    return int.from_bytes(data[pos + 1:pos + 1 + count], "big"), pos + 1 + count
+    if len(data) < at + 1 + count or count > 4:
+        raise IndexError("cut short")
+    return int.from_bytes(data[at + 1 : at + 1 + count], "big"), at + 1 + count
 
 
-def _oid(data: bytes) -> str:
-    if len(data) > 64:  # an AP title is a short OID; refuse to build huge ints
-        return data[:16].hex() + "..."
-    parts: list[int] = []
-    value = 0
+def _title(data: bytes) -> str:
+    """An application title: an object identifier, whole (06) or relative (80)."""
+    if len(data) > 64:  # refuse to build huge numbers
+        return data[:16].hex() + "…"
+    parts, value = [], 0
     for byte in data:
-        value = (value << 7) | (byte & 0x7F)
+        value = value << 7 | byte & 0x7F
         if not byte & 0x80:
             parts.append(value)
             value = 0
     if not parts:
         return ""
-    first = parts[0]
-    head = [min(first // 40, 2), first - 40 * min(first // 40, 2)]
-    return ".".join(str(p) for p in head + parts[1:])
+    first = min(parts[0] // 40, 2)
+    return ".".join(map(str, [first, parts[0] - 40 * first, *parts[1:]]))
 
 
 @dataclass
 class C1222Message:
     called: str = ""
     calling: str = ""
-    authenticated: bool = False
+    number: Optional[bytes] = None  # that the sender gives the message
+    answers: Optional[bytes] = None  # the number of the message that this one answers
     security_mode: int = 0
+    silent: bool = False  # the sender wants no answer
     services: list[tuple[int, bytes]] = field(default_factory=list)
 
 
-def parse_c1222(payload: bytes) -> C1222Message | None:
+def parse_c1222(payload: bytes) -> Optional[C1222Message]:
     if len(payload) < 4 or payload[0] != 0x60:
         return None
     try:
-        length, pos = _ber_len(payload, 1)
-        if pos + length != len(payload):
+        length, at = _length(payload, 1)
+        if at + length != len(payload):
             return None
         message = C1222Message()
-        end = pos + length
-        while pos < end:
-            tag = payload[pos]
-            size, inner = _ber_len(payload, pos + 1)
-            value = payload[inner:inner + size]
+        while at < len(payload):
+            tag = payload[at]
+            size, start = _length(payload, at + 1)
+            value = payload[start : start + size]
+            at = start + size
             if tag in (0xA2, 0xA6) and len(value) >= 2:
-                text = _oid(value[2:2 + value[1]])
-                if tag == 0xA2:
-                    message.called = text
-                else:
-                    message.calling = text
-            elif tag == 0xAC:
-                message.authenticated = True
+                title = _title(value[2 : 2 + value[1]])
+                message.called, message.calling = (title, message.calling) if tag == 0xA2 else (message.called, title)
+            elif tag == 0xA4:
+                message.answers = value[2:]
+            elif tag == 0xA8:
+                message.number = value[2:]
             elif tag == 0xBE and len(value) > 4:
-                _external_len, ext = _ber_len(value, 1)
-                _octets_len, epsem_pos = _ber_len(value, ext + 1)
-                epsem = value[epsem_pos:]
-                control = epsem[0]
-                message.security_mode = (control >> 2) & 0x03
-                cursor = 1 + (4 if control & 0x10 else 0)
-                if message.security_mode != 2:
-                    while cursor < len(epsem):
-                        service_len, cursor = _ber_len(epsem, cursor)
-                        if service_len == 0 or cursor + service_len > len(epsem):
-                            break
-                        message.services.append((epsem[cursor], bytes(epsem[cursor + 1:cursor + service_len])))
-                        cursor += service_len
-            pos = inner + size
+                _read(value, message)
         return message
     except IndexError:
         return None
 
 
-def _signature(payload: bytes) -> bool:
-    message = parse_c1222(payload)
-    return message is not None and bool(message.services or message.security_mode == 2)
+def _read(value: bytes, message: C1222Message) -> None:
+    """The services, behind the headers of two envelopes and a control byte."""
+    epsem = value[_length(value, _length(value, 1)[1] + 1)[1] :]
+    control = epsem[0]
+    message.security_mode, message.silent = control >> 2 & 3, control & 3 == _SILENT
+    at = 5 if control & 0x10 else 1
+    while message.security_mode != _CIPHERED and at < len(epsem):
+        size, at = _length(epsem, at)
+        if not size or at + size > len(epsem):
+            break
+        message.services.append((epsem[at], bytes(epsem[at + 1 : at + size])))
+        at += size
 
 
-def _commands(payload: bytes) -> list[str]:
-    message = parse_c1222(payload)
-    if message is None:
-        return []
-    if message.security_mode == 2:
-        return ["Ciphered EPSEM"]
-    return [SERVICES.get(code) or f"Response: {RESPONSES.get(code, hex(code))}" for code, _data in message.services]
+def _text(data: bytes) -> str:
+    return "".join(chr(byte) for byte in data if 32 <= byte < 127).strip()
 
 
-def _printable(data: bytes) -> str:
-    return "".join(chr(b) for b in data if 32 <= b < 127).strip()
+def credentials(payload: bytes) -> list[tuple[str, Optional[str], Optional[str], str]]:
+    """For ``--creds``: the logons of a message that isn't ciphered."""
+    message, found = parse_c1222(payload), []
+    for code, data in message.services if message is not None else ():
+        if code == 0x50 and len(data) >= 2:
+            user = _text(data[2:12])
+            found.append(("C12.22 Logon User", user, None, f"logon user ID {int.from_bytes(data[:2], 'big')} user {user!r}"))
+        elif code == 0x51:
+            password = _text(data[:20])
+            found.append(("C12.22 Security Password", None, password, f"security password {password!r}"))
+    return found
 
 
-def _credential(code: int, data: bytes) -> tuple[str, str | None, str | None, str] | None:
-    """(kind, user, password, detail) of a Logon or Security service."""
-    if code == 0x50 and len(data) >= 2:
-        user = _printable(data[2:12])
-        return "C12.22 Logon User", user, None, f"logon user ID {int.from_bytes(data[:2], 'big')} user {user!r}"
-    if code == 0x51:
-        password = _printable(data[:20])
-        return "C12.22 Security Password", None, password, f"security password {password!r}"
-    return None
+def _table(number: int) -> str:
+    """ "table 52 (clock)", "manufacturer table 5"."""
+    whose = ("", "manufacturer ", "pending ", "pending manufacturer ")[number >> 11 & 3]
+    name = _TABLES.get(number & 0x7FF, "") if not number >> 11 & 1 else ""
+    return f"{whose}table {number & 0x7FF}" + (f" ({name})" if name else "")
 
 
-def credentials(payload: bytes) -> list[tuple[str, str | None, str | None, str]]:
-    """The credentials this analysis reports, for --creds: the Logon and
-    Security services of a message sent without EPSEM encryption. The parse
-    is the protocol's signature, so it matches on any port the analysis would."""
-    message = parse_c1222(payload)
-    if message is None or message.security_mode == 2:
-        return []
-    return [credential for code, data in message.services if (credential := _credential(code, data))]
+def _order(code: int, data: bytes) -> tuple[Optional[Act], str]:
+    """What a service does to the meter, and to which part of it."""
+    if not 0x30 <= code < 0x50 or len(data) < 2 or code in (0x3E, 0x4E):
+        return (_WRITTEN if 0x40 <= code < 0x50 else None), "the default table" if code == 0x4E else ""
+    number = int.from_bytes(data[:2], "big")
+    if code < 0x40:
+        return (_SECRETS if number in (42, 45) else None), _table(number)
+    if number != 7 or code != 0x40 or len(data) < 6:
+        return (_SECURITY if number in (42, 43, 44, 45) else _WRITTEN), _table(number)
+    procedure = int.from_bytes(data[4:6], "little")
+    own, number = bool(procedure >> 11 & 1), procedure & 0x7FF
+    name = "" if own or number >= len(_PROCEDURES) else _PROCEDURES[number]
+    return (_RUN if own else _PROCEDURE_ACTS.get(number, _RUN)), name or f"{'manufacturer ' if own else ''}procedure {number}"
 
 
-class _C1222State:
+class _Reader(Exchanges):
+    shared = frozenset({C1222_PORT})  # old Windows hands it out to clients
+    protocol = PROTOCOL_NAME
+    unknown = frozenset({"service not supported"})
+    wrong = frozenset({"insufficient security clearance", "security mechanism error"})
+
     def __init__(self) -> None:
-        self.credentials: list[str] = []
-        self.writes: Counter[str] = Counter()
-        self.registrations: Counter[str] = Counter()
-        self.ciphered = 0
-        self.cleartext = 0
-        self.errors: Counter[str] = Counter()
-        self.first: dict[str, tuple[str, str, float]] = {}
+        super().__init__()
+        self.known = Identities()
+        self.users: dict[Talk, str] = {}
+        self.clear: dict[str, tuple[Tally, Counter[str]]] = {}
+        self.sealed: Counter[tuple[str, str]] = Counter()
 
-    def feed(self, payload: bytes, src: str, dst: str, ts: float, _commands: object) -> list[IndustrialAnomaly]:
-        message = parse_c1222(payload)
-        if message is None:
-            return []
-        if message.security_mode == 2:
-            self.ciphered += 1
-            return []
-        if message.services:
-            self.cleartext += 1
-        for code, data in message.services:
-            credential = _credential(code, data)
-            if credential:
-                self.credentials.append(f"{src} -> {dst}: {credential[3]}")
-                self.first.setdefault("cred", (src, dst, ts))
-            elif code in WRITE_CODES and len(data) >= 2:
-                self.writes[f"{src} -> {dst} table {int.from_bytes(data[:2], 'big')}"] += 1
-                self.first.setdefault("write", (src, dst, ts))
-            elif code in (0x27, 0x24):
-                self.registrations[f"{SERVICES[code]} from {message.calling or src}"] += 1
-            elif code in RESPONSES and code not in (0x00,) and code < 0x20:
-                self.errors[RESPONSES[code]] += 1
-        return []
+    def size(self, data: bytes) -> Optional[int]:
+        if data[:1] != b"\x60":
+            return 0
+        try:
+            length, start = _length(data[:6], 1)
+        except IndexError:
+            return None if len(data) < 6 else 0
+        return start + length if 2 < start + length <= _LONGEST else 0
 
-    def findings(self) -> list[IndustrialAnomaly]:
-        found: list[IndustrialAnomaly] = []
-        if self.credentials:
-            src, dst, ts = self.first["cred"]
-            found.append(IndustrialAnomaly(
-                "HIGH", "C12.22 cleartext logon/security credentials",
-                f"{len(self.credentials)} Logon/Security service(s) sent without EPSEM encryption.",
-                src, dst, ts, attack="T0859 Valid Accounts", evidence=self.credentials[:8],
-            ))
-        if self.writes:
-            src, dst, ts = self.first["write"]
-            found.append(IndustrialAnomaly(
-                "HIGH", "C12.22 meter table writes",
-                ", ".join(f"{k} x{v}" for k, v in self.writes.most_common(5)) + " (meter configuration, "
-                "tariff or billing data changed).",
-                src, dst, ts, attack="T0836 Modify Parameter",
-            ))
-        if self.cleartext and not self.ciphered:
-            found.append(IndustrialAnomaly(
-                "MEDIUM", "C12.22 without EPSEM encryption",
-                f"{self.cleartext} C12.22 message(s) carried cleartext EPSEM (security mode 0/1).",
-                "*", "*", 0.0, attack="T0830 Adversary-in-the-Middle",
-            ))
-        if self.registrations:
-            found.append(IndustrialAnomaly(
-                "LOW", "C12.22 node (de)registration",
-                ", ".join(f"{k} x{v}" for k, v in self.registrations.most_common(4)), "*", "*", 0.0,
-            ))
-        return found
+    def role(self, payload: bytes) -> Optional[bool]:
+        said = parse_c1222(payload[: self.size(payload) or 0])
+        return said.services[0][0] >= 0x20 if said is not None and said.services else None
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        said = parse_c1222(raw)
+        if said is None:
+            return ["Damaged message"]
+        title, facts = said.called if asks else said.calling, self.known.facts.get(talk.server, {})
+        if title and (title in facts or len(facts) < _TITLES):
+            self.known.learn(talk.server, title, f"title {title}", talk.client, origin)
+        if said.security_mode == _CIPHERED:
+            self.sealed[talk.pair] += 1
+            return ["Ciphered message"]
+        tally, meters = self.clear.setdefault(talk.client, (Tally(), Counter()))
+        tally.add(origin, SENT)
+        meters[talk.server] += 1
+        names = []
+        for place, (code, data) in enumerate(said.services):
+            if code < 0x20:
+                refusal = RESPONSES.get(code, f"response 0x{code:02X}")
+                # Some name the request in the place for their own number.
+                asked = said.answers if said.number is None or self.waits(talk, (said.number, place)) is None else said.number
+                request = self.answered(talk, (asked, place), refusal)
+                names.append(f"{request.name} (answer)" if request is not None else f"Answer: {refusal or 'OK'}")
+                continue
+            names.append(self._request(code, data, talk, (said.number, place), said.silent, origin))
+        return names
+
+    def _request(self, code: int, data: bytes, talk: Talk, number: Any, silent: bool, origin: Any) -> str:
+        name, about = SERVICES.get(code, f"Service 0x{code:02X}"), None
+        kind = "write" if 0x40 <= code < 0x50 else "read" if 0x30 <= code < 0x40 or code in (0x20, 0x25,
+            0x26) else "setup" if code in SERVICES else "other"
+        act, detail = _order(code, data)
+        if act is not None and act not in (_WRITTEN, _SECURITY, _SECRETS):
+            name, kind = "Run procedure", "control"
+        if code == 0x50 and len(data) >= 2:
+            self.users[talk] = _text(data[2:12]) or f"user {int.from_bytes(data[:2], 'big')}"
+        elif code == 0x51:
+            about = Password.of(self.users.get(talk, ""), _text(data[:20]))
+        if silent:
+            self.done(talk, name, kind, origin, act, detail, about=about)
+        else:
+            self.asked(talk, number, name, kind, origin, act, detail, about)
+        return name
+
+    def tell(self) -> None:
+        super().tell()
+        self.known.tell(self)
+        for client, (tally, meters) in self.clear.items():
+            self.acts.anomalies.append(IndustrialAnomaly(
+                "LOW", "C12.22 messages without encryption", f"{plural(tally.asked, 'message')}: anybody on the way can read and change them", client,
+                "" if len(meters) > 1 else next(iter(meters)), tally.first or 0.0, evidence=[f"packet {tally.packet}"],
+                top_destinations=meters.most_common() if len(meters) > 1 else []))
+
+    def finish(self, analysis: IndustrialAnalysis) -> None:
+        super().finish(analysis)
+        analysis.errors += [f"{plural(count, 'C12.22 message')} between {client} and {meter} not read: encrypted." for (client, meter),
+                            count in self.sealed.items()]
 
 
 @memoize_analysis
 def analyze_c1222(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    state = _C1222State()
-    analysis = analyze_port_protocol(
-        port_key="c1222",
-        path=path,
-        protocol_name=PROTOCOL_NAME,
-        tcp_ports={C1222_PORT},
-        udp_ports={C1222_PORT},
-        signature_matcher=_signature,
-        command_parser=_commands,
-        artifact_parser=lambda _payload: [],
-        anomaly_detector=state.feed,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    analysis.anomalies.extend(state.findings())
-    append_public_exposure_anomaly(analysis, "C12.22")
-    return analysis
+    return analyze_port_protocol(
+        port_key="c1222", path=path, protocol_name=PROTOCOL_NAME, tcp_ports={C1222_PORT}, udp_ports={C1222_PORT}, reader=_Reader(),
+        show_status=show_status)

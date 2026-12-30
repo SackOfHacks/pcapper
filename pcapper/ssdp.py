@@ -1,551 +1,247 @@
+"""SSDP, by which UPnP devices are found: the devices with what they are and
+where they describe themselves, who looks for what with which program, and its
+abuse -- a host that poses as whatever is asked for, a device that answers the
+internet, an overlong search aimed at the parser."""
+
 from __future__ import annotations
 
-from .utils import is_public_ip as _is_public_ip
-import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
+from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from .utils import env_int, is_public_ip, is_unicast_host_ip, lines_of, memoize_analysis, plural, time_of, transport_of
 
-try:
-    from scapy.layers.inet import IP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
+_STARTS = (b"M-SEARCH *", b"NOTIFY *", b"HTTP/1.")
+_MAX_HOSTS = env_int("PCAPPER_MAX_SSDP_HOSTS", 20000, minimum=100)
+_LONGEST = 256  # characters of a search target; libupnp copied it into buffers of that order
+_GENERIC = {"ssdp:all": "everything", "upnp:rootdevice": "any device"}
 
 
-SSDP_PORT = 1900
-SSDP_MULTICAST = {"239.255.255.250", "ff02::c", "ff05::c"}
+@dataclass
+class UpnpDevice:
+    address: str
+    servers: Counter[str] = field(default_factory=Counter)  # its own words: system, UPnP version, product
+    kinds: Counter[str] = field(default_factory=Counter)  # device types, such as MediaServer
+    services: Counter[str] = field(default_factory=Counter)
+    locations: Counter[str] = field(default_factory=Counter)  # of its description
+    uuids: set[str] = field(default_factory=set)
+    announcement_count: int = 0
+    answer_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
-class SsdpArtifact:
-    ts: Optional[float]
-    kind: str
-    src_ip: str
-    dst_ip: str
-    src_port: int
-    dst_port: int
-    message_type: str
-    detail: str
+@dataclass
+class Searcher:
+    address: str
+    wanted: Counter[str] = field(default_factory=Counter)
+    programs: Counter[str] = field(default_factory=Counter)
+    search_count: int = 0
+    answer_count: int = 0  # that it got
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
 @dataclass(frozen=True)
 class SsdpSummary:
     path: Path
-    total_packets: int
-    udp_packets: int
-    ssdp_packets: int
-    total_bytes: int
-    msearch_count: int
-    notify_count: int
-    response_count: int
-    other_count: int
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    host_header_counts: Counter[str]
-    st_counts: Counter[str]
-    nt_counts: Counter[str]
-    usn_counts: Counter[str]
-    location_counts: Counter[str]
-    server_banner_counts: Counter[str]
-    target_port_counts: Counter[int]
-    multicast_destinations: Counter[str]
-    unicast_destinations: Counter[str]
-    public_peers: Counter[str]
-    detections: list[dict[str, object]]
-    anomalies: list[dict[str, object]]
-    artifacts: list[SsdpArtifact]
-    deterministic_checks: dict[str, list[str]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
+    total_packets: int = 0
+    ssdp_packets: int = 0
+    total_bytes: int = 0
+    msearch_count: int = 0
+    notify_count: int = 0
+    response_count: int = 0
+    devices: list[UpnpDevice] = field(default_factory=list)
+    searchers: list[Searcher] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-def _normalize_header_value(value: str) -> str:
-    text = str(value or "").strip()
-    text = re.sub(r"\s+", " ", text)
-    return text[:256]
+def _headers(data: bytes) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in lines_of(data.decode("latin-1"))[1:]:
+        name, colon, value = line.partition(":")
+        if colon:
+            out.setdefault(name.strip().lower(), value.strip())
+    return out
 
 
-def _parse_headers(text: str) -> dict[str, str]:
-    lines = text.splitlines()
-    headers: dict[str, str] = {}
-    for line in lines[1:]:
-        if not line or ":" not in line:
-            continue
-        name, value = line.split(":", 1)
-        key = name.strip().lower()
-        if not key:
-            continue
-        headers[key] = _normalize_header_value(value)
-    return headers
+def _kind(target: str) -> tuple[str, bool]:
+    """(what a search target or announcement names, whether it is a service):
+    "urn:schemas-upnp-org:device:MediaServer:1" is a MediaServer."""
+    parts = target.split(":")
+    if len(parts) >= 4 and parts[0].lower() == "urn":
+        return parts[3], parts[2].lower() == "service"
+    return _GENERIC.get(target.lower(), "one device by its number" if parts[0].lower() == "uuid" else target), False
 
 
-def _classify_message(start_line: str) -> str:
-    line = start_line.strip().upper()
-    if line.startswith("M-SEARCH "):
-        return "M-SEARCH"
-    if line.startswith("NOTIFY "):
-        return "NOTIFY"
-    if re.match(r"^HTTP/1\.[01]\s+200(?:\s|$)", line):
-        return "RESPONSE"
-    return "OTHER"
+def _uuid(name: str) -> str:
+    """The number that a unique service name starts with, without "uuid:"."""
+    return name.split("::")[0].strip().lower().removeprefix("uuid:") if name.lower().startswith("uuid:") else ""
 
 
-def _looks_like_ssdp(payload: bytes) -> bool:
-    if not payload:
-        return False
-    start = payload.split(b"\n", 1)[0].decode("latin-1", errors="ignore").strip().upper()
-    return (
-        start.startswith("M-SEARCH ")
-        or start.startswith("NOTIFY ")
-        or re.match(r"^HTTP/1\.[01]\s+200(?:\s|$)", start) is not None
-    )
+def _seen(row: object, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen  # type: ignore[attr-defined]
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)  # type: ignore[attr-defined]
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.devices: dict[str, UpnpDevice] = {}
+        self.searchers: dict[str, Searcher] = {}
+        self.posing: dict[str, list] = {}  # host -> [proof, answers, first time, whom it answered]
+        self.outside: dict[tuple[str, str], list] = {}  # (public asker, device) -> [searches, answers, first time]
+        self.long: dict[tuple[str, str], list] = {}  # (sender, receiver) -> [searches, longest, first time]
+        self.full = False
+
+    def _row(self, rows: dict, address: str, kind: type):
+        row = rows.get(address)
+        if row is None:
+            row = kind(address)
+            if len(rows) < _MAX_HOSTS:
+                rows[address] = row
+            else:
+                self.full = True
+        return row
+
+    def search(self, src: str, dst: str, told: dict[str, str], ts: Optional[float]) -> None:
+        row = self._row(self.searchers, src, Searcher)
+        _seen(row, ts)
+        row.search_count += 1
+        target = told.get("st", "")
+        if target:
+            row.wanted[_kind(target)[0][:80]] += 1
+        program = told.get("user-agent") or told.get("cpfn.upnp.org")
+        if program:
+            row.programs[program[:120]] += 1
+        if is_unicast_host_ip(dst) and is_public_ip(src):
+            self.outside.setdefault((src, dst), [0, 0, ts])[0] += 1
+        if len(target) > _LONGEST:
+            hit = self.long.setdefault((src, dst), [0, 0, ts])
+            hit[0], hit[1] = hit[0] + 1, max(hit[1], len(target))
+
+    def device(self, src: str, dst: str, told: dict[str, str], ts: Optional[float], answers: bool) -> None:
+        row = self._row(self.devices, src, UpnpDevice)
+        _seen(row, ts)
+        if answers:
+            row.answer_count += 1
+            if dst in self.searchers:
+                self.searchers[dst].answer_count += 1
+            if (dst, src) in self.outside:
+                self.outside[(dst, src)][1] += 1
+        else:
+            row.announcement_count += 1
+        server, location, target = told.get("server", ""), told.get("location", ""), told.get("st" if answers else "nt", "")
+        if server:
+            row.servers[server[:160]] += 1
+        if location:
+            row.locations[location[:200]] += 1
+        own = _uuid(told.get("usn", ""))
+        if own:
+            row.uuids.add(own)
+        if target.lower().startswith("urn:"):
+            name, service = _kind(target)
+            (row.services if service else row.kinds)[name[:80]] += 1
+        if answers:
+            asked = _uuid(target)
+            proof = "it answers for a device with another number than its own" if asked and own and asked != own else \
+                "its answers are those of the tool evil-ssdp" if server == "UPnP/1.0" and location.endswith("/ssdp/device-desc.xml") else ""
+            if proof:
+                hit = self.posing.setdefault(src, [proof, 0, ts, Counter()])
+                hit[1] += 1
+                hit[3][dst] += 1
+
+
+def _findings(read: _Reader) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for host, (proof, answers, ts, whom) in read.posing.items():
+        kinds = {*read.devices[host].kinds, *read.devices[host].services} if host in read.devices else set()
+        out.append({
+            "severity": "high", "summary": "Host poses as any UPnP device", "src": host, "dst": next(iter(whom)), "ts": ts, "attack": "T1557",
+            "details": f"{proof}; {plural(answers, 'answer')} to {plural(len(whom), 'host')}" + (f" as {', '.join(sorted(kinds)[:4])}" if kinds else "")
+            + ": whoever opens it reaches a page of the attacker's, that asks for a password",
+        })
+    for (src, dst), (searches, longest, ts) in read.long.items():
+        out.append({
+            "severity": "high", "summary": "Overlong search sent to a UPnP device", "src": src, "dst": dst, "ts": ts, "attack": "T1210",
+            "details": f"{plural(searches, 'search', 'searches')} for a target of {longest:,} characters, as attacks on the parser of libupnp have (CVE-2012-5958)",
+        })
+    for (src, dst), (searches, answers, ts) in read.outside.items():
+        if answers:
+            out.append({
+                "severity": "warning", "summary": "UPnP device answers the internet", "src": src, "dst": dst, "ts": ts,
+                "details": f"{plural(searches, 'search', 'searches')} from outside, {plural(answers, 'answer')}: it tells what it is, and floods whoever a forged "
+                "search names",
+            })
+        else:
+            out.append({
+                "severity": "low", "summary": "UPnP search from the internet", "src": src, "dst": dst, "ts": ts,
+                "details": f"{plural(searches, 'search', 'searches')}, no answer",
+            })
+    for row in read.devices.values():
+        for location in row.locations:
+            try:
+                host = urlsplit(location).hostname or ""
+            except ValueError:
+                host = ""
+            if host != row.address and is_public_ip(host):
+                out.append({
+                    "severity": "warning", "summary": "UPnP device described on the internet", "src": row.address, "dst": host, "ts": row.first_seen,
+                    "details": f"{location}: hosts that look for devices are sent there",
+                })
+                break
+    return out
 
 
 @memoize_analysis
-def analyze_ssdp(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> SsdpSummary:
+def analyze_ssdp(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> SsdpSummary:
+    read = _Reader()
+    total_packets = ssdp_packets = total_bytes = searches = notices = answers = 0
     errors: list[str] = []
-    if UDP is None:
-        errors.append("Scapy UDP layers unavailable; install scapy for SSDP analysis.")
-        return SsdpSummary(
-            path=path,
-            total_packets=0,
-            udp_packets=0,
-            ssdp_packets=0,
-            total_bytes=0,
-            msearch_count=0,
-            notify_count=0,
-            response_count=0,
-            other_count=0,
-            client_counts=Counter(),
-            server_counts=Counter(),
-            host_header_counts=Counter(),
-            st_counts=Counter(),
-            nt_counts=Counter(),
-            usn_counts=Counter(),
-            location_counts=Counter(),
-            server_banner_counts=Counter(),
-            target_port_counts=Counter(),
-            multicast_destinations=Counter(),
-            unicast_destinations=Counter(),
-            public_peers=Counter(),
-            detections=[],
-            anomalies=[],
-            artifacts=[],
-            deterministic_checks={},
-            errors=errors,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-
-    total_packets = 0
-    udp_packets = 0
-    ssdp_packets = 0
-    total_bytes = 0
-    msearch_count = 0
-    notify_count = 0
-    response_count = 0
-    other_count = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    host_header_counts: Counter[str] = Counter()
-    st_counts: Counter[str] = Counter()
-    nt_counts: Counter[str] = Counter()
-    usn_counts: Counter[str] = Counter()
-    location_counts: Counter[str] = Counter()
-    server_banner_counts: Counter[str] = Counter()
-    target_port_counts: Counter[int] = Counter()
-    multicast_destinations: Counter[str] = Counter()
-    unicast_destinations: Counter[str] = Counter()
-    public_peers: Counter[str] = Counter()
-
-    detections: list[dict[str, object]] = []
-    anomalies: list[dict[str, object]] = []
-    artifacts: list[SsdpArtifact] = []
-
-    msearch_by_src: Counter[str] = Counter()
-    notify_by_src: Counter[str] = Counter()
-    response_to_dst: Counter[str] = Counter()
-    msearch_targets_by_src: dict[str, set[str]] = defaultdict(set)
-    msearch_times_by_src: dict[str, list[float]] = defaultdict(list)
-    notify_times_by_src: dict[str, list[float]] = defaultdict(list)
-    usn_sources: dict[str, set[str]] = defaultdict(set)
-
-    malformed_messages = 0
-    nonstandard_port_messages = 0
-    unicast_discovery = 0
-    public_messages = 0
-    suspicious_locations = 0
-    gateway_enumeration = 0
-
-    def _add_detection(severity: str, title: str, details: str) -> None:
-        detections.append({"severity": severity, "title": title, "details": details})
-
-    def _add_anomaly(severity: str, title: str, details: str) -> None:
-        anomalies.append({"severity": severity, "title": title, "details": details})
-
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
-        total_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
-
-        if not pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-            continue
-        udp_packets += 1
-        udp = pkt[UDP]  # type: ignore[index]
-        sport = int(getattr(udp, "sport", 0) or 0)
-        dport = int(getattr(udp, "dport", 0) or 0)
-        payload = bytes(getattr(udp, "payload", b""))
-        if not _looks_like_ssdp(payload):
-            continue
-
-        src_ip, dst_ip = extract_packet_endpoints(pkt)
-        if not src_ip or not dst_ip:
-            continue
-
-        ssdp_packets += 1
-        # The report window spans SSDP traffic, not every packet in scope.
-        if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-        total_bytes += len(payload)
-        target_port_counts[dport] += 1
-
-        text = payload.decode("latin-1", errors="ignore")
-        lines = text.splitlines()
-        start_line = lines[0].strip() if lines else ""
-        message_type = _classify_message(start_line)
-        headers = _parse_headers(text)
-
-        host = headers.get("host", "")
-        st = headers.get("st", "")
-        nt = headers.get("nt", "")
-        usn = headers.get("usn", "")
-        server = headers.get("server", "") or headers.get("user-agent", "")
-        location = headers.get("location", "")
-        man = headers.get("man", "")
-
-        if host:
-            host_header_counts[host] += 1
-        if st:
-            st_counts[st] += 1
-        if nt:
-            nt_counts[nt] += 1
-        if usn:
-            usn_counts[usn] += 1
-            usn_sources[usn].add(src_ip)
-        if server:
-            server_banner_counts[server] += 1
-        if location:
-            location_counts[location] += 1
-
-        if message_type == "M-SEARCH":
-            msearch_count += 1
-            client_counts[src_ip] += 1
-            msearch_by_src[src_ip] += 1
-            msearch_targets_by_src[src_ip].add(dst_ip)
+    try:
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            total_packets += 1
+            if type(pkt) is LitePacket:
+                l4 = pkt.lite_ports()
+                if l4 is None or (l4 is not UNSUPPORTED and (l4[0] or not pkt.original.startswith(_STARTS, l4[7]))):
+                    continue
+            found = transport_of(pkt)
+            if found is None or found[0] or not found[7].startswith(_STARTS):
+                continue
+            src, dst, data, ts = found[1], found[2], found[7], time_of(pkt)
+            told = _headers(data)
+            kind = data[:1]
+            if kind == b"H" and (data[8:12] != b" 200" or not ("st" in told or "usn" in told)):
+                continue
+            ssdp_packets += 1
+            total_bytes += len(data)
             if ts is not None:
-                msearch_times_by_src[src_ip].append(ts)
-        elif message_type == "NOTIFY":
-            notify_count += 1
-            server_counts[src_ip] += 1
-            notify_by_src[src_ip] += 1
-            if ts is not None:
-                notify_times_by_src[src_ip].append(ts)
-        elif message_type == "RESPONSE":
-            response_count += 1
-            server_counts[src_ip] += 1
-            response_to_dst[dst_ip] += 1
-            client_counts[dst_ip] += 1
-        else:
-            other_count += 1
-            malformed_messages += 1
-
-        if dst_ip in SSDP_MULTICAST:
-            multicast_destinations[dst_ip] += 1
-        else:
-            unicast_destinations[dst_ip] += 1
-
-        if message_type == "M-SEARCH" and dst_ip not in SSDP_MULTICAST:
-            unicast_discovery += 1
-
-        if sport != SSDP_PORT and dport != SSDP_PORT:
-            nonstandard_port_messages += 1
-
-        # Require BOTH ends public to count as internet-traversing SSDP. A
-        # single public endpoint is usually a local box with a public WAN
-        # address (router/CPE) — one such packet should not raise HIGH.
-        if _is_public_ip(src_ip) and _is_public_ip(dst_ip):
-            public_messages += 1
-            public_peers[src_ip] += 1
-            public_peers[dst_ip] += 1
-
-        if message_type == "M-SEARCH":
-            if not host:
-                malformed_messages += 1
-            if man and "SSDP:DISCOVER" not in man.upper():
-                malformed_messages += 1
-            if st:
-                st_upper = st.upper()
-                if (
-                    "INTERNETGATEWAYDEVICE" in st_upper
-                    or "WANIPCONNECTION" in st_upper
-                    or "WANPPPCONNECTION" in st_upper
-                ):
-                    gateway_enumeration += 1
-
-        if message_type in {"NOTIFY", "RESPONSE"} and not usn:
-            malformed_messages += 1
-
-        if location:
-            loc_lower = location.lower()
-            parsed = urlparse(location)
-            if parsed.scheme and parsed.scheme not in {"http", "https"}:
-                suspicious_locations += 1
-            if parsed.hostname and _is_public_ip(parsed.hostname):
-                suspicious_locations += 1
-            if any(
-                token in loc_lower
-                for token in (
-                    "/cmd",
-                    "/shell",
-                    ".exe",
-                    ".bat",
-                    ".ps1",
-                    "powershell",
-                )
-            ):
-                suspicious_locations += 1
-
-        detail = start_line or "(empty start line)"
-        artifacts.append(
-            SsdpArtifact(
-                ts=ts,
-                kind="ssdp_message",
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                src_port=sport,
-                dst_port=dport,
-                message_type=message_type,
-                detail=detail[:220],
-            )
-        )
-
-    if ssdp_packets:
-        for src, count in msearch_by_src.items():
-            unique_targets = len(msearch_targets_by_src.get(src, set()))
-            times = sorted(msearch_times_by_src.get(src, []))
-            burst_60s = 0
-            if len(times) >= 2:
-                anchor = 0
-                for idx in range(len(times)):
-                    while anchor < idx and (times[idx] - times[anchor]) > 60.0:
-                        anchor += 1
-                    burst_60s = max(burst_60s, idx - anchor + 1)
-            if count >= 40 or burst_60s >= 30:
-                _add_detection(
-                    "HIGH",
-                    "SSDP M-SEARCH flood pattern",
-                    f"{src} generated {count} discovery probes (max {burst_60s}/60s), indicating potential active reconnaissance or flood behavior.",
-                )
-            elif count >= 15 and unique_targets >= 6:
-                _add_detection(
-                    "MEDIUM",
-                    "SSDP reconnaissance sweep",
-                    f"{src} sent {count} discovery probes to {unique_targets} distinct targets.",
-                )
-
-        for src, count in notify_by_src.items():
-            times = sorted(notify_times_by_src.get(src, []))
-            burst_60s = 0
-            if len(times) >= 2:
-                anchor = 0
-                for idx in range(len(times)):
-                    while anchor < idx and (times[idx] - times[anchor]) > 60.0:
-                        anchor += 1
-                    burst_60s = max(burst_60s, idx - anchor + 1)
-            if count >= 50 or burst_60s >= 35:
-                _add_detection(
-                    "HIGH",
-                    "SSDP NOTIFY flood pattern",
-                    f"{src} emitted {count} NOTIFY advertisements (max {burst_60s}/60s), consistent with advertisement storm behavior.",
-                )
-            elif count >= 20:
-                _add_detection(
-                    "MEDIUM",
-                    "Elevated SSDP NOTIFY activity",
-                    f"{src} emitted {count} NOTIFY advertisements.",
-                )
-
-        for victim, resp_count in response_to_dst.items():
-            req_count = msearch_by_src.get(victim, 0)
-            if resp_count >= 20 and req_count <= 2:
-                _add_detection(
-                    "MEDIUM",
-                    "Potential SSDP reflection/amplification pattern",
-                    f"{victim} received {resp_count} SSDP responses but sent only {req_count} M-SEARCH probes.",
-                )
-
-        if public_messages > 0:
-            _add_detection(
-                "HIGH",
-                "SSDP observed over public-addressed path",
-                f"{public_messages} SSDP messages involve public IP endpoints; SSDP should typically stay in local segments.",
-            )
-
-        if nonstandard_port_messages > 0:
-            _add_detection(
-                "MEDIUM",
-                "SSDP over non-standard UDP port",
-                f"{nonstandard_port_messages} SSDP-like messages were seen without UDP/1900 endpoint usage.",
-            )
-
-        if unicast_discovery > 0:
-            _add_anomaly(
-                "MEDIUM",
-                "Unicast SSDP discovery requests",
-                f"{unicast_discovery} M-SEARCH probes targeted unicast addresses instead of multicast discovery groups.",
-            )
-
-        if malformed_messages > 0:
-            _add_anomaly(
-                "MEDIUM",
-                "Malformed/incomplete SSDP messages",
-                f"{malformed_messages} SSDP messages had missing/atypical method/header structure.",
-            )
-
-        if suspicious_locations > 0:
-            _add_detection(
-                "HIGH",
-                "Suspicious SSDP LOCATION artifact(s)",
-                f"{suspicious_locations} LOCATION headers referenced unusual schemes/paths or externally scoped hosts.",
-            )
-
-        if gateway_enumeration > 0:
-            _add_detection(
-                "LOW",
-                "UPnP gateway capability enumeration",
-                f"{gateway_enumeration} discovery probes requested InternetGatewayDevice/WAN* services.",
-            )
-
-        usn_conflicts = [
-            usn for usn, ips in usn_sources.items() if usn and len(ips) > 1
-        ]
-        if usn_conflicts:
-            sample = usn_conflicts[:3]
-            _add_anomaly(
-                "MEDIUM",
-                "Duplicate USN identity across multiple source IPs",
-                f"{len(usn_conflicts)} USN values appeared from multiple IPs (sample: {', '.join(sample)}).",
-            )
-
-    deterministic_checks: dict[str, list[str]] = {
-        "ssdp_present": [f"Observed {ssdp_packets} SSDP packets"]
-        if ssdp_packets > 0
-        else [],
-        "msearch_activity": [f"M-SEARCH requests: {msearch_count}"]
-        if msearch_count > 0
-        else [],
-        "notify_activity": [f"NOTIFY advertisements: {notify_count}"]
-        if notify_count > 0
-        else [],
-        "response_activity": [f"SSDP responses: {response_count}"]
-        if response_count > 0
-        else [],
-        "public_ssdp_exposure": [f"Public-address path SSDP packets: {public_messages}"]
-        if public_messages > 0
-        else [],
-        "msearch_flood": [
-            item["details"]
-            for item in detections
-            if item.get("title") == "SSDP M-SEARCH flood pattern"
-        ],
-        "notify_flood": [
-            item["details"]
-            for item in detections
-            if item.get("title") == "SSDP NOTIFY flood pattern"
-        ],
-        "reflection_pattern": [
-            item["details"]
-            for item in detections
-            if item.get("title") == "Potential SSDP reflection/amplification pattern"
-        ],
-        "unicast_discovery": [f"Unicast M-SEARCH count: {unicast_discovery}"]
-        if unicast_discovery > 0
-        else [],
-        "malformed_messages": [
-            f"Malformed/atypical SSDP messages: {malformed_messages}"
-        ]
-        if malformed_messages > 0
-        else [],
-        "usn_duplication": [
-            item["details"]
-            for item in anomalies
-            if item.get("title") == "Duplicate USN identity across multiple source IPs"
-        ],
-        "nonstandard_port_usage": [
-            f"Non-standard SSDP-like messages: {nonstandard_port_messages}"
-        ]
-        if nonstandard_port_messages > 0
-        else [],
-        "upnp_gateway_enumeration": [f"Gateway service probes: {gateway_enumeration}"]
-        if gateway_enumeration > 0
-        else [],
-    }
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
+                first_seen = ts if first_seen is None else min(first_seen, ts)
+                last_seen = ts if last_seen is None else max(last_seen, ts)
+            if kind == b"M":
+                searches += 1
+                read.search(src, dst, told, ts)
+            else:
+                answers += kind == b"H"
+                notices += kind == b"N"
+                read.device(src, dst, told, ts, kind == b"H")
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    if read.full:
+        errors.append(f"More than {_MAX_HOSTS:,} hosts: only the first are listed (PCAPPER_MAX_SSDP_HOSTS).")
     return SsdpSummary(
-        path=path,
-        total_packets=total_packets,
-        udp_packets=udp_packets,
-        ssdp_packets=ssdp_packets,
-        total_bytes=total_bytes,
-        msearch_count=msearch_count,
-        notify_count=notify_count,
-        response_count=response_count,
-        other_count=other_count,
-        client_counts=client_counts,
-        server_counts=server_counts,
-        host_header_counts=host_header_counts,
-        st_counts=st_counts,
-        nt_counts=nt_counts,
-        usn_counts=usn_counts,
-        location_counts=location_counts,
-        server_banner_counts=server_banner_counts,
-        target_port_counts=target_port_counts,
-        multicast_destinations=multicast_destinations,
-        unicast_destinations=unicast_destinations,
-        public_peers=public_peers,
-        detections=detections,
-        anomalies=anomalies,
-        artifacts=artifacts,
-        deterministic_checks=deterministic_checks,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
+        path=path, total_packets=total_packets, ssdp_packets=ssdp_packets, total_bytes=total_bytes, msearch_count=searches, notify_count=notices,
+        response_count=answers, devices=sorted(read.devices.values(), key=lambda row: (-row.announcement_count - row.answer_count, row.address)),
+        searchers=sorted(read.searchers.values(), key=lambda row: (-row.search_count, row.address)), detections=_findings(read), errors=errors,
+        first_seen=first_seen, last_seen=last_seen, duration_seconds=last_seen - first_seen if first_seen is not None and last_seen is not None else None,
     )

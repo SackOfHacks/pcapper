@@ -22,4 +22,4 @@ def test_udp_flow_tracking_is_bounded_and_reported(tmp_path, monkeypatch) -> Non
 
     assert summary.udp_packets == 2
     assert len(summary.conversations) == 1
-    assert any("UDP flow tracking cap reached" in error for error in summary.errors)
+    assert any("PCAPPER_MAX_UDP_FLOWS" in error for error in summary.errors)

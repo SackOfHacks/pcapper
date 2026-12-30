@@ -1,5 +1,5 @@
 """Shared pieces of the compact protocol reports (GOOSE, Sampled Values,
-IEC 101/103, PTP, LLDP/DCP, C37.118 ...): findings from detection dicts and
+IEC-101/103, PTP, LLDP/DCP, C37.118 ...): findings from detection dicts and
 anomalies, counter lines and capture windows."""
 
 from __future__ import annotations
@@ -7,32 +7,17 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional, Sequence
 
 from . import _style as st
-from ._common import _filtered_detections, _ot_attack_for_title
+from ._common import _filtered_detections
 
 
-def findings_for(summary: object, *, ot: bool = True) -> list[st.Finding]:
-    """Detections as findings (informational ones only with -v) plus any
-    anomaly objects, with the OT ATT&CK technique where the analyzer did not
-    name one."""
-    attack = _ot_attack_for_title if ot else None
-
-    def _mapper(obj: object):  # type: ignore[no-untyped-def]
-        # LOW/INFO findings are context: the title mapper tags only material ones.
-        sev = obj.get("severity") if isinstance(obj, dict) else getattr(obj, "severity", "")
-        return attack if st.sev_rank(str(sev or "info")) >= 2 else None
-
-    items = [st.finding(d, _mapper(d)) for d in _filtered_detections(summary, st.verbose())]
-    items += [st.finding(a, _mapper(a)) for a in (getattr(summary, "anomalies", None) or [])]
-    return items
+def findings_for(summary: object) -> list[st.Finding]:
+    """Detections and anomalies as findings, informational ones only with -v."""
+    items = [st.finding(row) for row in [*_filtered_detections(summary, st.verbose()), *(getattr(summary, "anomalies", None) or [])]]
+    return items if st.verbose() else [f for f in items if st.sev_rank(f.severity) > 0]
 
 
 def counter_line(label_text: str, counter: object, n: int = 5) -> tuple[str, str]:
     return (label_text, st.top(counter, n) if counter else "")
-
-
-def int_range(values: Iterable[object]) -> str:
-    nums = [v for v in values if isinstance(v, int)]
-    return f"{len(nums)} distinct, {min(nums)}..{max(nums)}" if nums else ""
 
 
 def window(summary: object) -> str:
@@ -83,46 +68,3 @@ def sessions(
         ["Client", "Server", "Start", "End", "Duration", value_label, "Size"] + [label for label, _ in extra_cols],
         rows, align="lllllrr" + "l" * len(extra_cols), max_rows=max_rows, noun="session",
     )
-
-
-def simple_report(
-    name: str,
-    summary: object,
-    *,
-    packets: int,
-    unit: str,
-    clients: object = None,
-    servers: object = None,
-    facts_title: str = "Activity",
-    facts: Sequence[tuple[str, object]] = (),
-    details: Sequence[tuple[str, object]] = (),
-    high: str = "high-severity activity to investigate",
-    medium: str = "activity to review",
-    absent: Optional[str] = None,
-    ot: bool = False,
-) -> str:
-    """The report for a protocol summarised by counters: headline (findings,
-    packet count, window, roles), errors, findings, a facts block, and -v
-    details. Used by the small analyzers (NTP, QUIC, HTTP/2, encrypted DNS ...)."""
-    rep = st.Report(name, getattr(summary, "path", "") or "")
-    findings = findings_for(summary, ot=ot)
-    errors = list(getattr(summary, "errors", None) or [])
-    if not packets and not st.material(findings):
-        return rep.absent(absent or f"{name} traffic", errors)
-    severity, text = st.verdict(findings, high=high, medium=medium)
-    dur = getattr(summary, "duration_seconds", None)
-    # "1 QoS-marked packet", not "1 QoS-marked packets": the units are plural.
-    unit_text = unit[:-1] if packets == 1 and unit.endswith("s") else unit
-    rep.headline(severity, text, st.join([
-        f"{st.count(packets)} {unit_text}", st.duration(dur) if dur else "", window(summary),
-    ]))
-    if clients is not None or servers is not None:
-        rep.scope(f"{st.plural(len(clients or {}), 'client')} -> {st.plural(len(servers or {}), 'server')}")
-    if errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in errors])
-    rep.findings(findings)
-    rep.section(facts_title, st.kv(list(facts)))
-    total = getattr(summary, "total_packets", None)
-    rep.section("Details", st.kv(list(details) + ([("Total packets", st.count(total))] if total is not None else [])),
-                detail=True)
-    return rep.render()

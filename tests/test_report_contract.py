@@ -9,7 +9,6 @@ import io
 import re
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -100,50 +99,40 @@ def test_a_report_without_next_steps_has_no_next_section() -> None:
 # --- --overview: the entry point answers "what happened", the inventories
 # are the chained reports' (--ips, --protocols, --services) and -v's.
 
-_INVENTORIES = ("Hosts", "Devices", "Protocols", "Services", "Notable flows", "Recommended actions", "Likely benign")
+_INVENTORIES = ("Hosts", "Devices", "Protocols", "Services", "Notable flows", "Recommended actions", "False-positive context")
 
 
-def test_overview_leaves_the_inventories_to_v_and_chains_to_them(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_overview_is_a_short_view_that_chains_to_the_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     capture = str(DATA / "mixed.pcap")
-    default = _sections(_cli([capture, "--overview"], monkeypatch))
-    assert not set(default) & set(_INVENTORIES)
-    assert default[-1] == "Next" and "Traffic" in default
-    verbose = _sections(_cli([capture, "--overview", "-v"], monkeypatch))
-    assert {"Hosts", "Protocols", "Services"} <= set(verbose)
+    assert _sections(_cli([capture, "--overview"], monkeypatch)) == ["What happened", "Findings", "Hosts to look at", "Protocols", "Next"]
     text = _cli([capture, "--overview", "-v"], monkeypatch)
     assert "pcapper <capture> --ips" in text and "pcapper <capture> --threats" in text
-
-
-def test_overview_lists_one_kind_of_lead_once_with_its_hosts() -> None:
-    from pcapper.reporting.overview import _lead_groups
-
-    finding = "OT/ICS-speaking host communicating across boundary"
-    leads = [{"priority": "high", "score": 92, "entity": f"141.81.0.{i}", "finding": finding,
-              "evidence": "ot_signals=Modbus/TCP" if i == 0 else ""} for i in range(14)]
-    leads.append({"priority": "high", "score": 90, "entity": "threat-correlation",
-                  "finding": "Critical/high detections observed (3)", "evidence": ""})
-    groups = _lead_groups(leads)
-    assert [g["finding"] for g in groups] == [finding]  # the count-only lead is the Findings section's
-    assert len(groups[0]["entities"]) == 14 and groups[0]["evidence"] == "ot_signals=Modbus/TCP"
 
 
 # --- --threats: within a severity, what was observed outranks what was
 # inferred, and a detection names its flow even when only its text does.
 
-def test_threats_rank_an_observed_artifact_above_a_hedged_heuristic() -> None:
-    from pcapper.reporting.threats import rank_threats
+def test_threats_rank_what_was_done_above_what_is_weak() -> None:
+    from pcapper.threats import _ranked
 
-    detections = [
-        {"source": "Auth", "severity": "high", "summary": "Potential brute-force authentication attempts",
-         "details": "10.0.0.101->10.0.0.2 LDAP (21 attempts)", "top_sources": [("10.0.0.101", 1)],
-         "top_destinations": [("10.0.0.2", 1)], "evidence": ["10.0.0.101->10.0.0.2 LDAP attempts=21"]},
-        {"source": "Malware", "severity": "high", "summary": "Executable payload downloaded",
-         "details": "EXE/DLL executable delivered over HTTP from 8.211.5.232",
-         "evidence": ["file=6huy67tgk.exe", "sha256=94e60de577c84625da69f785ffe7e24c", "8.211.5.232 -> 10.0.0.101"]},
-    ]
-    ranked = rank_threats(SimpleNamespace(detections=detections))[0]
-    assert [r["summary"] for r in ranked] == ["Executable payload downloaded", "Potential brute-force authentication attempts"]
-    assert list(ranked[0]["src_counts"]) == ["8.211.5.232"] and list(ranked[0]["dst_counts"]) == ["10.0.0.101"]
+    weak = {"source": "SMB", "severity": "high", "summary": "A weakness", "src": "10.0.0.5", "ts": 1.0}
+    late, early = ({"source": "Files", "severity": "high", "summary": "Executable received", "src": "8.211.5.232", "dst": "10.0.0.101",
+                    "attack": "T1105", "ts": ts} for ts in (9.0, 3.0))
+    on_controller = {**weak, "summary": "A weakness of the controller", "src": "10.0.0.2", "ts": 5.0}
+    worst = {**weak, "severity": "critical", "summary": "Worse", "ts": 20.0}
+    assert _ranked([weak, late, worst, early, on_controller], ["10.0.0.2"]) == [worst, on_controller, early, late, weak]
+
+
+def test_long_addresses_and_notes_stay_within_the_width() -> None:
+    """Two full IPv6 addresses leave a finding's text no room beside them."""
+    one, other = "2401:4900:1c94:925e:858a:de:52e0:59f9", "2600:1406:3a00:21::173e:2e66"
+    items = [st.finding({"severity": "warning", "summary": "Regular check-ins", "details": "every 60.9 s, 12 times", "src": one, "dst": f"{other[:-1]}{n}", "ts": 1.7e9})
+             for n in range(4)]
+    lines = _plain("\n".join(st.findings_block(items)))
+    assert max(map(len, lines)) <= st.LINE_WIDTH and lines[-1].strip() == "every 60.9 s, 12 times" and one in lines[-2] and other[:-1] in lines[-2]
+    rep = st.Report("Test", Path("x.pcap")).note("DC", "domain controller 10.0.0.2 (a.long.name.example.org) stands in 3 findings, " * 3)
+    noted = [line for line in _plain(rep.render()) if "stands" in line or "findings" in line]
+    assert len(noted) > 1 and max(map(len, noted)) <= st.LINE_WIDTH and {line[:12] for line in noted} == {"  DC        ", " " * 12}
 
 
 # --- Width: a default view fits a 120-column terminal (LINE_WIDTH). A ratchet

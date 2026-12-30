@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .capture_parts import real_path
+
 # User-facing protocol tokens (pcapper flag names, tshark dissector names and
 # common spellings) -> the analyzer steps that should look at the port. TPKT
 # carries both S7 and IEC 61850 MMS/ICCP; each analyzer validates its own
@@ -29,15 +31,15 @@ PROTOCOL_ALIASES: dict[str, tuple[str, ...]] = {
     "s7comm_plus": ("s7",),
     "tpkt": ("s7", "mms", "iccp"),
     "cotp": ("s7", "mms", "iccp"),
-    "mms": ("mms",),
-    "iec61850": ("mms",),
-    "iccp": ("iccp",),
-    "tase2": ("iccp",),
-    "modbus": ("modbus",),
-    "mbtcp": ("modbus",),
-    "modbus-tcp": ("modbus",),
+    "mms": ("mms", "iccp"),
+    "iec61850": ("mms", "iccp"),
+    "iccp": ("iccp", "mms"),
+    "tase2": ("iccp", "mms"),
+    "modbus": ("modbus", "modicon"),
+    "mbtcp": ("modbus", "modicon"),
+    "modbus-tcp": ("modbus", "modicon"),
     "umas": ("modbus", "modicon"),
-    "modicon": ("modicon",),
+    "modicon": ("modbus", "modicon"),
     "dnp3": ("dnp3",),
     "dnp": ("dnp3",),
     "iec104": ("iec104",),
@@ -48,6 +50,8 @@ PROTOCOL_ALIASES: dict[str, tuple[str, ...]] = {
     "enip": ("enip", "cip"),
     "ethernet/ip": ("enip", "cip"),
     "cip": ("cip", "enip"),
+    "ethercat": ("ethercat",),
+    "ecatf": ("ethercat",),
     "bacnet": ("bacnet",),
     "bvlc": ("bacnet",),
     "opc": ("opc",),
@@ -76,6 +80,7 @@ PROTOCOL_ALIASES: dict[str, tuple[str, ...]] = {
     "pn_io": ("profinet",),
     "tristation": ("safety",),
     "triconex": ("safety",),
+    "tsaa": ("safety",),
     "safety": ("safety",),
     "knx": ("knx",),
     "knxip": ("knx",),
@@ -101,6 +106,15 @@ PROTOCOL_ALIASES: dict[str, tuple[str, ...]] = {
     "r-goose": ("goose",),
     "rsv": ("sv",),
     "r-sv": ("sv",),
+}
+
+# The port each protocol is registered on, by the analyzer that reads it.
+HOME_PORTS = {
+    "ads": 48898, "bacnet": 47808, "c1222": 1153, "cip": 44818, "coap": 5683, "codesys": 1217, "crimson": 789, "dlms": 4059,
+    "dnp3": 20000, "enip": 44818, "ethercat": 34980, "fins": 9600, "hart": 5094, "iccp": 102, "iec104": 2404, "knx": 3671, "lontalk": 1628,
+    "melsec": 5007, "mms": 102, "modbus": 502, "modicon": 502, "mqtt": 1883, "niagara": 1911, "opc": 4840, "pcworx": 1962,
+    "powerlink": 3819, "profinet": 34964, "rocplus": 4000, "s7": 102, "safety": 1502, "srtp": 18245, "synchrophasor": 4712,
+    "xgt": 2004,
 }
 
 _SPEC_PATTERNS = (
@@ -130,27 +144,13 @@ class PortOverride:
         return f"{self.transport}/{self.port} as {self.step} ({self.origin})"
 
 
-# Ports a protocol is *registered* on but that the port-based analyzers do
-# not claim (the protocol is found by payload structure anywhere): an
-# auto-detection there is not a "non-standard port".
-STANDARD_PORTS: dict[str, frozenset[tuple[str, int]]] = {
-    "goose": frozenset({("udp", 102)}),  # IEC 61850-90-5 R-GOOSE session protocol
-}
-
-
-def is_standard(override: "PortOverride") -> bool:
-    return (override.transport, override.port) in STANDARD_PORTS.get(override.step, frozenset())
-
-
 _OVERRIDES: dict[tuple[str, int, str, str], PortOverride] = {}
 _GENERATION = 0
 
 
 def scope_key(path: object) -> str:
-    from pathlib import Path
-
     try:
-        return str(Path(str(path)).expanduser().resolve())
+        return str(real_path(str(path)))
     except OSError:
         return str(path)
 
@@ -238,11 +238,6 @@ def overrides(path: object | None = None) -> list[PortOverride]:
         if not o.scope or path is None or o.scope == scope
     ]
     return sorted(selected, key=lambda o: (o.transport, o.port, o.step, o.scope))
-
-
-def overrides_for_port(transport: str, port: int, path: object | None = None) -> list[PortOverride]:
-    transport = transport.lower()
-    return [o for o in overrides(path) if o.transport == transport and o.port == port]
 
 
 def generation() -> int:

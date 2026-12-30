@@ -1,57 +1,45 @@
 
 VOIP · voip.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  HIGH      7 findings · high-severity VoIP activity: treat recovered credentials, keys and digits as evidence
-            2 calls · 1 registration · 11 signalling / 72 RTP packets · 1.68s
-            SIP (11), RTCP (1), TFTP provisioning (1)
+  LOW       2 findings · low severity only
+            1 call · 1 registration · 2 streams of sound · 1.7 s · 2021-01-01T00:00:00Z → 00:00:01Z
+            Messages: RTP (72), SIP (11), Phone set-up (1), RTCP (1)
 
 Findings ───────────────────────────────────────────────────────────────────────
-  HIGH      Phone configuration downloaded over a cleartext channel
-            1 fetch(es), e.g. 192.168.10.60 -> 192.168.10.5 'SEP020000000003.cnf.xml' (Cisco phone config). Phone…
-  HIGH      SRTP master key transmitted in cleartext SDP
-            1 media description(s) carry a=crypto inline: keying material (SDES, RFC 4568) over unencrypted…
-  HIGH      VoIP credentials recovered (offline-crackable)
-            1 credential(s) across SIP x1 for 1 account(s): 1001. SIP Digest lines are hashcat -m 11400 candidates…
-  MEDIUM    Call set up without authentication
-            1 INVITE dialog(s) reached 200 OK with no 401/407 challenge. An open relay accepts calls from anyone who…
-  MEDIUM    Calls to international / premium-rate destinations
-            1 call(s), e.g. 1001 -> 441134960000 (international-format destination). Confirm against the expected…
-  MEDIUM    DTMF keypad digits recovered
-            4 digit(s) across 1 stream(s) via RTP (RFC 4733), e.g. '4827'. These are unencrypted here; IVR PINs…
-  MEDIUM    SIP signalling is unencrypted
-            All SIP was observed in cleartext (no 5061/TLS). Credentials, dialled numbers and any SDES media keys are…
-
-Credentials ────────────────────────────────────────────────────────────────────
-  1 credential recovered from cleartext signalling
-  TIME                  PROTOCOL  CONTEXT          USER  REALM     FLOW
-  2021-01-01T00:00:00Z  SIP       REGISTER Digest  1001  asterisk  192.168.10.60 -> 192.168.10.5
-  Crack-ready SIP (SIP lines: hashcat -m 11400): 1 line (-v prints them; --creds collects every secret)
-
-Cleartext media keys ───────────────────────────────────────────────────────────
-  SRTP master keys sent in the clear (a=crypto inline): anyone with this capture can decrypt the media
-    192.168.10.60:40000  AES_CM_128_HMAC_SHA1_80  inline:PS1uQCVeeCFCanVT9oGZTsLu8HAxLGWMr7dmMLlq
+  LOW       Keys pressed in a call sent in clear  192.168.10.60 -> 192.168.10.5
+            2021-01-01T00:00:00Z  4 keys by RTP: people type PINs and card numbers so
+  LOW       Phone settings fetched in clear       192.168.10.60 -> 192.168.10.5
+            2021-01-01T00:00:01Z  SEP020000000003.cnf.xml over TFTP: such files hold the SIP password
 
 Calls ──────────────────────────────────────────────────────────────────────────
-  TIME                  PROTOCOL  FROM  TO            DISPOSITION  DURATION  AUTH
-  2021-01-01T00:00:00Z  SIP       1001  1001          registered       0.1s  yes
-  2021-01-01T00:00:00Z  SIP       1001  441134960000  answered         1.5s  no
+  TIME                  FROM  TO            RESULT     TALK  PROTOCOL  KEYS
+  2021-01-01T00:00:00Z  1001  441134960000  answered  1.5 s  SIP       4827
+    packet 5 · 192.168.10.60 -> 192.168.10.5 · Grandstream GXP2170 1.0.11.28
 
 Registrations ──────────────────────────────────────────────────────────────────
-  PROTOCOL  ACCOUNT                   ATTEMPTS  OK  CHALLENGED  FAILED  SOURCES
-  SIP       sip:1001@pbx.example.com         2   1           1       0  192.168.10.60
+  ACCOUNT  PHONE          SERVER        PROTOCOL  ACCEPTED  PROGRAM
+  1001     192.168.10.60  192.168.10.5  SIP              1  Grandstream GXP2170 1.0.11.28
 
-Keypad digits (DTMF) ───────────────────────────────────────────────────────────
-  Often IVR PINs, calling-card, account or card numbers.
-  CARRIER         SOURCE               DESTINATION         STREAM      DIGITS
-  RTP (RFC 4733)  192.168.10.60:40000  192.168.10.5:40002  0x11aa22bb  4827
+Sound · 2021-01-01 ─────────────────────────────────────────────────────────────
+  START      FLOW                                       CODEC      LENGTH  PACKETS   JITTER  CALL
+  00:00:00Z  192.168.10.60:40000 -> 192.168.10.5:40002  PCMU/8000   1.4 s       42  26.8 ms  1001 → 441134960000
+  00:00:00Z  192.168.10.5:40002 -> 192.168.10.60:40000  PCMU/8000   1.2 s       30  16.9 ms  1001 → 441134960000
 
-Provisioning fetches ───────────────────────────────────────────────────────────
-  TRANSPORT  CLIENT         SERVER        FILE                     CLASSIFICATION
-  TFTP       192.168.10.60  192.168.10.5  SEP020000000003.cnf.xml  Cisco phone config
-  Phone configuration files carry the SIP password in cleartext; TFTP needs no authentication.
+Keys pressed ───────────────────────────────────────────────────────────────────
+  TIME                  FLOW                           BY   KEYS
+  2021-01-01T00:00:00Z  192.168.10.60 -> 192.168.10.5  RTP  4827
 
-Devices and software ───────────────────────────────────────────────────────────
-  User-Agents:  Grandstream GXP2170 1.0.11.28 (3)
-  Servers:      Asterisk PBX 18.10.0 (5)
+Phone settings ─────────────────────────────────────────────────────────────────
+  PACKET  PHONE          SERVER        BY    FILE                     WHAT IT IS
+      85  192.168.10.60  192.168.10.5  TFTP  SEP020000000003.cnf.xml  Cisco phone config
 
-  -v adds  traffic · rtp streams · negotiated media (sdp) · parties · stun, enum and rtcp · threat hypotheses · +1 more
+Hosts ──────────────────────────────────────────────────────────────────────────
+  HOST           SPEAKS     MESSAGES  PROGRAM                        NAMES
+  192.168.10.5   SIP               6  Asterisk PBX 18.10.0           -
+  192.168.10.60  SIP, RTCP         6  Grandstream GXP2170 1.0.11.28  1001, 1001@192.168.10.60
+
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --voip-out calls/  writes the sound of the calls as WAV
+  pcapper <capture> --creds            the logons, and the keys of encrypted sound
+
+  -v adds  sound offered

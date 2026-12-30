@@ -1,616 +1,486 @@
+"""OPC UA over TCP: who opens sessions at which server, as whom and how well
+protected; which values are written, which methods called and what else is
+changed there, and what the server says to it."""
+
 from __future__ import annotations
 
-import struct
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
-from .industrial_helpers import (
-    append_public_exposure_anomaly,
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-)
-from .utils import memoize_analysis
+from . import opcua_wire as wire
+from .certificates import read_certificate
+from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
+from .opcua_names import status_text
+from .opcua_wire import ENCRYPTED, NONE, SIGNED, Endpoint, Identity, Message, Reader, Spot, Value
+from .ot_acts import SENT, Act, Exchanges, Identities, Password, Tally, Talk
+from .process_values import Values
+from .utils import memoize_analysis, plural, some
 
-OPC_UA_PORT = 4840
+OPC_UA_PORT = wire.PORT
+_MANY = 200_000  # names, watched nodes
+_OPEN_PARTS = 256  # messages whose end has not come
 
-OPC_TYPES = {
-    b"HEL": "Hello",
-    b"ACK": "Acknowledge",
-    b"OPN": "OpenSecureChannel",
-    b"CLO": "CloseSecureChannel",
-    b"MSG": "Message",
-    b"ERR": "Error",
-}
-
-OPC_UA_SERVICE_NAMES = {
-    # Service binary encoding NodeIds (the service type NodeId + 2).
-    422: "FindServersRequest",
-    425: "FindServersResponse",
-    428: "GetEndpointsRequest",
-    431: "GetEndpointsResponse",
-    437: "RegisterServerRequest",
-    440: "RegisterServerResponse",
-    446: "OpenSecureChannelRequest",
-    449: "OpenSecureChannelResponse",
-    452: "CloseSecureChannelRequest",
-    455: "CloseSecureChannelResponse",
-    461: "CreateSessionRequest",
-    464: "CreateSessionResponse",
-    467: "ActivateSessionRequest",
-    470: "ActivateSessionResponse",
-    473: "CloseSessionRequest",
-    476: "CloseSessionResponse",
-    479: "CancelRequest",
-    482: "CancelResponse",
-    488: "AddNodesRequest",
-    491: "AddNodesResponse",
-    494: "AddReferencesRequest",
-    497: "AddReferencesResponse",
-    500: "DeleteNodesRequest",
-    503: "DeleteNodesResponse",
-    506: "DeleteReferencesRequest",
-    509: "DeleteReferencesResponse",
-    527: "BrowseRequest",
-    530: "BrowseResponse",
-    533: "BrowseNextRequest",
-    536: "BrowseNextResponse",
-    554: "TranslateBrowsePathsToNodeIdsRequest",
-    557: "TranslateBrowsePathsToNodeIdsResponse",
-    560: "RegisterNodesRequest",
-    563: "RegisterNodesResponse",
-    566: "UnregisterNodesRequest",
-    569: "UnregisterNodesResponse",
-    615: "QueryFirstRequest",
-    618: "QueryFirstResponse",
-    621: "QueryNextRequest",
-    624: "QueryNextResponse",
-    631: "ReadRequest",
-    634: "ReadResponse",
-    664: "HistoryReadRequest",
-    667: "HistoryReadResponse",
-    673: "WriteRequest",
-    676: "WriteResponse",
-    700: "HistoryUpdateRequest",
-    703: "HistoryUpdateResponse",
-    712: "CallRequest",
-    715: "CallResponse",
-    751: "CreateMonitoredItemsRequest",
-    754: "CreateMonitoredItemsResponse",
-    763: "ModifyMonitoredItemsRequest",
-    766: "ModifyMonitoredItemsResponse",
-    769: "SetMonitoringModeRequest",
-    772: "SetMonitoringModeResponse",
-    775: "SetTriggeringRequest",
-    778: "SetTriggeringResponse",
-    781: "DeleteMonitoredItemsRequest",
-    784: "DeleteMonitoredItemsResponse",
-    787: "CreateSubscriptionRequest",
-    790: "CreateSubscriptionResponse",
-    793: "ModifySubscriptionRequest",
-    796: "ModifySubscriptionResponse",
-    799: "SetPublishingModeRequest",
-    802: "SetPublishingModeResponse",
-    826: "PublishRequest",
-    829: "PublishResponse",
-    832: "RepublishRequest",
-    835: "RepublishResponse",
-    841: "TransferSubscriptionsRequest",
-    844: "TransferSubscriptionsResponse",
-    847: "DeleteSubscriptionsRequest",
-    850: "DeleteSubscriptionsResponse",
-}
-
-_OPCUA_MESSAGE_TYPES = set(OPC_TYPES)
-_MAX_OPCUA_MESSAGE_SIZE = 16 * 1024 * 1024
+_READS = frozenset({
+    "Read", "HistoryRead", "Browse", "BrowseNext", "TranslateBrowsePathsToNodeIds", "QueryFirst", "QueryNext", "FindServers", "FindServersOnNetwork",
+    "GetEndpoints",
+})
+_KINDS = {**dict.fromkeys(_READS, "read"), "Write": "write", "HistoryUpdate": "write",
+          **dict.fromkeys(("AddNodes", "AddReferences", "DeleteNodes", "DeleteReferences"), "control")}  # the others arrange the session
+_LOOKS = frozenset({"FindServers", "FindServersOnNetwork", "GetEndpoints"})  # needs no session
+_WRITTEN = Act("MEDIUM", "Values written over OPC UA", "Values written", "T0836")
+_CALLED = Act("MEDIUM", "Methods called over OPC UA", "Method called", "T0871")
+_ADDED = Act("MEDIUM", "Nodes added over OPC UA", "Nodes added", "T0836")
+_DELETED = Act("HIGH", "Nodes deleted over OPC UA", "Nodes deleted", "T0809")
+_HISTORY = Act("MEDIUM", "Stored history changed over OPC UA", "Stored history changed", "T0832")
+_SECURITY = Act("HIGH", "Security settings changed over OPC UA", "Security settings changed", "T0836")
+_SETTINGS = Act("MEDIUM", "Settings changed over OPC UA", "Settings changed", "T0836")
+# The methods that the standard defines: by the last word of their name, or
+# by the whole name where the word alone is not enough.
+_STANDARD = {name: act for act, names in (
+    (Act("MEDIUM", "Alarms suppressed over OPC UA", "Alarm suppressed", "T0878"), "Suppress Silence OneShotShelve TimedShelve RemoveFromService Disable"),
+    (Act("", "", "Alarm suppression ended"), "Unsuppress Unshelve PlaceInService Enable"),
+    (Act("", "", "Alarm acknowledged"), "Acknowledge Confirm"), (Act("", "", "Alarm reset"), "Reset"),
+    (Act("", "", "Alarm commented"), "AddComment"), (Act("", "", "Dialog answered"), "Respond"),
+    (Act("MEDIUM", "Program started over OPC UA", "Program started", "T0858"), "Start Resume"),
+    (Act("HIGH", "Program stopped over OPC UA", "Program stopped", "T0881"), "Suspend Halt"),
+    (Act("MEDIUM", "Program reset over OPC UA", "Program reset", "T0858"), "ProgramStateMachineType_Reset"),
+    (Act("HIGH", "Server state changed over OPC UA", "Server state changed", "T0816"), "RequestServerStateChange Failover"),
+    (Act("HIGH", "File written over OPC UA", "File written", "T0867"), "FileType_Write CreateFile"),
+    (Act("MEDIUM", "File read over OPC UA", "", "T0893"), "FileType_Read"), (Act("", "", "Directory created"), "CreateDirectory"),
+    (Act("HIGH", "File deleted over OPC UA", "File deleted", "T0809"), "DeleteFileSystemObject"),
+    (Act("MEDIUM", "File moved or copied over OPC UA", "File moved or copied", "T0849"), "MoveOrCopy"),
+    (_SETTINGS, "PubSubStatusType_Enable PubSubStatusType_Disable PubSubDiagnosticsType_Reset AlarmMetricsType_Reset FileTransferStateMachineType_Reset"),
+) for name in names.split()}
+_ONLY_ASKS = frozenset(
+    "GetMonitoredItems ResendData ConditionRefresh SetSubscriptionDurable GetRejectedList GetGroupMemberships FindAlias FindAliasVerbose GetRecords "
+    "ReleaseContinuationPoint GetSecurityGroup GetSecurityKeys GetCertificates GetEncryptingKey Open OpenWithMasks Close Read GetPosition SetPosition "
+    "GenerateFileForRead GenerateFileForWrite ExportNamespace CreateSigningRequest CancelChanges RequestTickets ReserveIds".split())
+_GUARDS = ("ServerConfiguration", "TrustList", "CertificateGroup", "KeyCredential", "UserManagement", "Role", "Server_ServerCapabilities_RoleSet",
+           "SecurityGroup", "PubSubKey", "ProvisionableDevice", "ConfigurationFile")  # what these belong to decides who may do what
+_STATES = ("running", "failed", "no configuration", "suspended", "shut down", "test", "communication fault")
+_SOFTWARE = {"Server_ServerStatus": "software", "Server_ServerStatus_BuildInfo": "software", "Server_ServerStatus_BuildInfo_ManufacturerName": "maker",
+             "Server_ServerStatus_BuildInfo_ProductName": "product", "Server_ServerStatus_BuildInfo_SoftwareVersion": "version"}
 
 
-def _is_opcua_message(payload: bytes) -> bool:
-    if len(payload) < 8 or payload[:3] not in _OPCUA_MESSAGE_TYPES:
-        return False
-    if payload[3:4] not in {b"C", b"F", b"A"}:
-        return False
-    message_size = int.from_bytes(payload[4:8], "little")
-    return 8 <= message_size <= _MAX_OPCUA_MESSAGE_SIZE
+@dataclass
+class OpcUaLogon:
+    """Sessions that a client opened at a server in one and the same way."""
+
+    client: str
+    server: str
+    application: str  # what the client calls itself
+    user: str  # "anonymous", "operator", "certificate of Line 4"
+    security: str  # "none", "signed (Basic256Sha256)", "encrypted (Basic256Sha256)"
+    attempt_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _parse_nodeid(payload: bytes, idx: int) -> tuple[tuple[int, int] | None, int]:
-    if idx >= len(payload):
-        return None, idx
-    encoding = payload[idx]
-    idx += 1
-    if encoding == 0x00 and idx < len(payload):
-        node_id = payload[idx]
-        idx += 1
-        return (0, node_id), idx
-    if encoding == 0x01 and idx + 3 <= len(payload):
-        # FourByteNodeId: Namespace (UInt8) comes BEFORE Identifier (UInt16).
-        # The previous order (id then ns) corrupted the service-id lookup so
-        # FourByte-encoded Write/Call/CreateSession were mislabeled.
-        ns = payload[idx]
-        node_id = int.from_bytes(payload[idx + 1 : idx + 3], "little")
-        idx += 3
-        return (ns, node_id), idx
-    if encoding == 0x02 and idx + 5 < len(payload):
-        ns = int.from_bytes(payload[idx : idx + 2], "little")
-        node_id = int.from_bytes(payload[idx + 2 : idx + 6], "little")
-        idx += 6
-        return (ns, node_id), idx
-    return None, idx
+@dataclass
+class OpcUaEndpoint:
+    """An address at which a server says it takes sessions."""
+
+    server: str
+    url: str
+    name: str  # of the server
+    security: list[str] = field(default_factory=list)
+    logons: list[str] = field(default_factory=list)
 
 
-def _read_int32(payload: bytes, idx: int) -> tuple[int | None, int]:
-    if idx + 4 > len(payload):
-        return None, idx
-    value = int.from_bytes(payload[idx : idx + 4], "little", signed=True)
-    return value, idx + 4
+@dataclass
+class OpcUaAnalysis(IndustrialAnalysis):
+    logons: list[OpcUaLogon] = field(default_factory=list)
+    endpoints: list[OpcUaEndpoint] = field(default_factory=list)
 
 
-def _read_uint32(payload: bytes, idx: int) -> tuple[int | None, int]:
-    if idx + 4 > len(payload):
-        return None, idx
-    value = int.from_bytes(payload[idx : idx + 4], "little")
-    return value, idx + 4
+@dataclass
+class _Line:
+    """What is known of a connection."""
+
+    policy: Optional[str] = None  # None when its beginning was not captured
+    application: str = ""
+    sealed: bool = False
+
+    def security(self, how: str) -> str:
+        return wire.security(how, self.policy or "")
 
 
-def _read_uint8(payload: bytes, idx: int) -> tuple[int | None, int]:
-    if idx >= len(payload):
-        return None, idx
-    return payload[idx], idx + 1
+class _Write(NamedTuple):
+    key: tuple[str, tuple[str, Spot]]
+    number: float
 
 
-def _read_uint16(payload: bytes, idx: int) -> tuple[int | None, int]:
-    if idx + 2 > len(payload):
-        return None, idx
-    return int.from_bytes(payload[idx : idx + 2], "little"), idx + 2
+class _Reader(Exchanges):
+    size = staticmethod(wire.frame_size)
+    home = frozenset({OPC_UA_PORT})
+    by_port = True
+    protocol = "OPC UA"
+    unknown = frozenset({"service unsupported"})
+    absent = frozenset({"node id unknown"})
+    wrong = frozenset({"user access denied", "identity token rejected", "identity token invalid"})
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines: dict[Talk, _Line] = {}
+        self.reversed: set[Talk] = set()  # the server opened these connections to its client
+        self.parts: dict[tuple[Talk, bool, int], tuple[Any, list[bytes]]] = {}  # of a message, and where it began
+        self.names: dict[tuple[str, str], str] = {}  # the nodes' own, by server and node
+        self.values = Values(name=lambda place: self.place(*place))
+        self.watched: dict[tuple[str, int, int, int], Spot] = {}  # by server, port, subscription and the client's number
+        self.known = Identities()
+        self.known.order = ("name", "software", "maker", "product", "version")
+        self.logons: dict[tuple[str, str, str, str, str], Tally] = {}
+        self.offers: dict[tuple[str, str], OpcUaEndpoint] = {}
+        self.unlocked: dict[str, tuple[str, str, Any]] = {}  # servers that anybody may use: the address, who was told so, when
+        self.looked: dict[str, tuple[Tally, Counter[str]]] = {}  # clients that asked what there is, and whom
+        self.sealed: Counter[tuple[str, str]] = Counter()
+        self.damaged: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}
 
-def _read_double(payload: bytes, idx: int) -> tuple[float | None, int]:
-    if idx + 8 > len(payload):
-        return None, idx
-    return struct.unpack_from("<d", payload, idx)[0], idx + 8
+    def role(self, payload: bytes) -> Optional[bool]:
+        said = wire.read(payload) if wire.frame_size(payload) else None
+        if said is None or said.kind in ("HEL", "ACK", "ERR", "RHE"):
+            return None if said is None else said.kind == "HEL"
+        name, answer, _status = wire.service(said.body)
+        return not answer if name else None
 
+    # ---- messages ----
 
-def _read_string(payload: bytes, idx: int) -> tuple[str | None, int]:
-    length, idx = _read_int32(payload, idx)
-    if length is None:
-        return None, idx
-    if length == -1:
-        return None, idx
-    if length < 0 or idx + length > len(payload):
-        return None, idx
-    value = payload[idx : idx + length].decode("utf-8", errors="ignore")
-    return value, idx + length
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        said = wire.read(raw)
+        if said is None:
+            return [self._broken(talk, "a message", origin)]
+        if said.kind in ("HEL", "RHE") and (said.kind == "HEL") != asks:
+            self.reversed.add(talk)
+        if talk in self.reversed:
+            talk, asks = talk.turned(), not asks
+        line = self.lines.setdefault(talk, _Line())
+        if said.kind == "HEL":
+            self.asked(talk, "HEL", "Hello", "setup", origin)
+            return ["Hello"]
+        if said.kind == "ACK":
+            self.answered(talk, "HEL")
+            return ["Hello (answer)"]
+        if said.kind == "RHE":
+            return ["Reverse hello"]
+        if said.kind == "ERR":
+            status, words = wire.error(said.body)
+            reason = status_text(status) or words or "no reason given"
+            if not asks:
+                self.dropped(talk, reason)
+            self.artifact("connection ended", reason + (f': "{words}"' if words and words != reason else ""), *(talk.pair if asks else talk.pair[::-1]), origin)
+            return ["Error"]
+        if said.kind == "CLO":
+            self.done(talk, "CloseSecureChannel", "setup", origin)
+            return ["CloseSecureChannel"]
+        if said.kind == "OPN":
+            return [self._channel(said, talk, asks, line, origin)]
+        return [self._service(said, talk, asks, line, origin)]
 
+    def gap(self, talk: Talk, asks: bool) -> None:
+        for key in [key for key in self.parts if key[:2] == (talk, asks)]:
+            del self.parts[key]
 
-def _read_bytestring(payload: bytes, idx: int) -> tuple[bytes | None, int]:
-    length, idx = _read_int32(payload, idx)
-    if length is None:
-        return None, idx
-    if length == -1:
-        return None, idx
-    if length < 0 or idx + length > len(payload):
-        return None, idx
-    return payload[idx : idx + length], idx + length
+    def begins(self, talk: Talk) -> None:
+        super().begins(talk)
+        self.lines.pop(talk, None)
+        self.reversed.discard(talk)
 
+    def _broken(self, talk: Talk, what: str, origin: Any) -> str:
+        """Something that breaks off inside, although all of it was captured."""
+        tally, names = self.damaged.setdefault(talk.pair, (Tally(), Counter()))
+        tally.add(origin, SENT)
+        names[what] += 1
+        return "Damaged message"
 
-def _skip_localized_text(payload: bytes, idx: int) -> int:
-    mask, idx = _read_uint8(payload, idx)
-    if mask is None:
-        return idx
-    if mask & 0x01:
-        _, idx = _read_string(payload, idx)
-    if mask & 0x02:
-        _, idx = _read_string(payload, idx)
-    return idx
+    def _channel(self, said: Message, talk: Talk, asks: bool, line: _Line, origin: Any) -> str:
+        """Its number is encrypted with the rest where a channel is secured."""
+        holder = read_certificate(said.certificate) if said.certificate else None
+        if asks:
+            line.policy = said.policy
+            line.application = holder.holder if holder is not None else line.application
+            self.asked(talk, "OPN", "OpenSecureChannel", "setup", origin)
+            return "OpenSecureChannel"
+        if holder is not None:
+            self.known.learn(talk.server, "certificate", f"certificate of {holder.holder}", talk.client, origin)
+        self.answered(talk, "OPN", status_text(wire.service(said.body)[2]))
+        return "OpenSecureChannel (answer)"
 
+    def _service(self, said: Message, talk: Talk, asks: bool, line: _Line, origin: Any) -> str:
+        """A message of a session, or a part of one."""
+        key = talk, asks, said.request
+        begun = self.parts.pop(key, None)
+        if said.chunk == "A":
+            return "Message given up"
+        rest = said.body.data[said.body.at:]
+        if begun is None and not wire.service(Reader(rest))[0]:
+            if line.policy == "None":
+                return self._broken(talk, "a message", origin)
+            self._encrypted(talk, asks, line, origin)
+            return "Encrypted message"
+        origin, parts = begun or (origin, [])
+        if said.chunk == "C":
+            if len(self.parts) < _OPEN_PARTS and sum(map(len, parts)) < wire.LONGEST:
+                self.parts[key] = origin, parts + [rest[:len(rest) - wire.signature_size(line.policy or "None")]]
+            return "Message part"
+        body = Reader(b"".join((*parts, rest)))
+        name, answer, status = wire.service(body)
+        if answer:
+            self._answer(name, status_text(status), body, talk, said.request, origin)
+            return name if name == "Fault" else f"{name} (answer)"
+        self._request(name, body, talk, said.request, origin)
+        return name
 
-def _skip_qualified_name(payload: bytes, idx: int) -> int:
-    _, idx = _read_uint16(payload, idx)
-    _, idx = _read_string(payload, idx)
-    return idx
+    def _encrypted(self, talk: Talk, asks: bool, line: _Line, origin: Any) -> None:
+        self.sealed[talk.pair] += 1
+        if asks and not line.sealed:
+            line.sealed = True
+            self._logon(talk, line.application, "not visible", line.security(ENCRYPTED), origin, "")
 
+    # ---- requests ----
 
-def _skip_diagnostic_info(payload: bytes, idx: int, depth: int = 0) -> int:
-    if depth > 4:
-        return idx
-    mask, idx = _read_uint8(payload, idx)
-    if mask is None:
-        return idx
-    if mask & 0x01:
-        _, idx = _read_int32(payload, idx)
-    if mask & 0x02:
-        _, idx = _read_int32(payload, idx)
-    if mask & 0x04:
-        _, idx = _read_int32(payload, idx)
-    if mask & 0x08:
-        _, idx = _read_int32(payload, idx)
-    if mask & 0x10:
-        _, idx = _read_string(payload, idx)
-    if mask & 0x20:
-        _, idx = _read_uint32(payload, idx)
-    if mask & 0x40:
-        idx = _skip_diagnostic_info(payload, idx, depth + 1)
-    return idx
+    def _request(self, name: str, body: Reader, talk: Talk, number: int, origin: Any) -> None:
+        kind, about = _KINDS.get(name, "setup"), None
+        parts: list[tuple[str, Optional[Act], str, Any]] = []  # with a result of its own each: kind, act, detail, what it is about
+        if name == "Write":
+            parts = [("write", _WRITTEN, f"{self.place(talk.server, spot)}: {value.text}",
+                      _Write((talk.server, (talk.server, spot)), value.number) if value.number is not None else None) for spot, value in wire.writes(body)]
+        elif name == "Call":
+            name, kind, parts = self._called(body, talk.server)
+        elif name == "AddNodes":
+            parts = [("control", _ADDED, text, None) for text in wire.added(body)]
+        elif name == "DeleteNodes":
+            parts = [("control", _DELETED, self.place(talk.server, Spot(node)), None) for node in wire.deleted(body)]
+        elif name in ("AddReferences", "DeleteReferences"):
+            parts = [("control", Act("", "", "References added" if name[0] == "A" else "References deleted"), "", None)]
+        elif name == "HistoryUpdate":
+            parts = [("write", _HISTORY, f"{self.place(talk.server, Spot(node))}: {what}", None) for node, what in wire.history(body)]
+        elif name == "Read":
+            about = wire.reads(body)
+        elif name == "CreateMonitoredItems":
+            about = wire.watched(body)
+        elif name == "CreateSession":
+            session = wire.session(body)
+            if session is not None:
+                self.lines[talk].application = session.client.name or session.client.uri
+        elif name == "ActivateSession":
+            about = wire.identity(body) or Identity("not readable")
+        if self.lines[talk].policy == "None" and (parts or name in ("Write", "Call", "Read", "CreateMonitoredItems")) and body.left and "References" not in name:
+            self._broken(talk, name, origin)
+        if name in _LOOKS:
+            tally, servers = self.looked.setdefault(talk.client, (Tally(), Counter()))
+            tally.add(origin, SENT)
+            servers[talk.server] += 1
+        for index, (what, act, detail, subject) in enumerate(parts):
+            self.asked(talk, (number, index), "", what, origin, act, detail, subject)
+        self.asked(talk, number, name, kind, origin, about=about)
 
-
-def _skip_extension_object(payload: bytes, idx: int) -> int:
-    node, idx = _parse_nodeid(payload, idx)
-    if node is None:
-        return idx
-    if idx >= len(payload):
-        return idx
-    encoding = payload[idx]
-    idx += 1
-    if encoding == 0:
-        return idx
-    length, idx = _read_int32(payload, idx)
-    if length is None or length < 0:
-        return idx
-    return min(len(payload), idx + length)
-
-
-def _skip_request_header(payload: bytes, idx: int) -> int:
-    node, idx = _parse_nodeid(payload, idx)
-    _ = node
-    if idx + 8 > len(payload):
-        return idx
-    idx += 8
-    _, idx = _read_uint32(payload, idx)
-    _, idx = _read_uint32(payload, idx)
-    _, idx = _read_string(payload, idx)
-    _, idx = _read_uint32(payload, idx)
-    idx = _skip_extension_object(payload, idx)
-    return idx
-
-
-def _skip_response_header(payload: bytes, idx: int) -> tuple[int, int | None]:
-    if idx + 8 > len(payload):
-        return idx, None
-    idx += 8  # timestamp
-    _, idx = _read_uint32(payload, idx)
-    service_result, idx = _read_uint32(payload, idx)
-    idx = _skip_diagnostic_info(payload, idx)
-    string_count, idx = _read_int32(payload, idx)
-    if string_count is not None and string_count > 0:
-        for _ in range(min(string_count, 32)):
-            _, idx = _read_string(payload, idx)
-    idx = _skip_extension_object(payload, idx)
-    return idx, service_result
-
-
-def _skip_variant(payload: bytes, idx: int) -> int:
-    encoding, idx = _read_uint8(payload, idx)
-    if encoding is None:
-        return idx
-    is_array = bool(encoding & 0x80)
-    data_type = encoding & 0x3F
-    if is_array:
-        length, idx = _read_int32(payload, idx)
-        if length is None or length < 0:
-            return idx
-        length = min(length, 64)
-    else:
-        length = 1
-
-    def _skip_scalar(dtype: int, idx: int) -> int:
-        if dtype in {1, 2, 3}:  # Boolean/SByte/Byte
-            return min(len(payload), idx + 1)
-        if dtype in {4, 5}:  # Int16/UInt16
-            return min(len(payload), idx + 2)
-        if dtype in {6, 7, 8, 9}:  # Int32/UInt32/Int64/UInt64
-            return min(len(payload), idx + (4 if dtype in {6, 7} else 8))
-        if dtype == 10:  # Float
-            return min(len(payload), idx + 4)
-        if dtype == 11:  # Double
-            return min(len(payload), idx + 8)
-        if dtype == 12:  # String
-            _, idx = _read_string(payload, idx)
-            return idx
-        if dtype == 15:  # ByteString
-            _, idx = _read_bytestring(payload, idx)
-            return idx
-        if dtype == 17:  # NodeId
-            _, idx = _parse_nodeid(payload, idx)
-            return idx
-        if dtype == 20:  # QualifiedName
-            return _skip_qualified_name(payload, idx)
-        if dtype == 21:  # LocalizedText
-            return _skip_localized_text(payload, idx)
-        if dtype == 22:  # ExtensionObject
-            return _skip_extension_object(payload, idx)
-        return idx
-
-    for _ in range(length):
-        idx = _skip_scalar(data_type, idx)
-        if idx >= len(payload):
-            break
-    return idx
-
-
-def _decode_service_payload(
-    payload: bytes, idx: int, service_name: str
-) -> list[tuple[str, str]]:
-    artifacts: list[tuple[str, str]] = []
-    if service_name.endswith("Request"):
-        idx = _skip_request_header(payload, idx)
-        if service_name == "ReadRequest":
-            _, idx = _read_double(payload, idx)
-            _, idx = _read_uint32(payload, idx)
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_read_count", str(count)))
-            node, _ = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_read_node", f"ns={node[0]};i={node[1]}"))
-        elif service_name == "WriteRequest":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_write_count", str(count)))
-            node, _ = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_write_node", f"ns={node[0]};i={node[1]}"))
-        elif service_name == "CallRequest":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_call_count", str(count)))
-            node, idx = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_call_object", f"ns={node[0]};i={node[1]}"))
-            node, _ = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_call_method", f"ns={node[0]};i={node[1]}"))
-        elif service_name == "BrowseRequest":
-            _, idx = _read_uint32(payload, idx)
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_browse_count", str(count)))
-            node, _ = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_browse_node", f"ns={node[0]};i={node[1]}"))
-        elif service_name == "CreateSessionRequest":
-            app_uri, idx = _read_string(payload, idx)
-            product_uri, idx = _read_string(payload, idx)
-            idx = _skip_localized_text(payload, idx)
-            _, idx = _read_uint32(payload, idx)
-            _, idx = _read_string(payload, idx)
-            _, idx = _read_string(payload, idx)
-            url_count, idx = _read_int32(payload, idx)
-            if url_count and url_count > 0:
-                for _ in range(min(url_count, 4)):
-                    _, idx = _read_string(payload, idx)
-            server_uri, idx = _read_string(payload, idx)
-            endpoint_url, idx = _read_string(payload, idx)
-            session_name, idx = _read_string(payload, idx)
-            if app_uri:
-                artifacts.append(("opcua_app_uri", app_uri))
-            if product_uri:
-                artifacts.append(("opcua_product_uri", product_uri))
-            if server_uri:
-                artifacts.append(("opcua_server_uri", server_uri))
-            if endpoint_url:
-                artifacts.append(("opcua_endpoint", endpoint_url))
-            if session_name:
-                artifacts.append(("opcua_session_name", session_name))
-    elif service_name.endswith("Response"):
-        idx, service_result = _skip_response_header(payload, idx)
-        if service_result is not None:
-            artifacts.append(("opcua_service_result", f"0x{service_result:08x}"))
-        if service_name == "ReadResponse":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_read_results", str(count)))
-            # Attempt to capture first status code if present
-            if count and count > 0:
-                _, status = _skip_data_value(payload, idx)
-                if status is not None:
-                    artifacts.append(("opcua_read_status", f"0x{status:08x}"))
-        elif service_name == "WriteResponse":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_write_results", str(count)))
-            statuses: list[str] = []
-            for _ in range(min(count or 0, 3)):
-                status, idx = _read_uint32(payload, idx)
-                if status is None:
-                    break
-                statuses.append(f"0x{status:08x}")
-            if statuses:
-                artifacts.append(("opcua_write_status", ", ".join(statuses)))
-        elif service_name == "CallResponse":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_call_results", str(count)))
-            status, idx = _read_uint32(payload, idx)
-            if status is not None:
-                artifacts.append(("opcua_call_status", f"0x{status:08x}"))
-        elif service_name == "BrowseResponse":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_browse_results", str(count)))
-            status, idx = _read_uint32(payload, idx)
-            if status is not None:
-                artifacts.append(("opcua_browse_status", f"0x{status:08x}"))
-        elif service_name == "GetEndpointsResponse":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_endpoints", str(count)))
-        elif service_name == "FindServersResponse":
-            count, idx = _read_int32(payload, idx)
-            if count is not None and count >= 0:
-                artifacts.append(("opcua_servers", str(count)))
-        elif service_name == "CreateSessionResponse":
-            node, idx = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_session_id", f"ns={node[0]};i={node[1]}"))
-            node, idx = _parse_nodeid(payload, idx)
-            if node:
-                artifacts.append(("opcua_auth_token", f"ns={node[0]};i={node[1]}"))
-            timeout, idx = _read_double(payload, idx)
-            if timeout is not None:
-                artifacts.append(("opcua_session_timeout", f"{timeout:.1f}"))
-    return artifacts
-
-
-def _skip_data_value(payload: bytes, idx: int) -> tuple[int, int | None]:
-    mask, idx = _read_uint8(payload, idx)
-    if mask is None:
-        return idx, None
-    status = None
-    if mask & 0x01:
-        idx = _skip_variant(payload, idx)
-    if mask & 0x02:
-        status, idx = _read_uint32(payload, idx)
-    if mask & 0x04:
-        idx += 8
-    if mask & 0x08:
-        idx += 2
-    if mask & 0x10:
-        idx += 8
-    if mask & 0x20:
-        idx += 2
-    return idx, status
-
-
-def _parse_hello(payload: bytes) -> Optional[str]:
-    if len(payload) < 8 + 24:
-        return None
-    idx = 8 + 20
-    if idx + 4 > len(payload):
-        return None
-    url_len = int.from_bytes(payload[idx : idx + 4], "little")
-    idx += 4
-    if idx + url_len > len(payload):
-        return None
-    url = payload[idx : idx + url_len].decode("utf-8", errors="ignore")
-    return url.strip() if url else None
-
-
-def _parse_opcua(payload: bytes) -> tuple[list[str], list[tuple[str, str]]]:
-    commands: list[str] = []
-    artifacts: list[tuple[str, str]] = []
-    if not _is_opcua_message(payload):
-        return commands, artifacts
-    msg_type = payload[:3]
-    name = OPC_TYPES.get(msg_type)
-    if name:
-        commands.append(name)
-    chunk_type = payload[3:4].decode("ascii", errors="ignore")
-    if chunk_type:
-        commands.append(f"Chunk {chunk_type}")
-    if msg_type in {b"HEL"}:
-        url = _parse_hello(payload)
-        if url:
-            artifacts.append(("opcua_endpoint", url))
-    if msg_type == b"MSG" and len(payload) >= 24:
-        channel_id = int.from_bytes(payload[8:12], "little")
-        token_id = int.from_bytes(payload[12:16], "little")
-        seq = int.from_bytes(payload[16:20], "little")
-        req_id = int.from_bytes(payload[20:24], "little")
-        artifacts.append(("opcua_channel", str(channel_id)))
-        artifacts.append(("opcua_token", str(token_id)))
-        artifacts.append(("opcua_seq", str(seq)))
-        artifacts.append(("opcua_request_id", str(req_id)))
-        node, idx = _parse_nodeid(payload, 24)
-        if node:
-            ns, node_id = node
-            service_name = OPC_UA_SERVICE_NAMES.get(node_id) if ns == 0 else None
-            label = f"ns={ns};i={node_id}"
-            if service_name:
-                commands.append(service_name)
-                artifacts.append(("opcua_service", f"{service_name} ({label})"))
-                for kind, detail in _decode_service_payload(payload, idx, service_name):
-                    artifacts.append((kind, detail))
+    def _called(self, body: Reader, server: str) -> tuple[str, str, list[tuple[str, Optional[Act], str, Any]]]:
+        parts: list[tuple[str, Optional[Act], str, Any]] = []
+        names: list[tuple[int, str, str]] = []
+        for thing, method, given in wire.calls(body):
+            shown, kind, act = self.place(server, Spot(method)), "other", _CALLED
+            if not method.startswith(("i=", "ns", "s=", "g=", "b=")):
+                shown = method.rpartition("_")[2]
+                kind, standard = _standard(method)
+                names.append((("control", "other", "read").index(kind), f"Call {shown}", kind))
+                if standard is None:
+                    continue
+                act = standard
             else:
-                commands.append(f"Service {label}")
-                artifacts.append(("opcua_service", label))
-    return commands, artifacts
+                names.append((1, "Call", kind))
+            parts.append((kind, act, _call_text(shown, self.place(server, Spot(thing)), given), None))
+        _rank, name, kind = min(names, default=(1, "Call", "other"))
+        return name, kind, parts
+
+    # ---- answers ----
+
+    def _answer(self, name: str, refusal: str, body: Reader, talk: Talk, number: int, origin: Any) -> None:
+        waiting = self.waits(talk, number)
+        about = waiting.about if waiting is not None else None
+        got = wire.values(body) if name == "Read" and not refusal else []
+        codes = [code for code, _value in got]
+        if name in _RESULTS and not refusal:
+            codes = _RESULTS[name](body)
+        results = [status_text(code) for code in codes]
+        self.answered_each(talk, number, refusal, results)
+        if refusal:
+            return
+        if name == "Read" and isinstance(about, list):
+            for spot, no, (_code, value) in zip(about, results, got):
+                if no in self.absent:
+                    self.nowhere(talk, str(spot), no, origin)
+                elif not no and value is not None:
+                    self._seen(talk, spot, value, origin)
+        elif name == "CreateMonitoredItems" and isinstance(about, tuple):
+            for (spot, handle), no in zip(about[1], results):
+                if no in self.absent:
+                    self.nowhere(talk, str(spot), no, origin)
+                elif not no and len(self.watched) < _MANY:
+                    self.watched[talk.server, talk.port, about[0], handle] = spot
+        elif name == "Publish":
+            subscription, news = wire.news(body)
+            for handle, code, value in news:
+                watched = self.watched.get((talk.server, talk.port, subscription, handle))
+                if watched is not None and value is not None and not status_text(code):
+                    self._seen(talk, watched, value, origin)
+        elif name in ("Browse", "BrowseNext"):
+            for node, shown in wire.neighbours(body):
+                if ";s=" not in node and node.startswith(("ns", "i=")) and shown and len(self.names) < _MANY:
+                    self.names[talk.server, node] = shown
+        elif name in ("GetEndpoints", "CreateSession"):
+            for endpoint in wire.endpoints(body) if name == "GetEndpoints" else wire.session_endpoints(body):
+                self._offered(talk, endpoint, origin)
+        elif name == "FindServers":
+            for server in wire.applications(body):
+                self.artifact("server", ", ".join(filter(None, (server.name, server.uri))), talk.server, talk.client, origin)
+
+    def _seen(self, talk: Talk, spot: Spot, value: Value, origin: Any) -> None:
+        """What a node stands at."""
+        what = _SOFTWARE.get(spot.node)
+        if what is not None:
+            text = value.text.strip('"')
+            if not text.startswith("a structure") and text != "null":
+                self.known.learn(talk.server, what, text, talk.client, origin)
+        elif value.number is not None and spot.attribute == wire.VALUE and not spot.node.startswith("Server"):
+            self.values.saw((talk.server, (talk.server, spot)), value.number, origin[1])
+
+    def _offered(self, talk: Talk, endpoint: Endpoint, origin: Any) -> None:
+        server = endpoint.server
+        self.known.learn(talk.server, "name", server.name or server.uri, talk.client, origin)
+        row = self.offers.setdefault((talk.server, endpoint.url), OpcUaEndpoint(talk.server, endpoint.url, server.name or server.uri))
+        for texts, more in ((row.security, (endpoint.security,)), (row.logons, endpoint.logons)):
+            texts += [text for text in more if text not in texts]
+        if endpoint.security == NONE and "anonymous" in endpoint.logons:
+            self.unlocked.setdefault(talk.server, (endpoint.url, talk.client, origin))
+
+    # ---- what becomes of a request ----
+
+    def _settle(self, talk: Talk, request: Any, refusal: Optional[str]) -> None:
+        if request.name == "Publish" and refusal is None:
+            refusal = SENT  # a server answers these when it has something to tell
+        super()._settle(talk, request, refusal)
+        about = request.about
+        if isinstance(about, _Write) and not refusal:
+            self.values.wrote(about.key, about.number, talk.client, request.origin)
+        elif isinstance(about, Identity):
+            line, user = self.lines.get(talk) or _Line(), about.kind
+            if about.kind == "user name":
+                user = about.user
+                self._passwords.show(*talk.pair, Password.of(about.user, about.secret), request.origin, refusal)
+                if about.secret is not None:
+                    user += ", password readable"
+                    self.artifact("logon", f'"{about.user}" with a readable password', *talk.pair, request.origin)
+            elif about.certificate:
+                holder = read_certificate(about.certificate)
+                user = f"certificate of {holder.holder}" if holder is not None else user
+            self._logon(talk, line.application, user, line.security(SIGNED), request.origin, refusal)
+
+    def _logon(self, talk: Talk, application: str, user: str, security: str, origin: Any, refusal: Optional[str]) -> None:
+        self.logons.setdefault((*talk.pair, application, user, security), Tally()).add(origin, refusal)
+
+    def place(self, server: str, spot: Spot) -> str:
+        """ "ns=2;s=Pump.Speed", "Speed (ns=2;i=77)"."""
+        name = self.names.get((server, spot.node))
+        return f"{name} ({spot})" if name else str(spot)
+
+    # ---- the end ----
+
+    def tell(self) -> None:
+        super().tell()
+        self.known.tell(self)
+        plain: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}
+        dated: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}
+        for (client, server, _application, user, security), tally in self.logons.items():
+            policy = security.partition("(")[2].rstrip(")")
+            if security == NONE and not tally.failed:
+                rows, text = plain, user
+            elif policy in wire.SHA1_POLICIES:
+                rows, text = dated, policy
+            else:
+                continue
+            total, texts = rows.setdefault((client, server), (Tally(), Counter()))
+            total.join(tally)
+            texts[text] += tally.asked
+        for (client, server), (tally, texts) in plain.items():
+            self._weakness("OPC UA sessions without security",
+                           f"{plural(tally.asked, 'session')} as {some(texts)}; anybody on the way can read and change what is sent",
+                           client, server, (tally.packet, tally.first))
+        for (client, server), (tally, texts) in dated.items():
+            self._weakness("Outdated OPC UA security policy", f"{some(texts)}, which relies on SHA-1", client, server, (tally.packet, tally.first))
+        used = {server for _client, server in plain}
+        for server, (url, client, origin) in self.unlocked.items():
+            if server not in used:
+                self._weakness("OPC UA server open to anyone", f"offers sessions without security and without a logon at {url}", "", server, origin)
+        for client, (tally, servers) in self.looked.items():
+            if not any(client == row[0] for row in self.logons):
+                self.acts.anomalies.append(IndustrialAnomaly(
+                    "MEDIUM", "OPC UA servers identified", f"{plural(tally.asked, 'request')} for what they offer; this client opened no session",
+                    client, "" if len(servers) > 1 else next(iter(servers)), tally.first or 0.0, attack="T0888", evidence=[f"packet {tally.packet}"],
+                    top_destinations=servers.most_common() if len(servers) > 1 else []))
+        for (client, server), (tally, names) in self.damaged.items():
+            self._weakness("Malformed OPC UA messages", f"{plural(tally.asked, 'message')} whose content breaks off: {some(names)}", client, server,
+                           (tally.packet, tally.first))
+
+    def _weakness(self, title: str, text: str, client: str, server: str, origin: Any) -> None:
+        self.acts.anomalies.append(IndustrialAnomaly("LOW", title, text, client, server, origin[1] or 0.0, evidence=[f"packet {origin[0]}"]))
+
+    def finish(self, analysis: IndustrialAnalysis) -> None:
+        super().finish(analysis)
+        for (client, server), count in self.sealed.items():
+            analysis.errors.append(f"{plural(count, 'OPC UA message')} between {client} and {server} not read: encrypted.")
 
 
-def _parse_commands(payload: bytes) -> list[str]:
-    cmds, _artifacts = _parse_opcua(payload)
-    return cmds
+def _standard(name: str) -> tuple[str, Optional[Act]]:
+    """The kind of a method that the standard defines, and what it does."""
+    verb = name.rpartition("_")[2].rstrip("2")
+    act = _STANDARD.get(name) or _STANDARD.get(verb)
+    if act is None:
+        if verb in _ONLY_ASKS:
+            return "read", None
+        act = _SECURITY if name.startswith(_GUARDS) else _SETTINGS
+    return "control" if act.action else "read", act
 
 
-def _parse_artifacts(payload: bytes) -> list[tuple[str, str]]:
-    _cmds, artifacts = _parse_opcua(payload)
-    return artifacts
+def _call_text(method: str, thing: str, given: list[Value]) -> str:
+    """ "Start of ns=2;s=Pump: 5 true"."""
+    if method == "RequestServerStateChange" and given and given[0].number is not None:
+        state = int(given[0].number)
+        return _STATES[state] if 0 <= state < len(_STATES) else f"state {state}"
+    values = [value.text for value in given]
+    return f"{method} of {thing}" + (f": {' '.join(values[:4])}{' …' if len(values) > 4 else ''}" if values else "")
 
 
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    # Opening/closing an OPC UA secure channel is normal (and security-positive)
-    # session lifecycle, not an anomaly. Emitting a LOW per packet flooded the
-    # list (e.g. 90 "Secure Channel Open" + 31 "Close" on a normal capture) and
-    # buried the real findings (Error frames, Write/Call requests). Not flagged.
-    if any(cmd == "Error" for cmd in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="OPC UA Error",
-                description="OPC UA Error frame observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    write_call = {
-        cmd for cmd in commands if cmd in {"WriteRequest", "CallRequest"}
-    }
-    if write_call:
-        has_call = "CallRequest" in write_call
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="OPC UA Write/Call Service",
-                description="Write or Call service request observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-                # CallRequest invokes a server method (T0871 Execution through
-                # API); WriteRequest modifies a node value (T0836).
-                attack=(
-                    "T0871 Execution through API"
-                    if has_call
-                    else "T0836 Modify Parameter"
-                ),
-                evidence=[
-                    "OPC UA service(s): " + ", ".join(sorted(write_call)),
-                    f"{src_ip} -> {dst_ip}",
-                ],
-            )
-        )
-    if any(
-        cmd in {"CreateSessionRequest", "ActivateSessionRequest"} for cmd in commands
-    ):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="LOW",
-                title="OPC UA Session Establishment",
-                description="Session creation/activation observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    return anomalies
+# What a service's answer says to each part of the request.
+_RESULTS: dict[str, Callable[[Reader], list[int]]] = {
+    "Write": wire.statuses, "Call": wire.called, "AddNodes": wire.added_as, "DeleteNodes": wire.statuses, "HistoryUpdate": wire.history_changed,
+    "CreateMonitoredItems": wire.watching,
+}
+
+
+def credentials(payload: bytes) -> list[tuple[str, Optional[str], Optional[str], str]]:
+    """``--creds`` tuples for one TCP payload: a user name with a password
+    that is not encrypted."""
+    said = wire.read(payload) if payload[:4] == b"MSGF" else None
+    if said is None or wire.service(said.body)[:2] != ("ActivateSession", False):
+        return []
+    who = wire.identity(said.body)
+    if who is None or who.kind != "user name" or who.secret is None:
+        return []
+    return [("OPC UA Password", who.user or None, who.secret or None, "ActivateSession with a user name token that is not encrypted")]
 
 
 @memoize_analysis
-def analyze_opc(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    analysis = analyze_port_protocol(
-        port_key="opc",
-        path=path,
-        protocol_name="OPC UA",
-        tcp_ports={OPC_UA_PORT},
-        signature_matcher=_is_opcua_message,
-        command_parser=_parse_commands,
-        artifact_parser=_parse_artifacts,
-        anomaly_detector=_detect_anomalies,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    append_public_exposure_anomaly(analysis, "OPC UA")
-    return analysis
+def analyze_opc(path: Path, show_status: bool = True) -> OpcUaAnalysis:
+    reader = _Reader()
+    seen = analyze_port_protocol(
+        port_key="opc", path=path, protocol_name="OPC UA", tcp_ports={OPC_UA_PORT}, reader=reader, show_status=show_status)
+    return OpcUaAnalysis(
+        **{part.name: getattr(seen, part.name) for part in fields(IndustrialAnalysis)},
+        logons=[OpcUaLogon(*key, tally.asked, sum(tally.refused.values()), tally.unanswered, tally.first, tally.last)
+                for key, tally in sorted(reader.logons.items(), key=lambda row: (row[1].packet, row[0]))],
+        endpoints=list(reader.offers.values()))

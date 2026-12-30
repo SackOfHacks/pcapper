@@ -47,7 +47,8 @@ def _tracked_files() -> list[Path]:
     out = subprocess.run(
         ["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True
     ).stdout
-    return [Path(p.decode("utf-8")) for p in out.split(b"\0") if p]
+    # One that was removed is listed until the removal is committed.
+    return [path for path in (Path(p.decode("utf-8")) for p in out.split(b"\0") if p) if (REPO / path).exists()]
 
 
 def _classify(path: Path) -> str | None:
@@ -142,3 +143,24 @@ def test_tracked_fixtures_are_the_ones_the_ignore_file_names() -> None:
     named = [p for p in _tracked_files() if p.suffix in {".pcap", ".pcapng", ".json"}]
     unnamed = [p.as_posix() for p in named if f"!/{p.as_posix()}" not in rules]
     assert not unnamed, "files tracked but not allow-listed by name:\n  " + "\n  ".join(unnamed)
+
+
+def test_building_a_packet_asks_the_network_for_nothing(monkeypatch):
+    """Without a MAC address scapy sends ARP requests or neighbour
+    solicitations: a test run must not (see conftest)."""
+    from scapy.config import conf
+    from scapy.layers.inet import IP
+    from scapy.layers.inet6 import IPv6
+    from scapy.layers.l2 import Ether
+
+    asked = []
+
+    def refused(*args, **_kwargs):
+        asked.append(args)
+        raise OSError("a test tried to send")
+
+    for name in ("L2socket", "L3socket", "L2listen"):
+        monkeypatch.setattr(conf, name, refused)
+    for packet in (Ether() / IP(dst="10.98.76.54"), Ether() / IP(dst="93.184.216.34"), Ether() / IPv6(dst="2001:db8::98")):
+        assert len(bytes(packet)[:6]) == 6
+    assert asked == []

@@ -51,33 +51,3 @@ class SuffixedRun:
             if hit is None:
                 break
         return out
-
-
-# Bytes of suffix copies handed out before records are cut short: this many
-# times the payload, and no more than the limit beyond its own size.
-_RECORD_COPY_FACTOR = 8
-_RECORD_COPY_LIMIT = 64 * 1024 * 1024
-
-
-def magic_suffixes(payload: bytes, magics: tuple[bytes, ...]) -> list[bytes]:
-    """``payload`` from each occurrence of each magic to its end.
-
-    The fallback for a segment that starts mid-stream. Every occurrence used
-    to copy the whole rest, so a 64 KB frame of nothing but ``\\xfeSMB``
-    became half a gigabyte, and a 50 MB file copied over SMB, captured from
-    its middle, twenty. The copies are budgeted; past that, a record ends
-    where the next one starts.
-    """
-    budget = len(payload) + min((_RECORD_COPY_FACTOR - 1) * len(payload), _RECORD_COPY_LIMIT)
-    records: list[bytes] = []
-    for magic in magics:
-        at = payload.find(magic)
-        while at != -1:
-            following = payload.find(magic, at + len(magic))
-            end = len(payload)
-            if end - at > budget and following != -1:
-                end = following
-            budget -= end - at
-            records.append(payload[at:end])
-            at = following
-    return records

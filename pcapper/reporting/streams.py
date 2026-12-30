@@ -1,156 +1,122 @@
-"""Rendered output for --streams: TCP streams with their connection state
-(did it connect) and reassembly completeness (is the payload whole), and,
-on request, one stream followed packet by packet or its content."""
+"""Rendered output for --streams: the TCP connections with how each came about and
+what went each way, or one of them with its packets and what was said in it."""
 
 from __future__ import annotations
 
 from collections import Counter
 
-from ..services import COMMON_PORTS
-from ..streams import StreamSummary
-from ..utils import format_bytes_as_mb, hexdump
+from ..services import port_name
+from ..streams import STATES, Said, StreamRecord, StreamSummary
+from ..utils import hexdump
 from . import _style as st
 
-_STATE_LABELS = [
-    ("syn-only", "SYN-only/unanswered"), ("refused", "refused (RST)"), ("half-open", "half-open (no final ACK)"),
-    ("reset", "reset"), ("no-handshake", "no handshake captured"), ("unknown", "unknown"),
-]
+_LINES, _FOLLOWED_LINES = 24, 200  # of content, but for -v
+_VIEWED = 10  # streams whose content is shown with -view, but for -v
 
 
-def _reassembly(rec) -> str:  # type: ignore[no-untyped-def]
-    if rec.client_gaps or rec.server_gaps:
-        return st.caution(f"gaps c={len(rec.client_gaps)} s={len(rec.server_gaps)}")
-    if not rec.client_payload_preview and not rec.server_payload_preview:
-        return "no data"  # a SYN-only flow: "complete" would be vacuous
-    return "complete"
+def _end(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def _content(title: str, client: bytes, server: bytes) -> list[str]:
-    return [f"  {st.strong(title)}", f"  {st.dim(f'client -> server ({len(client)} bytes)')}",
-            hexdump(client) if client else "  -", f"  {st.dim(f'server -> client ({len(server)} bytes)')}",
-            hexdump(server) if server else "  -"]
+def _row(row: StreamRecord, wide: bool) -> list[object]:
+    return ([row.capture] if row.capture else []) + [
+        row.number, _end(row.client, row.client_port), _end(row.server, row.server_port), row.state,
+        st.count(row.packets), st.size(row.data_sent) if row.data_sent else "-", st.size(row.data_received) if row.data_received else "-",
+        st.size(row.missing_bytes) if row.missing_bytes else "-", st.ts(row.first_seen), st.duration(row.duration),
+    ] + ([port_name(row.server_port, True) or "-", st.size(row.bytes), st.count(row.first_packet), row.closed_by or "-", st.ts(row.last_seen)] if wide
+         else [])
+
+
+def _talk(said: list[Said], most: int) -> list[str]:
+    """Who said what in turn: text as it is, anything else as hex."""
+    out: list[str] = []
+    for part in said:
+        out.append(st.dim(f"  {'client' if part.from_client else 'server'}, packet {part.packet:,}, {st.plural(len(part.data), 'byte')}"))
+        try:
+            text = part.data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if text and all(char.isprintable() or char in "\r\n\t" for char in text):
+            lines = text.expandtabs(4).rstrip().splitlines()
+        else:
+            lines = hexdump(part.data[: 16 * (most + 1)] if not st.verbose() else part.data).splitlines()
+        out += [f"    {st.cut(line, st.LINE_WIDTH - 4)}" for line in lines]
+        if not st.verbose() and len(out) > most:
+            break
+    total = sum(len(part.data) for part in said)
+    if not st.verbose() and len(out) > most:
+        out = out[:most] + [st.dim(f"  … {st.size(total)} in all (-v shows it whole)")]
+    return out
 
 
 def render_streams_summary(summary: StreamSummary, verbose: bool = False) -> str:
     rep = st.Report("TCP streams", summary.path)
-    states = Counter(getattr(r, "conn_state", "unknown") for r in summary.streams)
-    established, active = states.get("established", 0), states.get("active", 0)
-    not_established = sum(n for s, n in states.items() if s not in ("established", "active"))
-    gaps = [r for r in summary.streams if r.client_gaps or r.server_gaps]
-    rep.headline(False, st.join([
-        st.plural(summary.total_streams, "stream"), f"{st.count(established)} established",
-        f"{st.count(active)} mid-capture" if active else "",
-        f"{st.count(not_established)} not established" if not_established else "",
-        st.caution(f"{len(gaps)} with reassembly gaps") if gaps else "",
-    ]), st.join([
-        f"of {st.count(summary.observed_streams)} observed (-established)" if summary.established_only and summary.observed_streams else "",
-        f"search {summary.stream_search!r}" if summary.stream_search else "",
-    ]))
-    if not_established:
-        parts = [f"{label}={states[s]}" for s, label in _STATE_LABELS if states.get(s)]
-        rep.scope("not established: " + ", ".join(parts))
-    if not_established and not established and not active:
-        rep.note("NOTE", "no TCP connection completed a 3-way handshake: these are connection attempts, not sessions")
-    if summary.established_only and summary.total_streams == 0 and summary.observed_streams > 0:
-        rep.note("NOTE", "no stream completed a 3-way handshake; run without -established to see the attempts")
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-
-    selected = None
-    if summary.followed_stream_id:
-        selected = next((r for r in summary.streams if r.stream_id == summary.followed_stream_id), None)
-        if selected is None:
-            rep.note("MISSING", f"stream ID not found: {summary.followed_stream_id}")
-    wide = st.verbose()
-    ordered = sorted(summary.streams, key=lambda r: (r.first_seen is None, r.first_seen or 0.0, r.last_seen or 0.0, r.stream_id))
-    # The default view leads with the largest streams -- downloads, pages, C2
-    # sessions -- where time order led with the first twenty DC handshakes.
-    biggest = sorted(summary.streams, key=lambda r: (-int(r.bytes or 0), r.first_seen or 0.0))
-    shown = [selected] if selected else (ordered if wide else biggest)
-
-    def _number(r) -> str:  # type: ignore[no-untyped-def]
-        # A 4-tuple a port reuse or a retry after a reset numbered again
-        # ("152+3": 152 and the three after it, in Wireshark too).
-        numbers = list(getattr(r, "tcp_streams", None) or [])
-        if not numbers:
-            value = getattr(r, "tcp_stream", None)
-            return str(value) if value is not None else "-"
-        return str(numbers[0]) + (f"+{len(numbers) - 1}" if len(numbers) > 1 else "")
-
-    def _row(r) -> list:  # type: ignore[no-untyped-def]
-        dur = max(0.0, r.last_seen - r.first_seen) if r.first_seen is not None and r.last_seen is not None else None
-        state = str(getattr(r, "conn_state", "unknown"))
-        reassembly = _reassembly(r)
-        if not wide and reassembly not in ("complete", "-", ""):
-            state = f"{state}, " + ("gaps" if reassembly.startswith("gaps") else reassembly)
-        start = st.ts(r.first_seen)
-        return [_number(r)] + ([r.stream_id] if wide else []) + [
-            f"{r.client_ip}:{r.client_port} -> {r.server_ip}:{r.server_port}", start if wide else start[11:19] or start] + (
-            [st.ts(r.last_seen)] if wide else []) + [
-                st.duration(dur) if dur is not None else "-",
-                f"{r.packets} pkt / {format_bytes_as_mb(r.bytes)}",
-                COMMON_PORTS.get(int(r.server_port), f"TCP/{int(r.server_port)}"), state] + ([reassembly] if wide else [])
-
-    rep.section("Selected stream" if selected else "Streams", st.table(
-        ["Stream"] + (["Stream ID"] if wide else []) + ["Flow", "Start"] + (["Stop"] if wide else [])
-        + ["Duration", "Traffic", "Service", "State"] + (["Reassembly"] if wide else []),
-        [_row(r) for r in shown], align="r" + "l" * 20, widths=() if wide else (None, 38, None, None, None, 10, 22),
-        max_rows=20, noun="stream",
-    ) + ([st.dim("  largest first; Stream is Wireshark's tcp.stream number (-v lists every stream in time order)")]
-         if not selected and not wide and len(shown) > 1 else []))
-
-    if getattr(summary, "view_content", False) and shown:
+    wide = st.verbose() or verbose
+    if summary.followed is not None:
+        return _followed(rep, summary, summary.followed, wide)
+    if not summary.stream_count or summary.wanted:
+        return rep.absent("TCP" if not summary.stream_count else "such stream", summary.errors)
+    rows = summary.streams
+    states = Counter(row.state for row in rows)
+    rep.headline(False, st.plural(len(rows), "TCP stream") + (f" of {summary.stream_count:,}" if len(rows) < summary.stream_count else "")
+                 + (f": {', '.join(summary.filters)}" if summary.filters else ""),
+                 ", ".join(f"{states[state]:,} {state}" for state in STATES if states[state]))
+    missing = sum(row.missing_bytes for row in rows)
+    rep.scope(st.join([st.plural(sum(row.packets for row in rows), "packet"),
+                       f"{st.size(sum(row.data_sent + row.data_received for row in rows))} of data",
+                       f"{st.size(missing)} more in {st.plural(sum(row.missing_bytes > 0 for row in rows), 'stream')} missing in the capture"
+                       if missing else ""]))
+    rep.errors(summary.errors)
+    shown = rows if wide or summary.every_row else sorted(rows, key=lambda row: (-row.bytes, row.number))
+    merged = any(row.capture for row in rows)
+    rep.section("Streams", st.table(
+        (["Capture"] if merged else []) + ["No.", "Client", "Server", "State", "Packets", "Sent", "Received", "Missing", "Start", "Duration"]
+        + (["Port is for", "Bytes", "First packet", "Closed by", "End"] if wide else []),
+        [_row(row, wide) for row in shown], align=("l" if merged else "") + "rlllrrrrlrlrrll", max_rows=None if summary.every_row
+        else st.DEFAULT_ROWS, noun="stream",
+        spare=("Missing", "Port is for"),
+    ) + ([st.dim("  the largest first; the number is Wireshark's tcp.stream")] if not (wide or summary.every_row) and len(rows) > 1 else []))
+    if summary.content_wanted:
         blocks: list[str] = []
-        cap = None if (st.verbose() or verbose) else 10
-        count = 0
-        for r in shown:
-            if summary.followed_stream_id and r.stream_id == summary.followed_stream_id:
-                continue
-            client, server = bytes(r.client_payload_preview or b""), bytes(r.server_payload_preview or b"")
-            if not client and not server:
-                continue
-            if cap is not None and count >= cap:
-                blocks.append(st.dim(f"  … content capped at {cap} streams; narrow with -ip/-port/-search/-id or use -v"))
-                break
-            blocks += _content(f"{r.stream_id}  {r.client_ip}:{r.client_port} -> {r.server_ip}:{r.server_port}", client, server)
-            count += 1
-        rep.section("Content", blocks or [f"  {st.dim('no reassembled payload to view')}"])
+        viewed = [row for row in shown if row.said]
+        for row in viewed if wide else viewed[:_VIEWED]:
+            name = f"stream {row.number}" + (f" of {row.capture}" if row.capture else "")
+            blocks.append(f"  {st.strong(name)}  {_end(row.client, row.client_port)} -> {_end(row.server, row.server_port)}")
+            blocks += _talk(row.said or [], _LINES)
+        if len(viewed) > _VIEWED and not wide:
+            blocks.append(st.more(len(viewed) - _VIEWED, "stream"))
+        rep.section("Content", blocks or [st.dim("  no data in these streams")])
+    largest = max(rows, key=lambda row: (row.data_sent + row.data_received, -row.number), default=None)
+    rep.chain(
+        (f"{f'pcapper {st.quoted(largest.capture)} ' if largest.capture else ''}--streams -id {largest.number}",
+         "the one with the most data: its packets and what was said") if largest else None,
+        ("--files", "the files that the streams carried"),
+        ("--tcp", "who connects to whom, and what is wrong with it"),
+    )
+    return rep.render()
 
-    if selected:
-        dur = (max(0.0, selected.last_seen - selected.first_seen)
-               if selected.first_seen is not None and selected.last_seen is not None else None)
-        rep.section("Stream metadata", st.kv([
-            ("Endpoints", f"{selected.src}:{selected.src_port} <-> {selected.dst}:{selected.dst_port}"),
-            ("Client -> server", f"{selected.client_ip}:{selected.client_port} -> {selected.server_ip}:{selected.server_port}"),
-            ("Connection state", getattr(selected, "conn_state", "unknown")),
-            ("Wireshark", (f"tcp.stream in {{{' '.join(str(n) for n in selected.tcp_streams)}}}"
-                           if len(getattr(selected, "tcp_streams", None) or []) > 1
-                           else f"tcp.stream eq {selected.tcp_stream}" if getattr(selected, "tcp_stream", None) is not None else "")),
-            ("First / last seen", f"{st.ts(selected.first_seen)} / {st.ts(selected.last_seen)}"),
-            ("Duration", st.duration(dur) if dur is not None else "-"),
-            ("Packets / bytes", f"{selected.packets} / {selected.bytes}"),
-            ("First / SYN packet", f"{selected.first_packet_number if selected.first_packet_number is not None else '-'} / "
-                                   f"{selected.syn_packet_number if selected.syn_packet_number is not None else '-'}"),
-        ]))
-    if summary.followed_packets is not None:
-        rep.section("Stream packets", st.table(
-            ["Pkt", "Time", "Dir", "Source", "Destination", "Flags", "Seq", "Ack", "Win", "Frame", "Payload"],
-            [[p.packet_number, st.ts(p.ts), p.direction, f"{p.src}:{p.src_port}", f"{p.dst}:{p.dst_port}", p.flags,
-              p.seq, p.ack, p.window, p.packet_bytes, p.payload_bytes] for p in summary.followed_packets],
-            align="rllllllrrrr", max_rows=None,
-        ) or [f"  {st.dim('no packets matched the selected stream ID')}"])
-    if summary.followed_stream_id:
-        def _gaps(g: list) -> str:
-            return ", ".join(f"seq {x.get('at_seq', 0)} (+{x.get('gap_bytes', 0)})" for x in g)
-        rep.section("Stream reassembly", st.kv([
-            ("Client gaps", _gaps(summary.followed_client_gaps or [])),
-            ("Server gaps", _gaps(summary.followed_server_gaps or [])),
-        ]) + _content("payload", summary.followed_client_payload or b"", summary.followed_server_payload or b""))
-    if not selected and biggest:
-        top = biggest[0]
-        number = getattr(top, "tcp_stream", None)
-        rep.chain(
-            (f"--streams -id {number if number is not None else top.stream_id}", "the largest stream, followed"),
-            ("--files", "the files the streams carried"),
-        )
+
+def _followed(rep: st.Report, summary: StreamSummary, row: StreamRecord, wide: bool) -> str:
+    rep.headline(False, f"stream {row.number}: {_end(row.client, row.client_port)} -> {_end(row.server, row.server_port)}, {row.state}", st.join([
+        st.plural(row.packets, "packet"), st.duration(row.duration), st.ts_range(row.first_seen, row.last_seen) if row.first_seen else "",
+    ]))
+    rep.errors(summary.errors)
+    rep.section("Stream", st.kv([
+        ("Service", port_name(row.server_port, True) or ""),
+        ("From the client", f"{st.plural(row.packets_sent, 'packet')}, {st.size(row.data_sent)} of data"),
+        ("From the server", f"{st.plural(row.packets_received, 'packet')}, {st.size(row.data_received)} of data"),
+        ("Missing", f"{st.plural(row.missing_bytes, 'byte')} of data that the capture lacks" if row.missing_bytes else ""),
+        ("Closed by", row.closed_by), ("In Wireshark", f"tcp.stream == {row.number}"),
+    ]))
+    rep.section("Packets", st.table(
+        ["Packet", "Time", "From", "Flags", "Seq", "Ack", "Window", "Bytes", "Data"],
+        [[st.count(item.packet), st.ts(item.ts), "client" if item.from_client else "server", item.flags, st.count(item.seq), st.count(item.ack),
+          st.count(item.window), st.count(item.bytes), st.count(item.data)] for item in summary.followed_packets],
+        align="rlllrrrrr", max_rows=40, noun="packet",
+    ))
+    rep.section("What was said", _talk(row.said or [], _FOLLOWED_LINES) or [st.dim("  nothing")])
+    rep.chain(
+        ("--files", "the files that the streams carried"), (f"--timeline -ip {row.client}", "what the client did around it"),
+        ("--streams -v", "all streams, in order"),
+    )
     return rep.render()

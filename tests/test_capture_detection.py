@@ -123,7 +123,7 @@ class TestCliTargets:
         target.write_bytes(b"\x1f\x8b\x08\x00 gzip, not a capture")
         errors: list[str] = []
         assert _run_cli(monkeypatch, str(target), "--modbus", errors=errors) == 2
-        assert any("unrecognised file header" in e for e in errors)
+        assert any("is a damaged gzip file" in e for e in errors)
 
     def test_directory_warns_about_misnamed_files(
         self, pcap, tmp_path: Path, monkeypatch, capfd
@@ -132,7 +132,7 @@ class TestCliTargets:
         (tmp_path / "broken.pcap").write_bytes(b"\x00" * 64)
         errors: list[str] = []
         assert _run_cli(monkeypatch, str(tmp_path), "--modbus", errors=errors) == 0
-        assert any("Skipped 1 file(s)" in e for e in errors)
+        assert any("Skipped 1 file " in e for e in errors)
         assert "MODBUS · cap_00001" in capfd.readouterr().out
 
 

@@ -1,66 +1,69 @@
+"""The credentials a capture gives away, each with the server's answer to it.
+
+HTTP requests, FTP and mail sessions are read whole, from the segments in the
+order they were sent (:mod:`pcapper.webrequests`, :mod:`pcapper.ftp_control`,
+:mod:`pcapper.mail_logins`); other protocols packet by packet. What the hits
+amount to is said by :func:`logins_of` (who logged on where, with what) and by
+the findings made of it, which ``--threats`` and ``--overview`` share.
+"""
+
 from __future__ import annotations
 
 import base64
+import json
+import quopri
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from functools import partial
 from html import unescape
 from pathlib import Path
-from typing import Optional
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from types import SimpleNamespace
+from typing import Any, Callable, Iterable, Iterator, Optional
 
-from . import ads, authproto, c1222, cred_sources, dlms, rocplus
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .ldap_ber import iter_ldap_messages
-from .services import COMMON_PORTS
+from . import ads, authproto, bsap, c1222, cred_sources, dlms, rocplus
+from .cip_names import TAG_WRITES
+from .cip_wire import requests_in
+from .ftp_control import FtpSessions
+from .lite import WLAN_LINKTYPES, LitePacket, frame_bytes
+from .mail_logins import MailLogin, MailSessions
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .rollup import rollup_path
+from .services import COMMON_PORTS, ip_protocol_name
+from .sharedpass import side_by_side
+from .small_segments import WholeSegments
 from .utils import (
-    decode_payload,
     extract_packet_endpoints,
+    form_fields,
     is_public_ip,
+    lines_of,
     memoize_analysis,
-    safe_float,
+    plural,
+    quotes_a_packet,
+    tcp_ack_of,
+    text_of,
+    time_of,
+    transport_of,
 )
+from .webrequests import WebReader, _Request
 
 try:
-    from .cip import (
-        CIP_SECURITY_CLASS_IDS,
-        CIP_SECURITY_PORT,
-        CIP_SERVICE_NAMES,
-        CIP_TCP_PORT,
-        CIP_UDP_PORT,
-        ENIP_COMMANDS,
-        WRITE_SERVICE_CODES,
-        _extract_symbol,
-        _parse_cip_message,
-        _parse_enip_details,
-    )
+    from scapy.packet import Raw  # type: ignore
 except Exception:  # pragma: no cover
-    CIP_TCP_PORT = 44818
-    CIP_UDP_PORT = 2222
-    CIP_SECURITY_PORT = 2221
-    CIP_SECURITY_CLASS_IDS = set()
-    CIP_SERVICE_NAMES = {}
-    ENIP_COMMANDS = {}
-    WRITE_SERVICE_CODES = set()
-    _extract_symbol = None  # type: ignore[assignment]
-    _parse_cip_message = None  # type: ignore[assignment]
-    _parse_enip_details = None  # type: ignore[assignment]
-
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.packet import Packet, Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = TCP = UDP = Raw = None  # type: ignore
-    Packet = object  # type: ignore
+    Raw = None  # type: ignore
 
 # Logons the OT analyses recover, recovered here with their own parsers so
 # --creds reports what --overview and --threats do: a TwinCAT AddRoute's
-# Windows logon was a HIGH finding there while --creds found no credentials.
-# Each parse is its protocol's signature, so a source matches on any port its
-# analysis would, moved ports included.
-_OT_LOGON_SOURCES = tuple((module.PROTOCOL_NAME, module.credentials) for module in (ads, c1222, dlms, rocplus))
+# Windows password, a C12.22 security password, a DLMS low-level-security
+# secret, a ROC Plus login, a security code of BSAP.
+_OT_LOGON_SOURCES = tuple((module.PROTOCOL_NAME, module.credentials) for module in (ads, bsap, c1222, dlms, rocplus))
+# These raise the finding themselves.
+_TOLD_ELSEWHERE = {ads.PROTOCOL_NAME: "ADS"}
+# The reports of these tell of guessed passwords.
+_TELLS_OF_GUESSING = {"HTTP": "HTTP", "LDAP": "LDAP", "FTP": "FTP", "S7": "S7", "ACSE (MMS/ICCP)": "MMS", "BACnet": "BACnet", "OPC UA": "OPC UA",
+                      "MELSEC": "MELSEC", "MQTT": "MQTT", "C12.22": "C12.22", "DLMS/COSEM": "DLMS/COSEM", "ROC Plus": "ROC Plus", "BSAP": "BSAP", "Telnet": "Telnet", "VNC": "VNC"}
 
+Cred = tuple[str, Optional[str], Optional[str], str]  # kind, account, secret, evidence
 
 USER_KEYS = (
     "user",
@@ -119,134 +122,18 @@ TOKEN_KEY_PATTERN = (
     r"private[_-]?key|ssh[_-]?key|bearer)"
 )
 
-USER_RE = re.compile(rf"(?i)\b{USER_KEY_PATTERN}\b\s*[:=]\s*([^\s&'\";]+)")
-PASS_RE = re.compile(rf"(?i)\b{PASS_KEY_PATTERN}\b\s*[:=]\s*([^\s&'\";]+)")
-TOKEN_RE = re.compile(
-    rf"(?i)\b{TOKEN_KEY_PATTERN}\b\s*[:=]\s*([A-Za-z0-9._~+/=-]{{6,}})"
-)
-URL_USER_RE = re.compile(rf"(?i)(?:^|[?&]){USER_KEY_PATTERN}=([^&\s]+)")
-URL_PASS_RE = re.compile(rf"(?i)(?:^|[?&]){PASS_KEY_PATTERN}=([^&\s]+)")
-URL_TOKEN_RE = re.compile(rf"(?i)(?:^|[?&]){TOKEN_KEY_PATTERN}=([^&\s]+)")
-JSON_USER_RE = re.compile(rf"(?i)\"{USER_KEY_PATTERN}\"\s*:\s*\"([^\"]{{1,128}})\"")
-JSON_PASS_RE = re.compile(rf"(?i)\"{PASS_KEY_PATTERN}\"\s*:\s*\"([^\"]{{1,128}})\"")
-JSON_TOKEN_RE = re.compile(rf"(?i)\"{TOKEN_KEY_PATTERN}\"\s*:\s*\"([^\"]{{6,256}})\"")
-PROMPT_USER_RE = re.compile(rf"(?i)\b{USER_KEY_PATTERN}\b\s*[:=]\s*([^\s]+)")
-PROMPT_SECRET_RE = re.compile(
-    rf"(?i)\b(?:{PASS_KEY_PATTERN}|{TOKEN_KEY_PATTERN})\b\s*[:=]\s*([^\s]+)"
-)
 XML_USER_RE = re.compile(
     rf"(?is)<\s*(?:[\w.-]+:)?({USER_KEY_PATTERN})\b[^>]*>\s*([^<]{{1,1024}}?)\s*<\s*/\s*(?:[\w.-]+:)?(?:{USER_KEY_PATTERN})\s*>"
 )
 XML_SECRET_RE = re.compile(
-    rf"(?is)<\s*(?:[\w.-]+:)?(?:{PASS_KEY_PATTERN}|{TOKEN_KEY_PATTERN})\b[^>]*>\s*([^<]{{1,4096}}?)\s*<\s*/\s*(?:[\w.-]+:)?(?:{PASS_KEY_PATTERN}|{TOKEN_KEY_PATTERN})\s*>"
+    rf"(?is)<\s*(?:[\w.-]+:)?({PASS_KEY_PATTERN}|{TOKEN_KEY_PATTERN})\b[^>]*>\s*([^<]{{1,4096}}?)\s*<\s*/\s*(?:[\w.-]+:)?(?:{PASS_KEY_PATTERN}|{TOKEN_KEY_PATTERN})\s*>"
 )
-
-HTTP_BASIC_RE = re.compile(r"(?i)authorization:\s*basic\s+([A-Za-z0-9+/=]+)")
-HTTP_PROXY_BASIC_RE = re.compile(
-    r"(?i)proxy-authorization:\s*basic\s+([A-Za-z0-9+/=]+)"
-)
-HTTP_BEARER_RE = re.compile(r"(?i)authorization:\s*bearer\s+([A-Za-z0-9._~+/=-]{6,})")
-HTTP_TOKEN_AUTH_RE = re.compile(
-    r"(?i)authorization:\s*(?:token|api[_-]?key)\s+([A-Za-z0-9._~+/=-]{6,})"
-)
-HTTP_DIGEST_USER_RE = re.compile(
-    r"(?i)authorization:\s*digest[^\r\n]{0,2048}?\busername=\"([^\"]+)\""
-)
-HTTP_COOKIE_RE = re.compile(r"(?i)\bcookie:\s*([^\r\n]+)")
-HTTP_NTLM_RE = re.compile(r"(?i)authorization:\s*ntlm\s+([A-Za-z0-9+/=]+)")
-# NTLM rides two HTTP auth schemes. "NTLM <b64>" is the raw message; "Negotiate
-# <b64>" (WinRM, IIS, modern Exchange) wraps it in a SPNEGO token, so the
-# NTLMSSP signature sits a few bytes into the decoded blob. Both the request
-# (Authorization) and the challenge (WWW-Authenticate) carry a message.
-HTTP_NTLM_SPNEGO_RE = re.compile(
-    r"(?i)(?:authorization|www-authenticate|proxy-authorization|proxy-authenticate):\s*"
-    r"(?:ntlm|negotiate)\s+([A-Za-z0-9+/=]+)"
-)
-HTTP_REQUEST_LINE_RE = re.compile(
-    # NB: tolerate the trailing CR of real CRLF request lines — anchoring with a
-    # bare `$` silently failed to match `...HTTP/1.1\r\n`, which broke request
-    # detection (and request-URI credential extraction) on real-world traffic.
-    # Embedded HTTP stacks send odd versions ("HTTP/1.0.8", "HTTP/1.1 "); a
-    # request is a request whatever its version string says, so accept any
-    # dotted version and trailing blanks rather than skip its credentials.
-    r"(?im)^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+([^\s]+)\s+HTTP/\d+(?:\.\d+)*[ \t]*\r?$"
-)
-HTTP_HOST_RE = re.compile(r"(?im)^Host:\s*([^\s:\r\n]+)(?::\d+)?\s*$")
-
-FTP_USER_RE = re.compile(r"(?im)^USER\s+([^\r\n]{1,160})\s*$")
-FTP_PASS_RE = re.compile(r"(?im)^PASS\s+([^\r\n]{1,160})\s*$")
-POP_USER_RE = re.compile(r"(?im)^USER\s+([^\r\n]{1,160})\s*$")
-POP_PASS_RE = re.compile(r"(?im)^PASS\s+([^\r\n]{1,160})\s*$")
-IMAP_LOGIN_RE = re.compile(r"(?i)^\w+\s+LOGIN\s+(\"?[^\"\s]+\"?)\s+(\"?[^\"\s]+\"?)")
-SMTP_AUTH_PLAIN_RE = re.compile(r"(?i)^AUTH\s+PLAIN\s+([A-Za-z0-9+/=]+)$")
-SMTP_AUTH_LOGIN_RE = re.compile(r"(?i)^AUTH\s+LOGIN\s*([A-Za-z0-9+/=]+)?$")
-PRIV_USER_RE = re.compile(
-    r"(?i)\b(admin|administrator|root|svc_|service|backup|dbadmin|domain\\admin|krbtgt)\b"
-)
-PLACEHOLDER_SECRETS = {
-    "admin",
-    "password",
-    "test",
-    "123456",
-    "changeme",
-    "default",
-    "qwerty",
-}
-PROMPT_LABEL_SECRET_NOISE = {
-    "password",
-    "passwd",
-    "passcode",
-    "pass phrase",
-    "passphrase",
-    "token",
-    "secret",
-    "api key",
-    "username",
-    "user name",
-    "user id",
-    "login",
-}
 OT_VALUE_TOKEN_BYTES_RE = re.compile(rb"[A-Za-z0-9._~!$%&*+=:@/-]{3,96}")
-HTTP_METHOD_PREFIXES = (
-    "GET ",
-    "POST ",
-    "PUT ",
-    "PATCH ",
-    "DELETE ",
-    "HEAD ",
-    "OPTIONS ",
-    "TRACE ",
-    "CONNECT ",
-    "HTTP/1.",
-    "HTTP/2",
-    "PRI * HTTP/2.0",
-)
-HTTP_PORTS = {80, 8000, 8008, 8080, 8081, 8888, 8443}
-FTP_PORTS = {20, 21, 2121}
-POP3_PORTS = {110}
-IMAP_PORTS = {143}
-SMTP_PORTS = {25, 465, 587, 2525}
-TELNET_PORTS = {23, 2323}
-TFTP_PORTS = {69}
-SMB_PORTS = {445, 139}
-NETBIOS_PORTS = {137, 138, 139}
-NTLM_SIGNATURE = b"NTLMSSP\x00"
-SMB1_MAGIC = b"\xffSMB"
-SMB2_MAGIC = b"\xfeSMB"
-NTLM_UNICODE_FLAG = 0x00000001
-USERNAME_TOKEN_RE = re.compile(r"[A-Za-z0-9._@\\-]{3,96}")
-ASCII_STRINGS_RE = re.compile(rb"[ -~]{4,96}")
-UTF16LE_STRINGS_RE = re.compile(rb"(?:[ -~]\x00){4,96}")
-CIP_STRING_TYPE = 0xD0
-CIP_STRING2_TYPE = 0xD5
-CIP_STRINGN_TYPE = 0xD9
-CIP_SHORT_STRING_TYPE = 0xDA
-CIP_STRING_TYPES = {
-    CIP_STRING_TYPE,
-    CIP_STRING2_TYPE,
-    CIP_STRINGN_TYPE,
-    CIP_SHORT_STRING_TYPE,
-}
+_SNMP_PORTS = {161, 162}
+_CIP_PORT = 44818
+# Web pages, Telnet screens, SIP's ";user=phone" and RADIUS' audit-session-id.
+_READ_ELSEWHERE = {80, 8000, 8008, 8080, 8081, 8443, 8888, 23, 2323, 5060, 5061, 1645, 1646, 1812, 1813}
+_HTTP_START_RE = re.compile(r"HTTP/\d|[A-Z]{3,10} \S+ HTTP/\d", re.ASCII)  # to Latin-1, byte 0xA0 is white space
 OT_USERNAME_NOISE = {
     "factorytalk",
     "service",
@@ -315,42 +202,23 @@ OT_DROP_TOKENS = {
     "set_attribute_single",
     "get_attribute_single",
 }
-OT_WRITE_SERVICE_CODES = set(WRITE_SERVICE_CODES) | {0x0F, 0x4C, 0x4E, 0x4F}
 
 # These run per candidate token / per line of every payload; compile once.
 _HEX16_RE = re.compile(r"[0-9a-f]{16,}")
 _HEX_GUID_RE = re.compile(r"[0-9a-f-]{32,}")
 _BASE64_24_RE = re.compile(r"[A-Za-z0-9+/=]{24,}")
 _BASE64_20_RE = re.compile(r"[A-Za-z0-9+/=]{20,}")
-_BASE64_8_RE = re.compile(r"[A-Za-z0-9+/=]{8,}")
 _HEX_ANY16_RE = re.compile(r"[0-9a-fA-F]{16,}")
+_VISITOR_ID_RE = re.compile(r"\d{10}|^(?=.*\d)[0-9a-f]{12,}$|^\d+\.\d+\.\d+\.\d+")  # a time, a number, an address
+_ID_RE, _CAMEL_RE = re.compile(r"[\w@+/=-]+"), re.compile(r"[a-z][A-Z]")
+RECOVERED = "Recovered Password List"  # the kind of hit in the output of a password recovery tool
 _USERNAME_SHAPE_RE = re.compile(r"[A-Za-z0-9._@\\-]{3,96}")
-_FTP_CMD_RE = re.compile(r"(?i)^(USER|PASS|ACCT|AUTH|SYST|FEAT|CWD|PWD|TYPE|PASV|PORT|RETR|STOR)\b")
-_POP_CMD_RE = re.compile(r"(?i)^(USER|PASS|APOP|AUTH)\b")
-_IMAP_CMD_RE = re.compile(r"(?i)^\w+\s+LOGIN\s+")
-_SMTP_CMD_RE = re.compile(r"(?i)^(EHLO|HELO|AUTH|MAIL FROM|RCPT TO|DATA)\b")
-_NUMERIC_REPLY_RE = re.compile(r"^\d{3}[ -]")
-_NUMERIC_CODE_RE = re.compile(r"^\d{3}\b")
-_TELNET_USER_RE = re.compile(r"(?im)\b(?:login|username)\s*[:=]\s*([^\r\n]{1,96})")
-_TELNET_PASS_RE = re.compile(r"(?im)\b(?:password|passwd|passcode)\s*[:=]\s*([^\r\n]{1,160})")
-_VALUE_SPLIT_RE = re.compile(r"[!,:;|/\\]+")
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
-# Request URLs remembered to attribute URL-mined credentials to a packet.
-_MAX_URL_OBSERVATIONS = 20000
-# Hits kept for the report and the exposure analysis. The display caps its own
-# tables; this bounds memory on a capture with a credential in every packet.
-# (It was 200, which let a brute-force run push the privileged account it
-# targeted out of the privileged-exposure check.)
+# Hits kept for the report and the findings. The report caps its own tables;
+# this bounds memory on a capture with a credential in every packet.
 MAX_STORED_HITS = 50000
 OFFLINE_GUESSABLE = cred_sources.OFFLINE_GUESSABLE
-
-_FTP_CLIENT_COMMANDS = {"USER", "PASS", "AUTH", "FEAT", "SYST", "OPTS"}
-_SMTP_CLIENT_COMMANDS = {"EHLO", "HELO", "STARTTLS", "MAIL"}
-_POP3_CLIENT_COMMANDS = {"USER", "PASS", "APOP", "AUTH", "CAPA", "STLS"}
-_IMAP_CLIENT_COMMANDS = {"LOGIN", "AUTHENTICATE", "CAPABILITY", "STARTTLS", "ID"}
-_MAX_TEXT_FLOWS = 200000
-_BARE_USER_RE = re.compile(r"(?i)^USER\s+(\S{1,128})$")
 
 # A line that belongs to the mail protocol itself rather than to a message.
 _MAIL_PROTOCOL_LINE_RE = re.compile(
@@ -360,133 +228,6 @@ _MAIL_PROTOCOL_LINE_RE = re.compile(
     r"[A-Za-z0-9.]+ (?:LOGIN|AUTHENTICATE|SELECT|EXAMINE|FETCH|UID|CAPABILITY|LOGOUT|LIST|STATUS|NOOP|IDLE)\b)"
 )
 _MAIL_BODY_START_RE = re.compile(r"(?i)^(?:\+OK\b|\* \d+ FETCH\b)")
-
-
-class _TextFlows:
-    """Which TCP flows speak FTP, SMTP, POP3 or IMAP, learnt from the dialogue
-    (the server's greeting, then the client's first command) rather than the
-    port, so a login on a port the per-packet sniffers do not know (FTP on
-    443, POP3 on 8110) is still read. A capture that starts after the greeting
-    is caught by its "USER x" / "331" (FTP) or "+OK" (POP3) exchange."""
-
-    def __init__(self) -> None:
-        self.protocol: dict[tuple[object, ...], str] = {}
-        self.greeting: dict[tuple[object, ...], tuple[str, tuple[str, object]]] = {}
-        self.pending_user: dict[tuple[object, ...], tuple[tuple[str, object], tuple[object, ...]]] = {}
-
-    def observe(
-        self,
-        flow: tuple[object, ...],
-        sender: tuple[str, object],
-        first_line: str,
-        packet: tuple[object, ...],
-    ) -> tuple[Optional[str], Optional[tuple[object, ...]]]:
-        """(protocol of the flow or None, the record of a USER packet that
-        this packet's reply just showed to be a login, or None)."""
-        known = self.protocol.get(flow)
-        if known is not None:
-            return known, None
-        room = len(self.greeting) + len(self.pending_user) < _MAX_TEXT_FLOWS
-        pending = self.pending_user.get(flow)
-        if pending is not None and pending[0] != sender:
-            protocol = "FTP" if first_line.startswith(("331", "230", "530")) else (
-                "POP3" if first_line.startswith(("+OK", "-ERR")) else None
-            )
-            del self.pending_user[flow]
-            if protocol:
-                self.protocol[flow] = protocol
-                return protocol, pending[1]
-            return None, None
-        greeting = self.greeting.get(flow)
-        if greeting is None:
-            if first_line.startswith(("220 ", "220-")):
-                kind = "220"
-            elif first_line.startswith("+OK"):
-                kind = "+OK"
-            elif first_line.startswith("* OK"):
-                kind = "* OK"
-            else:
-                if room and _BARE_USER_RE.match(first_line):
-                    self.pending_user[flow] = (sender, packet)
-                return None, None
-            if room:
-                self.greeting[flow] = (kind, sender)
-            return None, None
-        kind, server = greeting
-        if sender == server:
-            return None, None
-        words = first_line.split()
-        protocol: Optional[str] = None
-        if words and kind == "220":
-            command = words[0].upper()
-            if command in _FTP_CLIENT_COMMANDS:
-                protocol = "FTP"
-            elif command in _SMTP_CLIENT_COMMANDS:
-                protocol = "SMTP"
-        elif words and kind == "+OK":
-            protocol = "POP3" if words[0].upper() in _POP3_CLIENT_COMMANDS else None
-        elif len(words) >= 2:
-            protocol = "IMAP" if words[1].upper() in _IMAP_CLIENT_COMMANDS else None
-        del self.greeting[flow]
-        if protocol:
-            self.protocol[flow] = protocol
-        return protocol, None
-
-
-def _flow_key(src_ip: str, sport: Optional[int], dst_ip: str, dport: Optional[int]) -> tuple[object, ...]:
-    side_a, side_b = (src_ip, sport or 0), (dst_ip, dport or 0)
-    return (side_a, side_b) if side_a <= side_b else (side_b, side_a)
-
-
-def _mail_content_creds(
-    text: str, head: list[str]
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    """"user=... password=..." written in a message (SMTP DATA, a POP3 RETR or
-    IMAP FETCH body), not the mail login itself. A body says "Password: has
-    been reset" often enough that a colon-written value must look like a
-    password (a digit or a symbol); usernames count only beside a password."""
-    if not head:
-        return []
-    body = text
-    if _MAIL_BODY_START_RE.match(head[0]):
-        _first, _sep, body = text.partition("\n")
-    elif _MAIL_PROTOCOL_LINE_RE.match(head[0]):
-        return []
-    secrets: list[tuple[str, Optional[str], Optional[str], str]] = []
-    users: list[tuple[str, Optional[str], Optional[str], str]] = []
-    for kind, user, secret, evidence in _extract_kv_creds(body, kind_prefix="Mail Body "):
-        if "Token" in kind:
-            continue
-        if secret:
-            written_with_equals = "=" in evidence.split(secret, 1)[0][-4:]
-            looks_like_password = len(secret) >= 4 and any(not c.isalpha() for c in secret)
-            if written_with_equals or looks_like_password:
-                secrets.append((kind, user, secret, evidence))
-        elif user:
-            users.append((kind, user, secret, evidence))
-    return secrets + users if secrets else []
-
-
-def _frame_bytes(pkt: object) -> tuple[bytes, int]:
-    """Raw bytes and link type of a frame that carries no TCP/UDP."""
-    if type(pkt) is LitePacket:
-        return pkt.original, pkt.linktype
-    raw = getattr(pkt, "original", None)
-    try:
-        data = bytes(raw) if isinstance(raw, (bytes, bytearray)) and raw else bytes(pkt)  # type: ignore[arg-type]
-    except Exception:
-        return b"", -1
-    linktype = {
-        "Ether": 1, "CookedLinux": 113, "CookedLinuxV2": 276, "RadioTap": 127,
-        "Dot11": 105, "PPP": 9, "HDLC": 50, "IP": 101, "IPv6": 101,
-    }.get(type(pkt).__name__, 1)
-    return data, linktype
-
-
-def _frame_endpoints(raw: bytes, linktype: int) -> tuple[str, str]:
-    if linktype == 1 and len(raw) >= 12:
-        return ":".join(f"{b:02x}" for b in raw[6:12]), ":".join(f"{b:02x}" for b in raw[0:6])
-    return "-", "-"
 
 
 @dataclass(frozen=True)
@@ -505,30 +246,26 @@ class CredentialHit:
     # What the server answered: "ok", "failed", "HTTP <code>", or "" when no
     # reply said (UDP, a capture that ends first, a protocol without one).
     outcome: str = ""
+    count: int = 1  # how often it was sent, where a protocol sends it with every message
 
 
 @dataclass(frozen=True)
 class CredentialSummary:
     path: Path
     total_packets: int
-    matches: int
+    matches: int  # with every repetition
     hits: list[CredentialHit]
     truncated: bool
     kind_counts: Counter[str]
     user_counts: Counter[str]
-    confidence_counts: Counter[str] = field(default_factory=Counter)
-    auth_abuse_sequences: list[dict[str, object]] = field(default_factory=list)
-    replay_candidates: list[dict[str, object]] = field(default_factory=list)
-    token_fanout: list[dict[str, object]] = field(default_factory=list)
-    privileged_exposures: list[dict[str, object]] = field(default_factory=list)
-    external_exposures: list[dict[str, object]] = field(default_factory=list)
-    deterministic_checks: dict[str, list[str]] = field(default_factory=dict)
+    detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
-def _get_ip_pair(pkt: Packet) -> tuple[str, str]:
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
+def _frame_endpoints(raw: bytes, linktype: int) -> tuple[str, str]:
+    if linktype == 1 and len(raw) >= 12:
+        return ":".join(f"{b:02x}" for b in raw[6:12]), ":".join(f"{b:02x}" for b in raw[0:6])
+    return "-", "-"
 
 
 def _service_name(sport: Optional[int], dport: Optional[int], proto: str) -> str:
@@ -547,12 +284,17 @@ def _service_name(sport: Optional[int], dport: Optional[int], proto: str) -> str
 _REPLY_CODE_RE = re.compile(r"^(\d{3})[ -]")
 _TAGGED_RE = re.compile(r"^[A-Za-z0-9.]+ (OK|NO|BAD)\b", re.I)
 _HTTP_STATUS_RE = re.compile(r"^HTTP/\d(?:\.\d)? (\d{3})")
+_RADIUS_PORTS, _MQTT_PORT = {1812, 1645}, 1883
 
 
-def _auth_outcome(payload: bytes, text: str) -> str:
+def _auth_outcome(payload: bytes, text: str, sport: Optional[int] = None) -> str:
     """Whether a login worked, from the server's reply to it: "ok", "failed",
     "HTTP <code>" (a status, not a verdict), or "" when this reply does not
     say (an FTP 331, a Telnet echo)."""
+    if sport in _RADIUS_PORTS and len(payload) >= 20:
+        return {2: "ok", 3: "failed"}.get(payload[0], "")
+    if sport == _MQTT_PORT and payload[:1] == b"\x20" and len(payload) >= 4:  # CONNACK
+        return "ok" if payload[3] == 0 else "failed" if payload[3] in (4, 5, 0x86, 0x87) else ""
     head = text.lstrip("\r\n")[:400]
     code = _REPLY_CODE_RE.match(head)
     if code:  # FTP and SMTP
@@ -569,14 +311,10 @@ def _auth_outcome(payload: bytes, text: str) -> str:
     status = _HTTP_STATUS_RE.match(head)
     if status:
         return f"HTTP {status.group(1)}"
-    for line in head.splitlines():
+    for line in lines_of(head):
         tagged = _TAGGED_RE.match(line.strip())
         if tagged and not line.startswith("*"):
             return "ok" if tagged.group(1).upper() == "OK" else "failed"
-    if payload[:1] == b"\x30":
-        for message in iter_ldap_messages(payload):
-            if message.op == "BindResponse" and message.result_code is not None:
-                return "ok" if message.result_code == 0 else "failed"
     low = head.lower()
     if "login incorrect" in low or "authentication failed" in low or "access denied" in low:
         return "failed"
@@ -585,41 +323,46 @@ def _auth_outcome(payload: bytes, text: str) -> str:
     return ""
 
 
-def _transport_and_payload(pkt: Packet) -> tuple[Optional[int], Optional[int], str, bytes]:
-    """(sport, dport, transport label, payload bytes) resolved with one walk each.
-
-    A lite record whose only transport layer carries a ``Raw`` payload answers
-    from its bytes: ``bytes(pkt[Raw])`` is the payload and the Ethernet padding
-    scapy hangs behind it, i.e. everything from the payload's start (and with
-    no payload, ``bytes(transport.payload)`` is that padding). Anything else is
-    dissected by scapy.
-    """
+def _other_payload(pkt: object) -> tuple[str, bytes]:
+    """What carries a packet without TCP or UDP, and its data (an ICMP tunnel's,
+    say): none where it quotes a packet that went by itself."""
     if type(pkt) is LitePacket:
-        l4 = pkt.lite_l4()
-        if l4 is not UNSUPPORTED and l4 is not None and l4[5] >= 0:
-            return l4[1], l4[2], ("TCP" if l4[0] else "UDP"), pkt.original[l4[5] :]
-        pkt = pkt.materialize()
-    transport = pkt.getlayer(TCP) if TCP is not None else None
-    proto = "TCP"
-    if transport is None and UDP is not None:
-        transport = pkt.getlayer(UDP)
-        proto = "UDP"
-    if transport is None:
-        proto = "OTHER"
-    sport = dport = None
-    if transport is not None:
-        sport = int(getattr(transport, "sport", 0) or 0)
-        dport = int(getattr(transport, "dport", 0) or 0)
-    raw_layer = pkt.getlayer(Raw) if Raw is not None else None
-    payload = b""
-    try:
-        if raw_layer is not None:
-            payload = bytes(raw_layer)
-        elif transport is not None:
-            payload = bytes(transport.payload)
-    except Exception:
-        payload = b""
-    return sport, dport, proto, payload
+        if pkt.linktype in WLAN_LINKTYPES and pkt.headers() == (None, None, None):
+            return "", b""  # a beacon and the like, or encrypted: a Wi-Fi frame's own logons are read from its bytes
+        pkt = pkt.materialize()  # type: ignore[attr-defined]
+    raw = pkt.getlayer(Raw) if Raw is not None else None  # type: ignore[attr-defined]
+    if raw is None or quotes_a_packet(pkt):
+        return "", b""
+    return _ip_protocol_name(pkt), bytes(raw)
+
+
+def _ip_protocol_name(pkt: object) -> str:
+    """What carries a packet that is neither TCP nor UDP: "ICMP", "GRE" ..."""
+    for layer in ("IP", "IPv6"):
+        ip = pkt.getlayer(layer)  # type: ignore[attr-defined]
+        if ip is not None:
+            number = int(getattr(ip, "proto", getattr(ip, "nh", 0)) or 0)
+            return ip_protocol_name(number)
+    return "non-IP frame"
+
+
+def _distinct(found: Iterable[Cred]) -> list[Cred]:
+    """The credentials of one message, each once: an account named beside its
+    own secret is the same one."""
+    found = list(dict.fromkeys(found))
+    paired = {user for _kind, user, secret, _evidence in found if user and secret}
+    known: set[tuple[Optional[str], str]] = set()
+    out: list[Cred] = []
+    for item in found:
+        _kind, user, secret, evidence = item
+        if secret:
+            if (user, secret) in known or (user is None and any(secret == other for _user, other in known)):
+                continue
+            known.add((user, secret))
+        elif user in paired and OFFLINE_GUESSABLE not in evidence:
+            continue
+        out.append(item)
+    return out
 
 
 def _padding_only(payload: bytes) -> bool:
@@ -631,45 +374,14 @@ def _padding_only(payload: bytes) -> bool:
     return not payload.strip(b"\x00")
 
 
-def _build_context(text: str, needle: str, max_len: int = 80) -> str:
-    if not text or not needle:
-        return ""
-    idx = text.lower().find(needle.lower())
-    if idx < 0:
-        snippet = text[:max_len]
-        return snippet + ("..." if len(text) > max_len else "")
-    start = max(0, idx - 30)
-    end = min(len(text), idx + len(needle) + 30)
-    prefix = "..." if start > 0 else ""
-    suffix = "..." if end < len(text) else ""
-    snippet = text[start:end]
-    if len(snippet) > max_len:
-        snippet = snippet[: max_len - 3] + "..."
-        suffix = ""
-    return f"{prefix}{snippet}{suffix}"
-
-
 def _decode_base64(token: str) -> Optional[str]:
     if not token:
         return None
     try:
         padded = token + ("=" * (-len(token) % 4))
-        decoded = base64.b64decode(padded, validate=False)
-        return decoded.decode("utf-8", errors="ignore")
+        return text_of(base64.b64decode(padded, validate=False))
     except Exception:
         return None
-
-
-def _looks_reasonable_credential(value: str, max_len: int = 128) -> bool:
-    token = str(value or "").strip()
-    if not token or len(token) > max_len:
-        return False
-    if any(ch in token for ch in ("\r", "\n", "\t")):
-        return False
-    printable = sum(1 for ch in token if ch.isprintable())
-    if printable < len(token):
-        return False
-    return True
 
 
 def _decode_bytes_variants(decoded: bytes) -> list[str]:
@@ -684,27 +396,6 @@ def _decode_bytes_variants(decoded: bytes) -> list[str]:
         if len(text) >= 4:
             variants.append(text)
     return list(dict.fromkeys(variants))
-
-
-def _extract_bytes_strings(decoded: bytes) -> list[str]:
-    values: list[str] = []
-    for match in ASCII_STRINGS_RE.finditer(decoded):
-        text = _clean_value(
-            match.group(0).decode("ascii", errors="ignore"),
-            allow_spaces=False,
-            max_len=128,
-        )
-        if text:
-            values.append(text)
-    for match in UTF16LE_STRINGS_RE.finditer(decoded):
-        try:
-            text = match.group(0).decode("utf-16le", errors="ignore")
-        except Exception:
-            continue
-        text = _clean_value(text, allow_spaces=False, max_len=128)
-        if text:
-            values.append(text)
-    return list(dict.fromkeys(values))
 
 
 def _decode_base64_variants(token: str) -> list[str]:
@@ -741,13 +432,6 @@ def _clean_value(
     return candidate
 
 
-def _looks_like_prompt_label_secret(value: str) -> bool:
-    normalized = " ".join(str(value or "").strip().strip("\"'").split()).lower()
-    if not normalized:
-        return True
-    return normalized in PROMPT_LABEL_SECRET_NOISE
-
-
 def _is_likely_username(value: str) -> bool:
     if not value:
         return False
@@ -767,13 +451,25 @@ def _is_likely_username(value: str) -> bool:
         return False
     if _HEX16_RE.fullmatch(lower):
         return False
-    if _HEX_GUID_RE.fullmatch(lower):
+    if _HEX_GUID_RE.search(lower) or _VISITOR_ID_RE.search(lower) or _is_random_id(token):
         return False
     if _BASE64_24_RE.fullmatch(token):
         return False
     if not _USERNAME_SHAPE_RE.fullmatch(token):
         return False
     return any(ch.isalpha() for ch in token)
+
+
+def _is_random_id(token: str) -> bool:
+    """20 characters and more with digits, large and small letters among each
+    other, or that change from small to large at least four times."""
+    if len(token) < 20:
+        return False
+    if any(char.isdecimal() for char in token) and re.search("[A-Z]", token) and re.search("[a-z]", token) and _ID_RE.fullmatch(token):
+        return True
+    behind = [match.end() for match in _CAMEL_RE.finditer(token)][3:]
+    last = max((end for end in behind if end < len(token)), default=0)
+    return bool(last) and _ID_RE.fullmatch(token, last) is not None
 
 
 def _is_likely_secret(value: str) -> bool:
@@ -796,433 +492,325 @@ def _is_likely_secret(value: str) -> bool:
     return False
 
 
-def _extract_ot_username_candidates(data: bytes) -> list[str]:
-    candidates: set[str] = set()
-    for candidate in _extract_bytes_strings(data[:768]):
-        if _is_likely_username(candidate):
-            lowered = candidate.lower()
-            if "." in lowered and "@" not in lowered:
+# --- logins written out in text ------------------------------------------------
+_EQUALS = r"[ \t]*(?:=(?!=)|:)[ \t]*"
+_TEXT_ACCOUNT_RE = re.compile(rf"(?i)\b({USER_KEY_PATTERN})\b{_EQUALS}([^\s&'\";]+)")
+_TEXT_PASSWORD_RE = re.compile(rf"(?i)\b{PASS_KEY_PATTERN}\b{_EQUALS}([^\s&'\";]+)")
+_TEXT_TOKEN_RE = re.compile(rf"(?i)(?<!audit-)\b{TOKEN_KEY_PATTERN}\b{_EQUALS}([A-Za-z0-9._~+/=-]{{6,}})")
+_JSON_ACCOUNT_RE = re.compile(rf"(?i)\"({USER_KEY_PATTERN})\"\s*:\s*\"([^\"]{{1,128}})\"")
+_JSON_PASSWORD_RE = re.compile(rf"(?i)\"{PASS_KEY_PATTERN}\"\s*:\s*\"([^\"]{{1,128}})\"")
+_JSON_TOKEN_RE = re.compile(rf"(?i)\"{TOKEN_KEY_PATTERN}\"\s*:\s*\"([^\"]{{6,256}})\"")
+# One of these stands in every text with a login. Every payload is asked for them, most are encrypted: as plain words that takes a tenth of the time.
+_LOGIN_SIGNS = ("pass", "pwd", "token", "secret", "session", "apikey", "api_key", "api-key", "private", "ssh", "bearer", "login", "user")
+_PIN_RE = re.compile(r"\bpin")
+_NEAR = 300  # characters between an account and its password
+# "Email:", "Owner=" and the like stand in every whois answer and directory.
+_LOGIN_WORDS = ("login", "user")
+# What stands for a value in a program or a masked form: %s, %PASS%, ${PASS}, {0}, ****
+_STAND_IN_RE = re.compile(r"%[-#0-9.]*l*[sdux]|%\w+%|\$?\{\w*\}?|[*\u2022]+")
+_PATH_RE = re.compile(r"/|[A-Za-z]:[\\/]")
+# The lists that NirSoft's password recovery tools write, which many stealers carry.
+_RECOVERED_RE = re.compile(r"(?<!=)={20,}\r?\n(?:[A-Z][A-Za-z ]+: [^\r\n]*\r?\n){3,}")
+
+
+def _is_text(value: str) -> bool:
+    """Whether a value is text and no piece of ciphertext: no control
+    characters, and if it was read as Latin-1 only a few accented letters."""
+    if any(char < " " or char == "\x7f" for char in value):
+        return False
+    if any("\x7f" < char < "\xa0" for char in value):
+        return False
+    return any(char > "\xff" for char in value) or sum(char > "\x7f" for char in value) * 3 <= len(value)
+
+
+def _extract_kv_creds(text: str, *, kind_prefix: str = "") -> list[Cred]:
+    """``user=bob password=x``, ``Login: bob``, ``"token": "..."``: what the
+    names of the values say. Account names and tokens must look like some;
+    a password may be anything."""
+    hits: list[Cred] = []
+    for form, account_re, password_re, token_re in (
+        ("", _TEXT_ACCOUNT_RE, _TEXT_PASSWORD_RE, _TEXT_TOKEN_RE),
+        ("JSON ", _JSON_ACCOUNT_RE, _JSON_PASSWORD_RE, _JSON_TOKEN_RE),
+    ):
+        field_kind = f"{kind_prefix}{form}Credential" + ("" if form else " Field")
+        accounts = [(match.start(), user, match.group(0)) for match in account_re.finditer(text)
+                    if (user := _clean_value(match.group(2), allow_spaces=False, max_len=128)) and _is_likely_username(user)
+                    and _is_text(user)]
+        paired: set[int] = set()
+        for match in password_re.finditer(text):
+            secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
+            if not secret or not _is_text(secret) or _STAND_IN_RE.fullmatch(secret):
                 continue
-            candidates.add(candidate)
-    for variant in _decode_bytes_variants(data[:768]):
-        for token in USERNAME_TOKEN_RE.findall(variant):
-            cleaned = _clean_value(token, allow_spaces=False, max_len=96)
-            if cleaned and _is_likely_username(cleaned):
-                lowered = cleaned.lower()
-                if "." in lowered and "@" not in lowered:
-                    continue
-                candidates.add(cleaned)
-    return sorted(candidates)[:6]
-
-
-def _extract_path_symbols(path_str: str) -> list[str]:
-    if not path_str:
-        return []
-    values: list[str] = []
-    for segment in path_str.split("/"):
-        if not segment.startswith("Symbol:"):
-            continue
-        symbol = segment.split(":", 1)[-1].strip()
-        if symbol:
-            values.append(symbol)
-    return values
-
-
-def _parse_cip_string_value(
-    data: bytes, offset: int, string_type: int
-) -> tuple[Optional[str], int]:
-    if offset < 0 or offset >= len(data):
-        return None, 0
-    if string_type == CIP_SHORT_STRING_TYPE:
-        if offset + 1 > len(data):
-            return None, 0
-        string_len = data[offset]
-        start = offset + 1
-        end = start + string_len
-        if end > len(data):
-            return None, max(1, len(data) - offset)
-        value = data[start:end].decode("latin-1", errors="ignore")
-        cleaned = _clean_value(value, allow_spaces=False, max_len=96)
-        return cleaned, 1 + string_len
-
-    if string_type == CIP_STRING_TYPE:
-        if offset + 2 > len(data):
-            return None, 0
-        string_len = int.from_bytes(data[offset : offset + 2], "little")
-        start = offset + 2
-        end = start + string_len
-        if end > len(data):
-            return None, max(2, len(data) - offset)
-        value = data[start:end].decode("latin-1", errors="ignore")
-        cleaned = _clean_value(value, allow_spaces=False, max_len=96)
-        return cleaned, 2 + string_len
-
-    if string_type == CIP_STRING2_TYPE:
-        if offset + 2 > len(data):
-            return None, 0
-        string_len = int.from_bytes(data[offset : offset + 2], "little") * 2
-        start = offset + 2
-        end = start + string_len
-        if end > len(data):
-            return None, max(2, len(data) - offset)
-        value = data[start:end].decode("utf-16le", errors="ignore")
-        cleaned = _clean_value(value, allow_spaces=False, max_len=96)
-        return cleaned, 2 + string_len
-
-    if string_type == CIP_STRINGN_TYPE:
-        if offset + 4 > len(data):
-            return None, 0
-        char_size = int.from_bytes(data[offset : offset + 2], "little") * 2
-        char_count = int.from_bytes(data[offset + 2 : offset + 4], "little")
-        if char_size not in {1, 2, 4}:
-            return None, 4
-        string_len = char_count * char_size
-        start = offset + 4
-        end = start + string_len
-        if end > len(data):
-            return None, max(4, len(data) - offset)
-        if char_size == 1:
-            value = data[start:end].decode("latin-1", errors="ignore")
-        elif char_size == 2:
-            value = data[start:end].decode("utf-16le", errors="ignore")
-        else:
-            value = data[start:end].decode("utf-32le", errors="ignore")
-        cleaned = _clean_value(value, allow_spaces=False, max_len=96)
-        return cleaned, 4 + string_len
-
-    return None, 0
-
-
-def _extract_cip_stringi_usernames(data: bytes) -> list[str]:
-    if len(data) < 8:
-        return []
-    candidates: set[str] = set()
-    max_start = min(96, len(data) - 8)
-    for start in range(max_start + 1):
-        num_entries = data[start]
-        if num_entries <= 0 or num_entries > 4:
-            continue
-        idx = start + 1
-        parsed_any = False
-        valid_layout = True
-        for _ in range(num_entries):
-            if idx + 6 > len(data):
-                valid_layout = False
-                break
-            lang = data[idx : idx + 3]
-            if any(ch < 0x20 or ch > 0x7E for ch in lang):
-                valid_layout = False
-                break
-            idx += 3
-            string_type = data[idx]
-            idx += 1
-            if string_type not in CIP_STRING_TYPES:
-                valid_layout = False
-                break
-            idx += 2  # charset
-            value, consumed = _parse_cip_string_value(data, idx, string_type)
-            if consumed <= 0:
-                valid_layout = False
-                break
-            idx += consumed
-            if value and _is_likely_username(value):
-                candidates.add(value)
-                parsed_any = True
-        if valid_layout and parsed_any:
-            continue
-    return sorted(candidates)[:6]
-
-
-def _extract_cip_length_prefixed_usernames(data: bytes) -> list[str]:
-    candidates: set[str] = set()
-    if len(data) >= 2:
-        size8 = data[0]
-        if 3 <= size8 <= 64 and 1 + size8 <= len(data):
-            raw = data[1 : 1 + size8]
-            for encoding in ("ascii", "utf-8", "utf-16le"):
-                try:
-                    text = raw.decode(encoding, errors="ignore")
-                except Exception:
-                    continue
-                cleaned = _clean_value(text, allow_spaces=False, max_len=96)
-                if cleaned and _is_likely_username(cleaned):
-                    candidates.add(cleaned)
-    if len(data) >= 4:
-        size16 = int.from_bytes(data[0:2], "little")
-        if 3 <= size16 <= 64 and 2 + size16 <= len(data):
-            raw = data[2 : 2 + size16]
-            for encoding in ("ascii", "utf-8", "utf-16le"):
-                try:
-                    text = raw.decode(encoding, errors="ignore")
-                except Exception:
-                    continue
-                cleaned = _clean_value(text, allow_spaces=False, max_len=96)
-                if cleaned and _is_likely_username(cleaned):
-                    candidates.add(cleaned)
-    return sorted(candidates)[:6]
-
-
-def _extract_cip_service_0x37_usernames(
-    path_str: str, cip_data: bytes
-) -> list[tuple[str, str]]:
-    source_rank = {
-        "path-symbol": 0,
-        "stringi": 1,
-        "kv": 2,
-        "prompt": 3,
-        "xml": 4,
-        "length-prefixed": 5,
-    }
-    language_tags = {
-        "eng",
-        "deu",
-        "fra",
-        "spa",
-        "ita",
-        "jpn",
-        "kor",
-        "zho",
-        "rus",
-        "por",
-    }
-    candidates: dict[str, set[str]] = {}
-
-    def _add(candidate: str, source: str) -> None:
-        cleaned = _clean_value(candidate, allow_spaces=False, max_len=96)
-        if not cleaned or not _is_likely_username(cleaned):
-            return
-        if len(cleaned) < 4:
-            return
-        if cleaned.lower() in language_tags:
-            return
-        candidates.setdefault(cleaned, set()).add(source)
-
-    for symbol in _extract_path_symbols(path_str):
-        _add(symbol, "path-symbol")
-
-    normalized = _normalize_printable(cip_data)
-    if normalized:
-        for _kind, user, _secret, _evidence in _extract_kv_creds(normalized):
-            if user:
-                _add(user, "kv")
-        for _kind, user, _secret, _evidence in _extract_prompt_creds(normalized):
-            if user:
-                _add(user, "prompt")
-        for _kind, user, _secret, _evidence in _extract_xml_creds(normalized):
-            if user:
-                _add(user, "xml")
-
-    for candidate in _extract_cip_stringi_usernames(cip_data):
-        _add(candidate, "stringi")
-    for candidate in _extract_cip_length_prefixed_usernames(cip_data):
-        _add(candidate, "length-prefixed")
-
-    ordered = sorted(
-        candidates.items(),
-        key=lambda item: (
-            min(source_rank.get(src, 99) for src in item[1]),
-            item[0],
-        ),
-    )
-    results: list[tuple[str, str]] = []
-    for username, sources in ordered[:6]:
-        source_text = ",".join(
-            sorted(sources, key=lambda src: source_rank.get(src, 99))
-        )
-        results.append((username, source_text))
-    return results
-
-
-def _decode_base64_bytes(token: str) -> Optional[bytes]:
-    if not token:
-        return None
-    try:
-        padded = token + ("=" * (-len(token) % 4))
-        return base64.b64decode(padded, validate=False)
-    except Exception:
-        return None
-
-
-def _read_ntlm_secbuf(payload: bytes, base: int, field_offset: int) -> bytes:
-    start = base + field_offset
-    if start + 8 > len(payload):
-        return b""
-    length = int.from_bytes(payload[start : start + 2], "little")
-    data_offset = int.from_bytes(payload[start + 4 : start + 8], "little")
-    if length <= 0:
-        return b""
-    data_start = base + data_offset
-    data_end = data_start + length
-    if data_start < base or data_end > len(payload):
-        return b""
-    return payload[data_start:data_end]
-
-
-def _decode_ntlm_text(
-    data: bytes, *, unicode_text: bool, max_len: int = 96
-) -> Optional[str]:
-    if not data:
-        return None
-    try:
-        text = data.decode("utf-16le" if unicode_text else "latin-1", errors="ignore")
-    except Exception:
-        return None
-    return _clean_value(text, allow_spaces=False, max_len=max_len)
-
-
-def _extract_ntlm_credentials(
-    payload: bytes, source: str
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    cursor = 0
-    while cursor < len(payload):
-        idx = payload.find(NTLM_SIGNATURE, cursor)
-        if idx < 0:
-            break
-        cursor = idx + len(NTLM_SIGNATURE)
-        if idx + 12 > len(payload):
-            continue
-        try:
-            msg_type = int.from_bytes(payload[idx + 8 : idx + 12], "little")
-        except Exception:
-            continue
-        if msg_type != 3:
-            continue
-
-        flags = 0
-        if idx + 64 <= len(payload):
-            flags = int.from_bytes(payload[idx + 60 : idx + 64], "little")
-        is_unicode = bool(flags & NTLM_UNICODE_FLAG)
-
-        lm_resp = _read_ntlm_secbuf(payload, idx, 12)
-        nt_resp = _read_ntlm_secbuf(payload, idx, 20)
-        domain_raw = _read_ntlm_secbuf(payload, idx, 28)
-        user_raw = _read_ntlm_secbuf(payload, idx, 36)
-        workstation_raw = _read_ntlm_secbuf(payload, idx, 44)
-
-        user = _decode_ntlm_text(user_raw, unicode_text=is_unicode, max_len=96)
-        if user and not _is_likely_username(user):
-            user = None
-        domain = _decode_ntlm_text(domain_raw, unicode_text=is_unicode, max_len=96)
-        workstation = _decode_ntlm_text(
-            workstation_raw, unicode_text=is_unicode, max_len=96
-        )
-
-        response_blob = nt_resp or lm_resp
-        response_secret = response_blob.hex()[:128] if response_blob else None
-
-        evidence_parts = [f"{source} NTLM Type3"]
-        if domain:
-            evidence_parts.append(f"domain={domain}")
-        if workstation:
-            evidence_parts.append(f"workstation={workstation}")
-        evidence = " ".join(evidence_parts)
-
-        if user:
-            hits.append(("NTLM Authenticate User", user, None, evidence))
-        if user and response_secret:
-            hits.append(
-                (
-                    "NTLM Challenge Response",
-                    user,
-                    response_secret,
-                    f"{evidence} response={response_secret[:32]}...",
-                )
-            )
+            if match.group(0)[:3].lower() == "pwd" and _PATH_RE.match(secret):  # sudo's log: the working directory
+                continue
+            # Whose it is: the account named last before it, else the next one.
+            at = match.start()
+            near = [account for account in accounts if at - _NEAR < account[0] < at][-1:] or [
+                account for account in accounts if at < account[0] < at + _NEAR][:1]
+            paired.update(account[0] for account in near)
+            hits.append((field_kind, near[0][1] if near else None, secret, " ".join([*(account[2] for account in near), match.group(0)])))
+        hits += [(field_kind, user, None, evidence) for start, user, evidence in accounts if start not in paired]
+        for match in token_re.finditer(text):
+            token = _clean_value(match.group(1), allow_spaces=False, max_len=512)
+            if token and _is_likely_secret(token):
+                hits.append((f"{kind_prefix}{form}Token" + ("" if form else " Field"), None, token, match.group(0)))
     return hits
 
 
-def _http_ntlm_blobs(text: str) -> list[bytes]:
-    """Every NTLMSSP message base64-encoded in an HTTP auth header of a payload,
-    from its signature on. Handles the raw ``NTLM`` scheme and the SPNEGO-wrapped
-    ``Negotiate`` scheme; a Negotiate token carrying Kerberos yields nothing."""
-    blobs: list[bytes] = []
-    for match in HTTP_NTLM_SPNEGO_RE.finditer(text):
-        decoded = _decode_base64_bytes(match.group(1))
-        if not decoded:
+def _worth_reading(text: str) -> bool:
+    text = text.lower()
+    return any(sign in text for sign in _LOGIN_SIGNS) or "pin" in text and _PIN_RE.search(text) is not None
+
+
+def _text_logins(text: str) -> list[Cred]:
+    """Logins written out in the text of a protocol without a reader of its
+    own. Without a password beside it, an account counts only where the text
+    calls it a login or a user."""
+    if not _worth_reading(text):
+        return []
+    found = [*_extract_kv_creds(text), *_extract_xml_creds(text)]
+    found = [hit for hit in found if (hit[2] or "").upper() not in ("YES", "NO")]  # MySQL: "(using password: YES)"
+    if found and _RECOVERED_RE.search(text) and "Password" in text:
+        return [(RECOVERED, *hit[1:]) for hit in found]
+    if any(secret and "Token" not in kind for kind, _user, secret, _evidence in found):
+        return found
+    return [hit for hit in found if hit[2] or hit[3].lower().lstrip('"<').startswith(_LOGIN_WORDS)]
+
+
+def _extract_xml_creds(text: str, *, kind_prefix: str = "") -> list[Cred]:
+    if "</" not in text:
+        return []
+    hits: list[Cred] = []
+    for match in XML_USER_RE.finditer(text):
+        user = _clean_value(match.group(2), allow_spaces=True, max_len=256)
+        if user:
+            hits.append((f"{kind_prefix}XML Credential", user, None, match.group(0)[:180]))
+    for match in XML_SECRET_RE.finditer(text):
+        secret = _clean_value(match.group(2), allow_spaces=False, max_len=512)
+        if not secret:
             continue
-        at = decoded.find(NTLM_SIGNATURE)
-        if at >= 0:
-            blobs.append(decoded[at:])
-    return blobs
+        what = "Credential" if re.fullmatch(PASS_KEY_PATTERN, match.group(1), re.I) else "Token"
+        hits.append((f"{kind_prefix}XML {what}", None, secret, match.group(0)[:180]))
+        for decoded in _decode_base64_variants(secret):
+            hits += [(kind, user, value, f"decoded-base64: {evidence}")
+                     for kind, user, value, evidence in _extract_kv_creds(decoded, kind_prefix=kind_prefix)]
+    return hits
 
 
-def _ntlm_messages(payload: bytes) -> list[dict[str, object]]:
-    """Parse every NTLMSSP message in a payload. Returns dicts with the fields
-    needed to correlate a CHALLENGE (Type 2, server->client) with an
-    AUTHENTICATE (Type 3, client->server) into a crackable NetNTLM hash."""
-    out: list[dict[str, object]] = []
-    cursor = 0
-    while True:
-        idx = payload.find(NTLM_SIGNATURE, cursor)
-        if idx < 0:
-            break
-        cursor = idx + len(NTLM_SIGNATURE)
-        if idx + 12 > len(payload):
+def _mail_content_creds(text: str, head: list[str]) -> list[Cred]:
+    """"user=... password=..." written in a message (SMTP DATA, a POP3 RETR or
+    IMAP FETCH body), not the mail login itself. A body says "Password: has
+    been reset" often enough that a colon-written value must look like a
+    password (a digit or a symbol); usernames count only beside a password."""
+    if not head:
+        return []
+    body = text
+    if _MAIL_BODY_START_RE.match(head[0]):
+        _first, _sep, body = text.partition("\n")
+    elif _MAIL_PROTOCOL_LINE_RE.match(head[0]):
+        return []
+    if "=3D" in body:  # quoted-printable
+        body = quopri.decodestring(body.encode("latin-1", "replace")).decode("latin-1")
+    secrets: list[Cred] = []
+    users: list[Cred] = []
+    for kind, user, secret, evidence in _extract_kv_creds(body, kind_prefix="Mail Body "):
+        if "Token" in kind:
             continue
-        try:
-            msg_type = int.from_bytes(payload[idx + 8 : idx + 12], "little")
-        except Exception:
+        if secret:
+            written_with_equals = "=" in evidence.rpartition(secret)[0][-4:]
+            looks_like_password = len(secret) >= 4 and any(not c.isalpha() for c in secret)
+            if written_with_equals or looks_like_password:
+                secrets.append((kind, user, secret, evidence))
+        elif user:
+            users.append((kind, user, secret, evidence))
+    return secrets + users if secrets else []
+
+
+# A field's last word says what it holds: ctl00$Main$txtPassword, user[password],
+# j_password, UserPass.
+_FIELD_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+_PASSWORD_WORDS = frozenset({"password", "passwd", "passw", "pwd", "passphrase", "passcode", "passwort", "kennwort", "senha",
+                             "contrasena", "wachtwoord"})
+_SHORT_PASSWORD_WORDS = frozenset({"pass", "pw", "pin", "pincode"})  # words of their own: only beside an account
+_ACCOUNT_WORDS = frozenset({"user", "username", "userid", "login", "loginid", "loginname", "email", "account", "accountname",
+                            "uname", "uid", "usr", "principal", "samaccountname", "upn"})
+_NAME_WORDS = frozenset({"name", "id", "u", "log", "mail", "nick", "nickname", "member", "customer"})  # only beside a password
+# "forgot_password=1", "show_password=false": about a password, not one.
+_ABOUT_WORDS = frozenset({"forgot", "forgotten", "reset", "lost", "show", "remember", "has", "hint", "save", "no", "without"})
+_TOKEN_FIELD_RE = re.compile(rf"(?i)(?:.*[^a-z0-9])?{TOKEN_KEY_PATTERN}")
+_THIRD_PARTY_RE = re.compile(r"(?i)(?:partner|external|ext|cm)[_-]")  # an advertising network's number for a visitor
+_COOKIE_ACCOUNTS = frozenset({"user", "username", "userid", "login", "loginid", "email", "account"})
+_COOKIE_SECRETS = frozenset({"token", "usertoken", "ftusertoken", "apikey", "accesstoken", "refreshtoken", "idtoken", "sessionid",
+                             "sessiontoken", "secret", "secretkey", "clientsecret", "privatekey", "sshkey", "bearer", "password",
+                             "passwd", "passcode", "pwd"})
+_JSON_FIELD_RE = re.compile(r'"([^"\\]{1,80})"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
+_FORM_PART_RE = re.compile(r'(?i)content-disposition:\s*form-data;\s*name="([^"\r\n]{1,80})"\r?\n(?:[^\r\n]{1,1000}\r?\n){0,20}\r?\n([^\r\n]{1,512})\r?\n--')
+_LOGIN_BODY = 256 * 1024  # of a request's body read for logins; an upload is no login
+
+
+def _field_kind(name: str) -> str:
+    """What a field holds by its name: "password", "pass" (a word that means
+    one beside an account), "account", "name" (an account beside a password),
+    "token" or nothing of the kind."""
+    words = [word.lower() for word in _FIELD_WORD_RE.findall(name)]
+    if not words:
+        return ""
+    ends = {words[-1], "".join(words[-2:])}
+    if ends & _PASSWORD_WORDS:
+        return "" if _ABOUT_WORDS & set(words) else "password"
+    if ends & _SHORT_PASSWORD_WORDS:
+        return "" if _ABOUT_WORDS & set(words) else "pass"
+    if ends & _ACCOUNT_WORDS:
+        return "account"
+    if _TOKEN_FIELD_RE.fullmatch(name):
+        return "" if _ABOUT_WORDS & set(words) else "token"
+    return "name" if words[-1] in _NAME_WORDS else ""
+
+
+def _logins_in(fields: Iterator[tuple[str, str]] | list[tuple[str, str]], where: str) -> list[Cred]:
+    """The logins and tokens among the named values of a request, account and
+    password of one login together."""
+    kinds: dict[str, list[tuple[str, str]]] = {}
+    for name, value in fields:
+        if value.strip():
+            kinds.setdefault(_field_kind(name), []).append((name.strip(), value.strip()))
+    secrets = kinds.get("password", [])
+    accounts = kinds.get("account", [])
+    if accounts:
+        secrets = secrets + kinds.get("pass", [])
+    elif secrets:
+        accounts = kinds.get("name", [])
+    found: list[Cred] = []
+    for name, value in secrets:
+        shown = [f"{accounts[0][0]}={accounts[0][1]}"] if accounts else []
+        found.append((f"HTTP {where} Credential", accounts[0][1][:128] if accounts else None, value[:256],
+                      "&".join([*shown, f"{name}={value}"])[:240]))
+    if not secrets:
+        found += [(f"HTTP {where} Username", value, None, f"{name}={value}")
+                  for name, value in accounts if _is_likely_username(value) and not _THIRD_PARTY_RE.match(name)]
+    found += [(f"HTTP {where} Token", None, value[:512], f"{name}={value}"[:240])
+              for name, value in kinds.get("token", []) if _is_likely_secret(value) and "://" not in value]
+    return found
+
+
+def _json_fields(text: str) -> Iterator[list[tuple[str, str]]]:
+    """The named values of each object of a JSON document."""
+    try:
+        nodes = [json.loads(text)]
+    except (ValueError, RecursionError):  # cut, or not JSON after all
+        yield _JSON_FIELD_RE.findall(text)
+        return
+    read = 0
+    while nodes and read < 2000:
+        node = nodes.pop()
+        read += 1
+        if isinstance(node, dict):
+            yield [(str(key), str(value)) for key, value in node.items() if isinstance(value, (str, int)) and not isinstance(value, bool)]
+            nodes.extend(value for value in node.values() if isinstance(value, (dict, list)))
+        elif isinstance(node, list):
+            nodes.extend(value for value in node[:1000] if isinstance(value, (dict, list)))
+
+
+def _header_logins(headers: dict[str, str]) -> list[Cred]:
+    """The logons, tokens and account names in the headers of a request."""
+    found: list[Cred] = []
+    for name in ("authorization", "proxy-authorization"):
+        scheme, _, value = headers.get(name, "").strip().partition(" ")
+        value = value.strip()
+        evidence = f"{name.title()}: {scheme} {value}"[:240]
+        kind = scheme.lower()
+        if not value:
             continue
-        if msg_type == 2:
-            # CHALLENGE_MESSAGE: 8-byte ServerChallenge at offset 24.
-            if idx + 32 <= len(payload):
-                out.append(
-                    {"type": 2, "challenge": payload[idx + 24 : idx + 32]}
-                )
-        elif msg_type == 3:
-            flags = 0
-            if idx + 64 <= len(payload):
-                flags = int.from_bytes(payload[idx + 60 : idx + 64], "little")
-            is_unicode = bool(flags & NTLM_UNICODE_FLAG)
-            lm_resp = _read_ntlm_secbuf(payload, idx, 12)
-            nt_resp = _read_ntlm_secbuf(payload, idx, 20)
-            domain = _decode_ntlm_text(
-                _read_ntlm_secbuf(payload, idx, 28), unicode_text=is_unicode, max_len=96
+        if kind == "basic":
+            decoded = _decode_base64(value)
+            if decoded and ":" in decoded:
+                user, _, secret = decoded.partition(":")
+                found.append(("HTTP Basic Auth", user, secret, evidence))
+        elif kind == "digest":
+            match = re.search(r'\busername="([^"]{1,128})"', value)
+            if match:
+                found.append(("HTTP Digest Auth", match.group(1), None, f"{OFFLINE_GUESSABLE} response to the server's challenge; {evidence}"))
+        elif kind == "bearer" and len(value) >= 6:
+            found.append(("HTTP Bearer Token", None, value[:512], evidence))
+        elif _TOKEN_FIELD_RE.fullmatch(scheme) and len(value) >= 6:
+            found.append(("HTTP Token Auth", None, value[:512], evidence))
+    for item in headers.get("cookie", "").split(";"):
+        name, _, value = item.partition("=")
+        name = name.strip()
+        plain = name.lower().replace("-", "").replace("_", "")
+        cleaned = _clean_value(value, allow_spaces=False, max_len=256)
+        if cleaned and plain in _COOKIE_ACCOUNTS and _is_likely_username(cleaned):
+            found.append(("HTTP Cookie Username", cleaned, None, f"Cookie: {name}={value.strip()}"))
+        elif cleaned and plain in _COOKIE_SECRETS:
+            what = "Password" if plain in _PASSWORD_WORDS else "Token"
+            found.append((f"HTTP Cookie {what}", None, cleaned, f"Cookie: {name}={value.strip()}"))
+    found += [("HTTP Header Token", None, value[:512], f"{name.title()}: {value}"[:240]) for name, value in headers.items()
+              if name != "cookie" and _TOKEN_FIELD_RE.fullmatch(name) and _is_likely_secret(value)]
+    return found
+
+
+def _request_logins(request: _Request) -> list[Cred]:
+    """What an HTTP request gives away: logon headers and cookies, and the
+    accounts, passwords and tokens in its URL and body."""
+    message = request.message
+    headers: dict[str, str] = message["headers"]  # type: ignore[assignment]
+    params: list[tuple[str, str]] = message["params"]  # type: ignore[assignment]
+    found = _header_logins(headers) + _logins_in(params, "URL")
+    # A bot's check-in names the account it runs under: guid=ADMINISTRATOR!HOST!...
+    for name, value in params:
+        pieces = re.split(r"[!|;,]+", value) if not _field_kind(name) else []
+        found += [("HTTP URL Privileged Username", piece, None, f"{name}={value}"[:240])
+                  for piece in pieces if len(pieces) > 1 and piece.lower() in ("admin", "administrator", "root")]
+    body = "".join(request.body)
+    if not body or len(body) > _LOGIN_BODY:
+        return found
+    kind = headers.get("content-type", "").lower()
+    if "multipart" in kind:
+        return found + _logins_in(_FORM_PART_RE.findall(body), "Form")
+    text = body.encode("latin-1", "replace").decode("utf-8", "replace")
+    if "json" in kind or text.lstrip()[:1] in ("{", "["):
+        for fields in _json_fields(text):
+            found += _logins_in(fields, "JSON")
+    elif "xml" in kind or text.lstrip()[:1] == "<":
+        found += _extract_xml_creds(text, kind_prefix="HTTP ")
+    elif "urlencoded" in kind or not kind:
+        found += _logins_in(form_fields(body), "Form")
+    return found
+
+
+def _web_outcome(kind: str, code: Optional[int], challenged: bool) -> str:
+    """How the server answered a login: "failed" or "ok" where HTTP itself
+    says so, else its status ("HTTP 302"), which is no verdict."""
+    if code is None:
+        return ""
+    if kind == "HTTP Basic Auth":
+        if code in (401, 407):
+            return "failed"
+        if challenged and code < 400:
+            return "ok"
+    return f"HTTP {code}"
+
+
+def _http2_gate(_sport: Optional[int], _dport: Optional[int], payload: bytes) -> bool:
+    return b"PRI * HTTP/2.0\r\n" in payload or (b"h2c" in payload and b"HTTP/1.1" in payload)
+
+
+def _http2_logins(path: Path, packets: Optional[list], meta: object) -> Iterator[cred_sources.SourcedHit]:
+    """The logons of HTTP/2 in clear text, gRPC among it, read as those of HTTP/1.1."""
+    from .http2 import read_http2
+
+    for asked in read_http2(path, show_status=False, packets=packets, meta=meta).requests:  # type: ignore[arg-type]
+        params = form_fields(asked.path.partition("?")[2])
+        request = SimpleNamespace(message={"headers": asked.headers, "params": params}, body=[asked.body])
+        for kind, user, secret, evidence in _request_logins(request):  # type: ignore[arg-type]
+            yield cred_sources.SourcedHit(
+                protocol="HTTP/2", kind=kind, user=user, secret=secret, evidence=evidence, src_ip=asked.client, dst_ip=asked.server,
+                dst_port=asked.port, packet_number=asked.packet, ts=asked.first_seen,
+                outcome="failed" if asked.grpc_status == "16" else _web_outcome(kind, asked.status, False),
             )
-            user = _decode_ntlm_text(
-                _read_ntlm_secbuf(payload, idx, 36), unicode_text=is_unicode, max_len=96
-            )
-            out.append(
-                {
-                    "type": 3,
-                    "user": user,
-                    "domain": domain,
-                    "lm_resp": lm_resp,
-                    "nt_resp": nt_resp,
-                }
-            )
-    return out
 
 
-def _build_netntlm_hash(
-    msg3: dict[str, object], challenge: bytes
-) -> Optional[tuple[str, int, str]]:
-    """Build a hashcat-format NetNTLMv1/v2 hash from a Type-3 message and the
-    correlated server challenge. Returns (kind, hashcat_mode, hash_string)."""
-    user = str(msg3.get("user") or "")
-    domain = str(msg3.get("domain") or "")
-    nt_resp = msg3.get("nt_resp") or b""
-    lm_resp = msg3.get("lm_resp") or b""
-    if not user or not isinstance(nt_resp, (bytes, bytearray)) or not nt_resp:
-        return None
-    if not challenge or len(challenge) < 8:
-        return None
-    sc = challenge[:8].hex()
-    if len(nt_resp) > 24:
-        # NetNTLMv2: user::domain:serverchallenge:NTproofstr:blob   (-m 5600)
-        ntproof = nt_resp[:16].hex()
-        blob = nt_resp[16:].hex()
-        h = f"{user}::{domain}:{sc}:{ntproof}:{blob}"
-        return ("NetNTLMv2 Hash", 5600, h)
-    # NetNTLMv1: user::domain:LMresp:NTresp:serverchallenge          (-m 5500)
-    lm = (lm_resp.hex() if isinstance(lm_resp, (bytes, bytearray)) and lm_resp else "0" * 48)
-    h = f"{user}::{domain}:{lm}:{nt_resp.hex()}:{sc}"
-    return ("NetNTLMv1 Hash", 5500, h)
-
-
-def _ports_match(sport: Optional[int], dport: Optional[int], ports: set[int]) -> bool:
-    return (sport in ports) or (dport in ports)
+_SOURCES = (*cred_sources.ANALYZER_SOURCES, cred_sources.AnalyzerSource("HTTP/2", _http2_gate, None, _http2_logins))
 
 
 def _ber_len(data: bytes, off: int) -> tuple[int, int]:
@@ -1239,856 +827,6 @@ def _ber_len(data: bytes, off: int) -> tuple[int, int]:
         return -1, off
     length = int.from_bytes(data[off : off + num], "big")
     return length, off + num
-
-
-def _extract_ldap_simple_bind(
-    payload: bytes,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    """Recover cleartext LDAP simple-bind credentials (the bind DN and password).
-
-    LDAP simple bind sends the password in CLEARTEXT (no TLS) — an immediate
-    credential compromise. Wire (BER): LDAPMessage SEQUENCE { messageID INTEGER,
-    bindRequest [APPLICATION 0] { version INTEGER, name LDAPDN OCTET STRING,
-    authentication [0] simple OCTET STRING } }. The bindRequest tag is 0x60 and
-    the simple-auth choice is context tag 0x80.
-    """
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    cursor = 0
-    while True:
-        idx = payload.find(b"\x60", cursor)  # [APPLICATION 0] bindRequest
-        if idx < 0:
-            break
-        cursor = idx + 1
-        blen, off = _ber_len(payload, idx + 1)
-        if blen <= 0 or off + blen > len(payload):
-            continue
-        end = off + blen
-        # version INTEGER
-        if off >= end or payload[off] != 0x02:
-            continue
-        vlen, voff = _ber_len(payload, off + 1)
-        if vlen <= 0:
-            continue
-        off = voff + vlen
-        # name LDAPDN OCTET STRING
-        if off >= end or payload[off] != 0x04:
-            continue
-        nlen, noff = _ber_len(payload, off + 1)
-        if nlen < 0 or noff + nlen > end:
-            continue
-        dn = payload[noff : noff + nlen].decode("utf-8", errors="replace").strip()
-        off = noff + nlen
-        # authentication: simple [0] (context-primitive tag 0x80)
-        if off >= end or payload[off] != 0x80:
-            continue
-        plen, poff = _ber_len(payload, off + 1)
-        if plen < 0 or poff + plen > end:
-            continue
-        password = payload[poff : poff + plen].decode("utf-8", errors="replace")
-        # A non-empty DN with a (possibly empty) simple password = cleartext bind.
-        if dn:
-            hits.append(
-                (
-                    "LDAP Simple Bind (cleartext)",
-                    dn,
-                    password if password else None,
-                    f"LDAP bindRequest simple auth, DN={dn[:80]}"
-                    + (" (empty/anonymous password)" if not password else ""),
-                )
-            )
-    return hits
-
-
-def _extract_snmp_community(
-    payload: bytes, sport: Optional[int], dport: Optional[int]
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    """Recover SNMP v1/v2c community strings (cleartext device credentials).
-
-    SNMP message (BER): SEQUENCE { version INTEGER (0=v1, 1=v2c), community
-    OCTET STRING, pdu }. The community string is a cleartext password granting
-    read (or, for SET, write) access to the device.
-    """
-    if not _ports_match(sport, dport, {161, 162}):
-        return []
-    if not payload or payload[0] != 0x30:
-        return []
-    slen, off = _ber_len(payload, 1)
-    if slen <= 0:
-        return []
-    # version INTEGER
-    if off >= len(payload) or payload[off] != 0x02:
-        return []
-    vlen, voff = _ber_len(payload, off + 1)
-    if vlen <= 0 or voff + vlen > len(payload):
-        return []
-    version = int.from_bytes(payload[voff : voff + vlen], "big")
-    if version not in (0, 1):  # v3 (3) uses USM, not a community string
-        return []
-    off = voff + vlen
-    # community OCTET STRING
-    if off >= len(payload) or payload[off] != 0x04:
-        return []
-    clen, coff = _ber_len(payload, off + 1)
-    if clen < 0 or coff + clen > len(payload):
-        return []
-    community = payload[coff : coff + clen].decode("latin-1", errors="replace").strip()
-    if not community or not community.isprintable():
-        return []
-    ver_name = "v1" if version == 0 else "v2c"
-    default_note = (
-        " (DEFAULT community — trivial device access)"
-        if community.lower() in {"public", "private"}
-        else ""
-    )
-    return [
-        (
-            "SNMP Community String",
-            None,
-            community,
-            f"SNMP{ver_name} community={community}{default_note}",
-        )
-    ]
-
-
-def _looks_like_http(
-    text: str, sport: Optional[int], dport: Optional[int], service: str
-) -> bool:
-    if service.startswith("HTTP") or _ports_match(sport, dport, HTTP_PORTS):
-        return True
-    sample = text[:2048].lstrip()
-    if any(sample.startswith(prefix) for prefix in HTTP_METHOD_PREFIXES):
-        return True
-    lowered = sample.lower()
-    if "\r\nhost:" in lowered or "\nhost:" in lowered:
-        return True
-    return False
-
-
-def _head_lines(text: str, lines: Optional[list[str]] = None) -> list[str]:
-    """The first 12 non-blank, stripped lines — shared by the protocol sniffers."""
-    if lines is not None:
-        return lines
-    return [line.strip() for line in text.splitlines() if line.strip()][:12]
-
-
-def _looks_like_ftp(
-    text: str,
-    sport: Optional[int],
-    dport: Optional[int],
-    service: str,
-    lines: Optional[list[str]] = None,
-) -> bool:
-    if service == "FTP" or _ports_match(sport, dport, FTP_PORTS):
-        return True
-    head = _head_lines(text, lines)
-    cmd_hits = sum(1 for line in head if _FTP_CMD_RE.match(line))
-    response_hits = sum(1 for line in head if _NUMERIC_REPLY_RE.match(line))
-    return cmd_hits >= 2 or (cmd_hits >= 1 and response_hits >= 1)
-
-
-def _looks_like_pop3(
-    text: str,
-    sport: Optional[int],
-    dport: Optional[int],
-    service: str,
-    lines: Optional[list[str]] = None,
-) -> bool:
-    if service == "POP3" or _ports_match(sport, dport, POP3_PORTS):
-        return True
-    head = _head_lines(text, lines)
-    cmd_hits = sum(1 for line in head if _POP_CMD_RE.match(line))
-    response_hits = sum(
-        1 for line in head if line.startswith("+OK") or line.startswith("-ERR")
-    )
-    return cmd_hits >= 2 or (cmd_hits >= 1 and response_hits >= 1)
-
-
-def _looks_like_imap(
-    text: str,
-    sport: Optional[int],
-    dport: Optional[int],
-    service: str,
-    lines: Optional[list[str]] = None,
-) -> bool:
-    if service == "IMAP" or _ports_match(sport, dport, IMAP_PORTS):
-        return True
-    return any(_IMAP_CMD_RE.match(line) for line in _head_lines(text, lines))
-
-
-def _looks_like_smtp(
-    text: str,
-    sport: Optional[int],
-    dport: Optional[int],
-    service: str,
-    lines: Optional[list[str]] = None,
-) -> bool:
-    if service == "SMTP" or _ports_match(sport, dport, SMTP_PORTS):
-        return True
-    head = _head_lines(text, lines)
-    cmd_hits = sum(1 for line in head if _SMTP_CMD_RE.match(line))
-    response_hits = sum(1 for line in head if _NUMERIC_REPLY_RE.match(line))
-    return cmd_hits >= 1 and response_hits >= 1
-
-
-def _looks_like_telnet(
-    text: str, sport: Optional[int], dport: Optional[int], service: str
-) -> bool:
-    if service == "Telnet" or _ports_match(sport, dport, TELNET_PORTS):
-        return True
-    lowered = text[:2048].lower()
-    return (
-        "login:" in lowered or "username:" in lowered or "password:" in lowered
-    ) and ("telnet" in lowered or "login:" in lowered)
-
-
-def _looks_like_tftp(
-    payload: bytes, sport: Optional[int], dport: Optional[int], service: str
-) -> bool:
-    if service == "TFTP" or _ports_match(sport, dport, TFTP_PORTS):
-        return True
-    if len(payload) < 2:
-        return False
-    opcode = int.from_bytes(payload[:2], "big")
-    return opcode in {1, 2, 3, 4, 5, 6}
-
-
-def _looks_like_smb_netbios(
-    payload: bytes, sport: Optional[int], dport: Optional[int], service: str
-) -> bool:
-    if service in {"SMB", "NetBIOS"}:
-        return True
-    if _ports_match(sport, dport, SMB_PORTS | NETBIOS_PORTS):
-        return True
-    if payload.startswith(SMB1_MAGIC) or payload.startswith(SMB2_MAGIC):
-        return True
-    return NTLM_SIGNATURE in payload
-
-
-def _extract_http_basic(
-    text: str,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    for regex in (HTTP_BASIC_RE, HTTP_PROXY_BASIC_RE):
-        for match in regex.finditer(text):
-            token = match.group(1)
-            decoded = _decode_base64(token)
-            if decoded and ":" in decoded:
-                user, secret = decoded.split(":", 1)
-                evidence = match.group(0)
-                hits.append(("HTTP Basic Auth", user, secret, evidence))
-            else:
-                hits.append(("HTTP Basic Auth", None, None, match.group(0)))
-    for match in HTTP_BEARER_RE.finditer(text):
-        token = match.group(1)
-        hits.append(("HTTP Bearer Token", None, token, match.group(0)))
-    for match in HTTP_TOKEN_AUTH_RE.finditer(text):
-        token = match.group(1)
-        hits.append(("HTTP Token Auth", None, token, match.group(0)))
-    for match in HTTP_NTLM_RE.finditer(text):
-        token = match.group(1)
-        decoded_bytes = _decode_base64_bytes(token)
-        if decoded_bytes:
-            for item in _extract_ntlm_credentials(decoded_bytes, "HTTP/NTLM"):
-                hits.append(item)
-        else:
-            cleaned = _clean_value(token, allow_spaces=False, max_len=256)
-            if cleaned:
-                hits.append(("HTTP NTLM Token", None, cleaned, match.group(0)))
-    for match in HTTP_DIGEST_USER_RE.finditer(text):
-        user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-        if user:
-            hits.append(("HTTP Digest Auth", user, None, match.group(0)))
-    for match in HTTP_COOKIE_RE.finditer(text):
-        raw_cookie = match.group(1)
-        for item in raw_cookie.split(";"):
-            if "=" not in item:
-                continue
-            key, value = item.split("=", 1)
-            key_l = key.strip().lower().replace("-", "").replace("_", "")
-            cleaned = _clean_value(value, allow_spaces=False, max_len=256)
-            if not cleaned:
-                continue
-            if key_l in {
-                "user",
-                "username",
-                "userid",
-                "login",
-                "loginid",
-                "email",
-                "account",
-            }:
-                hits.append(
-                    (
-                        "HTTP Cookie Credential",
-                        cleaned,
-                        None,
-                        f"Cookie: {key.strip()}={value.strip()}",
-                    )
-                )
-            elif key_l in {
-                "token",
-                "usertoken",
-                "ftusertoken",
-                "apikey",
-                "accesstoken",
-                "refreshtoken",
-                "idtoken",
-                "sessionid",
-                "sessiontoken",
-                "secret",
-                "secretkey",
-                "clientsecret",
-                "privatekey",
-                "sshkey",
-                "bearer",
-                "password",
-                "passwd",
-                "passcode",
-                "pwd",
-            }:
-                hits.append(
-                    (
-                        "HTTP Cookie Credential",
-                        None,
-                        cleaned,
-                        f"Cookie: {key.strip()}={value.strip()}",
-                    )
-                )
-    return hits
-
-
-def _extract_http_query_creds(
-    text: str,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    seen: set[tuple[str, Optional[str], Optional[str], str]] = set()
-    user_keys = {
-        "user",
-        "username",
-        "userid",
-        "login",
-        "loginid",
-        "email",
-        "account",
-        "accountname",
-        "ut",
-        "uid",
-        "uname",
-        "user_name",
-    }
-
-    def _add_hit(
-        kind: str, user: Optional[str], secret: Optional[str], evidence: str
-    ) -> None:
-        item = (kind, user, secret, evidence[:220])
-        if item in seen:
-            return
-        seen.add(item)
-        hits.append(item)
-
-    for _method, raw_uri in HTTP_REQUEST_LINE_RE.findall(text):
-        uri = str(raw_uri or "").strip()
-        if not uri:
-            continue
-        query = ""
-        try:
-            if "://" in uri:
-                query = urlsplit(uri).query
-            else:
-                normalized = uri if uri.startswith("/") else f"/{uri}"
-                query = urlsplit(f"http://local{normalized}").query
-        except Exception:
-            query = ""
-        if not query and "?" in uri:
-            query = uri.split("?", 1)[1]
-        if not query:
-            continue
-
-        for key_raw, value_raw in parse_qsl(query, keep_blank_values=False):
-            key = str(key_raw or "").strip()
-            key_n = key.lower().replace("-", "_")
-            value = unquote_plus(str(value_raw or ""))
-            cleaned = _clean_value(value, allow_spaces=False, max_len=256)
-            if not cleaned:
-                continue
-
-            # Common username-style keys in query strings.
-            if key_n in user_keys:
-                candidate = _VALUE_SPLIT_RE.split(cleaned, maxsplit=1)[0]
-                user = _clean_value(candidate, allow_spaces=False, max_len=96)
-                if user and _is_likely_username(user):
-                    _add_hit("HTTP Query Username", user, None, f"{key}={cleaned}")
-
-            # Privileged account hints embedded in non-standard keys (for example guid=ADMINISTRATOR!HOST!...)
-            for token in _VALUE_SPLIT_RE.split(cleaned):
-                candidate = _clean_value(token, allow_spaces=False, max_len=96)
-                if not candidate:
-                    continue
-                if PRIV_USER_RE.search(candidate) and _is_likely_username(candidate):
-                    _add_hit(
-                        "HTTP Query Privileged Username",
-                        candidate,
-                        None,
-                        f"{key}={cleaned}",
-                    )
-
-    return hits
-
-
-def _extract_http_query_creds_from_uri(
-    uri: str,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    text = str(uri or "").strip()
-    if not text or "?" not in text:
-        return []
-    synthetic = f"GET {text} HTTP/1.1"
-    return _extract_http_query_creds(synthetic)
-
-
-def _extract_http_request_urls(text: str) -> list[str]:
-    urls: list[str] = []
-    hosts = [str(v).strip() for v in HTTP_HOST_RE.findall(text or "") if str(v).strip()]
-    host = hosts[0] if hosts else ""
-    for _method, raw_uri in HTTP_REQUEST_LINE_RE.findall(text or ""):
-        uri = str(raw_uri or "").strip()
-        if not uri:
-            continue
-        if "://" in uri:
-            urls.append(uri)
-            continue
-        normalized = uri if uri.startswith("/") else f"/{uri}"
-        if host:
-            urls.append(f"http://{host}{normalized}")
-        else:
-            urls.append(normalized)
-    return urls
-
-
-def _extract_kv_creds(
-    text: str, *, kind_prefix: str = ""
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    # Usernames must look like usernames and tokens must look like tokens —
-    # otherwise a `userid=` in HTML or a `sessionid:sessionid` in JS is reported
-    # as a credential. Password values are left unvalidated because the explicit
-    # password-style key is itself strong evidence and weak/short passwords are
-    # legitimate findings we must not drop.
-    for match in USER_RE.finditer(text):
-        user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-        if user and _is_likely_username(user):
-            hits.append((f"{kind_prefix}Credential Field", user, None, match.group(0)))
-    for match in PASS_RE.finditer(text):
-        secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
-        if secret:
-            hits.append(
-                (f"{kind_prefix}Credential Field", None, secret, match.group(0))
-            )
-    for match in TOKEN_RE.finditer(text):
-        token = _clean_value(match.group(1), allow_spaces=False, max_len=512)
-        if token and _is_likely_secret(token):
-            hits.append((f"{kind_prefix}Token Field", None, token, match.group(0)))
-
-    for match in URL_USER_RE.finditer(text):
-        user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-        if user and _is_likely_username(user):
-            hits.append((f"{kind_prefix}URL Credential", user, None, match.group(0)))
-    for match in URL_PASS_RE.finditer(text):
-        secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
-        if secret:
-            hits.append((f"{kind_prefix}URL Credential", None, secret, match.group(0)))
-    for match in URL_TOKEN_RE.finditer(text):
-        token = _clean_value(match.group(1), allow_spaces=False, max_len=512)
-        if token and _is_likely_secret(token):
-            hits.append((f"{kind_prefix}URL Token", None, token, match.group(0)))
-
-    for match in JSON_USER_RE.finditer(text):
-        user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-        if user and _is_likely_username(user):
-            hits.append((f"{kind_prefix}JSON Credential", user, None, match.group(0)))
-    for match in JSON_PASS_RE.finditer(text):
-        secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
-        if secret:
-            hits.append((f"{kind_prefix}JSON Credential", None, secret, match.group(0)))
-    for match in JSON_TOKEN_RE.finditer(text):
-        token = _clean_value(match.group(1), allow_spaces=False, max_len=512)
-        if token and _is_likely_secret(token):
-            hits.append((f"{kind_prefix}JSON Token", None, token, match.group(0)))
-    return hits
-
-
-def _extract_mail_auth(
-    lines: list[str],
-    state: Optional[dict[str, object]] = None,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    auth_login_seen = bool(state.get("auth_login_seen")) if state else False
-    awaiting_login = str(state.get("awaiting_login") or "") if state else ""
-    pending_login_user = str(state.get("pending_login_user") or "") if state else ""
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        match = SMTP_AUTH_PLAIN_RE.match(stripped)
-        if match:
-            decoded = _decode_base64(match.group(1))
-            if decoded and "\x00" in decoded:
-                parts = decoded.split("\x00")
-                if len(parts) >= 3:
-                    user = _clean_value(parts[-2], allow_spaces=False, max_len=128)
-                    secret = _clean_value(parts[-1], allow_spaces=False, max_len=256)
-                    if (
-                        user
-                        and secret
-                        and _looks_reasonable_credential(user)
-                        and _looks_reasonable_credential(secret)
-                    ):
-                        hits.append(("SMTP AUTH PLAIN", user, secret, stripped))
-                else:
-                    hits.append(("SMTP AUTH PLAIN", None, None, stripped))
-            else:
-                hits.append(("SMTP AUTH PLAIN", None, None, stripped))
-            continue
-
-        match = SMTP_AUTH_LOGIN_RE.match(stripped)
-        if match:
-            auth_login_seen = True
-            awaiting_login = "username"
-            pending_login_user = ""
-            token = match.group(1)
-            if token:
-                decoded = _decode_base64(token)
-                cleaned = _clean_value(decoded or "", allow_spaces=False, max_len=256)
-                if cleaned:
-                    if awaiting_login == "username" and _is_likely_username(cleaned):
-                        pending_login_user = cleaned
-                        awaiting_login = "password"
-                        hits.append(
-                            ("SMTP AUTH LOGIN Username", cleaned, None, stripped)
-                        )
-                    elif awaiting_login == "password" and _looks_reasonable_credential(
-                        cleaned
-                    ):
-                        hits.append(
-                            (
-                                "SMTP AUTH LOGIN Password",
-                                pending_login_user or None,
-                                cleaned,
-                                stripped,
-                            )
-                        )
-                        auth_login_seen = False
-                        pending_login_user = ""
-                        awaiting_login = ""
-            continue
-
-        if auth_login_seen:
-            if stripped.startswith("334 "):
-                challenge = stripped[4:].strip()
-                decoded_challenge = (_decode_base64(challenge) or "").lower()
-                if "username" in decoded_challenge:
-                    awaiting_login = "username"
-                elif "password" in decoded_challenge:
-                    awaiting_login = "password"
-                continue
-            if _NUMERIC_CODE_RE.match(stripped):
-                if stripped.startswith(("235", "535", "454", "530")):
-                    auth_login_seen = False
-                    awaiting_login = ""
-                    pending_login_user = ""
-                continue
-            token = stripped
-            if awaiting_login in {"username", "password"} and _BASE64_8_RE.fullmatch(token):
-                decoded = _decode_base64(token)
-                cleaned = _clean_value(decoded or "", allow_spaces=False, max_len=256)
-                if cleaned:
-                    if awaiting_login == "username" and _is_likely_username(cleaned):
-                        pending_login_user = cleaned
-                        awaiting_login = "password"
-                        hits.append(
-                            ("SMTP AUTH LOGIN Username", cleaned, None, stripped)
-                        )
-                    elif awaiting_login == "password":
-                        if _looks_reasonable_credential(cleaned):
-                            hits.append(
-                                (
-                                    "SMTP AUTH LOGIN Password",
-                                    pending_login_user or None,
-                                    cleaned,
-                                    stripped,
-                                )
-                            )
-                            auth_login_seen = False
-                            pending_login_user = ""
-                            awaiting_login = ""
-            if stripped.upper().startswith(
-                ("MAIL FROM", "RCPT TO", "DATA", "RSET", "QUIT")
-            ):
-                auth_login_seen = False
-                awaiting_login = ""
-                pending_login_user = ""
-    if state is not None:
-        state["auth_login_seen"] = auth_login_seen
-        state["awaiting_login"] = awaiting_login
-        state["pending_login_user"] = pending_login_user
-    return hits
-
-
-def _extract_line_creds(
-    text: str,
-    *,
-    looks_ftp: bool,
-    looks_pop3: bool,
-    looks_imap: bool,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if looks_ftp:
-        for match in FTP_USER_RE.finditer(text):
-            user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-            if user:
-                hits.append(("FTP USER", user, None, match.group(0).strip()))
-        for match in FTP_PASS_RE.finditer(text):
-            secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
-            if secret:
-                hits.append(("FTP PASS", None, secret, match.group(0).strip()))
-    if looks_pop3:
-        for match in POP_USER_RE.finditer(text):
-            user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-            if user:
-                hits.append(("POP3 USER", user, None, match.group(0).strip()))
-        for match in POP_PASS_RE.finditer(text):
-            secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
-            if secret:
-                hits.append(("POP3 PASS", None, secret, match.group(0).strip()))
-    if looks_imap:
-        for line in lines:
-            imap_login = IMAP_LOGIN_RE.match(line)
-            if not imap_login:
-                continue
-            user = _clean_value(
-                imap_login.group(1).strip('"'), allow_spaces=False, max_len=128
-            )
-            secret = _clean_value(
-                imap_login.group(2).strip('"'), allow_spaces=False, max_len=256
-            )
-            hits.append(("IMAP LOGIN", user, secret, line))
-    return hits
-
-
-def _extract_telnet_creds(
-    text: str,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    for match in _TELNET_USER_RE.finditer(text):
-        user = _clean_value(match.group(1), allow_spaces=False, max_len=96)
-        if user and _is_likely_username(user):
-            hits.append(("TELNET Username", user, None, match.group(0).strip()))
-    for match in _TELNET_PASS_RE.finditer(text):
-        secret = _clean_value(match.group(1), allow_spaces=False, max_len=160)
-        if secret:
-            hits.append(("TELNET Password", None, secret, match.group(0).strip()))
-    for item in _extract_kv_creds(text, kind_prefix="TELNET "):
-        hits.append(item)
-    for item in _extract_prompt_creds(text, kind_prefix="TELNET "):
-        hits.append(item)
-    return hits
-
-
-def _extract_tftp_creds(
-    payload: bytes,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    if len(payload) < 2:
-        return hits
-    opcode = int.from_bytes(payload[:2], "big")
-    if opcode not in {1, 2, 6}:
-        return hits
-
-    data = payload[2:]
-    parts = data.split(b"\x00")
-    if len(parts) < 2:
-        return hits
-    filename = (
-        _clean_value(
-            parts[0].decode("latin-1", errors="ignore"), allow_spaces=False, max_len=256
-        )
-        or ""
-    )
-    mode = (
-        _clean_value(
-            parts[1].decode("latin-1", errors="ignore"), allow_spaces=False, max_len=64
-        )
-        or ""
-    )
-
-    request_type = "RRQ" if opcode == 1 else "WRQ" if opcode == 2 else "OACK"
-    if filename:
-        filename_context = f"filename={filename} mode={mode or '-'}"
-        for kind, user, secret, evidence in _extract_kv_creds(
-            filename, kind_prefix="TFTP "
-        ):
-            hits.append(
-                (kind, user, secret, f"{request_type} {filename_context} {evidence}")
-            )
-        for kind, user, secret, evidence in _extract_prompt_creds(
-            filename, kind_prefix="TFTP "
-        ):
-            hits.append(
-                (kind, user, secret, f"{request_type} {filename_context} {evidence}")
-            )
-
-    # Parse options (RFC 2347 style key/value string pairs).
-    if len(parts) > 3:
-        for idx in range(2, len(parts) - 1, 2):
-            key = _clean_value(
-                parts[idx].decode("latin-1", errors="ignore"),
-                allow_spaces=False,
-                max_len=64,
-            )
-            value = _clean_value(
-                parts[idx + 1].decode("latin-1", errors="ignore"),
-                allow_spaces=False,
-                max_len=256,
-            )
-            if not key or not value:
-                continue
-            key_n = key.lower().replace("-", "").replace("_", "")
-            if key_n in {
-                "user",
-                "username",
-                "userid",
-                "login",
-                "account",
-                "accountname",
-            } and _is_likely_username(value):
-                hits.append(
-                    (
-                        "TFTP Username Option",
-                        value,
-                        None,
-                        f"{request_type} option {key}={value}",
-                    )
-                )
-            elif key_n in {
-                "pass",
-                "password",
-                "passwd",
-                "pwd",
-                "token",
-                "secret",
-                "apikey",
-                "accesstoken",
-                "refreshtoken",
-            }:
-                hits.append(
-                    (
-                        "TFTP Secret Option",
-                        None,
-                        value,
-                        f"{request_type} option {key}={value}",
-                    )
-                )
-    return hits
-
-
-def _extract_smb_netbios_ntlm_creds(
-    payload: bytes,
-    text: str,
-    sport: Optional[int],
-    dport: Optional[int],
-    service: str,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    source = (
-        "SMB"
-        if _ports_match(sport, dport, SMB_PORTS) or service == "SMB"
-        else "NetBIOS"
-    )
-
-    if NTLM_SIGNATURE in payload:
-        for item in _extract_ntlm_credentials(payload, f"{source}/NTLM"):
-            hits.append(item)
-
-    lowered = text.lower()
-    if any(
-        token in lowered
-        for token in ("user=", "username=", "password=", "token=", "ntlmssp")
-    ):
-        for item in _extract_kv_creds(text, kind_prefix=f"{source} "):
-            hits.append(item)
-        for item in _extract_prompt_creds(text, kind_prefix=f"{source} "):
-            hits.append(item)
-    return hits
-
-
-def _extract_prompt_creds(
-    text: str, *, kind_prefix: str = ""
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    for match in PROMPT_USER_RE.finditer(text):
-        user = _clean_value(match.group(1), allow_spaces=False, max_len=128)
-        if user and _is_likely_username(user):
-            hits.append(
-                (
-                    f"{kind_prefix}Prompt Credential",
-                    user,
-                    None,
-                    _build_context(text, user),
-                )
-            )
-    for match in PROMPT_SECRET_RE.finditer(text):
-        secret = _clean_value(match.group(1), allow_spaces=False, max_len=256)
-        if secret:
-            if _looks_like_prompt_label_secret(secret):
-                continue
-            hits.append(
-                (
-                    f"{kind_prefix}Prompt Credential",
-                    None,
-                    secret,
-                    _build_context(text, secret),
-                )
-            )
-    return hits
-
-
-def _extract_xml_creds(
-    text: str, *, kind_prefix: str = ""
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    for match in XML_USER_RE.finditer(text):
-        user = _clean_value(match.group(2), allow_spaces=True, max_len=256)
-        if user:
-            hits.append(
-                (f"{kind_prefix}XML Credential", user, None, match.group(0)[:180])
-            )
-    for match in XML_SECRET_RE.finditer(text):
-        secret_raw = _clean_value(match.group(1), allow_spaces=False, max_len=512)
-        if not secret_raw:
-            continue
-        hits.append(
-            (f"{kind_prefix}XML Credential", None, secret_raw, match.group(0)[:180])
-        )
-        for decoded in _decode_base64_variants(secret_raw):
-            for _kind, user, secret, evidence in _extract_kv_creds(
-                decoded, kind_prefix=kind_prefix
-            ):
-                hits.append((_kind, user, secret, f"decoded-base64: {evidence}"))
-            for _kind, user, secret, evidence in _extract_prompt_creds(
-                decoded, kind_prefix=kind_prefix
-            ):
-                hits.append((_kind, user, secret, f"decoded-base64: {evidence}"))
-    return hits
-
-
-def _normalize_printable(value: bytes | str, max_len: int = 240) -> str:
-    if isinstance(value, bytes):
-        text = decode_payload(value, encoding="latin-1")
-    else:
-        text = value
-    cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
-    normalized = " ".join(cleaned.split())
-    return normalized[:max_len]
 
 
 def _tokenize_identifier(value: str) -> list[str]:
@@ -2114,274 +852,365 @@ def _classify_ot_tag(tag_name: str) -> Optional[str]:
     return None
 
 
-def _clean_value_candidate(value: str) -> Optional[str]:
-    candidate = value.strip().strip("\"'").strip()
-    if not candidate:
+# --- SNMP ----------------------------------------------------------------------
+_SNMP_ANSWER = 0xA2
+_SNMP_VERSIONS = {0: "SNMPv1", 1: "SNMPv2c"}
+
+
+def _snmp_community(payload: bytes) -> Optional[tuple[str, str, int]]:
+    """(version, community, PDU tag) of an SNMPv1 or v2c message: SEQUENCE {
+    version INTEGER, community OCTET STRING, pdu }. The community is the
+    password to the device, and every message carries it."""
+    if payload[:1] != b"\x30":
         return None
-    return candidate[:96]
+    size, at = _ber_len(payload, 1)
+    if size <= 0 or payload[at : at + 1] != b"\x02":
+        return None
+    size, start = _ber_len(payload, at + 1)
+    if size <= 0 or start + size >= len(payload):
+        return None
+    version = _SNMP_VERSIONS.get(int.from_bytes(payload[start : start + size], "big"))
+    at = start + size
+    if version is None or payload[at : at + 1] != b"\x04":
+        return None
+    size, start = _ber_len(payload, at + 1)
+    if size < 0 or start + size >= len(payload):
+        return None
+    community = payload[start : start + size].decode("latin-1").strip()
+    if not community or not community.isprintable():
+        return None
+    return version, community, payload[start + size]
 
 
-def _extract_ot_value_hint(service_code: int, payload: bytes) -> Optional[str]:
-    data = payload
-    if service_code == 0x4C and len(data) > 4:
-        data = data[4:]
-    elif service_code == 0x4E and len(data) > 8:
-        data = data[8:]
-    elif service_code == 0x4F and len(data) > 2:
-        data = data[2:]
+# --- EtherNet/IP ---------------------------------------------------------------
+def _cip_tag_logon(payload: bytes) -> list[Cred]:
+    """A value written to a controller tag that is named for an account or a
+    password (HMI logins are often built so)."""
+    found: list[Cred] = []
+    for request in requests_in(payload):
+        role = _classify_ot_tag(request.path.tag) if request.service in TAG_WRITES else ""
+        value = _written_text(request.data) if role else None
+        if value:
+            account, secret = (value, None) if role == "user" else (None, value)
+            found.append(("CIP Credential Tag", account, secret, f"written to the tag {request.path.tag}"))
+    return found
 
-    normalized = _normalize_printable(data)
-    if normalized:
-        for _kind, user, secret, _evidence in _extract_kv_creds(normalized):
-            candidate = _clean_value_candidate(secret or user or "")
-            if candidate:
-                return candidate
-        for _kind, user, secret, _evidence in _extract_prompt_creds(normalized):
-            candidate = _clean_value_candidate(secret or user or "")
-            if candidate:
-                return candidate
-        for _kind, user, secret, _evidence in _extract_xml_creds(normalized):
-            candidate = _clean_value_candidate(secret or user or "")
-            if candidate:
-                return candidate
 
-    for variant in _decode_bytes_variants(data[:160]):
-        for _kind, user, secret, _evidence in _extract_kv_creds(variant):
-            candidate = _clean_value_candidate(secret or user or "")
-            if candidate:
-                return candidate
-
+def _written_text(data: bytes) -> Optional[str]:
+    """The first word in the data of a tag write."""
     for match in OT_VALUE_TOKEN_BYTES_RE.finditer(data[:160]):
-        token = match.group(0).decode("ascii", errors="ignore")
-        candidate = _clean_value_candidate(token)
-        if not candidate:
-            continue
-        if candidate.lower() in OT_DROP_TOKENS:
-            continue
-        return candidate
+        word = match.group(0).decode("ascii").strip("\"'")
+        if word and word.lower() not in OT_DROP_TOKENS:
+            return word
     return None
 
 
-def _is_ot_port(sport: Optional[int], dport: Optional[int]) -> bool:
-    ports = {CIP_TCP_PORT, CIP_UDP_PORT, CIP_SECURITY_PORT}
-    return (sport in ports) or (dport in ports)
+# --- mail and FTP sessions -----------------------------------------------------
+_RESULTS = {True: "ok", False: "failed", None: ""}
+_ANONYMOUS = {"anonymous", "ftp"}  # FTP's guests: what they give as a password is none
 
 
-def _extract_cip_credential_hits(
-    payload: bytes,
-    transport: str,
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    if _parse_cip_message is None:
-        return []
-
-    try:
-        (
-            service,
-            service_name,
-            is_request,
-            _general_status,
-            _status_text,
-            class_id,
-            _instance_id,
-            _attribute_id,
-            path_str,
-            cip_data,
-        ) = _parse_cip_message(payload)
-    except Exception:
-        return []
-
-    if service is None:
-        return []
-    if service_name is None and class_id is None and not path_str:
-        return []
-
-    service_code = service & 0x7F
-    label = (
-        service_name
-        or CIP_SERVICE_NAMES.get(service_code)
-        or f"Service 0x{service_code:02x}"
-    )
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-
-    path_is_msg_router = "Class:2" in path_str if path_str else False
-    if (
-        bool(is_request)
-        and service_code == 0x37
-        and (class_id == 0x02 or path_is_msg_router)
-    ):
-        for username_candidate, source in _extract_cip_service_0x37_usernames(
-            path_str, cip_data
-        ):
-            detail_parts = [
-                f"{transport} {label}",
-                f"username={username_candidate}",
-                f"source={source}",
-            ]
-            if class_id is not None:
-                detail_parts.append(f"class={class_id}")
-            if path_str:
-                detail_parts.append(
-                    f"path={_normalize_printable(path_str, max_len=120)}"
-                )
-            hits.append(
-                (
-                    "CIP Service 0x37 Username",
-                    username_candidate,
-                    None,
-                    " ".join(detail_parts),
-                )
-            )
-
-    tag_name = _extract_symbol(path_str) if _extract_symbol is not None else None
-    tag_role = _classify_ot_tag(tag_name or "")
-    is_write = bool(is_request) and service_code in OT_WRITE_SERVICE_CODES
-    if bool(is_request) and tag_name and tag_role:
-        value_hint = _extract_ot_value_hint(service_code, cip_data)
-        username: Optional[str] = None
-        secret: Optional[str] = None
-        if tag_role == "user":
-            username = value_hint or tag_name
-        else:
-            secret = value_hint or tag_name
-        evidence_parts = [f"{transport} {label}", f"tag={tag_name}"]
-        if value_hint:
-            evidence_parts.append(f"value={value_hint}")
-        hits.append(("CIP Credential Tag", username, secret, " ".join(evidence_parts)))
-
-    if bool(is_request) and class_id in CIP_SECURITY_CLASS_IDS and is_write:
-        detail = f"{transport} {label} class={class_id}"
-        if path_str:
-            detail = f"{detail} path={_normalize_printable(path_str, max_len=120)}"
-        value_hint = _extract_ot_value_hint(service_code, cip_data)
-        username_hint: Optional[str] = None
-        secret_hint: Optional[str] = None
-        if value_hint:
-            if _is_likely_secret(value_hint):
-                secret_hint = value_hint
-            elif _is_likely_username(value_hint):
-                username_hint = value_hint
-            else:
-                secret_hint = value_hint
-        if value_hint:
-            detail = f"{detail} value={value_hint}"
-        hits.append(
-            ("CIP Security Credential Operation", username_hint, secret_hint, detail)
-        )
-        for username_candidate in _extract_ot_username_candidates(cip_data):
-            hits.append(
-                (
-                    "CIP Security Username Candidate",
-                    username_candidate,
-                    None,
-                    f"{transport} {label} class={class_id} candidate={username_candidate}",
-                )
-            )
-
-    if tag_role or class_id in CIP_SECURITY_CLASS_IDS:
-        normalized = _normalize_printable(cip_data)
-        if normalized:
-            for kind, user, secret, evidence in _extract_kv_creds(normalized):
-                hits.append(
-                    (f"{transport} {kind}", user, secret, f"{label} {evidence}")
-                )
-            for kind, user, secret, evidence in _extract_prompt_creds(normalized):
-                hits.append(
-                    (f"{transport} {kind}", user, secret, f"{label} {evidence}")
-                )
-            for kind, user, secret, evidence in _extract_xml_creds(normalized):
-                hits.append(
-                    (f"{transport} {kind}", user, secret, f"{label} {evidence}")
-                )
-
-    return hits
+def _mail_logon(protocol: str, login: MailLogin) -> Optional[Cred]:
+    """What a mail login gives away, by its mechanism."""
+    kind = f"{protocol} {login.mechanism}"
+    said = f"{login.mechanism}: {login.reply or 'its answer is not in the capture'}"
+    mechanism = login.mechanism.rpartition(" ")[2]
+    if mechanism == "NTLM":
+        return None  # read with the NTLM logons of all protocols
+    if mechanism == "CRAM-MD5":
+        if not login.challenge:
+            return (f"{kind} User", login.user, None, said)
+        encoded = (base64.b64encode(part.encode("utf-8", "replace")).decode() for part in (login.challenge, f"{login.user} {login.secret}"))
+        return (f"{kind} Hash", login.user, "$cram_md5$" + "$".join(encoded), "offline-crackable: hashcat -m 10200")
+    if mechanism == "APOP":
+        if not login.challenge:
+            return (f"{kind} User", login.user, None, said)
+        return (f"{kind} Hash", login.user, f"{login.secret}:{login.challenge}", "offline-crackable: hashcat -m 20")
+    if mechanism in ("XOAUTH2", "OAUTHBEARER"):
+        return (f"{kind} Token", login.user, login.secret, said)
+    return (kind, login.user or None, login.secret or None, said)
 
 
-def _extract_ot_protocol_creds(
-    payload: bytes,
-    sport: Optional[int],
-    dport: Optional[int],
-) -> list[tuple[str, Optional[str], Optional[str], str]]:
-    if not payload:
-        return []
-
-    hits: list[tuple[str, Optional[str], Optional[str], str]] = []
-    on_ot_port = _is_ot_port(sport, dport)
-    enip_parsed = False
-
-    if _parse_enip_details is not None and (on_ot_port or len(payload) >= 24):
-        try:
-            enip = _parse_enip_details(payload)
-            command = enip.get("command")
-            command_name = enip.get("command_name")
-            if isinstance(command, int) and (command_name or command in ENIP_COMMANDS):
-                enip_parsed = True
-                cip_payload = enip.get("cip_payload")
-                if isinstance(cip_payload, (bytes, bytearray)):
-                    hits.extend(
-                        _extract_cip_credential_hits(bytes(cip_payload), "ENIP/CIP")
-                    )
-        except Exception:
-            pass
-
-    if on_ot_port and not enip_parsed:
-        hits.extend(_extract_cip_credential_hits(payload, "CIP"))
-
-    return hits
+# --- what the hits amount to -----------------------------------------------------
+def credential_material(hit: object) -> str:
+    """What a credential hit gives away: ``offline-guessable`` (a hash or
+    challenge response), ``cleartext`` (the password), ``session token`` (it
+    stands for a login that was made), or ``account name``."""
+    kind, evidence = str(getattr(hit, "kind", "")), str(getattr(hit, "evidence", "") or "")
+    if ("hashcat -m" in evidence or "Hash" in kind or "challenge response" in kind.lower()
+            or OFFLINE_GUESSABLE in evidence):
+        return "offline-guessable"
+    if not getattr(hit, "secret", None):
+        return "account name"
+    return "session token" if "Token" in kind or "Key" in kind else "cleartext"
 
 
-def credential_severity(summary: "CredentialSummary") -> Optional[str]:
-    """The one severity `--creds`, `--threats` and `--overview` grade a
-    capture's credential exposure by, so the three reports agree.
+@dataclass
+class Login:
+    """What one host logged on with at one server: account and secret, also
+    where the session sent them apart."""
 
-    Report vocabulary -- ``"critical"`` (a cleartext secret or offline-guessable
-    exchange for a privileged account, or sent to a public destination),
-    ``"high"`` (an active credential attack: brute force, spray or stuffing;
-    or a cleartext secret the server accepted),
-    ``"medium"`` (cleartext secrets, crackable hashes, or reuse, with no
-    privileged/external angle), ``"low"`` (only account names, no credential
-    with them) or ``None`` (nothing). A bare account name with no secret
-    anywhere (an RDP cookie, an SNMPv3 user) does not make the verdict
-    critical; but an FTP or Telnet USER and its PASS are separate hits, so a
-    privileged account name counts when a secret rode the same flow or account.
-    `--threats` maps medium->warning and low->info."""
-    priv = [row for row in (summary.privileged_exposures or []) if isinstance(row, dict)]
-    ext = [row for row in (summary.external_exposures or []) if isinstance(row, dict)]
+    account: str
+    secret: str
+    material: str  # as credential_material() names it
+    protocol: str
+    client: str
+    server: str
+    port: Optional[int]
+    kind: str  # of its first hit
+    evidence: str
+    count: int = 0
+    packets: set[int] = field(default_factory=set)
+    first: Optional[float] = None
+    # How the server answered -> how often: "ok", "failed", "HTTP <code>", or
+    # empty when no reply said.
+    outcomes: Counter[str] = field(default_factory=Counter)
 
-    secret_flows: set[tuple[object, object]] = set()
-    secret_users: set[str] = set()
-    any_secret = False
-    for hit in summary.hits:
-        evidence = str(hit.evidence or "")
-        if (
-            hit.secret
-            or "hashcat -m" in evidence
-            or str(hit.kind or "").endswith("Hash")
-            or OFFLINE_GUESSABLE in evidence
-        ):
-            any_secret = True
-            secret_flows.add((hit.src_ip, hit.dst_ip))
-            if hit.username:
-                secret_users.add(str(hit.username).lower())
+    @property
+    def accepted(self) -> bool:
+        return bool(self.outcomes.get("ok"))
 
-    def _is_material(row: dict) -> bool:
-        if str(row.get("material", "cleartext")) != "account name":
-            return True
-        if str(row.get("user", "")).lower() in secret_users:
-            return True
-        return (row.get("src"), row.get("dst")) in secret_flows
+    @property
+    def refused(self) -> bool:
+        return set(self.outcomes) == {"failed"}
 
-    if any(_is_material(row) for row in priv + ext):
-        return "critical"
-    if summary.auth_abuse_sequences:
-        return "high"
-    # A cleartext secret the server accepted is a live password, not a guess.
-    if any(hit.secret and getattr(hit, "outcome", "") == "ok" for hit in summary.hits):
-        return "high"
-    if summary.replay_candidates or summary.token_fanout or any_secret:
-        return "medium"
-    if summary.matches:
-        return "low"
-    return None
+
+def logins_of(hits: Iterable[CredentialHit]) -> list[Login]:
+    """Who logged on where, and with what. The same credential sent again is
+    one login; an account named without a secret is listed only where none
+    was seen for it between the two hosts."""
+    found: dict[tuple, Login] = {}
+    named: dict[tuple, str] = {}  # connection -> the account it named last
+    bare: dict[tuple, CredentialHit] = {}
+    for hit in sorted(hits, key=lambda hit: hit.packet_number):
+        user, secret = (hit.username or "").strip(), (hit.secret or "").strip()
+        material = credential_material(hit)
+        flow = (hit.src_ip, hit.src_port, hit.dst_ip, hit.dst_port)
+        ends = (hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port)
+        if material == "account name":
+            if user:
+                named[flow] = user
+                bare.setdefault((user, *ends), hit)
+            continue
+        if material != "session token":
+            user = user or named.get(flow, "")
+        key = ("" if material == "session token" else user, secret if material != "offline-guessable" else "", material, *ends)
+        login = found.get(key)
+        if login is None:
+            login = found[key] = Login(user, secret, material, hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port, hit.kind, hit.evidence, first=hit.ts)
+        login.account = login.account or user
+        login.count += hit.count
+        login.outcomes[hit.outcome] += hit.count
+        if hit.packet_number:  # 0: from a session read as a whole
+            login.packets.add(hit.packet_number)
+    known = {(login.account, login.client, login.server) for login in found.values()}
+    for (user, *_ends), hit in bare.items():
+        if (user, hit.src_ip, hit.dst_ip) not in known:
+            found[(user, "", "account name", *_ends)] = Login(
+                user, "", "account name", hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port, hit.kind, hit.evidence,
+                hit.count, {hit.packet_number} - {0}, hit.ts, Counter({hit.outcome: hit.count}))
+    return list(found.values())
+
+
+_ADMINS = {"admin", "administrator", "root", "krbtgt", "sa", "sysadmin", "dbadmin", "enable", "domain admin"}
+_ADMIN_PARTS = re.compile(r"(?:^|[._-])(?:adm|admin|administrator|root)(?:$|[._-])|^svc[._-]|^sys(?:tem)?admin")
+
+
+def is_privileged(account: str) -> bool:
+    """Whether an account's name says that it may do much: administrators,
+    root, service accounts."""
+    name = account.strip().lower().rpartition("\\")[2].partition("@")[0]
+    if "=" in name:  # cn=admin,dc=example,dc=com
+        name = name.partition(",")[0].partition("=")[2]
+    return name in _ADMINS or bool(_ADMIN_PARTS.search(name))
+
+
+_NAMED_FIELD_RE = re.compile(r"(?i)(cookie: )?([^\s:=][^:=]{0,59}?)\s*[:=]")
+
+
+def token_name(login: Login) -> str:
+    """What a token was called where it was sent ("cookie SID", "apikey"), or
+    what kind it is where it had no name."""
+    match = _NAMED_FIELD_RE.match(login.evidence)
+    if match is None or not re.match(r"HTTP (?:URL|Form|JSON|Cookie|Header) |Token Field|JSON Token", login.kind):
+        return login.kind
+    return ("cookie " if match.group(1) else "header " if "Header" in login.kind else "") + match.group(2)
+
+
+_NEW_EACH_TIME = 4  # logons with an account of their own
+_MADE_UP_RE = re.compile(r"[a-z]\d|\d[A-Za-z]|[a-z][A-Z]")
+
+
+def _invented(logins: Iterable[Login]) -> list[list[Login]]:
+    """The HTTP logons of each client that come with a new account and
+    password each time though no server asked for any: a program made them up."""
+    clients: dict[str, list[Login]] = defaultdict(list)
+    for login in logins:
+        if login.kind == "HTTP Basic Auth":
+            clients[login.client].append(login)
+    return [
+        group for group in clients.values()
+        if len({login.account for login in group}) >= _NEW_EACH_TIME
+        and len({login.secret for login in group}) == len(group)
+        and not any(login.accepted or login.refused for login in group)
+        and sum(bool(_MADE_UP_RE.search(login.account)) for login in group) * 3 >= len(group) * 2
+    ]
+
+
+_SPRAYED_ACCOUNTS, _GUESSES, _REUSED = 5, 10, 3
+_SNIFFED = "T1040 Network Sniffing"
+_DEFAULT_COMMUNITIES = {"public", "private"}
+_NAMES = 4
+
+
+def _listed(items: Iterable[str], most: int = _NAMES) -> str:
+    names = list(dict.fromkeys(items))
+    return ", ".join(names[:most]) + (f" and {len(names) - most:,} more" if len(names) > most else "")
+
+
+def _judge(login: Login) -> Optional[tuple[str, str, str]]:
+    """(severity, title, technique) of what a login gives away."""
+    if login.kind == RECOVERED:
+        return "high", "Output of a password recovery tool", "T1555 Credentials from Password Stores"
+    public = is_public_ip(login.server) + is_public_ip(login.client)
+    ntlm = login.kind.startswith(("NetNTLM", "NTLM"))
+    if login.material == "cleartext" and login.protocol == "SNMP":
+        return "warning" if login.accepted else "low", "SNMP community in clear text", _SNIFFED
+    if login.kind.endswith(cred_sources.BETWEEN_ROUTERS):  # it doesn't leave the segment, whatever the addresses
+        return "warning", "Routing password in clear text", _SNIFFED
+    if login.material == "cleartext":
+        if login.refused:
+            return "warning", "Refused password in clear text", _SNIFFED
+        if public == 1:
+            return "critical", "Password in clear text over the internet", _SNIFFED
+        if is_privileged(login.account):
+            return "critical", "Privileged password in clear text", _SNIFFED
+        if login.accepted:
+            return "high", "Working password in clear text", _SNIFFED
+        if public:  # over the internet, or in a network numbered in public space
+            return "high", "Password in clear text, public addresses", _SNIFFED
+        return "warning", "Password in clear text", _SNIFFED
+    if login.material == "offline-guessable":
+        if login.kind == "Password Hash Dump Line":
+            return "high", "Password hashes of a dump in clear text", "T1003 OS Credential Dumping"
+        if ntlm and is_public_ip(login.server) and not is_public_ip(login.client):
+            return "high", "NTLM logon sent to a public host", "T1187 Forced Authentication"
+        if login.kind == "NetNTLMv1 Hash" and not login.refused:
+            return "warning", "NTLMv1 logon gives the password hash away", _SNIFFED
+        if is_privileged(login.account) and login.protocol not in ("Wi-Fi", "Kerberos"):  # there it is the network's name; with Kerberos every logon can be
+            return "warning", "Privileged logon, guessable offline", _SNIFFED
+        return "low", "Logon that can be guessed offline", ""
+    if login.material == "session token":
+        if login.kind == "SRTP Master Key":
+            return "warning", "Encryption key in clear text", _SNIFFED
+        # A cookie or a value in a URL may stand for a login or for nothing;
+        # these headers and signed tokens are made to open a door.
+        if re.search(r"Bearer|Web Token|Token Auth|Header Token|OAUTH|Access Key|Access Token", login.kind):
+            return "warning", "Access token in clear text", _SNIFFED
+        return "low", "Session identifier in clear text", ""
+    return "low", "Account name in clear text", ""
+
+
+def _finding(severity: str, title: str, attack: str, logins: list[Login], details: str) -> dict[str, object]:
+    clients, servers = Counter(login.client for login in logins), Counter(login.server for login in logins)
+    item: dict[str, object] = {
+        "source": "Creds", "severity": severity, "summary": title, "details": details,
+        "src": logins[0].client, "dst": logins[0].server,
+        "ts": min((login.first for login in logins if login.first is not None), default=None),
+        "evidence": [f"{login.client} -> {login.server}{f':{login.port}' if login.port else ''} {login.account or '-'} by {login.kind}"
+                     + (f", packet {min(login.packets):,}" if login.packets else "") for login in logins[:12]],
+    }
+    if len(clients) > 1:
+        item["top_sources"] = clients.most_common(5)
+    if len(servers) > 1:
+        item["top_destinations"] = servers.most_common(5)
+    if attack and severity != "low":
+        item["attack"] = attack
+    owners = {_TOLD_ELSEWHERE.get(login.protocol) for login in logins}
+    if len(owners) == 1 and None not in owners:
+        item["from"] = owners.pop()
+    return item
+
+
+def findings_of(logins: Iterable[Login]) -> list[dict[str, object]]:
+    """The findings: guessed passwords by who guessed, then what the logins
+    gave away by client and protocol, then passwords that open several doors."""
+    logins = list(logins)
+    found: list[dict[str, object]] = []
+    guessed: set[int] = set()
+    tried: dict[tuple[str, str, str], list[Login]] = defaultdict(list)
+    for login in logins:
+        if login.material == "cleartext":
+            tried[(login.protocol, login.client, login.server)].append(login)
+    for (protocol, _client, _server), tries in tried.items():
+        refused = [login for login in tries if login.refused]
+        open_ones = [login for login in tries if not login.accepted]
+        most = max(Counter(login.account.lower() for login in open_ones).values(), default=0)
+        spray = len({login.account.lower() for login in refused}) >= _SPRAYED_ACCOUNTS
+        if not spray and most < _GUESSES:
+            continue
+        wrong = refused if spray else open_ones
+        won = [login for login in tries if login.accepted]
+        title = f"{protocol} password {'spraying' if spray else 'guessing'}" + (", one accepted" if won else "")
+        text = f"{plural(len(wrong), 'password')} for {_listed(login.account or '(no account)' for login in wrong)}"
+        if won:
+            text += f"; accepted as {_listed(login.account for login in won)}"
+        item = _finding("critical" if won else "high", title, "T1110.003 Password Spraying" if spray else "T1110.001 Password Guessing",
+                        won[:1] + wrong, text)
+        if protocol in _TELLS_OF_GUESSING:
+            item["from"] = _TELLS_OF_GUESSING[protocol]
+        found.append(item)
+        guessed |= {id(login) for login in wrong}
+    for group in _invented(logins):
+        found.append(_finding(
+            "high", "Program with a new account for each logon", "T1071.001 Web Protocols", group,
+            f"{plural(len(group), 'account')} nobody asked for, as Dridex does: {_listed((login.account for login in group), 2)}"))
+        guessed |= {id(login) for login in group}
+    given: dict[tuple, list[Login]] = defaultdict(list)
+    for login in logins:
+        if id(login) in guessed or (login.protocol == "FTP" and login.account.lower() in _ANONYMOUS):
+            continue
+        judged = _judge(login)
+        if judged is not None:
+            given[(*judged, login.protocol, login.client)].append(login)
+    for (severity, title, attack, protocol, _client), group in given.items():
+        names = [login.account for login in group if login.account]
+        text = f"{_listed(names)} by {protocol}" if names else f"by {protocol}"
+        servers = {login.server for login in group}
+        if group[0].material == "session token" and not names:
+            text = f"{_listed(token_name(login) for login in group)} by {protocol}"
+        elif protocol == "SNMP" and not names:
+            default = sorted({login.secret for login in group} & _DEFAULT_COMMUNITIES)
+            text = f"the default community {' and '.join(default)}" if default else plural(len({login.secret for login in group}), "community", "communities")
+            text += " taken by" if group[0].accepted else ", no answer seen from"
+            text += f" {plural(len(servers), 'device')}"
+        elif len(servers) > 1:
+            text += f" to {plural(len(servers), 'server')}"
+        packets = sorted(packet for login in group for packet in login.packets)
+        if packets:
+            text += f", packet {packets[0]:,}" + (f" and {len(packets) - 1:,} more" if len(packets) > 1 else "")
+        found.append(_finding(severity, title, attack, group, text))
+    doors: dict[str, list[Login]] = defaultdict(list)
+    for login in logins:
+        # Devices share a community, and routers a key, on purpose.
+        shared = login.protocol == "SNMP" or login.kind.endswith(cred_sources.BETWEEN_ROUTERS)
+        if login.material == "cleartext" and not login.refused and not shared and login.protocol not in _TOLD_ELSEWHERE and len(login.secret) >= 4:
+            doors[login.secret].append(login)
+    for group in doors.values():
+        servers = {login.server for login in group}
+        if len(servers) >= _REUSED:
+            found.append(_finding("warning", "One password used on several servers", "T1078 Valid Accounts", group,
+                                  f"{_listed(login.account or '(no account)' for login in group)} on {_listed(sorted(servers))}"))
+    order = {"critical": 0, "high": 1, "warning": 2, "low": 3}
+    return sorted(found, key=lambda item: (order[str(item["severity"])], item["ts"] or 0))
+
+
+def judged_elsewhere(found: Iterable[cred_sources.SourcedHit]) -> list[dict[str, object]]:
+    """What the logons that an analysis found amount to, for its own report:
+    the same findings that ``--creds`` raises, marked as its."""
+    hits = [CredentialHit(item.packet_number, item.ts, item.src_ip, item.dst_ip, item.src_port, item.dst_port, item.protocol, item.kind, item.user, item.secret,
+                          item.evidence, item.outcome) for item in found]
+    return [{**item, "from": "Creds"} for item in findings_of(logins_of(hits)) if not item.get("from")]
 
 
 @memoize_analysis
@@ -2393,83 +1222,55 @@ def analyze_creds(
     meta: PcapMeta | None = None,
     max_hits: int | None = None,
 ) -> CredentialSummary:
-    if TCP is None and UDP is None and Raw is None:
-        return CredentialSummary(
-            path, 0, 0, [], False, Counter(), Counter(), ["Scapy not available"]
-        )
-
     # Resolved here, not as a default argument, so a test can lower the cap by
     # setting creds.MAX_STORED_HITS and have it take effect.
     if max_hits is None:
         max_hits = MAX_STORED_HITS
 
-    total_packets = 0
-    matches = 0
+    matches = dropped = 0
     hits: list[CredentialHit] = []
     errors: list[str] = []
     skipped_packets = 0
     first_skip_error: str | None = None
     kind_counts: Counter[str] = Counter()
     user_counts: Counter[str] = Counter()
-    confidence_counts: Counter[str] = Counter()
-    smtp_auth_state: dict[tuple[str, str, int, int], dict[str, object]] = {}
-    # Per-flow NTLM server challenge (Type 2), keyed direction-independently so a
-    # later Type 3 (client->server) can be joined into a crackable NetNTLM hash.
-    ntlm_challenges: dict[tuple[object, object], bytes] = {}
-    http_url_observations: dict[
-        str, tuple[int, Optional[float], str, str, Optional[int], Optional[int]]
-    ] = {}
-    text_flows = _TextFlows()
-    tacacs_state = authproto.TacacsState()
-    pending_sources = list(cred_sources.ANALYZER_SOURCES)
-    fired_sources: set[str] = set()
+    sent_before: dict[tuple, int] = {}  # what a protocol sends with every message -> its hit
 
     def _record(
-        kind: str,
-        user: Optional[str],
-        secret: Optional[str],
-        evidence: str,
-        *,
-        packet_number: int,
-        ts: Optional[float],
-        src_ip: str,
-        dst_ip: str,
-        src_port: Optional[int],
-        dst_port: Optional[int],
-        protocol: str,
+        kind: str, user: Optional[str], secret: Optional[str], evidence: str, *, packet_number: int, ts: Optional[float],
+        src_ip: str, dst_ip: str, src_port: Optional[int], dst_port: Optional[int], protocol: str, outcome: str = "",
+        repeats: bool = False,
     ) -> Optional[int]:
-        nonlocal matches
+        """Take down a hit; returns its index, None once there are too many.
+        With ``repeats`` the same one between the same hosts is counted, not
+        listed again."""
+        nonlocal matches, dropped
         matches += 1
         kind_counts[kind] += 1
         if user:
             user_counts[user] += 1
-        if len(hits) < max_hits:
-            hits.append(
-                CredentialHit(
-                    packet_number=packet_number,
-                    ts=ts,
-                    src_ip=src_ip,
-                    dst_ip=dst_ip,
-                    src_port=src_port,
-                    dst_port=dst_port,
-                    protocol=protocol,
-                    kind=kind,
-                    username=user,
-                    secret=secret,
-                    evidence=evidence,
-                )
-            )
-            return len(hits) - 1
-        return None
+        key = (kind, user, secret, src_ip, dst_ip, dst_port, outcome)
+        if repeats:
+            index = sent_before.get(key)
+            if index is not None:
+                hits[index] = replace(hits[index], count=hits[index].count + 1)
+                return index
+        if len(hits) >= max_hits:  # type: ignore[operator]
+            dropped += 1
+            return None
+        hits.append(CredentialHit(packet_number, ts, src_ip, dst_ip, src_port, dst_port, protocol, kind, user, secret, evidence, outcome))
+        if repeats:
+            sent_before[key] = len(hits) - 1
+        return len(hits) - 1
 
-    # A secret sent on a TCP flow waits for the server's reply on it: the
-    # reply says whether it worked. reverse flow -> (hit indices, replies read)
-    awaiting_reply: dict[tuple[object, ...], list] = {}
+    tacacs_state = authproto.TacacsState()
+    pending_sources = list(_SOURCES)
+    fired_sources: set[str] = set()
 
     def _scan_frame(pkt: object, packet_number: int) -> None:
         """A frame without TCP/UDP: wake the analyzers whose traffic it is
         (OSPF, VRRP, IS-IS, 802.11) and read PPP/EAP logins in it."""
-        raw, linktype = _frame_bytes(pkt)
+        raw, linktype = frame_bytes(pkt)
         if not raw:
             return
         for source in list(pending_sources):
@@ -2482,766 +1283,242 @@ def analyze_creds(
         if not found:
             return
         src, dst = _frame_endpoints(raw, linktype)
-        when = safe_float(getattr(pkt, "time", None))
+        when = time_of(pkt)
         for kind, user, secret, evidence in dict.fromkeys(found):
             _record(
-                kind, user, secret, evidence, packet_number=packet_number, ts=when,
-                src_ip=src, dst_ip=dst, src_port=None, dst_port=None, protocol=kind.split()[0],
+                kind, user, secret, evidence, packet_number=packet_number, ts=when, src_ip=src, dst_ip=dst, src_port=None,
+                dst_port=None, protocol=kind.split()[0], repeats=True,
             )
+
+    challenged: set[tuple[str, str, str]] = set()  # who was asked for a password by which site
+
+    def _web_request(request: _Request) -> None:
+        """Take down what a whole HTTP request, with its answer known, gives away."""
+        answer = request.answer
+        code = answer.code if answer is not None else None
+        (src_ip, src_port), (dst_ip, dst_port) = request.source, request.target
+        site = (src_ip, dst_ip, str(request.message["host"]))
+        found = _request_logins(request)
+        for kind, user, secret, evidence in _distinct(found):
+            _record(
+                kind, user, secret, evidence, packet_number=request.stamp[0], ts=request.stamp[1], src_ip=src_ip, dst_ip=dst_ip,
+                src_port=src_port, dst_port=dst_port, protocol="HTTP", repeats=True,
+                outcome=_web_outcome(kind, code, site in challenged) if secret else "",
+            )
+        if answer is None:
+            return
+        if code in (401, 407):
+            challenged.add(site)
+
+    web, ftp, mail = WebReader(_web_request), FtpSessions(), MailSessions()
+    # A secret waits for the server's reply: it says whether it worked.
+    # reverse flow -> [hit indices, replies read]
+    awaiting_reply: dict[tuple[object, ...], list] = {}
 
     # Read from disk, records come lite: most packets of a large capture carry
     # no payload, and only those that do (or that the lite parser cannot read)
     # are worth dissecting.
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        total_packets += 1
+    segments = WholeSegments(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True))
+    for pkt in segments:
+        number = frame_number(pkt, segments.position)
         try:
-            src_port, dst_port, proto, payload = _transport_and_payload(pkt)
-            if proto == "OTHER":
-                _scan_frame(pkt, total_packets)
+            ts = time_of(pkt)
+            segment = transport_of(pkt)
+            is_web = is_ftp = False
+            mail_session = None
+            if segment is not None:
+                is_tcp, src_ip, dst_ip, src_port, dst_port, seq, flags, payload, lost = segment
+                proto = "TCP" if is_tcp else "UDP"
+                if is_tcp and (payload or flags & 0x02):
+                    is_web = web.feed(pkt, number)
+                    ends = (src_ip, dst_ip, src_port, dst_port, seq, payload)
+                    if ftp.waiting and flags & 0x10:
+                        ftp.acknowledged(src_ip, dst_ip, src_port, dst_port, tcp_ack_of(pkt) or 0)
+                    session = ftp.feed(*ends, lost=lost, flags=flags, packet=number, ts=ts)
+                    is_ftp = session is not None and session.proven
+                    mail_session = mail.feed(*ends, lost=lost, flags=flags, packet=number, ts=ts)
+            else:
+                src_port = dst_port = None
+                _scan_frame(pkt, number)
+                proto, payload = _other_payload(pkt)
+                if payload:
+                    src_ip, dst_ip = (end or "-" for end in extract_packet_endpoints(pkt))  # type: ignore[arg-type]
             if not payload or _padding_only(payload):
                 continue
 
-            src_ip, dst_ip = _get_ip_pair(pkt)  # type: ignore[arg-type]
             service = _service_name(src_port, dst_port, proto)
-            ts = safe_float(getattr(pkt, "time", None))
+            text = payload.decode("latin-1")
+            # Each credential with its protocol, in the order found: a set would
+            # list them by the process's hash seed.
+            found: dict[Cred, str] = {}
+            # A reply belongs to the credential sent on its connection; many
+            # RADIUS and SNMP exchanges share one, told apart by this.
+            exchange: tuple = (payload[1],) if proto == "UDP" and {src_port, dst_port} & _RADIUS_PORTS and len(payload) > 1 else ()
 
-            # Insertion-ordered: a set here made the hit order within a packet
-            # follow the per-process string hash seed, so two runs of the same
-            # capture could list the same credentials in a different order.
-            seen: dict[tuple[str, Optional[str], Optional[str], str], None] = {}
-
-            text = decode_payload(payload, encoding="latin-1")
-            lines = text.splitlines()
-            head = [line.strip() for line in lines if line.strip()][:12]
-            looks_http = _looks_like_http(text, src_port, dst_port, service)
-            looks_ftp = _looks_like_ftp(text, src_port, dst_port, service, head)
-            looks_pop3 = _looks_like_pop3(text, src_port, dst_port, service, head)
-            looks_imap = _looks_like_imap(text, src_port, dst_port, service, head)
-            looks_smtp = _looks_like_smtp(text, src_port, dst_port, service, head)
-            looks_telnet = _looks_like_telnet(text, src_port, dst_port, service)
-            looks_tftp = _looks_like_tftp(payload, src_port, dst_port, service)
-            looks_smb_netbios = _looks_like_smb_netbios(
-                payload, src_port, dst_port, service
-            )
-            if proto == "TCP" and head:
-                flow_proto, confirmed_user = text_flows.observe(
-                    _flow_key(src_ip, src_port, dst_ip, dst_port),
-                    (src_ip, src_port),
-                    head[0],
-                    (total_packets, ts, src_ip, dst_ip, src_port, dst_port, head[0]),
-                )
-                if flow_proto:
-                    # The dialogue settles the protocol: a mail body that says
-                    # "Your login is ..." is not an IMAP LOGIN or a Telnet prompt.
-                    looks_http = looks_telnet = False
-                    looks_ftp = flow_proto == "FTP"
-                    looks_smtp = flow_proto == "SMTP"
-                    looks_pop3 = flow_proto == "POP3"
-                    looks_imap = flow_proto == "IMAP"
-                if flow_proto and confirmed_user is not None:
-                    # The USER line came before the reply that showed this
-                    # flow to be a login; record it against its own packet.
-                    number, when, u_src, u_dst, u_sport, u_dport, line = confirmed_user
-                    user_match = _BARE_USER_RE.match(str(line))
-                    if user_match:
-                        _record(
-                            f"{flow_proto} USER", user_match.group(1), None, str(line),
-                            packet_number=int(number), ts=when, src_ip=str(u_src), dst_ip=str(u_dst),  # type: ignore[arg-type]
-                            src_port=u_sport, dst_port=u_dport, protocol=flow_proto,  # type: ignore[arg-type]
-                        )
-            protocol_label = service
-            if looks_smtp:
-                protocol_label = "SMTP"
-            elif looks_imap:
-                protocol_label = "IMAP"
-            elif looks_pop3:
-                protocol_label = "POP3"
-            elif looks_ftp:
-                protocol_label = "FTP"
-            elif looks_http:
-                protocol_label = "HTTP"
-
-            if looks_http:
-                for observed_url in _extract_http_request_urls(text):
-                    if (
-                        observed_url
-                        and observed_url not in http_url_observations
-                        and len(http_url_observations) < _MAX_URL_OBSERVATIONS
-                    ):
-                        http_url_observations[observed_url] = (
-                            total_packets,
-                            ts,
-                            src_ip,
-                            dst_ip,
-                            src_port,
-                            dst_port,
-                        )
-                # Credentials in HTTP only ever travel in the REQUEST: the
-                # Authorization/Cookie headers, the request-line URI query, and
-                # the POST body. Response bodies (HTML/CSS/JS) routinely contain
-                # userid= links, sessionid= tracking JS and "username:hover" CSS
-                # that are not credentials, so scanning them produces a flood of
-                # false positives. Restrict keyword scanning to request packets
-                # (identified by an HTTP request line); response and body-
-                # continuation packets carry no request line and are skipped.
-                if HTTP_REQUEST_LINE_RE.search(text):
-                    for item in _extract_http_basic(text):
-                        seen[item] = None
-                    for item in _extract_http_query_creds(text):
-                        seen[item] = None
-                    for item in _extract_kv_creds(text, kind_prefix="HTTP "):
-                        seen[item] = None
-                    for item in _extract_xml_creds(text, kind_prefix="HTTP "):
-                        seen[item] = None
-            elif not (
-                looks_telnet or looks_ftp or looks_pop3 or looks_imap or looks_smtp
-            ):
-                # Generic keyword scan is a catch-all for protocols WITHOUT a
-                # dedicated handler. Skip it when a text protocol with its own
-                # extractor matched (telnet/ftp/pop3/imap/smtp) — otherwise the
-                # same line is reported twice (e.g. "Credential Field" and
-                # "TELNET Credential Field" for one telnet login prompt).
-                for item in _extract_kv_creds(text):
-                    seen[item] = None
-                for item in _extract_prompt_creds(text):
-                    seen[item] = None
-                for item in _extract_xml_creds(text):
-                    seen[item] = None
-
-            for item in _extract_line_creds(
-                text,
-                looks_ftp=looks_ftp,
-                looks_pop3=looks_pop3,
-                looks_imap=looks_imap,
-            ):
-                seen[item] = None
-            if looks_smtp:
-                s_port = int(src_port or 0)
-                d_port = int(dst_port or 0)
-                side_a = (src_ip, s_port)
-                side_b = (dst_ip, d_port)
-                if side_a <= side_b:
-                    flow_key = (side_a[0], side_b[0], side_a[1], side_b[1])
-                else:
-                    flow_key = (side_b[0], side_a[0], side_b[1], side_a[1])
-                state = smtp_auth_state.setdefault(
-                    flow_key,
-                    {
-                        "auth_login_seen": False,
-                        "awaiting_login": "",
-                        "pending_login_user": "",
-                    },
-                )
-                for item in _extract_mail_auth(lines, state):
-                    seen[item] = None
-            if looks_smtp or looks_pop3 or looks_imap:
-                for item in _mail_content_creds(text, head):
-                    seen[item] = None
-            if looks_telnet:
-                for item in _extract_telnet_creds(text):
-                    seen[item] = None
-            if looks_tftp:
-                for item in _extract_tftp_creds(payload):
-                    seen[item] = None
-            if looks_smb_netbios:
-                for item in _extract_smb_netbios_ntlm_creds(
-                    payload, text, src_port, dst_port, service
-                ):
-                    seen[item] = None
-            # LDAP simple bind (cleartext AD password) on the LDAP / Global
-            # Catalog ports, and the GC ports also carry LDAP.
-            if _ports_match(src_port, dst_port, {389, 3268}):
-                for item in _extract_ldap_simple_bind(payload):
-                    seen[item] = None
-            # SNMP v1/v2c community strings (cleartext device credentials).
-            for item in _extract_snmp_community(payload, src_port, dst_port):
-                seen[item] = None
-            # NTLM challenge/response correlation -> crackable NetNTLM hash.
-            # Type 2 (server->client) carries the challenge; Type 3 the response.
-            # On HTTP the message is base64 inside an NTLM/Negotiate auth header,
-            # not raw in the payload, so decode those blobs too.
-            ntlm_msgs = _ntlm_messages(payload)
-            if looks_http and b"NTLMSSP\x00" not in payload:
-                for blob in _http_ntlm_blobs(text):
-                    ntlm_msgs.extend(_ntlm_messages(blob))
-            if ntlm_msgs:
-                flow_key = tuple(
-                    sorted([(src_ip, src_port), (dst_ip, dst_port)])
-                )
-                for msg in ntlm_msgs:
-                    if msg.get("type") == 2:
-                        chal = msg.get("challenge")
-                        if isinstance(chal, (bytes, bytearray)) and chal:
-                            ntlm_challenges[flow_key] = bytes(chal)
-                    elif msg.get("type") == 3:
-                        challenge = ntlm_challenges.get(flow_key)
-                        if challenge:
-                            built = _build_netntlm_hash(msg, challenge)
-                            if built:
-                                kind, mode, hash_str = built
-                                seen[
-                                    (
-                                        kind,
-                                        str(msg.get("user") or "") or None,
-                                        hash_str,
-                                        f"offline-crackable: hashcat -m {mode}",
-                                    )
-                                ] = None
-            for item in _extract_ot_protocol_creds(payload, src_port, dst_port):
-                seen[item] = None
-            for protocol, source in _OT_LOGON_SOURCES:
-                found = source(payload)
-                if found:
-                    protocol_label = protocol
-                    seen.update(dict.fromkeys(found))
-            # Credentials other analyzers read: MQTT, BACnet, ACSE, S7, MELSEC.
-            for protocol, reader in cred_sources.PAYLOAD_READERS:
-                found = reader(payload)
-                if found:
-                    protocol_label = protocol
-                    seen.update(dict.fromkeys(found))
+            if mail_session is not None:
+                head = [line.strip() for line in lines_of(text)[:40] if line.strip()][:12]
+                found.update(dict.fromkeys(_mail_content_creds(text, head), mail_session.protocol or service))
+            elif not (is_web or is_ftp or src_port in _READ_ELSEWHERE or dst_port in _READ_ELSEWHERE or _HTTP_START_RE.match(text)):
+                found.update(dict.fromkeys(_text_logins(text if payload.isascii() else text_of(payload)), service))
+            if src_port in _SNMP_PORTS or dst_port in _SNMP_PORTS:
+                community = _snmp_community(payload)
+                if community:
+                    exchange = (community[1],)
+                if community and community[2] == _SNMP_ANSWER:
+                    _settle(awaiting_reply, (src_ip, src_port, dst_ip, dst_port, *exchange), "ok", hits)
+                elif community:
+                    found[("SNMP Community String", None, community[1], f"{community[0]} community={community[1]}")] = "SNMP"
+            if dst_port == _CIP_PORT:
+                found.update(dict.fromkeys(_cip_tag_logon(payload), "EtherNet/IP"))
+            for protocol, reader in (*_OT_LOGON_SOURCES, *cred_sources.PAYLOAD_READERS):
+                found.update(dict.fromkeys(reader(payload), protocol))
             for item in cred_sources.text_credentials(text):
-                seen[item] = None
+                found[item] = "RDP" if item[0].startswith("RDP") else "HTTP" if is_web else service
             if proto == "UDP":
-                found = cred_sources.ike_aggressive_identity(payload, src_port, dst_port)
-                if found:
-                    protocol_label = "IKE"
-                    seen.update(dict.fromkeys(found))
-            found = authproto.credentials(
-                src_port, dst_port, payload, tcp=proto == "TCP",
-                src=src_ip, dst=dst_ip, tacacs=tacacs_state,
-            )
-            if found:
-                protocol_label = found[0][0].split()[0]
-                seen.update(dict.fromkeys(found))
-            if pending_sources:
-                for source in list(pending_sources):
-                    if source.payload_gate is not None and source.payload_gate(src_port, dst_port, payload):
-                        fired_sources.add(source.name)
-                        pending_sources.remove(source)
+                found.update(dict.fromkeys(cred_sources.ike_aggressive_identity(payload, src_port, dst_port), "IKE"))
+            for item in authproto.credentials(src_port, dst_port, payload, tcp=proto == "TCP", src=src_ip, dst=dst_ip, tacacs=tacacs_state):
+                found[item] = item[0].split()[0]
+            for source in list(pending_sources):
+                if source.payload_gate is not None and source.payload_gate(src_port, dst_port, payload):
+                    fired_sources.add(source.name)
+                    pending_sources.remove(source)
 
             recorded: list[int] = []
-            for kind, user, secret, evidence in seen:
+            for item in _distinct(found):
+                kind, user, secret, evidence = item
                 index = _record(
-                    kind, user, secret, evidence, packet_number=total_packets, ts=ts,
-                    src_ip=src_ip, dst_ip=dst_ip, src_port=src_port, dst_port=dst_port,
-                    protocol=protocol_label,
+                    kind, user, secret, evidence, packet_number=number, ts=ts, src_ip=src_ip, dst_ip=dst_ip, src_port=src_port,
+                    dst_port=dst_port, protocol=found[item], repeats=proto != "TCP",
                 )
-                if index is not None and secret and "hashcat -m" not in evidence and not kind.endswith("Hash"):
+                if index is not None and (secret or OFFLINE_GUESSABLE in evidence):
                     recorded.append(index)
-            if proto == "TCP":
-                waiting = awaiting_reply.get((src_ip, src_port, dst_ip, dst_port))
-                if waiting is not None and not seen:
-                    outcome = _auth_outcome(payload, text)
-                    waiting[1] += 1
-                    if outcome:
-                        for index in waiting[0]:
-                            hits[index] = replace(hits[index], outcome=outcome)
-                    if outcome or waiting[1] >= 8:  # a Telnet echo can take a few replies
-                        del awaiting_reply[(src_ip, src_port, dst_ip, dst_port)]
-                if recorded:
-                    awaiting_reply[(dst_ip, dst_port, src_ip, src_port)] = [recorded, 0]
+            if recorded:
+                awaiting_reply[(dst_ip, dst_port, src_ip, src_port, *exchange)] = [recorded, 0]
+            elif not found and (src_ip, src_port, dst_ip, dst_port, *exchange) in awaiting_reply:
+                _settle(awaiting_reply, (src_ip, src_port, dst_ip, dst_port, *exchange), _auth_outcome(payload, text, src_port), hits)
         except Exception as exc:  # noqa: BLE001 — one malformed payload must not end the scan
             skipped_packets += 1
             if first_skip_error is None:
                 first_skip_error = f"{type(exc).__name__}: {exc}"
 
+    web.close()
+    errors.extend(web.errors)
     if skipped_packets:
         errors.append(
-            f"{skipped_packets} packet(s) skipped after a decode error "
+            f"{plural(skipped_packets, 'packet')} skipped after a decode error "
             f"(first: {first_skip_error}); counts are lower bounds."
         )
+    if ftp.full or mail.full:
+        errors.append("More FTP or mail sessions than are read; the logins of the later ones are missing.")
 
-    # Supplemental HTTP URL mining: recover credentials from reconstructed request URLs
-    # that may not appear contiguously in single packet payloads.
-    try:
-        from .http import analyze_http  # local import to avoid heavyweight import path
-
-        # Only the request URLs are read here: no file analysis behind them.
-        http_summary = analyze_http(
-            path, show_status=False, packets=packets, meta=meta, discover_files=False
-        )
-        seen_hit_keys: set[tuple[str, Optional[str], Optional[str], str]] = {
-            (str(hit.kind), hit.username, hit.secret, str(hit.evidence)) for hit in hits
-        }
-        for url, count in (http_summary.url_counts or Counter()).items():
-            if int(count or 0) <= 0:
-                continue
-            observed = http_url_observations.get(str(url))
-            for kind, user, secret, evidence in _extract_http_query_creds_from_uri(
-                str(url)
-            ):
-                enriched_evidence = f"url={url} {evidence}"
-                key = (kind, user, secret, enriched_evidence)
-                if key in seen_hit_keys:
-                    continue
-                seen_hit_keys.add(key)
-                packet_number = 0
-                ts_value: Optional[float] = http_summary.first_seen
-                src_ip = "-"
-                dst_ip = "-"
-                src_port: Optional[int] = None
-                dst_port: Optional[int] = None
-                if observed is not None:
-                    (
-                        packet_number,
-                        ts_value,
-                        src_ip,
-                        dst_ip,
-                        src_port,
-                        dst_port,
-                    ) = observed
+    for session in ftp.finish():
+        for login in session.logins:
+            guest = (login.user or "").lower() in _ANONYMOUS
+            _record(
+                "FTP Login", login.user or None, None if guest else login.password or None,
+                "anonymous login" if guest else "USER and PASS" if login.password is not None else "USER",
+                packet_number=login.packet, ts=login.ts, src_ip=session.client, dst_ip=session.server, src_port=session.client_port,
+                dst_port=session.server_port, protocol="FTP", outcome=_RESULTS[login.accepted],
+            )
+    for mailbox in mail.finish():
+        for entry in mailbox.logins:
+            logon = _mail_logon(mailbox.protocol, entry)
+            if logon:
                 _record(
-                    kind, user, secret, enriched_evidence[:240], packet_number=packet_number,
-                    ts=ts_value, src_ip=src_ip, dst_ip=dst_ip, src_port=src_port,
-                    dst_port=dst_port, protocol="HTTP",
+                    *logon, packet_number=entry.packet, ts=entry.ts, src_ip=mailbox.client, dst_ip=mailbox.server,
+                    src_port=mailbox.client_port, dst_port=mailbox.server_port, protocol=mailbox.protocol,
+                    outcome=_RESULTS[entry.accepted],
                 )
-    except Exception as exc:
-        errors.append(f"HTTP URL credential mining error: {exc}")
 
-    # Supplemental Telnet pass: interactive (character-mode) telnet sends one
-    # echoed keystroke per packet, so the per-packet scan above never sees a
-    # whole "login:"/"Password:" exchange. analyze_telnet reassembles the
-    # session transcript and recovers the credentials; fold its results in so
-    # --creds (the credential-focused view) reports them too.
-    try:
+    telnet, sourced, failures = _read_elsewhere(path, fired_sources, packets, meta)
+    errors += failures
+    for typed in telnet:
+        if typed.account or typed.secret:
+            _record(
+                "Telnet Login", typed.account or None, typed.secret or None,
+                "typed at the password prompt" + (f" of {typed.about}" if typed.about else "") if typed.secret else "typed at the account prompt",
+                packet_number=typed.packet, ts=typed.ts, src_ip=typed.client, dst_ip=typed.server, src_port=typed.client_port,
+                dst_port=typed.server_port, protocol="Telnet", outcome=_RESULTS[typed.accepted],
+            )
+    sourced_seen: set[tuple[object, ...]] = set()
+    for item in sourced:
+        key = (item.kind, item.user, item.secret, item.src_ip, item.dst_ip)
+        if key in sourced_seen:
+            continue
+        sourced_seen.add(key)
+        _record(
+            item.kind, item.user, item.secret, item.evidence, packet_number=item.packet_number, ts=item.ts, src_ip=item.src_ip,
+            dst_ip=item.dst_ip, src_port=item.src_port, dst_port=item.dst_port, protocol=item.protocol, outcome=item.outcome,
+        )
+
+    # Requests and sessions count when they are over: back into the capture's order.
+    hits.sort(key=lambda hit: hit.packet_number)
+    return CredentialSummary(
+        path=path, total_packets=segments.count, matches=matches, hits=hits, truncated=bool(dropped), kind_counts=kind_counts,
+        user_counts=user_counts, detections=findings_of(logins_of(hits)), errors=errors,
+    )
+
+
+def _read_elsewhere(path: Path, seen: set[str], packets: list[object] | None,
+                    meta: PcapMeta | None) -> tuple[list, list[cred_sources.SourcedHit], list[str]]:
+    """The logins that analyses of single protocols read out of their own
+    state (cred_sources.py), each only where its traffic was ``seen``, and
+    those at Telnet, where a password comes one key per packet between options
+    and echoes; also what went wrong."""
+    found: dict[str, list] = {}
+    failures: dict[str, str] = {}
+
+    def telnet() -> list:
         from .telnet import analyze_telnet
 
-        telnet_summary = analyze_telnet(
-            path, show_status=False, packets=packets, meta=meta
-        )
-        existing_hit_keys = {
-            (str(h.kind), h.username, h.secret, str(h.evidence)) for h in hits
-        }
-        for conv in getattr(telnet_summary, "conversations", []) or []:
-            # Every login attempt of the session, in order: a failed attempt
-            # often comes before the one that works, and keeping only the
-            # first lost the account that got in.
-            logins = list(getattr(conv, "logins", ()) or ())
-            if not logins:
-                conv_users = list(getattr(conv, "usernames", []) or [])
-                conv_pwds = list(getattr(conv, "password_values", ()) or ())
-                if not conv_users and not conv_pwds:
-                    continue
-                logins = [(conv_users[0] if conv_users else None, conv_pwds[0] if conv_pwds else None, False)]
-            src = str(getattr(conv, "client_ip", "-") or "-")
-            dst = str(getattr(conv, "server_ip", "-") or "-")
-            dport = getattr(conv, "server_port", None)
-            outcomes = list(getattr(conv, "login_outcomes", ()) or ())
-            outcomes += [""] * (len(logins) - len(outcomes))
-            attempts = [(u, p, r, o) for (u, p, r), o in zip(logins, outcomes) if u or p]
-            for index, (user, secret, rejected, outcome) in enumerate(attempts, 1):
-                evidence = "telnet session transcript (reassembled)"
-                if len(attempts) > 1:
-                    evidence += f", login {index} of {len(attempts)}"
-                if rejected:
-                    evidence += ", rejected by the server"
-                key = ("Telnet Login", user, secret, evidence)
-                if key in existing_hit_keys:
-                    continue
-                existing_hit_keys.add(key)
-                recorded_at = _record(
-                    "Telnet Login", user, secret, evidence, packet_number=0,
-                    ts=getattr(conv, "first_seen", None), src_ip=src, dst_ip=dst,
-                    src_port=getattr(conv, "client_port", None), dst_port=dport, protocol="Telnet",
-                )
-                if recorded_at is not None and (outcome or rejected):
-                    hits[recorded_at] = replace(hits[recorded_at], outcome=outcome or "failed")
-    except Exception as exc:
-        errors.append(f"Telnet credential mining error: {exc}")
+        return analyze_telnet(path, show_status=False, packets=packets, meta=meta).logins
 
-    # Credentials the protocol analyzers recover from their own state: each
-    # runs only when its traffic was seen above (cred_sources.py).
-    sourced_seen: set[tuple[object, ...]] = set()
-    for source in cred_sources.ANALYZER_SOURCES:
-        if source.name not in fired_sources:
-            continue
-        try:
-            for item in source.collect(path, packets, meta):
-                key = (item.kind, item.user, item.secret, item.src_ip, item.dst_ip)
-                if key in sourced_seen:
-                    continue
-                sourced_seen.add(key)
-                _record(
-                    item.kind, item.user, item.secret, item.evidence,
-                    packet_number=item.packet_number, ts=item.ts, src_ip=item.src_ip,
-                    dst_ip=item.dst_ip, src_port=item.src_port, dst_port=item.dst_port,
-                    protocol=item.protocol,
-                )
-        except Exception as exc:  # noqa: BLE001 - one analyzer must not end --creds
-            errors.append(f"{source.name} credential mining error: {exc}")
+    def asking(name: str, ask: Callable[[], Iterable[Any]]) -> Callable[[], None]:
+        def call() -> None:
+            found[name] = []
+            try:
+                found[name] += ask()
+            except Exception as exc:  # noqa: BLE001 - one analysis must not end --creds
+                failures[name] = f"{name} credential mining error: {type(exc).__name__}: {exc}"
 
-    truncated = matches > len(hits)
+        return call
 
-    auth_abuse_sequences: list[dict[str, object]] = []
-    replay_candidates: list[dict[str, object]] = []
-    token_fanout: list[dict[str, object]] = []
-    privileged_exposures: list[dict[str, object]] = []
-    external_exposures: list[dict[str, object]] = []
-    deterministic_checks: dict[str, list[str]] = {
-        "plaintext_credential_exposure": [],
-        "crackable_hash_capture": [],
-        "auth_abuse_pattern": [],
-        "credential_replay": [],
-        "privileged_account_exposure": [],
-        "token_misuse_fanout": [],
-        "external_destination_exposure": [],
-        "likely_benign_test_credentials": [],
-    }
-
-    privileged_index: dict[tuple[str, str, str, str], dict[str, object]] = {}
-    external_index: dict[tuple[str, str, str, str], dict[str, object]] = {}
-    for hit in hits:
-        score = 0
-        secret = str(hit.secret or "")
-        user = str(hit.username or "")
-        kind_l = hit.kind.lower()
-        if (
-            "basic" in kind_l
-            or "pass" in kind_l
-            or "credential" in kind_l
-            or "cleartext" in kind_l
-        ):
-            score += 2
-        elif "token" in kind_l or "bearer" in kind_l or "key" in kind_l:
-            score += 1
-        if user:
-            score += 1
-        if secret and len(secret) >= 10:
-            score += 1
-        if is_public_ip(hit.dst_ip):
-            score += 1
-
-        if score >= 4:
-            confidence = "high"
-        elif score >= 2:
-            confidence = "medium"
-        else:
-            confidence = "low"
-        confidence_counts[confidence] += 1
-
-        # Classify the evidence accurately: a captured NetNTLM/Kerberos hash or
-        # NTLM challenge-response is offline-crackable material (NOT plaintext);
-        # only a hit carrying an actual cleartext secret is a plaintext exposure;
-        # a username-only observation (e.g. "NTLM Authenticate User") is neither.
-        kind_low = hit.kind.lower()
-        is_hash = (
-            "hashcat -m" in str(hit.evidence or "")
-            or hit.kind.endswith("Hash")
-            or "challenge response" in kind_low
-            or OFFLINE_GUESSABLE in str(hit.evidence or "")
-        )
-        if is_hash:
-            deterministic_checks["crackable_hash_capture"].append(
-                f"pkt={hit.packet_number} {hit.src_ip}->{hit.dst_ip} {hit.kind} "
-                f"account={user or '-'}"
-            )
-        elif secret:
-            deterministic_checks["plaintext_credential_exposure"].append(
-                f"pkt={hit.packet_number} {hit.src_ip}->{hit.dst_ip} {hit.kind} confidence={confidence}"
-            )
-
-        # One row per (account, source, destination, kind) with a count: a
-        # brute-force run repeats the same exposure thousands of times.
-        material = "offline-guessable" if is_hash else ("cleartext" if secret else "account name")
-        if is_public_ip(hit.dst_ip):
-            ext_key = (user.lower(), hit.src_ip, hit.dst_ip, hit.kind)
-            row = external_index.get(ext_key)
-            if row is None:
-                row = {
-                    "src": hit.src_ip,
-                    "dst": hit.dst_ip,
-                    "kind": hit.kind,
-                    "user": hit.username or "-",
-                    "pkt": hit.packet_number,
-                    "count": 0,
-                    "material": material,
-                }
-                external_index[ext_key] = row
-                external_exposures.append(row)
-                deterministic_checks["external_destination_exposure"].append(
-                    f"{hit.src_ip}->{hit.dst_ip} kind={hit.kind}"
-                )
-            row["count"] = int(row["count"]) + 1  # type: ignore[call-overload]
-
-        if user and PRIV_USER_RE.search(user):
-            priv_key = (user.lower(), hit.src_ip, hit.dst_ip, hit.kind)
-            row = privileged_index.get(priv_key)
-            if row is None:
-                row = {
-                    "src": hit.src_ip,
-                    "dst": hit.dst_ip,
-                    "user": user,
-                    "kind": hit.kind,
-                    "pkt": hit.packet_number,
-                    "count": 0,
-                    "material": material,
-                }
-                privileged_index[priv_key] = row
-                privileged_exposures.append(row)
-                deterministic_checks["privileged_account_exposure"].append(
-                    f"{user} exposed via {hit.kind} {hit.src_ip}->{hit.dst_ip}"
-                )
-            row["count"] = int(row["count"]) + 1  # type: ignore[call-overload]
-
-        if secret and secret.lower() in PLACEHOLDER_SECRETS:
-            deterministic_checks["likely_benign_test_credentials"].append(
-                f"placeholder secret on pkt={hit.packet_number} {hit.src_ip}->{hit.dst_ip}"
-            )
-
-    # Classify auth-abuse by the shape of the attempt set per source. The three
-    # canonical patterns an IR analyst cares about are distinguished by which
-    # dimension fans out:
-    #   - password brute-force : one (or few) account(s)/target(s), MANY distinct
-    #     secrets tried (the most common pattern, e.g. an FTP/SSH guessing run).
-    #   - password spray       : MANY distinct accounts, few secrets/targets.
-    #   - credential stuffing / lateral reuse : same material replayed at MANY
-    #     destinations.
-    by_src: dict[str, list[CredentialHit]] = {}
-    for hit in hits:
-        by_src.setdefault(hit.src_ip, []).append(hit)
-    for src_ip, items in by_src.items():
-        unique_users = {str(item.username).lower() for item in items if item.username}
-        unique_dsts = {item.dst_ip for item in items if item.dst_ip and item.dst_ip != "-"}
-        unique_secrets = {str(item.secret) for item in items if item.secret}
-        events = len(items)
-        n_users, n_dsts, n_secrets = (
-            len(unique_users),
-            len(unique_dsts),
-            len(unique_secrets),
-        )
-        patterns: list[str] = []
-        if events >= 6 and n_secrets >= 5 and n_users <= 2 and n_dsts <= 2:
-            patterns.append("password brute-force")
-        if n_users >= 4:
-            patterns.append("password spray")
-        if n_dsts >= 4:
-            patterns.append("credential stuffing / lateral reuse")
-        if patterns:
-            sample_user = next(iter(sorted(unique_users)), "-") if unique_users else "-"
-            sample_dst = next(iter(sorted(unique_dsts)), "-") if unique_dsts else "-"
-            auth_abuse_sequences.append(
-                {
-                    "src": src_ip,
-                    "patterns": patterns,
-                    "events": events,
-                    "users": n_users,
-                    "dsts": n_dsts,
-                    "secrets": n_secrets,
-                    "sample_user": sample_user,
-                    "sample_dst": sample_dst,
-                }
-            )
-            deterministic_checks["auth_abuse_pattern"].append(
-                f"{src_ip} {'/'.join(patterns)}: events={events} accounts={n_users} "
-                f"passwords={n_secrets} targets={n_dsts}"
-            )
-
-    replay_index: dict[tuple[str, str], set[str]] = {}
-    for hit in hits:
-        key_user = str(hit.username or "").strip().lower()
-        if key_user:
-            replay_index.setdefault(("user", key_user), set()).add(hit.dst_ip)
-        key_secret = str(hit.secret or "").strip()
-        if key_secret and len(key_secret) >= 8:
-            replay_index.setdefault(("secret", key_secret), set()).add(hit.dst_ip)
-
-    for (rtype, value), dsts in replay_index.items():
-        if len(dsts) >= 3:
-            replay_candidates.append(
-                {
-                    "type": rtype,
-                    "value": value[:48],
-                    "dst_count": len(dsts),
-                    "dsts": sorted(dsts)[:8],
-                }
-            )
-            deterministic_checks["credential_replay"].append(
-                f"{rtype} reused across {len(dsts)} destinations value={value[:24]}"
-            )
-
-    token_index: dict[str, set[str]] = {}
-    for hit in hits:
-        if "token" not in hit.kind.lower() and "bearer" not in hit.kind.lower():
-            continue
-        token = str(hit.secret or "").strip()
-        if not token or len(token) < 8:
-            continue
-        token_index.setdefault(token, set()).add(hit.dst_ip)
-    for token, dsts in token_index.items():
-        if len(dsts) >= 3:
-            token_fanout.append(
-                {
-                    "token": token[:24],
-                    "dst_count": len(dsts),
-                    "dsts": sorted(dsts)[:8],
-                }
-            )
-            deterministic_checks["token_misuse_fanout"].append(
-                f"token={token[:24]} used across {len(dsts)} destinations"
-            )
-
-    return CredentialSummary(
-        path=path,
-        total_packets=total_packets,
-        matches=matches,
-        hits=hits,
-        truncated=truncated,
-        kind_counts=kind_counts,
-        user_counts=user_counts,
-        confidence_counts=confidence_counts,
-        auth_abuse_sequences=auth_abuse_sequences,
-        replay_candidates=replay_candidates,
-        token_fanout=token_fanout,
-        privileged_exposures=privileged_exposures,
-        external_exposures=external_exposures,
-        deterministic_checks={
-            key: values[:40] for key, values in deterministic_checks.items()
-        },
-        errors=errors,
-    )
+    asked: list[tuple[str, Callable[[], Iterable[Any]]]] = [("Telnet", telnet)]
+    asked += [(source.name, partial(source.collect, path, packets, meta)) for source in _SOURCES if source.name in seen]
+    side_by_side(path, [(name, asking(name, ask)) for name, ask in asked])
+    names = [name for name, _ask in asked]
+    return found.get("Telnet", []), [item for name in names[1:] for item in found.get(name, [])], [failures[name] for name in names if name in failures]
 
 
-def merge_creds_summaries(
-    summaries: list[CredentialSummary]
-    | tuple[CredentialSummary, ...]
-    | set[CredentialSummary],
-) -> CredentialSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return CredentialSummary(
-            path=Path("ALL_PCAPS_0"),
-            total_packets=0,
-            matches=0,
-            hits=[],
-            truncated=False,
-            kind_counts=Counter(),
-            user_counts=Counter(),
-            confidence_counts=Counter(),
-            auth_abuse_sequences=[],
-            replay_candidates=[],
-            token_fanout=[],
-            privileged_exposures=[],
-            external_exposures=[],
-            deterministic_checks={},
-            errors=[],
-        )
+def _settle(waiting: dict[tuple[object, ...], list], flow: tuple, outcome: str, hits: list[CredentialHit]) -> None:
+    """Note a server's reply on the credentials that wait for one."""
+    held = waiting.get(flow)
+    if held is None:
+        return
+    held[1] += 1
+    if outcome:
+        for index in held[0]:
+            hits[index] = replace(hits[index], outcome=outcome)
+    if outcome or held[1] >= 8:  # what tells may come after a few other replies
+        del waiting[flow]
 
-    total_packets = sum(
-        int(getattr(item, "total_packets", 0) or 0) for item in summary_list
-    )
-    matches = sum(int(getattr(item, "matches", 0) or 0) for item in summary_list)
-    truncated = any(bool(getattr(item, "truncated", False)) for item in summary_list)
 
+def merge_creds_summaries(summaries: Iterable[CredentialSummary]) -> CredentialSummary:
+    """Several captures as one: what the logins amount to is judged over all
+    of them."""
+    listed = list(summaries)
     hits: list[CredentialHit] = []
     kind_counts: Counter[str] = Counter()
     user_counts: Counter[str] = Counter()
-    confidence_counts: Counter[str] = Counter()
-    auth_abuse_sequences: list[dict[str, object]] = []
-    replay_candidates: list[dict[str, object]] = []
-    token_fanout: list[dict[str, object]] = []
-    privileged_exposures: list[dict[str, object]] = []
-    external_exposures: list[dict[str, object]] = []
-    deterministic_checks: dict[str, list[str]] = {}
-    errors: set[str] = set()
-
-    seen_hits: set[tuple[object, ...]] = set()
-
-    def _dedup_dict_rows(
-        rows: list[dict[str, object]], limit: int = 200
-    ) -> list[dict[str, object]]:
-        out: list[dict[str, object]] = []
-        seen: set[str] = set()
-        for row in rows:
-            key = repr(sorted((str(k), repr(v)) for k, v in row.items()))
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(row)
-            if len(out) >= limit:
-                break
-        return out
-
-    for summary in summary_list:
-        kind_counts.update(getattr(summary, "kind_counts", Counter()) or Counter())
-        user_counts.update(getattr(summary, "user_counts", Counter()) or Counter())
-        confidence_counts.update(
-            getattr(summary, "confidence_counts", Counter()) or Counter()
-        )
-        errors.update(
-            str(err)
-            for err in (getattr(summary, "errors", []) or [])
-            if str(err).strip()
-        )
-
-        for hit in getattr(summary, "hits", []) or []:
-            key = (
-                int(getattr(hit, "packet_number", 0) or 0),
-                str(getattr(hit, "src_ip", "") or ""),
-                str(getattr(hit, "dst_ip", "") or ""),
-                int(getattr(hit, "src_port", 0) or 0)
-                if getattr(hit, "src_port", None) is not None
-                else None,
-                int(getattr(hit, "dst_port", 0) or 0)
-                if getattr(hit, "dst_port", None) is not None
-                else None,
-                str(getattr(hit, "protocol", "") or ""),
-                str(getattr(hit, "kind", "") or ""),
-                str(getattr(hit, "username", "") or ""),
-                str(getattr(hit, "secret", "") or ""),
-                str(getattr(hit, "evidence", "") or ""),
-            )
-            if key in seen_hits:
-                continue
-            seen_hits.add(key)
-            hits.append(hit)
-
-        auth_abuse_sequences.extend(
-            list(getattr(summary, "auth_abuse_sequences", []) or [])
-        )
-        replay_candidates.extend(list(getattr(summary, "replay_candidates", []) or []))
-        token_fanout.extend(list(getattr(summary, "token_fanout", []) or []))
-        privileged_exposures.extend(
-            list(getattr(summary, "privileged_exposures", []) or [])
-        )
-        external_exposures.extend(
-            list(getattr(summary, "external_exposures", []) or [])
-        )
-
-        checks = getattr(summary, "deterministic_checks", {}) or {}
-        for key, values in checks.items():
-            bucket = deterministic_checks.setdefault(str(key), [])
-            for value in values or []:
-                text = str(value).strip()
-                if text:
-                    bucket.append(text)
-
-    for key, values in list(deterministic_checks.items()):
-        deterministic_checks[key] = sorted(set(values))[:80]
-
-    hits.sort(
-        key=lambda item: (
-            safe_float(getattr(item, "ts", None))
-            if getattr(item, "ts", None) is not None
-            else float("inf"),
-            int(getattr(item, "packet_number", 0) or 0),
-        )
-    )
-
+    errors: dict[str, None] = {}
+    for summary in listed:
+        kind_counts.update(summary.kind_counts)
+        user_counts.update(summary.user_counts)
+        errors.update(dict.fromkeys(summary.errors))
+        hits += summary.hits
+    hits = list(dict.fromkeys(hits))  # captures that overlap
     return CredentialSummary(
-        path=Path(f"ALL_PCAPS_{len(summary_list)}"),
-        total_packets=total_packets,
-        matches=matches,
-        hits=hits,
-        truncated=truncated or matches > len(hits),
-        kind_counts=kind_counts,
-        user_counts=user_counts,
-        confidence_counts=confidence_counts,
-        auth_abuse_sequences=_dedup_dict_rows(auth_abuse_sequences, limit=200),
-        replay_candidates=_dedup_dict_rows(replay_candidates, limit=200),
-        token_fanout=_dedup_dict_rows(token_fanout, limit=200),
-        privileged_exposures=_dedup_dict_rows(privileged_exposures, limit=200),
-        external_exposures=_dedup_dict_rows(external_exposures, limit=200),
-        deterministic_checks=deterministic_checks,
-        errors=sorted(errors),
+        path=rollup_path(len(listed)), total_packets=sum(item.total_packets for item in listed),
+        matches=sum(item.matches for item in listed), hits=hits, truncated=any(item.truncated for item in listed), kind_counts=kind_counts,
+        user_counts=user_counts, detections=findings_of(logins_of(hits)), errors=list(errors),
     )

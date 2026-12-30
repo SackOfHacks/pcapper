@@ -1,20 +1,16 @@
-"""Rendered output for SMB: who logged on to which server (account,
-workstation, dialect, signing, encryption), the shares mounted (admin shares
-flagged), the files and named pipes touched, and lateral-movement scoring;
-server/client inventories, conversations and command counts are -v detail."""
+"""--smb: who logged on to which server (account, workstation, dialect,
+signing, encryption), the shares opened, and what was done with files and
+named pipes; servers, clients, conversations and messages are -v."""
 
 from __future__ import annotations
 
 from collections import Counter
+from typing import Callable, Optional, Sequence
 
-from ..smb import SmbSummary
+from ..smb import ARCHIVE_EXTS, PROGRAM_EXTS, SmbSummary, is_disk_admin_share
 from . import _style as st
-from ._common import _redact_in_text, _render_deterministic_checks
+from ._common import _redact_in_text
 from ._kv import counter_line, findings_for
-from ._remote import session_table
-
-_SUSPICIOUS_EXT = (".exe", ".dll", ".ps1", ".bat", ".vbs", ".js", ".scr", ".sys", ".lnk", ".zip", ".rar", ".7z")
-
 
 _SPNEGO_HINTS = {"not_defined_in_rfc4178", "$not_defined_in_rfc4178", "please_ignore"}
 _NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@$ ")
@@ -47,16 +43,31 @@ def _signing(sess: object) -> str:
     return st.caution(text) if used in ("no", "mixed") and not required else text
 
 
-def _file_flags(filename: str, share: str) -> list[str]:
-    flags = []
-    low_name, low_share = filename.lower(), share.lower()
-    if low_name.endswith(_SUSPICIOUS_EXT):
-        flags.append("suspicious-ext")
-    if "admin$" in low_share or "ipc$" in low_share or low_share.endswith("\\c$"):
-        flags.append("admin-share")
-    if "\\pipe\\" in low_name:
-        flags.append("named-pipe")
-    return flags
+def _share_name(share: object) -> str:
+    """``ADMIN$`` of ``\\\\server\\ADMIN$``: the flow beside it names the server."""
+    return str(share or "-").rstrip("\\").rpartition("\\")[2]
+
+
+def _on_pipe(item: object) -> bool:
+    return _share_name(getattr(item, "share", "")).upper() == "IPC$"
+
+
+def _pipe_rows(summary: SmbSummary) -> list[list[object]]:
+    """Named pipes (opens on IPC$) per pipe and flow: what the client did
+    and the bytes it moved."""
+    pipes: dict[tuple, dict] = {}
+    for item in filter(_on_pipe, summary.files):
+        entry = pipes.setdefault((item.filename, item.client_ip or "-", item.server_ip or "-"),
+                                 {"actions": Counter(), "bytes": 0, "first": item.ts or None})
+        entry["actions"][item.action or "Op"] += item.count
+        entry["bytes"] += int(item.size or 0)
+    return [[st.ts(e["first"]), _redact_in_text(name), ", ".join(f"{a} ×{n}" for a, n in e["actions"].items()),
+             st.size(e["bytes"]) if e["bytes"] else "-", st.flow(client, server)]
+            for (name, client, server), e in pipes.items()]
+
+
+def _kind(name: str) -> str:
+    return "program" if name.lower().endswith(PROGRAM_EXTS) else "archive" if name.lower().endswith(ARCHIVE_EXTS) else "-"
 
 
 def _file_rows(summary: SmbSummary) -> list[list[object]]:
@@ -65,6 +76,8 @@ def _file_rows(summary: SmbSummary) -> list[list[object]]:
     known: dict[tuple, dict] = {}
     unknown: dict[tuple, dict] = {}
     for item in summary.files:
+        if _on_pipe(item):
+            continue
         name = item.filename or ""
         is_unknown = not name or name.lower().startswith("(unknown") or name.lower() in {"-", "unknown"}
         share = item.share or "-"
@@ -72,52 +85,83 @@ def _file_rows(summary: SmbSummary) -> list[list[object]]:
             (name, share, item.client_ip or "-", item.server_ip or "-")
         table = unknown if is_unknown else known
         entry = table.setdefault(key, {"actions": Counter(), "bytes": 0, "first": None, "last": None, "ids": set(), "n": 0})
-        entry["actions"][item.action or "Op"] += 1
-        entry["n"] += 1
+        entry["actions"][item.action or "Op"] += item.count
+        entry["n"] += item.count
         entry["bytes"] += int(item.size or 0)
         if item.file_id:
             entry["ids"].add(item.file_id)
         ts = item.ts or None
         if ts:
             entry["first"] = ts if entry["first"] is None else min(entry["first"], ts)
-            entry["last"] = ts if entry["last"] is None else max(entry["last"], ts)
+            entry["last"] = max(entry["last"] or 0.0, ts, item.last_ts)
     rows = []
     verbose = st.verbose()
     for (name, share, client, server), e in sorted(known.items(), key=lambda kv: (kv[1]["bytes"], kv[1]["n"]), reverse=True):
-        flags = _file_flags(name, share)
-        activity = ", ".join(f"{a} ×{n}" for a, n in e["actions"].most_common())
-        rows.append([st.ts(e["first"]), _redact_in_text(name), _redact_in_text(share), activity,
+        activity = ", ".join(f"{a} ×{n}" for a, n in e["actions"].items())
+        rows.append([st.ts(e["first"]), _redact_in_text(name),
+                     (st.caution if is_disk_admin_share(share) else str)(_redact_in_text(_share_name(share))), activity,
                      st.size(e["bytes"]) if e["bytes"] else "-", st.flow(client, server),
-                     st.caution(", ".join(flags)) if flags else ""]
+                     _kind(name)]
                     + ([st.ts(e["last"]), ", ".join(sorted(e["ids"])) or "-"] if verbose else []))
     for (action, share, client, server), e in sorted(unknown.items(), key=lambda kv: (kv[1]["bytes"], kv[1]["n"]), reverse=True):
-        rows.append([st.ts(e["first"]), st.dim("(unnamed)"), _redact_in_text(share), f"{action} ×{e['n']}",
-                     st.size(e["bytes"]) if e["bytes"] else "-", st.flow(client, server), ""]
+        rows.append([st.ts(e["first"]), st.dim("(unnamed)"), _redact_in_text(_share_name(share)), f"{action} ×{e['n']}",
+                     st.size(e["bytes"]) if e["bytes"] else "-", st.flow(client, server), "-"]
                     + ([st.ts(e["last"]), ", ".join(sorted(e["ids"])) or "-"] if verbose else []))
     return rows
 
 
+def _end(conv: object, role: str) -> str:
+    ip, port = getattr(conv, f"{role}_ip", "?"), getattr(conv, f"{role}_port", None)
+    return f"{ip}:{port}" if port not in (None, "") else str(ip)
+
+
+def session_table(
+    conversations: Sequence[object],
+    extra_cols: Sequence[tuple[str, Callable[[object], object]]] = (),
+    *,
+    max_rows: Optional[int] = 10,
+) -> list[str]:
+    """Sessions, largest first: client, server, start, duration, packets,
+    bytes and protocol extras; -v adds the end time and bytes per direction."""
+    verbose = st.verbose()
+    # An extra column with no value in any row is noise.
+    extra_cols = [(label, fn) for label, fn in extra_cols
+                  if any(str(fn(c)).strip() not in ("", "-") for c in conversations)]
+    header = (["Client", "Server", "Start"] + (["End"] if verbose else []) + ["Duration", "Packets", "Bytes"]
+              + (["C -> S", "S -> C"] if verbose else []) + [label for label, _ in extra_cols])
+    rows = []
+    for c in sorted(conversations, key=lambda c: (getattr(c, "bytes", 0) or 0, getattr(c, "packets", 0) or 0), reverse=True):
+        first, last = getattr(c, "first_seen", None), getattr(c, "last_seen", None)
+        dur = max(0.0, last - first) if first is not None and last is not None else None
+        rows.append(
+            [_end(c, "client"), _end(c, "server"), st.ts(first)]
+            + ([st.ts(last)] if verbose else [])
+            + [st.duration(dur) if dur is not None else "-", st.count(getattr(c, "packets", 0)), st.size(getattr(c, "bytes", 0))]
+            + ([st.size(getattr(c, "client_bytes", 0)), st.size(getattr(c, "server_bytes", 0))] if verbose else [])
+            + [fn(c) for _, fn in extra_cols]
+        )
+    align = "lll" + ("l" if verbose else "") + "lrr" + ("rr" if verbose else "") + "l" * len(extra_cols)
+    return st.table(header, rows, align=align, max_rows=max_rows, noun="session")
+
+
 def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
     rep = st.Report("SMB", summary.path)
-    findings = findings_for(summary, ot=False)
+    findings = findings_for(summary)
     if not summary.smb_packets and not st.material(findings):
         return rep.absent("SMB traffic", summary.errors)
-    severity, text = st.verdict(findings, high="high-severity SMB activity (lateral movement, remote execution): investigate",
-                                medium="SMB activity to review")
+    severity, text = st.verdict(findings, high="an attack on a server or its shares", medium="SMB activity to review", low="weak settings or refused requests")
     signed, unsigned = getattr(summary, "signed_packets", 0), getattr(summary, "unsigned_packets", 0)
     rep.headline(severity, text, st.join([
-        f"{st.count(summary.smb_packets)} SMB packets",
-        ", ".join((st.bad(f"{k} ({v})") if k == "SMB1" else f"{k} ({v})") for k, v in summary.versions.items()),
-        f"{signed} signed / {unsigned} unsigned" if (signed or unsigned) else "",
-        f"{summary.encrypted_packets} encrypted" if getattr(summary, "encrypted_packets", 0) else "",
+        f"{st.plural(summary.smb_packets, 'SMB packet')}",
+        ", ".join(f"{st.plural(v, 'message')} of {k}" for k, v in summary.versions.items()),
+        f"{st.count(signed)} signed / {st.count(unsigned)} unsigned" if (signed or unsigned) else "",
     ]))
     rep.scope(st.join([f"{st.plural(len(summary.clients), 'client')} -> {st.plural(len(summary.servers), 'server')}",
                        st.plural(len(summary.sessions), "session"),
                        "port " + ", ".join(str(p) for p, _ in summary.smb_ports.most_common(3)) if getattr(summary, "smb_ports", None) else ""]))
-    if summary.versions.get("SMB1"):
-        rep.note("SMBv1", f"{summary.versions['SMB1']} packets of legacy SMBv1 (EternalBlue-class exposure)")
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    if summary.encrypted_packets:
+        rep.scope(f"{st.plural(summary.encrypted_packets, 'message')} encrypted: their files and accounts can't be read")
+    rep.errors(summary.errors)
     rep.findings(findings)
 
     # A session without its own account (NTLM AUTHENTICATE) inherits the
@@ -150,27 +194,21 @@ def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
         + (["Session ID", "Encrypt req", "Packets", "Bytes", "Last seen", "Duration"] if verbose_view else []),
         session_rows, max_rows=10, noun="session",
     ))
+    refused = any(s.refused for s in summary.shares)
     rep.section("Shares", st.table(
-        ["Server", "Share", "Connects", "Type"],
-        [[s.server_ip, _redact_in_text(str(s.name)), st.count(s.connect_count), st.caution("admin") if s.is_admin else "normal"]
+        ["Server", "Share", "Connects"] + (["Refused"] if refused else []) + ["Type"],
+        [[s.server_ip, _redact_in_text(str(s.name)), st.count(s.connect_count)] + ([st.count(s.refused)] if refused else [])
+         + [st.caution("admin") if s.is_admin else "pipes" if _share_name(s.name).upper() == "IPC$" else "normal"]
          for s in sorted(summary.shares, key=lambda s: (not s.is_admin, -s.connect_count))],
-        align="llrl", max_rows=12, noun="share",
+        align="llrrl" if refused else "llrl", max_rows=12, noun="share",
     ))
     rep.section("Files", st.table(
-        ["First seen", "File", "Share", "Activity", "Bytes", "Flow", "Flags"] + (["Last seen", "File IDs"] if verbose_view else []),
-        _file_rows(summary), align="llllrll", widths=(None, 60, 30, 40), max_rows=12, noun="file",
+        ["First seen", "File", "Share", "Activity", "Bytes", "Flow", "Kind"] + (["Last seen", "File IDs"] if verbose_view else []),
+        _file_rows(summary), align="llllrll", widths=(None, 60, 30, 40), max_rows=12, noun="file", spare=("Kind",),
     ))
-    artifacts = [str(a) for a in (summary.artifacts or [])]
-    pipes = [a for a in artifacts if "\\pipe\\" in a.lower()]
-    rep.section("Named pipes", st.bullets([_redact_in_text(p) for p in pipes], max_items=10, noun="pipe"))
-    lateral = sorted(summary.lateral_movement or [], key=lambda x: x.get("score", 0), reverse=True)
-    rep.section("Lateral movement", st.table(
-        ["Client", "Servers", "Admin shares", "Failures", "Score"],
-        [[i.get("client", "-"), i.get("servers", "-"), i.get("admin_shares", "-"), i.get("failures", "-"), i.get("score", "-")]
-         for i in lateral], align="lrrrr", max_rows=5, noun="client",
-    ))
-    # Names from the NTLM AUTHENTICATE messages, plus carved names that look
-    # like names; the raw carved lists are in the -v client inventory.
+    pipe_rows = _pipe_rows(summary)
+    rep.section("Named pipes", st.table(["First seen", "Pipe", "Activity", "Bytes", "Flow"], pipe_rows, align="lllrl",
+                                        widths=(None, 60, 40), max_rows=st.TOP_ROWS, noun="pipe"))
     hosts: Counter[str] = Counter(str(s.workstation) for s in summary.sessions if getattr(s, "workstation", None))
     rep.section("Accounts", st.kv([
         ("Users", st.top(_plausible_counts(summary.observed_users), 10,
@@ -179,14 +217,8 @@ def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
                            fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
         ("Workstations", st.top(hosts, 8, fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
     ]))
-    rep.section("Names in payload strings (heuristic)", st.kv([
-        ("Users", st.top(_plausible_counts(getattr(summary, "string_users", None) or {}), None,
-                         fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
-        ("Domains", st.top(_plausible_counts(getattr(summary, "string_domains", None) or {}), None,
-                           fmt=lambda k, v: f"{_redact_in_text(str(k))} ({st.count(v)})")),
-    ]), detail=True)
     rep.section("Protocol", st.kv([counter_line("Status codes", summary.error_codes, 6),
-                                   counter_line("Commands", summary.commands, 8)]))
+                                   counter_line("Requests", summary.requests, 8)]))
 
     # ---- reference (-v) --------------------------------------------------
     cmds = sorted(set(summary.requests) | set(summary.responses),
@@ -212,50 +244,19 @@ def render_smb_summary(summary: SmbSummary, verbose: bool = False) -> str:
           ", ".join(_redact_in_text(str(d)) for d in sorted(c.domains)) or "-"] for c in summary.clients],
         max_rows=None,
     ), detail=True)
-    rep.section("Carved names", st.kv([
-        counter_line("Users", summary.observed_users, None),
-        counter_line("Domains", summary.observed_domains, None),
-        ("Workstations", ", ".join(sorted({str(w) for c in summary.clients for w in (getattr(c, "workstations", None) or [])}))),
-    ]), detail=True)
-    candidates = {c.ip: sorted(getattr(c, "workstation_candidates", None) or []) for c in summary.clients}
-    rep.section("Workstation candidates", st.table(
-        ["Client", "Candidates"], [[ip, ", ".join(_redact_in_text(x) for x in v)] for ip, v in sorted(candidates.items()) if v],
-        max_rows=None,
-    ), detail=True)
-    rep.section("Other artifacts", st.bullets([_redact_in_text(a) for a in artifacts if a not in pipes], max_items=None),
-                detail=True)
-    rep.section("Notes", st.bullets(getattr(summary, "analysis_notes", None) or [], max_items=None), detail=True)
-    hyp = [f"[{h.get('confidence', '?')}] {h.get('hypothesis', '-')} (evidence={h.get('evidence', '')})"
-           for h in (getattr(summary, "threat_hypotheses", None) or [])]
-    rep.section("Threat hypotheses", st.bullets(hyp, max_items=None), detail=True)
-    rep.section("Benign context", st.bullets(getattr(summary, "benign_context", None) or [], max_items=None), detail=True)
     rep.section("Traffic", st.kv([
-        ("Packets", f"{summary.total_packets} total · {summary.smb_packets} SMB"),
+        ("Packets", f"{st.count(summary.total_packets)} total · {st.count(summary.smb_packets)} SMB"),
         counter_line("Ports", getattr(summary, "smb_ports", None), None),
         counter_line("Top clients", summary.top_clients, None),
         counter_line("Top servers", summary.top_servers, None),
     ]), detail=True)
-
-    if st.analysis_sections():
-        legacy: list[str] = []
-        _render_deterministic_checks(legacy, summary, "Deterministic SMB Security Checks", [
-            ("smb_legacy_protocol", "Legacy SMB Protocol (SMBv1)"),
-            ("smb_signing_or_encryption_gap", "Signing/Encryption Gap"),
-            ("smb_auth_failure_burst", "Auth Failure Burst"),
-            ("smb_admin_share_lateral", "Admin-Share Lateral Movement"),
-            ("smb_sensitive_file_staging", "Sensitive File Staging"),
-            ("smb_scanning_fanout", "Scanning Fan-out"),
-            ("smb_beacon_or_periodicity", "Beacon/Periodicity"),
-            ("smb_public_endpoint_exposure", "Public Endpoint Exposure"),
-        ])
-        rep.section("Deterministic checks", legacy[2:])
 
     # SMB carries the files, the pipes' RPC calls and the logons; each has
     # its own report.
     host = st.focus_host(findings)
     rep.chain(
         ("--files", "the files these sessions moved, hashed and extractable") if summary.files else None,
-        ("--rpc", "the DCE/RPC calls over the named pipes") if any("pipe" in str(a).lower() for a in summary.artifacts) else None,
+        ("--rpc", "the DCE/RPC calls over the named pipes") if pipe_rows else None,
         (f"--hostdetails -ip {host}", "the client behind the finding") if host else None,
         ("--ntlm", "the NTLM logons and their crackable hashes")
         if any("NTLM" in str(getattr(s, "auth_type", "") or "").upper() for s in summary.sessions) else None,

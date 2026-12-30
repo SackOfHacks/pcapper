@@ -1,22 +1,20 @@
 
 PROTOCOLS · modbus.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  OK        no findings
-            6 packets · 0.05s · 4 protocols · 1 conversation
+  •         1 protocol, 100% of the packets are Modbus/TCP
+            6 packets · 50.0 ms · 2 hosts · 1 conversation · 2021-01-01T00:00:00Z
 
 Protocols ──────────────────────────────────────────────────────────────────────
-  PROTOCOL    PACKETS  TRAFFIC
-  Ethernet          6   100.0%
-  IP                6   100.0%
-  Modbus/TCP        6   100.0%
-  TCP               6   100.0%
+  PROTOCOL    PACKETS   SHARE  BYTES  HOSTS  SHOWN BY
+  Modbus/TCP        6  100.0%  396 B      2  --modbus
 
 Conversations ──────────────────────────────────────────────────────────────────
-  SRC            DST            PROTO       PACKETS  BYTES  DURATION  PORTS
-  192.168.10.50  192.168.10.10  Modbus/TCP        6  396 B     0.05s  502,44320
+  HOST           PEER           PROTOCOL    PACKETS   SENT  RECEIVED  DURATION  PORTS
+  192.168.10.50  192.168.10.10  Modbus/TCP        6  198 B     198 B   50.0 ms  502 +1
 
 Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --modbus    what the Modbus/TCP traffic holds
+  pcapper <capture> --ips       every host, its role and what it serves
   pcapper <capture> --services  the servers behind the protocols
-  pcapper <capture> --streams   the busiest sessions' content
 
-  -v adds  assessment · traffic · port-based protocols · hierarchy · endpoints
+  -v adds  what is carried in what · hosts

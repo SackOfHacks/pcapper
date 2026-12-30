@@ -29,11 +29,9 @@ DUPLICATE_HELPER_NAMES: dict[str, tuple[str, ...]] = {
     "is_public_ip": ("_is_public_ip", "_is_public", "_is_external_ip", "_is_external", "_is_routable"),
     "is_valid_ip": ("_is_valid_ip", "_valid_ip", "_is_ip"),
     "decode_payload": ("_decode", "_decode_payload", "_safe_decode", "_to_text", "_payload_text", "_bytes_to_text"),
-    "beacon_score": ("_beacon_score", "_beaconing_score", "_is_beaconing", "_periodicity"),
     "extract_ascii_strings": ("_extract_strings", "_ascii_strings", "_extract_ascii", "_strings"),
     "shannon_entropy": ("_entropy", "_shannon", "_shannon_entropy", "_calc_entropy"),
     "tcp_flags_int": ("_flags_int", "_tcp_flags", "_flag_bits", "_flags_to_int"),
-    "get_packet_ports": ("_ports", "_get_ports", "_packet_ports", "_extract_ports"),
     "extract_packet_endpoints": ("_endpoints", "_get_endpoints", "_packet_endpoints", "_extract_ips", "_src_dst", "_get_ips"),
     "packet_length": ("_pkt_len", "_packet_len", "_wire_len"),
     "format_ts": ("_format_ts", "_fmt_ts", "_ts_to_str", "_format_time", "_iso_ts"),
@@ -49,7 +47,7 @@ MUTATING_METHODS = {
 # Builders that return a fresh object on every call (deliberately not
 # memoized), so post-processing their result in place is by design. The
 # outer analyze_<protocol> functions that own the object are the memoized ones.
-UNSHARED_BUILDERS = {"analyze_port_protocol", "analyze_ethertype_protocol"}
+UNSHARED_BUILDERS = {"analyze_port_protocol"}
 
 
 def _modules() -> list[tuple[Path, ast.Module]]:

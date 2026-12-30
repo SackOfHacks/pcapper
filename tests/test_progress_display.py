@@ -118,7 +118,9 @@ def test_verbose_display_keeps_warnings_off_the_status_line(monkeypatch: pytest.
             "Parsed a serial number which wasn't positive", UserWarning, "files.py", 3535))
         bar.update(10)
         bar.finish()
-        progress.run_with_busy_status(Path("x.pcap"), False, "Threats", lambda: None)
+        # An analysis asked by another one keeps quiet, and so does --no-status.
+        progress.run_with_busy_status(Path("x.pcap"), True, "Threats", lambda: progress.run_with_busy_status(
+            Path("x.pcap"), False, "Files", lambda: None))
     screen = [line for line in terminal.screen() if line]
     assert any(line.endswith("UserWarning: Parsed a serial number which wasn't positive") for line in screen)
     assert all("%" not in line for line in screen if "Warning" in line)
@@ -183,12 +185,14 @@ def test_dry_run_roots_are_what_the_shared_pass_already_dry_runs(pcap) -> None:
     from pcapper import cli, sharedpass
 
     src = Path(cli.__file__).read_text(encoding="utf-8")
-    loop = src[src.index("        for step in ordered_steps:"):src.index("        if forced_view_for_path:")]
+    start = src.index("        def _report(step: str) -> None:")
+    loop = src[start:src.index("        for step in ordered_steps:", start)]
     orchestrators = {name for names in cli._DRY_RUN_STEP_ROOTS.values() for name in names
                      if getattr(getattr(cli, name), "_pcapper_fan_out", False)}
     planned = set()
     for name in orchestrators:
-        plan = sharedpass.discover(pcap("dns.pcap"), [(getattr(cli, name), (), {})])
+        of_one_host = ("10.0.0.5",) if name in ("analyze_hostdetails", "analyze_timeline") else ()
+        plan = sharedpass.discover(pcap("dns.pcap"), [(getattr(cli, name), of_one_host, {})])
         planned |= {func.__name__ for func, _args, _kwargs in plan.calls}
     for step, names in cli._DRY_RUN_STEP_ROOTS.items():
         body = loop[loop.index(f'step == "{step}"'):]

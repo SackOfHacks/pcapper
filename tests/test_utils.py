@@ -13,6 +13,7 @@ from pcapper.utils import (
     detect_file_type_bytes,
     is_private_ip,
     is_public_ip,
+    is_stand_in,
     is_unicast_host_ip,
     shannon_entropy,
 )
@@ -24,11 +25,15 @@ class TestIsPublicIp:
         assert is_public_ip(value)
 
     @pytest.mark.parametrize("value", ["192.0.2.1", "198.51.100.1", "203.0.113.1"])
-    def test_rfc5737_documentation_ranges_are_not_public(self, value: str) -> None:
-        """TEST-NET-1/2/3 are reserved, so Python reports them as private. Worth
-        pinning because they are the obvious choice for a synthetic capture and
-        would quietly fail to exercise any internet-exposure path."""
-        assert not is_public_ip(value)
+    def test_rfc5737_documentation_ranges_stand_for_public_hosts(self, value: str) -> None:
+        """Python reports TEST-NET-1/2/3 as private. In a capture they are the
+        hosts of the internet: it was made for a lesson, or its addresses were
+        replaced before it was passed on. Nobody is asked about them."""
+        assert is_public_ip(value) and is_stand_in(value) and not is_private_ip(value) and is_unicast_host_ip(value)
+
+    def test_their_neighbours_and_ipv6_are_what_they_were(self) -> None:
+        assert not any(map(is_stand_in, ("192.0.3.1", "198.51.101.1", "8.8.8.8", "10.0.0.1", "2001:db8::1", "x", "")))
+        assert not is_public_ip("2001:db8::1") and is_private_ip("2001:db8::1")
 
     @pytest.mark.parametrize(
         "value",
@@ -151,19 +156,3 @@ def test_dataclass_counters_serialize_as_mappings() -> None:
         "counts": {"Get CP status": 338, "Run program": 1},
         "nested": [{"a": 2}],
     }
-
-
-def test_domain_user_pairs_skips_paths_namespaces_and_unc_shares() -> None:
-    from pcapper.utils import domain_user_pairs
-
-    # Real account references survive, in their original case.
-    assert domain_user_pairs(r"logon as CORP\Alice") == [("CORP", "Alice")]
-    assert domain_user_pairs(r"NT AUTHORITY\SYSTEM") == [("AUTHORITY", "SYSTEM")]
-    # WMI namespaces, filesystem paths, registry keys and UNC host\share
-    # prefixes have the same shape and were reported as domains and users.
-    for text in (
-        r"root\cimv2", r"ROOT\CIMV2", r"cmd.exe /Q /c del /q /f /s C:\windows\temp\*",
-        r"system32\cmd.exe", r"HKLM\Software\Microsoft", r"\\127.0.0.1\ADMIN$\__1640620178",
-        r"10.0.0.5\c", r"tools\run.ps1",
-    ):
-        assert domain_user_pairs(text) == [], text

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 import struct
-import time as _time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,10 +31,10 @@ from .lite import LitePacket, refresh_bindings
 from .utils import PCAP_MODIFIED_MAGIC_BYTES
 
 try:
-    from scapy.data import MTU
+    from scapy.error import Scapy_Exception
     from scapy.utils import PcapReader_metaclass, RawPcapNgReader
 except Exception:  # pragma: no cover - scapy missing
-    MTU = 65535
+    Scapy_Exception = ValueError  # type: ignore[assignment, misc]
     PcapReader_metaclass = None  # type: ignore[assignment]
     RawPcapNgReader = None  # type: ignore[assignment]
 
@@ -46,10 +45,20 @@ _CLASSIC_MAGIC = {
     b"\x4d\x3c\xb2\xa1": ("<", "ns"),
 }
 _PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
-_MODIFIED_READ_LIMIT = 262144  # pcap_cache.ModifiedPcapReader
+# Bytes a packet can have, by link type (D-Bus, USB, EBHSCR) and else, as in
+# Wireshark: a record that claims more is damage, and nobody can tell where
+# the next one starts.
+_LARGEST_RECORDS = {231: 1 << 27, 249: 1 << 27, 279: 1 << 25}
+_LARGEST_RECORD = 262_144
+_LARGEST_BLOCK = 1 << 26  # of a pcapng; a damaged one may claim 4 GB
+_WHOLE = 1 << 30  # scapy cuts a packet at 65,535 bytes unless told; one of Linux's loopback has 65,549
 _READ_ERRORS = (OSError, OverflowError, EOFError, zlib.error)
 _PACKET_BLOCKS = (2, 3, 6)  # PB (obsolete), SPB, EPB
 _STATE_BLOCKS = (1, 10, 0x80000001)  # IDB, DSB, Apple PIB: change reader state
+
+
+def largest_record(linktype: int) -> int:
+    return _LARGEST_RECORDS.get(linktype, _LARGEST_RECORD)
 
 
 def raw_reading_available() -> bool:
@@ -140,7 +149,7 @@ def _is_gzip(path: str) -> bool:
 
 
 class _ClassicReader:
-    """Record loop of scapy's RawPcapReader/PcapReader (and pcapper's
+    """The record loop of ``pcap_cache.ClassicPcapReader`` (and
     ModifiedPcapReader) without the dissection."""
 
     def __init__(self, path: str, fdesc, magic: bytes) -> None:  # type: ignore[no-untyped-def]
@@ -160,12 +169,8 @@ class _ClassicReader:
             from .pcap_cache import _modified_pcap_record_size
 
             self.record = _modified_pcap_record_size(Path(path), self.endian, int(self.snaplen or 0))
-            self.read_cap = _MODIFIED_READ_LIMIT
-            self.size_cap = 0
         else:
             self.record = 16
-            self.read_cap = MTU * 4
-            self.size_cap = MTU
         self.interfaces = None
 
     def records(self, end: Optional[int]) -> Iterator[LitePacket]:
@@ -173,8 +178,8 @@ class _ClassicReader:
         tell = self.f.tell
         record = self.record
         unpack = struct.Struct(self.endian + "IIII").unpack_from
-        read_cap, size_cap = self.read_cap, self.size_cap
         linktype, kind = self.linktype, self.kind
+        largest = largest_record(linktype)
         while True:
             try:
                 if end is not None and tell() >= end:
@@ -183,18 +188,49 @@ class _ClassicReader:
                 if len(hdr) < record:
                     return
                 sec, frac, caplen, wirelen = unpack(hdr)
-                data = read(caplen if caplen < read_cap else read_cap)
-                remaining = caplen - len(data)
-                while remaining > 0:
-                    skipped = read(remaining if remaining < read_cap else read_cap)
-                    if not skipped:
-                        break
-                    remaining -= len(skipped)
+                if caplen > largest:
+                    return
+                data = read(caplen)
             except _READ_ERRORS:
                 return
-            if size_cap and len(data) > size_cap:
-                data = data[:size_cap]
+            if frac >= 0x80000000:  # negative: whoever shifted the times took away more than there was
+                frac -= 0x100000000
             yield LitePacket(data, linktype, (kind, sec, frac), wirelen)
+
+
+class _Limited:
+    """The file, for scapy's readers of a pcapng: they ask for as many bytes as
+    a block claims to have, and a compressed file may well inflate to them."""
+
+    def __init__(self, file) -> None:  # type: ignore[no-untyped-def]
+        self._file = file
+
+    def read(self, size: int = -1) -> bytes:
+        if size > _LARGEST_BLOCK:
+            raise EOFError("a block has an impossible length")
+        return self._file.read(size)
+
+    def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
+        return getattr(self._file, name)
+
+
+class Sections:
+    """For scapy's readers of a pcapng: a capture may have several sections (two
+    files joined into one), and each numbers its interfaces and processes from
+    0 on. scapy counts on (2.8.0), which gave the packets of the second section
+    the link type and the clock of the first. A section that is cut short ends
+    the capture there, not the analysis."""
+
+    def __init__(self, filename, fdesc=None, magic=None) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(filename, _Limited(fdesc), magic)  # type: ignore[call-arg]
+
+    def _read_block_shb(self) -> None:
+        try:
+            super()._read_block_shb()  # type: ignore[misc]
+        except Scapy_Exception as exc:
+            raise EOFError(str(exc)) from exc
+        self.interfaces: list = []
+        self.process_information: list = []
 
 
 class _PcapNgReader:
@@ -204,7 +240,7 @@ class _PcapNgReader:
     def __init__(self, path: str, fdesc, magic: bytes) -> None:  # type: ignore[no-untyped-def]
         # Built the way PcapReader_metaclass.__call__ builds it (the class
         # itself only accepts a filename).
-        reader = object.__new__(RawPcapNgReader)  # type: ignore[arg-type]
+        reader = object.__new__(type("RawSections", (Sections, RawPcapNgReader), {}))
         reader.__init__(path, fdesc, magic)  # type: ignore[misc]
         self.reader = reader
         self.f = fdesc
@@ -219,7 +255,7 @@ class _PcapNgReader:
         for offset in offsets:
             self.f.seek(offset)
             try:
-                self.reader._read_block(size=MTU)
+                self.reader._read_block(size=_WHOLE)
             except _READ_ERRORS:
                 return
 
@@ -232,8 +268,8 @@ class _PcapNgReader:
         reader = self.reader
         f = self.f
         read, tell, seek = f.read, f.tell, f.seek
+        known: Optional[list] = None  # the section's interfaces, and their names
         ifnames: list = []
-        iface_count = -1
         endian = reader.endian
         head_unpack = struct.Struct(endian + "II").unpack
         epb_unpack = struct.Struct(endian + "5I").unpack_from
@@ -255,7 +291,7 @@ class _PcapNgReader:
                         tail_unpack = struct.Struct(endian + "I").unpack
                     continue
                 btype, blen = head_unpack(head)
-                if blen < 12:
+                if not 12 <= blen <= _LARGEST_BLOCK:
                     return
                 body_len = blen - 12
                 body = read(body_len)
@@ -269,7 +305,7 @@ class _PcapNgReader:
                         return
                 if btype != 6:
                     handler = reader.blocktypes.get(btype)
-                    result = handler(body, MTU) if handler is not None else None
+                    result = handler(body, _WHOLE) if handler is not None else None
                     if result is None:
                         continue
                     yield self._from_metadata(*result)
@@ -278,31 +314,23 @@ class _PcapNgReader:
                     return
                 intid, tshigh, tslow, caplen, wirelen = epb_unpack(body)
                 if 20 + caplen + (-caplen % 4) < body_len:  # options present
-                    result = reader._read_block_epb(body, MTU)
+                    result = reader._read_block_epb(body, _WHOLE)
                     if result is not None:
                         yield self._from_metadata(*result)
                     continue
                 interfaces = reader.interfaces
                 if not reader._check_interface_id(intid):
                     continue
-                if iface_count != len(interfaces):
-                    iface_count = len(interfaces)
-                    ifnames = [
-                        (opts.get("name") if isinstance(opts, dict) else None)
-                        for _lt, _snap, opts in interfaces
-                    ]
-                    ifnames = [
-                        name.decode("utf-8", "backslashreplace") if name is not None else None
-                        for name in ifnames
-                    ]
+                if interfaces is not known:
+                    known, ifnames = interfaces, []
+                if len(ifnames) != len(interfaces):
+                    names = [opts.get("name") if isinstance(opts, dict) else None for _lt, _snap, opts in interfaces[len(ifnames):]]
+                    ifnames += [name.decode("utf-8", "backslashreplace") if name is not None else None for name in names]
                 linktype, _snaplen, options = interfaces[intid]
             except (*_READ_ERRORS, struct.error):
                 return
-            data = body[20 : 20 + caplen]
-            if len(data) > MTU:
-                data = data[:MTU]
             yield LitePacket(
-                data,
+                body[20 : 20 + caplen],
                 linktype,
                 ("ng", (tshigh << 32) + tslow, options["tsresol"]),
                 wirelen,
@@ -316,7 +344,7 @@ class _PcapNgReader:
         if md.tshigh is not None:
             tspec = ("ng", (md.tshigh << 32) + md.tslow, md.tsresol)
         else:
-            tspec = ("now", _time.time())
+            tspec = ("none",)
         ifname = md.ifname
         return LitePacket(
             data,
@@ -445,8 +473,9 @@ def head_quiet_share(path: Path, sample_bytes: int = 256 * 1024) -> Optional[flo
     """Share of a capture's first records (those within its first
     ``sample_bytes``) that lightweight analyses need no dissection for: a
     TCP/UDP record whose only transport layer carries no payload (Ethernet
-    padding at most) -- most of a scan. None when it cannot tell (a gzip
-    file, an unknown format, no complete record).
+    padding at most) -- most of a scan -- or a Wi-Fi frame without a packet to
+    see. None when it cannot tell (a gzip file, an unknown format, no complete
+    record).
 
     A plain read of the head of the first part, beside the run's own read
     (which hashes the capture): callers ask only about captures large enough
@@ -475,7 +504,9 @@ def head_quiet_share(path: Path, sample_bytes: int = 256 * 1024) -> Optional[flo
         for record in reader.records(None):
             total += 1
             l4 = record.lite_l4()
-            if l4 is not None and l4 is not UNSUPPORTED and l4[5] >= 0 and l4[6] <= l4[5]:
+            if l4 is None:
+                quiet += record.headers() == (None, None, None)  # Wi-Fi's beacons, acknowledgements and encrypted data
+            elif l4 is not UNSUPPORTED and l4[5] >= 0 and l4[6] <= l4[5]:
                 quiet += 1
     except Exception:  # noqa: BLE001 - the sample ends mid-record
         pass
@@ -557,13 +588,14 @@ def _walk_part(path: str) -> Optional[_PartIndex]:
             return None
         endian = modified if modified is not None else endian_kind[0]  # type: ignore[index]
         record = 16
+        header = handle.read(20)
+        if len(header) < 20:
+            return None
+        snaplen, linktype = struct.unpack(endian + "II", header[12:20])
+        largest = largest_record(linktype)
         if modified is not None:
-            header = handle.read(20)
-            if len(header) < 20:
-                return None
             from .pcap_cache import _modified_pcap_record_size
 
-            snaplen = struct.unpack(endian + "I", header[12:16])[0]
             record = _modified_pcap_record_size(Path(path), endian, int(snaplen or 0))
         caplen_at = struct.Struct(endian + "I").unpack_from
         pos = 24
@@ -571,7 +603,7 @@ def _walk_part(path: str) -> Optional[_PartIndex]:
         read, seek = handle.read, handle.seek
         while True:
             hdr = read(record)
-            if len(hdr) < record:
+            if len(hdr) < record or caplen_at(hdr, 8)[0] > largest:
                 break
             if not packets % _SAMPLE_EVERY:
                 samples.append(pos)
@@ -662,7 +694,7 @@ def _sample_records(data: bytes, start: int, magic: bytes, endian: str, record: 
                 if pos + record > len(data):
                     break
                 _sec, usec, caplen, wirelen = struct.unpack_from(endian + "IIII", data, pos)
-                if caplen > 262144 or caplen > max(wirelen, 1) or (not aligned and usec >= 1_000_000_000):
+                if caplen > _LARGEST_RECORD or caplen > max(wirelen, 1) or (not aligned and usec >= 1_000_000_000):
                     return -1, 0
                 if pos + record + caplen > len(data):
                     break
@@ -691,37 +723,12 @@ def _gzip_head(path: str, want: int) -> tuple[bytes, int, bool]:
             if not chunk:
                 break
             fed += len(chunk)
-            out += inflate.decompress(chunk)
+            try:
+                out += inflate.decompress(chunk)
+            except zlib.error:  # damage: what came before it tells enough
+                break
         whole = not inflate.unused_data and not handle.read(1)
     return bytes(out), fed - len(inflate.unused_data), whole
-
-
-def estimate_from_head(path: Path, head: bytes) -> Optional[int]:
-    """Packets extrapolated from the complete records in ``head`` (the first
-    bytes of the capture, already read) to the capture's size: no read of its
-    own. Exact when ``head`` is the whole file; None when the format is not
-    recognised or the capture is compressed."""
-    parts = [str(p) for p in capture_parts(path)]
-    if not parts or len(head) < 24 or head[:2] == b"\x1f\x8b":
-        return None
-    total_size = sum(_file_size(p) for p in parts)
-    magic = head[:4]
-    record = 16
-    if magic == _PCAPNG_MAGIC:
-        endian = ">" if head[8:12] == b"\x1a\x2b\x3c\x4d" else "<"
-        first = 0
-    else:
-        endian_kind = _CLASSIC_MAGIC.get(magic)
-        if endian_kind is None or PCAP_MODIFIED_MAGIC_BYTES.get(magic) is not None:
-            return None
-        endian = endian_kind[0]
-        first = 24
-    records, used = _sample_records(head, first, magic, endian, record, True)
-    if records == 0 or used == 0:
-        return 0
-    if len(parts) == 1 and len(head) >= total_size:
-        return records
-    return int(records * (total_size / used))
 
 
 def estimate_packets(path: Path, sample_bytes: int = 1024 * 1024, points: int = 5) -> Optional[int]:
@@ -794,4 +801,3 @@ def estimate_packets(path: Path, sample_bytes: int = 1024 * 1024, points: int = 
     except OSError:
         pass
     return int(records * (total_size / used))
-

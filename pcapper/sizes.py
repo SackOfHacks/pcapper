@@ -1,217 +1,216 @@
+"""The sizes of a capture's packets, as they were on the wire (``--sizes``):
+how they spread, what is usual for each protocol in each direction, and which
+size comes most often. Sizes alone prove no attack, so nothing is judged here;
+one thing they do prove is a capture that holds larger segments than were sent."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+from .frame_heads import Head, carried, head_of, ip_ends
+from .lite import LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import memoize_analysis, packet_wirelen, safe_float, sparkline
+from .protocols import _dissected
+from .services import ethertype_name, ip_protocol_name, port_name
+from .transport import sender_serves
+from .utils import is_public_ip, is_unicast_host_ip, is_valid_ip, memoize_analysis, packet_wirelen, time_of
+from .wlan import _KINDS as _WIFI_KINDS
+
+# The ranges of Wireshark's "Packet Lengths", so that both can be compared. The
+# last one is open: network cards join segments to packets of 64 KB and more.
+SIZE_RANGES = ((19, "0-19"), (39, "20-39"), (79, "40-79"), (159, "80-159"), (319, "160-319"), (639, "320-639"), (1279, "640-1279"),
+               (2559, "1280-2559"), (5119, "2560-5119"), (1 << 32, "5120+"))
+LARGEST_FRAME = 1522  # of Ethernet, with a VLAN tag
+
+TO_SERVER, TO_CLIENT = "to the server", "to the client"
+OUT, IN, INSIDE, PUBLIC = "to the internet", "from the internet", "inside the network", "between public addresses"
+GROUP, NO_IP = "to a group", "without IP"
+_MOST_SERVICES = 200_000  # remembered by their SYN; behind them the ports tell the server
+_FEW = 10  # packets: ports without a name that saw fewer share a row
 
 
-@dataclass(frozen=True)
-class SizeBucketStat:
-    label: str
-    count: int
-    avg: float
-    min: int
-    max: int
-    rate: float
-    pct: float
-    burst_rate: float
-    burst_start: Optional[float]
+@dataclass
+class SizeRow:
+    """Packets that went one way."""
+
+    protocol: str  # "" in the rows of all protocols together
+    direction: str
+    packets: int = 0
+    bytes: int = 0
+    sizes: Counter[int] = field(default_factory=Counter)  # size on the wire -> packets
+
+    def add(self, size: int) -> None:
+        self.packets += 1
+        self.bytes += size
+        self.sizes[size] += 1
 
 
 @dataclass(frozen=True)
 class SizeSummary:
     path: Path
-    total_packets: int
-    total_bytes: int
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-    buckets: list[SizeBucketStat]
-    detections: list[dict[str, object]]
-    errors: list[str]
+    total_packets: int = 0
+    total_bytes: int = 0
+    protocols: list[SizeRow] = field(default_factory=list)  # each protocol to its server and to its client
+    directions: list[SizeRow] = field(default_factory=list)  # inside, to and from the internet
+    # TCP segments with more data than any side of the capture allows in one
+    # (the largest MSS option): the capturing host's network card joined them.
+    joined_packets: int = 0
+    max_segment: int = 0  # that largest MSS option, 0 without any
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-# The last bucket is open-ended: a capture taken with segmentation offload
-# active (Linux GRO/TSO, Windows RSC) carries "packets" of 64 KB and more,
-# and those used to fall through every bucket and vanish from the table.
-PACKET_BUCKETS = [
-    (0, 19, "0-19"),
-    (20, 39, "20-39"),
-    (40, 79, "40-79"),
-    (80, 159, "80-159"),
-    (160, 319, "160-319"),
-    (320, 639, "320-639"),
-    (640, 1279, "640-1279"),
-    (1280, 2559, "1280-2559"),
-    (2560, 5119, "2560-5119"),
-    (5120, None, "5120+"),
-]
+def size_range(size: int) -> str:
+    return next(label for ceiling, label in SIZE_RANGES if size <= ceiling)
 
 
-def _bucket_label(size: int) -> str:
-    for low, high, label in PACKET_BUCKETS:
-        if size >= low and (high is None or size <= high):
-            return label
-    return PACKET_BUCKETS[-1][2]
+def all_sizes(rows: Iterable[SizeRow]) -> Counter[int]:
+    """How often each size occurs in ``rows``."""
+    out: Counter[int] = Counter()
+    for row in rows:
+        out.update(row.sizes)
+    return out
+
+
+@lru_cache(maxsize=65536)
+def _way(src: str, dst: str) -> str:
+    if not is_valid_ip(src) or not is_valid_ip(dst):
+        return NO_IP
+    if not is_unicast_host_ip(dst):
+        return GROUP
+    return {(False, True): OUT, (True, False): IN, (True, True): PUBLIC}.get((is_public_ip(src), is_public_ip(dst)), INSIDE)
+
+
+@lru_cache(maxsize=65536)
+def _named(is_tcp: bool, port: int) -> str:
+    return port_name(port, is_tcp) or f"{'TCP' if is_tcp else 'UDP'}/{port}"
+
+
+@lru_cache(maxsize=65536)
+def _by_ports(is_tcp: bool, sport: int, dport: int) -> tuple[str, str]:
+    """(protocol, direction) by the ports alone."""
+    serves = sender_serves(sport, dport)
+    if serves is None:
+        return f"other {'TCP' if is_tcp else 'UDP'}", ""
+    return _named(is_tcp, sport if serves else dport), TO_CLIENT if serves else TO_SERVER
+
+
+def service_of(is_tcp: bool, src: str, dst: str, sport: int, dport: int, opened: set[tuple[str, int]]) -> tuple[str, str]:
+    """(protocol, direction) of a packet: the side in ``opened``, which was sent a
+    SYN, is the server whatever its port, else the ports tell."""
+    if is_tcp and (dst, dport) in opened:
+        return _named(True, dport), TO_SERVER
+    if is_tcp and (src, sport) in opened:
+        return _named(True, sport), TO_CLIENT
+    return _by_ports(is_tcp, sport, dport)
+
+
+def _mss(options: bytes) -> int:
+    """The largest segment that the sender of a SYN takes, 0 when it says nothing."""
+    at = 0
+    while at + 1 < len(options) and options[at]:
+        if options[at] == 1:
+            at += 1
+            continue
+        if options[at] == 2 and options[at + 1] == 4 and at + 4 <= len(options):
+            return (options[at + 2] << 8) | options[at + 3]
+        at += max(2, options[at + 1])
+    return 0
+
+
+def _tcp(data: bytes, head: Head, at: int, ends: tuple[str, str], opened: set[tuple[str, int]]) -> tuple[int, int]:
+    """(data bytes, MSS option) of a TCP segment; the service is noted in
+    ``opened`` where the segment opens a connection."""
+    flags, body = data[at + 13], at + (data[at + 12] >> 4) * 4
+    if head.version == 4:
+        carries = head.at + (data[head.at + 2] << 8 | data[head.at + 3]) - body
+    else:
+        carries = head.at + 40 + (data[head.at + 4] << 8 | data[head.at + 5]) - body
+    if not flags & 0x02:
+        return carries, 0
+    if len(opened) < _MOST_SERVICES:
+        opened.add((ends[0], data[at] << 8 | data[at + 1]) if flags & 0x10 else (ends[1], data[at + 2] << 8 | data[at + 3]))
+    return carries, _mss(data[at + 20:body])
+
+
+def _kind(pkt: object, data: bytes, head: Head, opened: set[tuple[str, int]]) -> tuple[str, str, str]:
+    """(protocol, direction between client and server, way) of a frame."""
+    if head.version:
+        ends = ip_ends(data, head)
+        number, at = carried(data, head)
+        if number in (6, 17) and 0 <= at <= len(data) - 4:
+            ports = data[at] << 8 | data[at + 1], data[at + 2] << 8 | data[at + 3]
+            return (*service_of(number == 6, *ends, *ports, opened), _way(*ends))
+        return ip_protocol_name(number), "", _way(*ends)
+    if head.wifi >= 0:
+        kind = head.wifi >> 2
+        return f"Wi-Fi {_WIFI_KINDS.get(kind, 'management') if not kind & 3 else 'data' if kind & 3 == 2 else 'control'}", "", NO_IP
+    if head.ethertype >= 0:
+        return ethertype_name(head.ethertype), "", NO_IP
+    _tags, layers, src, dst, _ports, _has_data = _dissected(pkt.materialize() if type(pkt) is LitePacket else pkt)
+    return layers[-1], "", _way(src, dst)
+
+
+def _folded(rows: Iterable[SizeRow]) -> list[SizeRow]:
+    """The rows, most packets first; those of a scanner's many ports in one."""
+    out: dict[tuple[str, str], SizeRow] = {}
+    for row in rows:
+        transport, slash, port = row.protocol.partition("/")
+        name = f"other {transport}" if slash and port.isdigit() and row.packets < _FEW else row.protocol
+        into = out.setdefault((name, row.direction), SizeRow(name, row.direction))
+        into.packets += row.packets
+        into.bytes += row.bytes
+        into.sizes.update(row.sizes)
+    return sorted(out.values(), key=lambda row: (-row.packets, row.protocol, row.direction))
 
 
 @memoize_analysis
-def analyze_sizes(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> SizeSummary:
-    errors: list[str] = []
-    total_packets = 0
-    total_bytes = 0
+def analyze_sizes(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> SizeSummary:
+    protocols: dict[tuple[str, str], SizeRow] = {}
+    directions: dict[str, SizeRow] = {}
+    opened: set[tuple[str, int]] = set()  # TCP services that somebody sent a SYN
+    segments: Counter[int] = Counter()  # data bytes of the segments in frames that Ethernet doesn't carry
+    max_segment = total_packets = total_bytes = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
-
-    # Per-bucket running stats; keeping every packet's size in a list cost a
-    # Python int per packet on multi-million-packet captures for no gain.
-    bucket_count: dict[str, int] = {}
-    bucket_sum: dict[str, int] = {}
-    bucket_min: dict[str, int] = {}
-    bucket_max: dict[str, int] = {}
-    bucket_times: dict[str, list[float]] = {}
-
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
-        total_packets += 1
-        # Sizes are what was on the wire. The captured length is capped by the
-        # snaplen, so a truncated capture would otherwise report every packet
-        # as at most snaplen bytes and its total volume a fraction of reality.
-        pkt_len = packet_wirelen(pkt)
-        total_bytes += pkt_len
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is not None:
-            if first_seen is None or ts < first_seen:
-                first_seen = ts
-            if last_seen is None or ts > last_seen:
-                last_seen = ts
-
-        label = _bucket_label(pkt_len)
-        bucket_count[label] = bucket_count.get(label, 0) + 1
-        bucket_sum[label] = bucket_sum.get(label, 0) + pkt_len
-        current_min = bucket_min.get(label)
-        if current_min is None or pkt_len < current_min:
-            bucket_min[label] = pkt_len
-        current_max = bucket_max.get(label)
-        if current_max is None or pkt_len > current_max:
-            bucket_max[label] = pkt_len
-        if ts is not None:
-            bucket_times.setdefault(label, []).append(ts)
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-
-    buckets: list[SizeBucketStat] = []
-    for _low, _high, label in PACKET_BUCKETS:
-        count = bucket_count.get(label, 0)
-        avg_size = (bucket_sum.get(label, 0) / count) if count else 0.0
-        min_size = bucket_min.get(label, 0)
-        max_size = bucket_max.get(label, 0)
-        pct = (count / total_packets) * 100 if total_packets else 0.0
-        rate = (
-            (count / duration_seconds)
-            if duration_seconds and duration_seconds > 0
-            else 0.0
-        )
-
-        burst_rate = 0.0
-        burst_start = None
-        times = sorted(bucket_times.get(label, []))
-        if times:
-            left = 0
-            for right in range(len(times)):
-                while times[right] - times[left] > 1.0:
-                    left += 1
-                window_count = right - left + 1
-                if window_count > burst_rate:
-                    burst_rate = float(window_count)
-                    burst_start = times[left]
-
-        buckets.append(
-            SizeBucketStat(
-                label=label,
-                count=count,
-                avg=avg_size,
-                min=min_size,
-                max=max_size,
-                rate=rate,
-                pct=pct,
-                burst_rate=burst_rate,
-                burst_start=burst_start,
-            )
-        )
-
-    detections: list[dict[str, object]] = []
-    if total_packets == 0:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "No packets observed",
-                "details": "No packet sizes to analyze.",
-                "absence": True,
-            }
-        )
-    else:
-        # Aggregate by byte range using the PACKET_BUCKETS bounds keyed by label
-        # (the previous "1501-9000"/"0-64" label lookups never matched any real
-        # label, so these detections were dead). SizeBucketStat has no low/high,
-        # so resolve bounds from PACKET_BUCKETS.
-        _pct_by_label = {b.label: b.pct for b in buckets}
-        # Frames above the Ethernet maximum (1,522 with a VLAN tag): the
-        # capturing host's segmentation offload merged them.
-        largest = max((b.max for b in buckets if b.count), default=0)
-        oversize = sum(b.count for b in buckets if b.min > 1522) + sum(
-            1 for b in buckets if b.count and b.min <= 1522 < b.max)
-        if largest > 1522:
-            detections.append(
-                {
-                    "severity": "info",
-                    "summary": "Frames larger than the Ethernet maximum",
-                    "details": f"Frames up to {largest} bytes: segmentation offload (GRO/LRO/TSO) on the "
-                    "capturing host merged segments -- not an attack, but sizes and reassembly see the "
-                    "merged frames" + (f" ({oversize}+ frames)" if oversize else "") + ".",
-                }
-            )
-        tiny_pct = sum(
-            _pct_by_label.get(lbl, 0.0)
-            for (_lo, hi, lbl) in PACKET_BUCKETS
-            if hi is not None and hi <= 159
-        )
-        full_pct = sum(_pct_by_label.get(lbl, 0.0) for (lo, _hi, lbl) in PACKET_BUCKETS if lo >= 1280)
-        # A transfer is full-size segments and the small ACKs answering them;
-        # almost nothing but small packets is control traffic -- polling,
-        # keep-alives -- or a scan.
-        if tiny_pct > 90 and full_pct < 2:
-            detections.append(
-                {
-                    "severity": "info",
-                    "summary": "Almost only small packets",
-                    "details": f"{tiny_pct:.1f}% of packets are <=159 bytes and {full_pct:.1f}% full-size: "
-                    "control traffic (polling, keep-alives, ACKs) or a scan; --scan and --beacon say which.",
-                }
-            )
-
+    errors: list[str] = []
+    try:
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            size = packet_wirelen(pkt)
+            ts = time_of(pkt)
+            if ts is not None:
+                first_seen = ts if first_seen is None or ts < first_seen else first_seen
+                last_seen = ts if last_seen is None or ts > last_seen else last_seen
+            total_packets += 1
+            total_bytes += size
+            data, head = head_of(pkt)
+            if head.version:
+                number, at = carried(data, head)
+                if number == 6 and 0 <= at <= len(data) - 20:
+                    carries, mss = _tcp(data, head, at, ip_ends(data, head), opened)
+                    max_segment = max(max_segment, mss)
+                    if size > LARGEST_FRAME and carries > 0:
+                        segments[carries] += 1
+            protocol, direction, way = _kind(pkt, data, head, opened)
+            for rows, key, names in ((protocols, (protocol, direction), (protocol, direction)), (directions, way, ("", way))):
+                row = rows.get(key)  # type: ignore[attr-defined]
+                if row is None:
+                    row = rows[key] = SizeRow(*names)  # type: ignore[index]
+                row.add(size)
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
     return SizeSummary(
-        path=path,
-        total_packets=total_packets,
-        total_bytes=total_bytes,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration_seconds,
-        buckets=buckets,
-        detections=detections,
-        errors=errors,
+        path=path, total_packets=total_packets, total_bytes=total_bytes,
+        protocols=_folded(protocols.values()),
+        directions=sorted(directions.values(), key=lambda row: (-row.packets, row.direction)),
+        joined_packets=sum(n for carries, n in segments.items() if carries > max_segment) if max_segment else 0, max_segment=max_segment,
+        errors=errors, first_seen=first_seen, last_seen=last_seen,
+        duration_seconds=last_seen - first_seen if first_seen is not None and last_seen is not None else None,
     )
-
-
-def render_size_sparkline(buckets: list[SizeBucketStat]) -> str:
-    values = [b.count for b in buckets]
-    return sparkline(values)

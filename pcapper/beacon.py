@@ -1,1912 +1,873 @@
+"""Hosts that check in with another on a schedule.
+
+An implant asks its server for orders every so often. So does a lot of harmless
+software: clocks are set, PLCs polled and mailboxes read on a schedule too.
+:mod:`pcapper.cadence` finds what repeats; this module says who checks in with
+whom, what they send, and what that is worth. :func:`_judge` holds the scale,
+and every other report takes its grade from here.
+"""
+
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, NamedTuple, Optional, Sequence
 
-from .dns import analyze_dns
-from .http import analyze_http
-from .lite import UNSUPPORTED, LitePacket
+from . import dns_wire
+from .cadence import Cadence, cadence
+from .dns import analyze_dns_traffic, is_coded, vt_lookup_candidate
+from .icmp import icmp_message
 from .openvpn import is_openvpn_tcp_control
 from .ot_ports import OT_PORT_PROTOCOLS, PTP_PORTS
-from .pcap_cache import PcapMeta, iter_packets
-from .services import COMMON_PORTS
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .rollup import rollup_path
+from .services import port_name
+from .vendor_hosts import is_vendor_address, is_vendor_domain, registered_domain
+from .tls_wire import first_hello
 from .utils import (
     env_int,
-    extract_packet_endpoints,
-    is_private_ip,
-    is_public_ip,
+    format_duration,
+    is_outside,
     is_unicast_host_ip,
     is_valid_ip,
+    limit_note,
     memoize_analysis,
-    packet_length,
-    safe_float,
-    tcp_flags_int,
-    tcp_segment_length,
+    plural,
+    some,
+    time_of,
+    transport_of,
 )
 
-try:
-    from scapy.layers.inet import ICMP, IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Ether  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    ICMP = None  # type: ignore
-    Ether = None  # type: ignore
-
-
-# OT/ICS (and IoT CoAP) control-protocol ports: the registry's, less PTP. PTP
-# is periodic by design (sync/announce at fixed intervals) and carries no
-# control, so its flows must not read as OT control-channel beacons.
+# The registry's OT ports, less PTP, which keeps time and controls nothing.
 OT_PORTS = frozenset(OT_PORT_PROTOCOLS) - PTP_PORTS
 
-MGMT_PORTS = {
-    22,
-    23,
-    135,
-    139,
-    445,
-    3389,
-    5900,
-    5938,
-    5985,
-    5986,
-}
-
-TUNNEL_PORTS = {53, 123, 443, 784, 853, 1194, 1701, 1723, 4500, 500, 51820}
-
-MAX_BEACON_PACKET_SAMPLES = 10
-# Timestamps/sizes kept per connectionless session for cadence statistics.
-# A beacon has hundreds of events; a busy DNS or RTP session has millions,
-# and every one used to be buffered as a float and an int.
-MAX_SESSION_SAMPLES = 50_000
-# The per-connection tables (first/SYN time, bytes, handshake state, request
-# times) grow with the number of distinct TCP connections. Beyond this many,
-# further connections are counted but not tracked, and the report says so.
 MAX_TRACKED_CONNECTIONS = env_int("PCAPPER_MAX_BEACON_CONNECTIONS", 250_000, minimum=1000)
+MAX_REQUESTS = 1_000_000
+MAX_LOOKED_UP_NAMES = 100_000
+_MAX_PACKETS = 10
 
-L2_ETHERTYPE_NAMES: dict[int, str] = {
-    0x0806: "L2:ARP",
-    0x88A4: "L2:EtherCAT",
-    0x8892: "L2:PROFINET-RT",
-    0x88B8: "L2:GOOSE",
-    0x88BA: "L2:SV",
-    0x88CC: "L2:LLDP",
-    0x88F7: "L2:PTP",
+_HTTP_PORTS = frozenset({80, 8080})
+_TLS_PORTS = frozenset({443, 8443})
+_WEB_PORTS = _HTTP_PORTS | _TLS_PORTS
+# Ports on which a program may well keep in touch with a public host.
+_PUBLIC_PORTS = _WEB_PORTS | {21, 22, 25, 43, 53, 110, 143, 465, 587, 853, 873, 990, 993, 995, 1194, 1723, 1883, 1935, 3478,
+                              5060, 5061, 5222, 5223, 5228, 5269, 5349, 5938, 8883}
+# Services for the inside of a network: none has business with a public host.
+_INSIDE_PORTS = frozenset({23, 88, 135, 137, 138, 139, 161, 162, 389, 445, 464, 514, 636, 1433, 3268, 3269, 3306, 3389,
+                           5432, 5900, 5985, 5986})
+_ADMIN_PORTS = {22: "SSH", 23: "Telnet", 3389: "RDP", 5900: "VNC", 5938: "TeamViewer", 5985: "WinRM", 5986: "WinRM"}
+# What keeps a schedule by design, with a public host too.
+_BY_DESIGN = {
+    67: "address lease", 68: "address lease", 123: "clock", 500: "VPN keep-alive", 4500: "VPN keep-alive", 1194: "VPN keep-alive",
+    1701: "VPN keep-alive", 1723: "VPN keep-alive", 51820: "VPN keep-alive", 3478: "address behind NAT", 5349: "address behind NAT",
+    5060: "phone registration", 5061: "phone registration", 5222: "chat or push service", 5223: "chat or push service",
+    5228: "chat or push service", 5269: "chat or push service", 110: "mailbox", 143: "mailbox", 993: "mailbox", 995: "mailbox",
 }
+
+# Where the port table has no name for them: a broadcast is not for a host.
+_DISCOVERY = {68: "DHCP", 137: "NetBIOS", 138: "NetBIOS", 1900: "SSDP", 3702: "WS-Discovery", 5355: "LLMNR"}
+
+_REQUEST_RE = re.compile(rb"([A-Z]{3,10}) (\S{1,4000}) HTTP/1\.[01]?\r?\n")
+_HOST_RE = re.compile(rb"\nHost:[ \t]*([^\s]{0,255})", re.IGNORECASE)
+_SYN, _RST, _ACK = 0x02, 0x04, 0x10
+
+
+class Request(NamedTuple):
+    """The client speaks up: a connection's first data, or more after a pause."""
+
+    ts: float
+    packet: int
+    what: Optional[str]  # None: as the connection's first
+    name: Optional[str]
+
+
+class _Connection:
+    """A TCP connection, or the datagrams one host sends to a port of another."""
+
+    __slots__ = ("start", "packet", "seq", "next", "answered", "refused", "sent", "received", "requests", "what", "name", "hello")
+
+    def __init__(self, start: float, packet: int, seq: Optional[int]) -> None:
+        self.start, self.packet, self.seq = start, packet, seq
+        self.next: Optional[int] = None  # the sequence number of the client's next new byte
+        self.answered = self.refused = False
+        self.sent = self.received = 0
+        self.requests: list[Request] = []
+        self.what = ""
+        # The server's name, as the client gives it: "" when it gives none
+        # where it could have, None when that is not known.
+        self.name: Optional[str] = None
+        self.hello: Optional[bytes] = None  # the start of a ClientHello whose rest is still to come
+
+
+class _Lookups:
+    """The times one host asked for one name."""
+
+    __slots__ = ("times", "packets", "servers", "kinds", "results")
+
+    def __init__(self) -> None:
+        self.times: list[float] = []
+        self.packets: list[int] = []
+        self.servers: Counter[str] = Counter()
+        self.kinds: Counter[int] = Counter()
+        self.results: Counter[str] = Counter()
+
+
+# (server, connection, request)
+_Row = tuple[str, _Connection, Request]
 
 
 @dataclass(frozen=True)
-class BeaconCandidate:
-    src_ip: str
-    dst_ip: str
-    proto: str
-    src_port: Optional[int]
-    dst_port: Optional[int]
-    count: int
-    avg_bytes: float
-    interval_range: float
-    size_range: int
-    top_interval: int
-    top_size: int
-    mean_interval: float
-    std_interval: float
+class Beacon:
+    """One host that checks in with another on a schedule: with one server, or
+    with all that share a name."""
+
+    client: str
+    server: str  # the busiest; the resolver, for a name's lookups
+    servers: list[str]
+    proto: str  # TCP, UDP, ICMP or DNS
+    port: Optional[int]
+    names: list[str]  # the server's names; the names looked up
+    what: str
+    basis: str  # what repeats: connection, request, datagram, ping or lookup
+    severity: str
+    title: str
+    reasons: list[str]  # what the grade rests on
+    expected: str  # why there is nothing to it, "" when there may be
+    attack: str
+    interval: float
     jitter: float
-    median_interval: float
-    mad_interval: float
-    median_bytes: float
-    mad_bytes: float
-    duration_seconds: float
-    periodicity_score: float
-    size_score: float
-    duration_score: float
-    count_score: float
-    score: float
-    first_seen: Optional[float]
-    last_seen: Optional[float]
+    regular: int  # intervals that keep to it
+    intervals: int  # of these
+    count: int
+    span: float  # seconds the schedule was kept
+    first_seen: float
+    last_seen: float
+    connections: int
+    answered: int
+    sent: int  # bytes of a check-in, on average
+    received: int
+    packets: list[int]
     timeline: list[int]
-    packet_samples: list[int]
-    # Established handshake ratio (TCP; 1.0 for connectionless protocols) and
-    # total application payload bytes across the flow. established_ratio≈0 with
-    # data_bytes==0 means failed/refused connection attempts, not a data channel.
-    established_ratio: float = 1.0
-    data_bytes: int = 0
-    # "connection": events are connection start times (reconnect-per-check-in
-    # C2). "request": events are the client's data segments inside a single
-    # persistent connection (heartbeats over one long-lived socket).
-    event_basis: str = "connection"
+
+    @property
+    def service(self) -> str:
+        return f"{self.proto}/{self.port}" if self.port else self.proto
 
 
 @dataclass(frozen=True)
 class BeaconSummary:
     path: Path
     total_packets: int
-    candidate_count: int
-    candidates: list[BeaconCandidate]
-    http_post_beacons: list[dict[str, object]]
-    protocol_beacon_checks: dict[str, list[str]]
-    deterministic_checks: dict[str, list[str]] = field(default_factory=dict)
-    threat_hypotheses: list[dict[str, object]] = field(default_factory=list)
-    benign_context: list[str] = field(default_factory=list)
-    deterministic_category_checks: dict[str, list[str]] = field(default_factory=dict)
-    campaign_summaries: list[dict[str, object]] = field(default_factory=list)
-    host_rollups: list[dict[str, object]] = field(default_factory=list)
-    explainability: list[str] = field(default_factory=list)
+    beacons: list[Beacon]
     detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-    # The names each beacon destination answered to in this capture (DNS
-    # answers, HTTP Host headers): a CDN or C2 IP rotates, its name does not.
-    dst_names: dict[str, list[str]] = field(default_factory=dict)
 
 
-def _flow_key(
-    pkt, ether, tcp_layer, udp_layer, icmp_layer
-) -> Optional[tuple[str, str, str, Optional[int], Optional[int]]]:
-    """Flow identity for beacon grouping; layers are resolved once by the caller."""
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    if (not src_ip or not dst_ip) and ether is not None:
-        src_ip = str(getattr(ether, "src", ""))
-        dst_ip = str(getattr(ether, "dst", ""))
+# ---------------------------------------------------------------------------
+# Who asks whom, when, and for what
+# ---------------------------------------------------------------------------
 
-    if not src_ip or not dst_ip:
+
+def _client_first(sport: int, dport: int, tcp: bool) -> bool:
+    """Whether a packet with these ports, the first of its flow that is seen,
+    comes from the client."""
+    known = (port_name(sport, tcp) is not None, port_name(dport, tcp) is not None)
+    if known[0] != known[1]:
+        return known[1]
+    return sport >= dport if tcp else True  # a datagram flow starts with its first datagram
+
+
+def _host_name(value: str) -> str:
+    """The name in a Host header or a request to a proxy, "" for an address."""
+    name = value.rsplit("@", 1)[-1]
+    if name.startswith("["):
+        return ""
+    name = name.split(":", 1)[0].strip(".").lower()
+    return "" if is_valid_ip(name) or "/" in name else name
+
+
+def _http_request(payload: bytes) -> Optional[tuple[str, Optional[str]]]:
+    """``("HTTP GET /page", host name)`` of a request."""
+    found = _REQUEST_RE.match(payload)
+    if found is None:
         return None
+    method, target = found[1].decode("ascii"), found[2].decode("latin-1")
+    header = _HOST_RE.search(payload)
+    name: Optional[str] = None
+    if header:
+        name = _host_name(header[1].decode("latin-1"))
+    elif b"\r\n\r\n" in payload or b"\n\n" in payload:
+        name = ""
+    if method == "CONNECT":
+        return "HTTP CONNECT", _host_name(target)
+    if "://" in target[:12]:  # a request that a proxy is to pass on
+        host, _, page = target.split("://", 1)[1].partition("/")
+        name, target = _host_name(host), "/" + page
+    return f"HTTP {method} {target.split('?', 1)[0]}", name
 
-    # A C2 beacon is a periodic conversation with a specific host. Broadcast and
-    # multicast destinations are one-to-many announcement channels (NetBIOS
-    # Mailslot browse to .255, LLMNR/mDNS/SSDP multicast, OT GOOSE/SV) whose
-    # periodicity is by-design service chatter, not beaconing — excluding them
-    # stops benign broadcast from reading as CRITICAL "beacon-like C2 flows".
-    # Gate only genuine IP destinations here; MAC-only L2 fallback (which never
-    # reaches this because extract_packet_endpoints returned IPs) keeps its
-    # broadcast/multicast handling in the ethertype branch below.
-    if is_valid_ip(dst_ip) and not is_unicast_host_ip(dst_ip):
-        return None
 
-    if tcp_layer is not None:
-        # Both ports are returned. The caller derives the per-CONNECTION key
-        # (service port + client port) and the per-SESSION key (service port
-        # only); a session is the list of its connections' start times, which
-        # is what makes a reconnect-per-check-in HTTP C2 (Ursnif, Cobalt Strike
-        # HTTP) score as one periodic flow. Dropping the ephemeral port here,
-        # as this used to, made every connection between the same pair share
-        # one connection key, so a reconnecting beacon collapsed into a single
-        # event and was never scored at all.
-        sport = int(getattr(tcp_layer, "sport", 0))
-        dport = int(getattr(tcp_layer, "dport", 0))
-        return (src_ip, dst_ip, "TCP", sport, dport)
-    if udp_layer is not None:
-        sport = int(getattr(udp_layer, "sport", 0))
-        dport = int(getattr(udp_layer, "dport", 0))
-        if sport > dport:
-            return (src_ip, dst_ip, "UDP", None, dport)
-        return (src_ip, dst_ip, "UDP", sport, None)
-    if icmp_layer is not None:
-        return (src_ip, dst_ip, "ICMP", None, None)
+def _opening(payload: bytes, port: int) -> str:
+    """What a client's first data shows that it speaks."""
+    if payload[:1] in (b"\x14", b"\x15", b"\x16", b"\x17") and payload[1:2] == b"\x03":
+        return "TLS"
+    if len(payload) > 5 and payload[0] & 0x80 and payload[2] == 1 and payload[3] in (0, 3):
+        return "TLS"  # an SSL 2 hello
+    if payload.startswith(b"SSH-"):
+        return "SSH"
+    if payload[4:8] in (b"\xffSMB", b"\xfeSMB"):
+        return "SMB"
+    if len(payload) >= 16 and payload[0] == 5 and payload[1] <= 1 and payload[2] <= 19:
+        return "DCE/RPC"
+    if is_openvpn_tcp_control(payload):
+        return "OpenVPN"
+    usual = port_name(port, True)
+    if usual and port not in _WEB_PORTS:
+        return usual
+    text = payload[:24].split(b"\n", 1)[0].strip()
+    if len(text) >= 3 and all(32 <= byte < 127 for byte in text):
+        return f'text "{text.decode("ascii")}"'
+    return "binary data"
 
-    if ether is not None:
-        try:
-            ethertype = int(getattr(ether, "type", 0))
-        except Exception:
-            ethertype = 0
-        # ARP (0x0806) is L2 address resolution, not a beaconing/C2 channel — its
-        # cadence is cache maintenance (a gateway/DC re-resolving the segment),
-        # so periodic ARP must not be scored as "beacon-like flows". ARP-based
-        # anomalies are covered by --arp.
-        if ethertype == 0x0806:
+
+class _Traffic:
+    def __init__(self) -> None:
+        self.flows: dict[tuple[str, str, str, int], list[_Connection]] = defaultdict(list)
+        self.lookups: dict[tuple[str, str], _Lookups] = {}
+        self.names: dict[str, dict[str, None]] = {}  # what an address was looked up as
+        self.connections = self.untracked = self.requests = 0
+        self._open: dict[tuple[str, str, int, int], _Connection] = {}
+
+    def _track(self, key: tuple[str, str, str, int], ts: float, number: int, seq: Optional[int]) -> Optional[_Connection]:
+        if self.connections >= MAX_TRACKED_CONNECTIONS:
+            self.untracked += 1
             return None
-        # Drop broadcast/multicast-MAC L2 frames (ff:ff:ff:ff:ff:ff, or an odd
-        # first-octet group address) — group traffic is not a beacon peer.
-        dmac = dst_ip.lower()
-        if dmac == "ff:ff:ff:ff:ff:ff":
-            return None
-        first_octet = dmac.split(":")[0] if ":" in dmac else ""
-        try:
-            if first_octet and (int(first_octet, 16) & 0x01):
-                return None
-        except ValueError:
-            pass
-        label = L2_ETHERTYPE_NAMES.get(
-            ethertype, f"L2:0x{ethertype:04x}" if ethertype else "L2"
-        )
-        return (src_ip, dst_ip, label, None, None)
+        self.connections += 1
+        conn = _Connection(ts, number, seq)
+        self.flows[key].append(conn)
+        return conn
 
-    return (src_ip, dst_ip, "IP", None, None)
+    def _request(self, conn: _Connection, ts: float, number: int, what: Optional[str] = None, name: Optional[str] = None) -> None:
+        if what is None and conn.requests and ts - conn.requests[-1].ts < 1.0:
+            return  # more of the same
+        self.requests += 1
+        if self.requests <= MAX_REQUESTS:
+            conn.requests.append(Request(ts, number, what, name))
+
+    def tcp(self, segment: tuple, ts: float, number: int) -> None:
+        _tcp, src, dst, sport, dport, seq, flags, payload, lost = segment
+        size = len(payload) + lost
+        if not size and not flags & (_SYN | _RST):
+            return
+        conn, asks = self._open.get((src, dst, sport, dport)), True
+        if conn is None:
+            conn, asks = self._open.get((dst, src, dport, sport)), False
+        opens = flags & (_SYN | _ACK) == _SYN
+        if opens and conn is not None and asks and conn.seq == seq:
+            return  # tried again
+        if opens or conn is None:
+            if flags & _RST:
+                return
+            asks = opens or (not flags & _SYN and _client_first(sport, dport, True))
+            client, server, own, port = (src, dst, sport, dport) if asks else (dst, src, dport, sport)
+            conn = self._track((client, server, "TCP", port), ts, number, seq if opens else None)
+            if conn is None:
+                return
+            self._open[client, server, own, port] = conn
+        if not asks:
+            conn.refused = conn.refused or bool(flags & _RST and not conn.answered)
+            conn.answered = conn.answered or bool(size or flags & _SYN)
+            conn.received += size
+        elif size and (conn.next is None or not (seq - conn.next) & 0x80000000):  # not sent before, nor a keep-alive
+            conn.next = (seq + size) & 0xFFFFFFFF
+            conn.sent += size
+            self._spoken(conn, dport, payload, lost, ts, number)
+
+    def _spoken(self, conn: _Connection, port: int, payload: bytes, lost: int, ts: float, number: int) -> None:
+        request = _http_request(payload)
+        if request:
+            if not conn.requests:
+                conn.what, conn.name = request
+            self._request(conn, ts, number, *request)
+            return
+        if not conn.requests:
+            conn.what = _opening(payload, port)
+            if conn.what == "TLS" and payload[:1] == b"\x16" and not lost:
+                conn.hello = b""
+        if conn.hello is not None:
+            conn.hello += payload
+            hello, unfinished = first_hello(conn.hello)
+            if hello is not None:
+                conn.name = hello.name
+            if hello is not None or lost or not unfinished:
+                conn.hello = None
+        self._request(conn, ts, number)
+
+    def _datagrams(self, src: str, dst: str, proto: str, sport: int, dport: int, ts: float,
+                   number: int) -> tuple[Optional[_Connection], bool]:
+        """The flow that a datagram belongs to, and whether the client sent it."""
+        for key, asks in (((src, dst, proto, dport), True), ((dst, src, proto, sport), False)):
+            if key in self.flows:
+                return self.flows[key][0], asks
+        asks = _client_first(sport, dport, False)
+        return self._track((src, dst, proto, dport) if asks else (dst, src, proto, sport), ts, number, None), asks
+
+    def udp(self, segment: tuple, ts: float, number: int) -> None:
+        _tcp, src, dst, sport, dport, _seq, _flags, payload, lost = segment
+        conn, asks = self._datagrams(src, dst, "UDP", sport, dport, ts, number)
+        if conn is None:
+            return
+        size = len(payload) + lost
+        if not asks:
+            conn.answered = True
+            conn.received += size
+            return
+        if not conn.requests:
+            quic = len(payload) > 6 and payload[0] & 0xC0 == 0xC0 and payload[1:5] != b"\0\0\0\0" and dport in _TLS_PORTS
+            usual = None if dport in _WEB_PORTS else port_name(dport, False) or _DISCOVERY.get(dport)
+            conn.what = "QUIC" if quic else "data that isn't DNS" if dport == 53 else usual or "datagrams"
+        conn.sent += size
+        self._request(conn, ts, number)
+
+    def ping(self, message: object, ts: float, number: int) -> None:
+        kind = (message.version, message.type)  # type: ignore[attr-defined]
+        if kind in ((4, 8), (6, 128)):
+            conn, _asks = self._datagrams(message.src, message.dst, "ICMP", 0, 0, ts, number)  # type: ignore[attr-defined]
+            if conn is not None:
+                conn.what, conn.sent = "echo request", conn.sent + len(message.body)  # type: ignore[attr-defined]
+                self._request(conn, ts, number)
+        elif kind in ((4, 0), (6, 129)):
+            for conn in self.flows.get((message.dst, message.src, "ICMP", 0), ()):  # type: ignore[attr-defined]
+                conn.answered = True
+
+    def dns(self, message: dns_wire.Message, src: str, dst: str, ts: float, number: int) -> bool:
+        """Take a DNS message in; False when it asks and answers nothing."""
+        if not message.questions:
+            return False
+        name, kind = message.questions[0]
+        client, server = (dst, src) if message.answers else (src, dst)
+        asked = self.lookups.get((client, name))
+        if asked is None:
+            if len(self.lookups) >= MAX_LOOKED_UP_NAMES:
+                return True
+            asked = self.lookups[client, name] = _Lookups()
+        if client == src:
+            asked.times.append(ts)
+            asked.packets.append(number)
+            asked.servers[server] += 1
+            asked.kinds[kind] += 1
+            return True
+        answers = [record for record in message.records if record.section == 1]
+        for record in answers:
+            if record.kind in (dns_wire.A, dns_wire.AAAA) and record.value:
+                self.names.setdefault(record.value, {})[name] = None
+        asked.results["none such" if message.result == 3 else "failed" if message.result else "found" if answers else "empty"] += 1
+        return True
+
+    def take(self, pkt: object, ts: float, number: int) -> None:
+        segment = transport_of(pkt)
+        if segment is None:
+            message = icmp_message(pkt)
+            if message is not None and is_unicast_host_ip(message.dst):
+                self.ping(message, ts, number)
+            return
+        is_tcp, src, dst, sport, dport = segment[:5]
+        if not is_unicast_host_ip(dst) or not is_unicast_host_ip(src):
+            return
+        if is_tcp:
+            self.tcp(segment, ts, number)
+            return
+        message = dns_wire.read(segment[7]) if 53 in (sport, dport) else None
+        if message is None or not self.dns(message, src, dst, ts, number):
+            self.udp(segment, ts, number)
 
 
-def _lite_flow(
-    record: LitePacket,
-) -> Optional[tuple[str, str, bool, int, int, int, int, int]]:
-    """``(src_ip, dst_ip, is_tcp, sport, dport, flags, seg_len, body)`` of a
-    record whose only transport layer is a TCP or UDP header right behind its
-    IPv4/IPv6 header, read from its bytes; None when scapy must answer.
-
-    ``flags`` is the 9-bit TCP flags value (``tcp_flags_int`` of scapy's);
-    ``seg_len`` is :func:`tcp_segment_length`'s header arithmetic (IP total
-    length, or IPv6 payload length, less the headers: ``end - body``). An
-    IPv4 total length of 0 leaves it to ``len(payload)`` and a segment whose
-    data scapy dissects (TLS ...) has its payload read: both are dissected.
-    UDP needs the ports alone.
-    """
-    l4 = record.lite_l4()
-    if l4 is None or l4 is UNSUPPORTED:
-        return None
-    src_ip, dst_ip = extract_packet_endpoints(record)
-    if not src_ip or not dst_ip:
-        return None  # _flow_key would fall back to the Ethernet addresses
-    if not l4[0]:
-        return (src_ip, dst_ip, False, l4[1], l4[2], 0, 0, 0)
-    data = record.original
-    kind, offset = record.headers()[1]
-    if kind == 4:  # offset: the source address; the header starts 12 before
-        ip = offset - 12
-        total = (data[ip + 2] << 8) | data[ip + 3]
-        if not total:
-            return None
-        end = ip + total
-    else:  # IPv6: the header starts 8 before; its payload 40 after
-        ip = offset - 8
-        end = ip + 40 + ((data[ip + 4] << 8) | data[ip + 5])
-    body = l4[7]
-    seg_len = end - body if end > body else 0
-    if seg_len and l4[5] < 0:
-        return None
-    return (src_ip, dst_ip, True, l4[1], l4[2], l4[4], seg_len, body)
+# ---------------------------------------------------------------------------
+# What a schedule is worth
+# ---------------------------------------------------------------------------
 
 
-def _normalize_pair(src_ip: str, dst_ip: str) -> tuple[str, str]:
-    """(client, server): the private side first when the pair crosses to the internet."""
-    if is_private_ip(src_ip) and is_public_ip(dst_ip):
-        return src_ip, dst_ip
-    if is_private_ip(dst_ip) and is_public_ip(src_ip):
-        return dst_ip, src_ip
-    if src_ip <= dst_ip:
-        return src_ip, dst_ip
-    return dst_ip, src_ip
+# Pages of products that manage a plant, which their clients ask for on a
+# schedule. A name can be borrowed: outside the network they lower a finding to
+# LOW and don't silence it, and --strict judges them like any other.
+_MANAGEMENT_PAGES = tuple((product, re.compile(pattern, re.IGNORECASE)) for product, pattern in (
+    ("Rockwell AssetCentre", r"AosService\.svc|RockwellSoftware/AssetCentre"),
+    ("Rockwell FactoryTalk", r"FactoryTalk|pfwAuthz\.aspx"),
+    ("Rockwell Studio 5000", r"studio5000"),
+    ("Rockwell ThinManager", r"ThinManager"),
+    ("Activplant", r"VpPlatformService|Activplant/"),
+    ("AspenTech aspenONE", r"aspenONE|aspenTech"),
+    ("PI Web API", r"PIWebAPI"),
+    ("GE Proficy Historian", r"ProficyHistorian"),
+    ("GE ControlST", r"ControlST"),
+    ("Emerson DeltaV", r"DeltaV/"),
+    ("Yokogawa Vnet", r"YokogawaVnet"),
+))
+_strict = False
 
 
-def _compute_stats(
-    timestamps: list[float], deltas: list[float] | None = None
-) -> tuple[float, float, float]:
-    if len(timestamps) < 2:
-        return 0.0, 0.0, 0.0
-    # Reuse caller-supplied inter-arrival deltas when available (the beacon loop
-    # already computes them) to avoid recomputing the same list per flow.
-    if deltas is None:
-        deltas = [b - a for a, b in zip(timestamps, timestamps[1:]) if b >= a]
-    if not deltas:
-        return 0.0, 0.0, 0.0
-    mean = sum(deltas) / len(deltas)
-    variance = sum((d - mean) ** 2 for d in deltas) / len(deltas)
-    std = variance**0.5
-    jitter = std / mean if mean > 0 else 0.0
-    return mean, std, jitter
+_PAGE_LOADS = 15.0  # seconds within which a browser asks for the parts of a page
 
 
-def _median(values: list[float]) -> float:
-    if not values:
-        return 0.0
-    vals = sorted(values)
-    mid = len(vals) // 2
-    if len(vals) % 2 == 0:
-        return (vals[mid - 1] + vals[mid]) / 2
-    return vals[mid]
+def set_strict(strict: bool) -> None:
+    """--strict: no allowance for the pages of management products."""
+    global _strict
+    _strict = bool(strict)
 
 
-def _mad(values: list[float], center: float) -> float:
-    if not values:
-        return 0.0
-    deviations = [abs(v - center) for v in values]
-    return _median(deviations)
+def _management_product(what: str) -> str:
+    return "" if _strict or not what.startswith("HTTP") else next((product for product, page in _MANAGEMENT_PAGES if page.search(what)), "")
 
 
-def _timeline(timestamps: list[float], bins: int = 32) -> list[int]:
-    if len(timestamps) < 2:
-        return [0] * bins
-    start = timestamps[0]
-    end = timestamps[-1]
-    if end <= start:
-        return [0] * bins
-    span = end - start
-    bucket = span / bins
+class _Grade(NamedTuple):
+    severity: str
+    title: str = ""
+    reasons: tuple[str, ...] = ()
+    attack: str = ""
+    expected: str = ""
+
+
+def _expected(why: str) -> _Grade:
+    return _Grade("info", expected=why)
+
+
+class _Seen(NamedTuple):
+    """What there is to say about the traffic behind a schedule."""
+
+    client: str
+    server: str
+    proto: str
+    port: int
+    what: str
+    names: list[str]
+    named: Optional[bool]  # whether the client named the server where its protocol lets it, None when that is not known
+    reopened: bool  # with a new connection every time
+    browsing: bool  # several pages every time
+    answered: bool
+    whole: bool  # connections seen from their start
+
+
+def _judge(seen: _Seen) -> _Grade:
+    """The one scale for traffic on a schedule."""
+    port, what = seen.port, seen.what
+    if seen.proto == "ICMP":
+        return _expected("ping")
+    if seen.client == seen.server or seen.server in ("127.0.0.1", "::1"):
+        return _expected("inside one host")
+    web = what.startswith(("HTTP", "TLS"))
+    outwards, inwards = is_outside(seen.server, seen.client), is_outside(seen.client, seen.server)
+    if port in OT_PORTS and not web and what != "SSH":
+        spoken = OT_PORT_PROTOCOLS[port]
+        if outwards or inwards:
+            reasons = (f"port {port} is that of {spoken}, which has no business outside the plant",)
+            if outwards:
+                return _Grade("high", "Regular OT traffic to a public host", reasons, "T0869")
+            return _Grade("high", "Regular OT traffic from a public host", reasons, "T0883")
+        return _expected(f"{spoken} polling")
+    if port in _BY_DESIGN and seen.answered:
+        return _expected(_BY_DESIGN[port])
+    if what == "OpenVPN":
+        return _expected("VPN keep-alive")
+    if outwards:
+        return _judge_outwards(seen)
+    if inwards:
+        if seen.proto == "UDP":
+            return _Grade("low", "Regular datagrams from a public host")
+        return _Grade("low" if port in _WEB_PORTS else "warning", "Regular connections from a public host", (), "T1133")
+    if seen.proto == "UDP":
+        return _expected("service inside the network")
+    if not seen.answered:
+        return _Grade("low", "Regular connection attempts, none accepted")
+    if port in _ADMIN_PORTS and seen.reopened:
+        return _Grade("warning", "Regular sessions on an administration port",
+                      (f"people keep no schedule: a script opens these {_ADMIN_PORTS[port]} sessions",), "T1021")
+    if web or port_name(port, True) or what in ("DCE/RPC", "SMB", "SSH"):
+        return _expected("service inside the network")
+    return _Grade("warning", "Regular check-ins on an unusual port", (f"TCP/{port} isn't a usual service port",), "T1571")
+
+
+def _judge_outwards(seen: _Seen) -> _Grade:
+    port, what, tcp = seen.port, seen.what, seen.proto == "TCP"
+    if port == 123 and not tcp and not seen.answered:  # a plant without the internet: its devices go on asking
+        return _Grade("low", "Time server on the internet asked in vain")
+    if port in _WEB_PORTS and (all(is_vendor_domain(name) for name in seen.names) if seen.names else is_vendor_address(seen.server)):
+        return _expected("software vendor or cloud service")
+    product = _management_product(what)
+    if product and seen.answered:
+        return _Grade("low", "Regular check-ins of a management product", (f"the page is one of {product}",))
+    reasons = []
+    odd = tcp and port not in _PUBLIC_PORTS
+    if port in _INSIDE_PORTS:
+        reasons.append(f"{port_name(port, tcp) or f'port {port}'} has no business outside the network")
+    elif odd:
+        reasons.append(f"TCP/{port} isn't a usual service port")
+    if what.startswith("HTTP"):
+        if seen.named is False:
+            reasons.append("the server is asked by its address, not by a name")
+        if what.startswith("HTTP POST"):
+            reasons.append("it posts to the same page every time" if what.startswith("HTTP POST /") else "it posts data every time")
+    elif what == "TLS":
+        if seen.named is False and not seen.names:  # old clients look the name up and leave it out here
+            reasons.append("the TLS handshake gives no server name")
+    elif tcp and port in _WEB_PORTS and seen.whole and what.startswith(("binary", "text")):
+        reasons.append(f"what it sends isn't {'HTTP' if port in _HTTP_PORTS else 'TLS'}")
+    attack = ("T1571" if odd else "T1071.001" if port in _WEB_PORTS or what.startswith(("HTTP", "TLS"))
+              else "T1071.003" if port in (25, 465, 587) else "T1071.004" if port == 53 else "T1095")
+    if tcp and not seen.answered:
+        if not seen.names:
+            reasons.append("no name was looked up for the address")
+        return _Grade("high" if reasons else "warning", "Regular attempts to reach a public host", tuple(reasons), attack)
+    spoken = next((name for name in ("HTTP", "TLS", "QUIC") if what.startswith(name)), "")
+    title = f"Regular {spoken} check-ins with a public host" if spoken else "Regular check-ins with a public host"
+    if not tcp:
+        return _Grade("low" if seen.names and not reasons else "warning", title, tuple(reasons), attack)
+    if reasons:
+        return _Grade("high", title, tuple(reasons), attack)
+    # A page that reloads itself brings its parts along, and browsers and chat
+    # programs hold a connection open to speak up on it.
+    return _Grade("low" if seen.browsing or not (seen.reopened or what.startswith("HTTP")) else "warning", title, (), attack)
+
+
+# ---------------------------------------------------------------------------
+# From traffic to beacons
+# ---------------------------------------------------------------------------
+
+
+def _timeline(times: Sequence[float], bins: int = 32) -> list[int]:
     counts = [0] * bins
-    for ts in timestamps:
-        idx = int(min(bins - 1, (ts - start) / bucket))
-        counts[idx] += 1
+    first = min(times)
+    width = (max(times) - first) / bins
+    for moment in times:
+        counts[min(bins - 1, int((moment - first) / width)) if width else 0] += 1
     return counts
 
 
-def _cadence_family(mean_interval: float) -> str:
-    if mean_interval <= 0:
-        return "unknown"
-    if mean_interval < 15:
-        return "very_fast"
-    if mean_interval < 60:
-        return "fast"
-    if mean_interval < 300:
-        return "medium"
-    if mean_interval < 1800:
-        return "slow"
-    return "very_slow"
+def _summary_of(whats: Counter[str]) -> str:
+    """What the check-ins ask for, when it is not the same every time."""
+    top, times = whats.most_common(1)[0]
+    if 2 * times >= sum(whats.values()) or not top.startswith("HTTP"):
+        return top
+    methods: Counter[str] = Counter()
+    for what, n in whats.items():
+        methods[what.split(" ")[1] if what.startswith("HTTP") else what] += n
+    return f"HTTP {methods.most_common(1)[0][0]}, {plural(len(whats), 'different page')}"
 
 
-def _burst_sleep_score(timeline: list[int]) -> float:
-    if not timeline:
-        return 0.0
-    active = sum(1 for value in timeline if value > 0)
-    idle = len(timeline) - active
-    peak = max(timeline) if timeline else 0
-    avg = (sum(timeline) / len(timeline)) if timeline else 0.0
-    if avg <= 0:
-        return 0.0
-    burstiness = min(1.0, peak / max(avg, 1e-9) / 4.0)
-    sleepiness = min(1.0, idle / len(timeline))
-    return (0.6 * burstiness) + (0.4 * sleepiness)
+def _rows(server: str, connections: Iterable[_Connection]) -> list[_Row]:
+    """Each request with its connection. One that no request came through is a
+    check-in too: the client tried."""
+    return [(server, conn, request) for conn in connections for request in conn.requests or [Request(conn.start, conn.packet, None, None)]]
+
+
+def _name_of(row: _Row) -> Optional[str]:
+    _server, conn, request = row
+    return request.name if request.what else conn.name
+
+
+_BASIS = {"TCP": "request", "UDP": "datagram", "ICMP": "ping"}
+
+
+def _schedule(proto: str, rows: list[_Row]) -> Optional[Cadence]:
+    """The schedule that the requests keep, or the connections they came in."""
+    found = cadence(request.ts for _server, _conn, request in rows)
+    if proto == "TCP":
+        opened = cadence({id(conn): conn.start for _server, conn, _request in rows}.values())
+        if opened and (found is None or opened.chance <= found.chance):
+            return opened
+    return found
+
+
+def _beacon(client: str, proto: str, port: int, rows: list[_Row], schedule: Cadence, looked_up: dict[str, dict[str, None]]) -> Beacon:
+    servers = Counter(server for server, _conn, _request in rows)
+    connections = list({id(conn): conn for _server, conn, _request in rows}.values())
+    given = Counter(name for name in map(_name_of, rows) if name is not None)
+    names = [name for name, _n in given.most_common() if name]
+    if not names:
+        names = list(dict.fromkeys(name for server in servers for name in looked_up.get(server, ())))
+    answered = sum(conn.answered for conn in connections)
+    what = _summary_of(Counter(request.what or conn.what for _server, conn, request in rows))
+    if not what:
+        what = "refused" if any(conn.refused for conn in connections) else "no answer" if not answered else "no data"
+    reopened = proto == "TCP" and 2 * len(connections) >= schedule.count
+    server = servers.most_common(1)[0][0]
+    grade = _judge(_Seen(client, server, proto, port, what, names, any(given) if given else None, reopened,
+                         what.endswith("pages") and len(rows) >= 3 * schedule.count, bool(answered),
+                         any(conn.seq is not None for conn in connections)))
+    events = [(conn.start, conn.packet) for conn in connections] if reopened else [(request.ts, request.packet) for *_, request in rows]
+    events.sort()
+    return Beacon(
+        client=client, server=server, servers=[ip for ip, _n in servers.most_common()], proto=proto, port=port or None, names=names,
+        what=what, basis="connection" if reopened else _BASIS[proto], severity=grade.severity, title=grade.title,
+        reasons=list(grade.reasons), expected=grade.expected, attack=grade.attack, interval=schedule.interval, jitter=schedule.jitter,
+        regular=schedule.regular, intervals=schedule.intervals, count=schedule.count, span=schedule.span, first_seen=events[0][0],
+        last_seen=events[-1][0], connections=len(connections) if proto == "TCP" else 0, answered=answered,
+        sent=sum(conn.sent for conn in connections) // schedule.count, received=sum(conn.received for conn in connections) // schedule.count,
+        packets=[number for _ts, number in events[:_MAX_PACKETS]], timeline=_timeline([ts for ts, _number in events]),
+    )
+
+
+def _of_connections(traffic: _Traffic) -> list[Beacon]:
+    """The beacons of each client, by the name it gives the server first: a
+    name can stand for many addresses, and an address for many names, a
+    proxy's for all."""
+    beacons: list[Beacon] = []
+    used: set[int] = set()
+
+    def look(groups: dict[tuple[str, str, int, str], list[_Row]]) -> None:
+        for (client, proto, port, _which), rows in groups.items():
+            rows = [row for row in rows if id(row[2]) not in used]
+            schedule = _schedule(proto, rows)
+            if schedule:
+                used.update(id(request) for *_, request in rows)
+                beacons.append(_beacon(client, proto, port, rows, schedule, traffic.names))
+
+    by_name, by_server, by_lookup = defaultdict(list), defaultdict(list), defaultdict(list)
+    for (client, server, proto, port), connections in traffic.flows.items():
+        rows = by_server[client, proto, port, server] = _rows(server, connections)
+        for row in rows:
+            name = _name_of(row)
+            if name:
+                by_name[client, proto, port, name].append(row)
+        for name in traffic.names.get(server, ()):
+            by_lookup[client, proto, port, name] += rows
+    for groups in (by_name, by_server, by_lookup):
+        look(groups)
+    return beacons
+
+
+_ROOMY_TYPES = {5: "CNAME", 10: "NULL", 15: "MX", 16: "TXT"}  # record types that a tunnel's answers fit in
+_OWN_LOOKUPS = ("wpad", "isatap", "teredo")  # that Windows makes by itself
+
+
+def _judge_lookups(names: list[str], kinds: Counter[int], results: Counter[str]) -> _Grade:
+    if len(names) > 1:
+        room = [_ROOMY_TYPES[kind] for kind, _n in kinds.most_common() if kind in _ROOMY_TYPES]
+        coded = sum(is_coded(name.removesuffix(registered_domain(name)).strip(".")) for name in names)
+        if not room and coded < 0.8 * len(names):
+            return _expected("the servers of one service")
+        reasons = (f"it asks for {room[0]} records",) if room else ("the names hold data",)
+        return _Grade("high" if room else "warning", "Regular lookups of ever new names", reasons, "T1071.004")
+    if results["none such"] and not results["found"]:
+        return _Grade("warning", "Regular lookups of a missing name", (), "T1071.004")
+    return _Grade("low", "Name looked up on a schedule")
+
+
+def _of_lookups(traffic: _Traffic, beacons: list[Beacon], tunnels: frozenset[tuple[str, str]]) -> list[Beacon]:
+    """Names asked for on a schedule, by hosts that do not check in with the
+    server behind the name anyway. ``--dns`` tells of (client, domain) whose
+    names carry data."""
+    checked: dict[str, set[str]] = defaultdict(set)
+    for beacon in beacons:
+        checked[beacon.client].update(beacon.names, *(traffic.names.get(server, ()) for server in beacon.servers))
+    asked_by: dict[str, set[str]] = defaultdict(set)
+    for client, name in traffic.lookups:
+        asked_by[client].add(name)
+    out: list[Beacon] = []
+
+    def add(client: str, asked: dict[str, _Lookups]) -> bool:
+        schedule = cadence(moment for lookups in asked.values() for moment in lookups.times)
+        if schedule and len(asked) > 1 and len(asked) < 0.8 * schedule.count:
+            return False  # the same names again and again, each with its own rhythm
+        kinds, results, servers = Counter(), Counter(), Counter()  # type: Counter[int], Counter[str], Counter[str]
+        for lookups in asked.values():
+            kinds.update(lookups.kinds)
+            results.update(lookups.results)
+            servers.update(lookups.servers)
+        if schedule is None or not results:  # without an answer it is the resolver that is asked again, not the name
+            return False
+        grade = _judge_lookups(list(asked), kinds, results)
+        events = sorted(pair for lookups in asked.values() for pair in zip(lookups.times, lookups.packets))
+        out.append(Beacon(
+            client=client, server=servers.most_common(1)[0][0], servers=[ip for ip, _n in servers.most_common()], proto="DNS", port=53,
+            names=list(asked), what="lookup" if results["found"] or not results["none such"] else "no such name", basis="lookup",
+            severity=grade.severity, title=grade.title, reasons=list(grade.reasons), expected=grade.expected, attack=grade.attack,
+            interval=schedule.interval, jitter=schedule.jitter, regular=schedule.regular, intervals=schedule.intervals,
+            count=schedule.count, span=schedule.span, first_seen=events[0][0], last_seen=events[-1][0], connections=0,
+            answered=sum(results.values()), sent=0, received=0, packets=[number for _ts, number in events[:_MAX_PACKETS]],
+            timeline=_timeline([ts for ts, _number in events]),
+        ))
+        return True
+
+    others: dict[tuple[str, str], dict[str, _Lookups]] = defaultdict(dict)
+    for (client, name), lookups in traffic.lookups.items():
+        labels = name.split(".")
+        if not lookups.times or name in checked[client] or not vt_lookup_candidate(name) or is_vendor_domain(name) or labels[0] in _OWN_LOOKUPS:
+            continue
+        if 2 * (lookups.kinds[6] + lookups.kinds[33]) >= sum(lookups.kinds.values()):
+            continue  # SOA and SRV: a member of a domain, and its controller
+        if any(".".join(labels[:n]) in asked_by[client] for n in range(2, len(labels))):
+            continue  # another name with a search suffix
+        if not add(client, {name: lookups}):
+            others[client, registered_domain(name)][name] = lookups
+    for (client, domain), asked in others.items():
+        if len(asked) >= 5 and (client, domain) not in tunnels:
+            add(client, asked)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Findings
+# ---------------------------------------------------------------------------
+
+SEVERITY_RANK = {"info": 0, "low": 1, "warning": 2, "high": 3, "critical": 4}
+
+
+def seconds(value: float) -> str:
+    """An interval as one says it: ``60.3 s``, ``15.0 min``, ``2.0 h``."""
+    return f"{value:.1f} s" if value < 600 else f"{value / 60:.1f} min" if value < 7200 else f"{value / 3600:.1f} h"
+
+
+def _alike(beacons: Iterable[Beacon]) -> list[list[Beacon]]:
+    """Beacons of one host with the same grade, service and rhythm, together:
+    implants that ask one server after the other, or have lost them all."""
+    groups: dict[tuple, list[list[Beacon]]] = defaultdict(list)
+    for beacon in sorted(beacons, key=lambda b: b.interval):
+        alike = groups[beacon.client, beacon.severity, beacon.title, beacon.proto, beacon.port, beacon.what]
+        if alike and beacon.interval <= 1.1 * alike[-1][0].interval:
+            alike[-1].append(beacon)
+        else:
+            alike.append([beacon])
+    return [group for alike in groups.values() for group in alike]
+
+
+def _raise_rounds(beacons: list[Beacon]) -> list[Beacon]:
+    """One page asked of several named hosts in the same rhythm is FormBook's
+    way to hide its server among others: no browser does it."""
+    out = []
+    for group in _alike(beacons):
+        page = group[0].what.split(" ", 2)[-1] if group[0].what.startswith("HTTP ") else ""
+        if group[0].severity == "warning" and len(group) >= 3 and page.startswith("/") and page != "/":
+            group = [replace(b, severity="high", reasons=[*b.reasons, f"it asks {len(group)} hosts for the same page"]) for b in group]
+        out += group
+    return out
+
+
+def _lower_pages(beacons: list[Beacon]) -> list[Beacon]:
+    """A page that reloads itself: different things asked of several hosts of
+    one site at the same moments."""
+    sites: dict[tuple[str, str], list[Beacon]] = defaultdict(list)
+    for one in beacons:
+        if one.severity == "warning" and one.what.startswith("HTTP GET /") and one.names:
+            sites[one.client, registered_domain(one.names[0])].append(one)
+    parts = {id(one) for group in sites.values() for one in group for other in group if other.names[0] != one.names[0] and other.what != one.what
+             and abs(other.interval - one.interval) <= 0.02 * one.interval and abs(other.first_seen - one.first_seen) <= _PAGE_LOADS}
+    return [replace(one, severity="low", reasons=["other hosts of the site are asked at the same moments, as by a page that reloads itself"])
+            if id(one) in parts else one for one in beacons]
+
+
+def _evidence(beacon: Beacon) -> str:
+    name = f" {beacon.names[0]}" if beacon.names else ""
+    where = f"{beacon.server}{f':{beacon.port}' if beacon.port and beacon.proto != 'DNS' else ''}"
+    found = f", packets {', '.join(map(str, beacon.packets[:5]))}" if beacon.packets else ""
+    return (f"{beacon.client} -> {where}{name}: every {seconds(beacon.interval)}, {beacon.regular} of {beacon.intervals} "
+            f"intervals within {max(beacon.jitter, 0.01):.0%}{found}")
+
+
+def _protocol(beacon: Beacon) -> str:
+    """The protocol whose report tells of the beacon, too."""
+    return "DNS" if beacon.proto == "DNS" else next((name for name in ("HTTP", "TLS", "QUIC") if beacon.what.startswith(name)), beacon.service)
+
+
+def _finding(group: list[Beacon]) -> dict[str, object]:
+    group = sorted(group, key=lambda b: (-b.count, b.first_seen))
+    lead = group[0]
+    names = list(dict.fromkeys(name for beacon in group for name in beacon.names[:1])) if len(group) > 1 else lead.names
+    if lead.proto == "DNS":
+        about = (f"{plural(len(names), 'name')}: " if len(names) > 1 else "") + some(names)
+    else:
+        about = f"{lead.what} on {lead.service}" + (f", {some(names)}" if names else "")
+    fewest = min(b.count for b in group)
+    times = f"{lead.count:,} times" if fewest == lead.count else f"{fewest:,} to {lead.count:,} times"
+    detail = (f"every {seconds(lead.interval)}, {times}{' each' * (len(group) > 1)} in {format_duration(max(b.span for b in group))}: {about}")
+    asked: Counter[str] = Counter()
+    for beacon in group:
+        for server in beacon.servers:
+            asked[server] += beacon.count
+    finding: dict[str, object] = {
+        "type": "beacon", "protocol": _protocol(lead), "severity": lead.severity, "summary": lead.title,
+        "details": "; ".join([detail, *dict.fromkeys(reason for beacon in group for reason in beacon.reasons)]),
+        "src": lead.client, "ts": min(b.first_seen for b in group), "evidence": [_evidence(b) for b in group],
+    }
+    if len(asked) == 1:
+        finding["dst"] = lead.server
+    else:
+        finding["top_destinations"] = asked.most_common(12)
+    if lead.attack:
+        finding["attack"] = lead.attack
+    return finding
+
+
+def _summary(path: Path, total_packets: int, beacons: list[Beacon], errors: list[str]) -> BeaconSummary:
+    beacons = sorted(beacons, key=lambda b: (-SEVERITY_RANK[b.severity], -b.count, b.first_seen, b.client, b.server))
+    findings = [_finding(group) for group in _alike(b for b in beacons if not b.expected)]
+    findings.sort(key=lambda f: (-SEVERITY_RANK[str(f["severity"])], f["ts"]))
+    return BeaconSummary(path=path, total_packets=total_packets, beacons=beacons, detections=findings, errors=errors)
 
 
 @memoize_analysis
 def analyze_beacons(
     path: Path,
     show_status: bool = True,
-    min_events: int = 20,
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> BeaconSummary:
-    errors: list[str] = []
-    if IP is None and IPv6 is None and Ether is None:
-        errors.append("Scapy layers unavailable; install scapy for beacon analysis.")
-        return BeaconSummary(
-            path=path,
-            total_packets=0,
-            candidate_count=0,
-            candidates=[],
-            http_post_beacons=[],
-            protocol_beacon_checks={"dns": [], "http_https": [], "icmp": [], "ntp": []},
-            detections=[],
-            errors=errors,
-        )
+    traffic = _Traffic()
+    total = 0
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+        total += 1
+        ts = time_of(pkt)
+        if ts is not None:
+            traffic.take(pkt, ts, frame_number(pkt, total))
+    errors = []
+    if traffic.untracked:
+        errors.append(limit_note(MAX_TRACKED_CONNECTIONS, "connections", "PCAPPER_MAX_BEACON_CONNECTIONS",
+                                 f"{plural(traffic.untracked, 'packet')} of later ones not looked at for regular check-ins"))
+    if traffic.requests > MAX_REQUESTS:
+        errors.append(f"Only the first {MAX_REQUESTS:,} of {traffic.requests:,} requests were looked at.")
+    beacons = _of_connections(traffic)
+    # Without looking whether there were any lookups: a read is planned on an
+    # empty capture, and what is asked only then takes a read of its own.
+    tunnels = analyze_dns_traffic(path, show_status=False, packets=packets, meta=meta).tunnels
+    return _summary(path, total, _lower_pages(_raise_rounds(beacons + _of_lookups(traffic, beacons, tunnels))), errors)
 
-    session_conn_times: dict[tuple[str, str, str, Optional[int]], list[float]] = (
-        defaultdict(list)
-    )
-    session_conn_sizes: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    session_conn_packets: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    udp_session_times: dict[tuple[str, str, str, Optional[int]], list[float]] = (
-        defaultdict(list)
-    )
-    udp_session_sizes: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    udp_session_packets: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    icmp_session_times: dict[tuple[str, str, str, Optional[int]], list[float]] = (
-        defaultdict(list)
-    )
-    icmp_session_sizes: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    icmp_session_packets: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    l2_session_times: dict[tuple[str, str, str, Optional[int]], list[float]] = (
-        defaultdict(list)
-    )
-    l2_session_sizes: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    l2_session_packets: dict[tuple[str, str, str, Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    conn_first_ts: dict[tuple[str, str, str, Optional[int], Optional[int]], float] = {}
-    conn_syn_ts: dict[tuple[str, str, str, Optional[int], Optional[int]], float] = {}
-    conn_first_idx: dict[tuple[str, str, str, Optional[int], Optional[int]], int] = {}
-    conn_syn_idx: dict[tuple[str, str, str, Optional[int], Optional[int]], int] = {}
-    conn_bytes: dict[tuple[str, str, str, Optional[int], Optional[int]], int] = (
-        defaultdict(int)
-    )
-    # Application payload bytes per connection (TCP segment data, both
-    # directions), and whether the handshake completed (a server SYN-ACK was
-    # seen). These let us tell a real data-bearing beacon from failed/refused
-    # connection attempts (SYN-only, no payload) - which otherwise score
-    # identically because the SYN/RST frame overhead is perfectly periodic and
-    # perfectly stable in size.
-    conn_data_bytes: dict[tuple[str, str, str, Optional[int], Optional[int]], int] = (
-        defaultdict(int)
-    )
-    conn_established: set[tuple[str, str, str, Optional[int], Optional[int]]] = set()
-    # Client->server data segments inside each connection: the event stream
-    # for a beacon that keeps one socket open and heartbeats over it.
-    conn_request_times: dict[tuple[str, str, str, Optional[int], Optional[int]], list[float]] = (
-        defaultdict(list)
-    )
-    conn_request_sizes: dict[tuple[str, str, str, Optional[int], Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    conn_request_packets: dict[tuple[str, str, str, Optional[int], Optional[int]], list[int]] = (
-        defaultdict(list)
-    )
-    openvpn_conn_keys: set[tuple[str, str, str, Optional[int], Optional[int]]] = set()
-    untracked_connections = 0
-    total_packets = 0
-    skipped_packets = 0
-    first_skip_error: str | None = None
 
-    def _sample(
-        times: dict, sizes: dict, packet_ids: dict, session_key, ts: float, pkt_len: int, pkt_index: int
-    ) -> None:
-        session_times = times[session_key]
-        if len(session_times) < MAX_SESSION_SAMPLES:
-            session_times.append(ts)
-            sizes[session_key].append(pkt_len)
-        if len(packet_ids[session_key]) < MAX_BEACON_PACKET_SAMPLES:
-            packet_ids[session_key].append(pkt_index)
+def beacons_over(protocol: str, path: Path, packets: list[object] | None, meta: PcapMeta | None,
+                 host: str = "") -> tuple[list[dict[str, object]], list[str]]:
+    """The findings on beacons that speak ``protocol`` (HTTP, TLS, DNS), for
+    its own report, and what went wrong; with ``host`` only that host's. They
+    stay this analysis's: ``from`` says so to the reports that ask both."""
+    summary = analyze_beacons(path, show_status=False, packets=packets, meta=meta)
+    found = []
+    for item in summary.detections:
+        ends = {item["src"], item.get("dst"), *(ip for ip, _n in item.get("top_destinations") or ())}  # type: ignore[attr-defined]
+        if item["protocol"] == protocol and (not host or host in ends):
+            found.append({**item, "from": "Beacon"})
+    return found, summary.errors
 
-    # Read from disk, records come lite: a plain TCP or UDP packet (most of a
-    # large capture) is accounted from its bytes and one sent to a broadcast
-    # or multicast address skipped; anything else is dissected.
-    for pkt_index, pkt in enumerate(
-        iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True),
-        start=1,
-    ):
-        total_packets += 1
-        ts = safe_float(getattr(pkt, "time", None))
-        if ts is None:
-            continue
-        try:
-            # packet_length() reads len(pkt.original) (~50x faster than len(pkt),
-            # which re-serializes the packet) - matters in this per-packet loop.
-            pkt_len = packet_length(pkt)
-            if type(pkt) is LitePacket:
-                # _flow_key gives no key to a packet whose IP destination is
-                # broadcast/multicast, whatever it carries: nothing is recorded.
-                src_ip, dst_ip = extract_packet_endpoints(pkt)
-                if src_ip and dst_ip and is_valid_ip(dst_ip) and not is_unicast_host_ip(dst_ip):
-                    continue
-                flow = _lite_flow(pkt)
-                if flow is None:
-                    pkt = pkt.materialize()
-                else:
-                    # The scapy path below, step for step, on the values
-                    # _lite_flow read from the record's bytes.
-                    src_ip, dst_ip, is_tcp, sport, dport, flag_int, seg_len, body = flow
-                    if not is_tcp:
-                        # _flow_key keeps the lower port of a datagram only.
-                        client_ip, server_ip = _normalize_pair(src_ip, dst_ip)
-                        session_key = (client_ip, server_ip, "UDP", min(sport, dport))
-                        _sample(udp_session_times, udp_session_sizes, udp_session_packets,
-                                session_key, ts, pkt_len, pkt_index)
-                        continue
-                    is_syn = (flag_int & 0x02) != 0 and (flag_int & 0x10) == 0
-                    is_synack = (flag_int & 0x12) == 0x12
-                    server_port = min(sport, dport)
-                    client_port = max(sport, dport)
-                    client_ip, server_ip = _normalize_pair(src_ip, dst_ip)
-                    conn_key = (client_ip, server_ip, "TCP", server_port, client_port)
 
-                    if conn_key not in conn_first_ts:
-                        if len(conn_first_ts) >= MAX_TRACKED_CONNECTIONS:
-                            untracked_connections += 1
-                            continue
-                        conn_first_ts[conn_key] = ts
-                        conn_first_idx[conn_key] = pkt_index
-                    conn_bytes[conn_key] += pkt_len
-                    if seg_len:
-                        conn_data_bytes[conn_key] += seg_len
-                        # bytes(tcp_layer.payload)[:seg_len]: the record from
-                        # the payload's start on (Ethernet padding included)
-                        tcp_payload = pkt.original[body : body + seg_len]
-                        if tcp_payload and is_openvpn_tcp_control(tcp_payload):
-                            openvpn_conn_keys.add(conn_key)
-                        if sport == client_port and sport != dport:
-                            req_times = conn_request_times[conn_key]
-                            if len(req_times) < MAX_SESSION_SAMPLES:
-                                req_times.append(ts)
-                                conn_request_sizes[conn_key].append(seg_len)
-                            if len(conn_request_packets[conn_key]) < MAX_BEACON_PACKET_SAMPLES:
-                                conn_request_packets[conn_key].append(pkt_index)
-                    if is_synack:
-                        conn_established.add(conn_key)
-                    if is_syn:
-                        conn_syn_ts[conn_key] = ts
-                        conn_syn_idx[conn_key] = pkt_index
-                    continue
-            # Resolve each layer once; _flow_key and the branches below share them
-            # (this loop used to walk the layer chain up to ten times per packet).
-            ether = pkt.getlayer(Ether) if Ether is not None else None
-            tcp_layer = pkt.getlayer(TCP) if TCP is not None else None
-            udp_layer = icmp_layer = None
-            if tcp_layer is None:
-                udp_layer = pkt.getlayer(UDP) if UDP is not None else None
-                if udp_layer is None:
-                    icmp_layer = pkt.getlayer(ICMP) if ICMP is not None else None
-            key = _flow_key(pkt, ether, tcp_layer, udp_layer, icmp_layer)
-            if not key:
+def merge_beacon_summaries(summaries: Sequence[BeaconSummary]) -> BeaconSummary:
+    """What several captures show together: a beacon that keeps its schedule
+    from one capture to the next is one beacon."""
+    merged: dict[tuple, Beacon] = {}
+    for summary in summaries:
+        for new in summary.beacons:
+            key = (new.client, new.names[0] if new.names else new.server, new.proto, new.port, new.basis)
+            old = merged.get(key)
+            if old is None:
+                merged[key] = new
                 continue
-            src_ip, dst_ip, proto, sport, dport = key
-
-            if tcp_layer is not None:
-                flag_int = tcp_flags_int(getattr(tcp_layer, "flags", None))
-                is_syn = (flag_int & 0x02) != 0 and (flag_int & 0x10) == 0
-                is_synack = (flag_int & 0x12) == 0x12
-                ports = [p for p in (sport, dport) if p is not None]
-                if not ports:
-                    continue
-                server_port = min(ports)
-                client_port = max(ports)
-                client_ip, server_ip = _normalize_pair(src_ip, dst_ip)
-                conn_key = (client_ip, server_ip, proto, server_port, client_port)
-
-                if conn_key not in conn_first_ts:
-                    if len(conn_first_ts) >= MAX_TRACKED_CONNECTIONS:
-                        untracked_connections += 1
-                        continue
-                    conn_first_ts[conn_key] = ts
-                    conn_first_idx[conn_key] = pkt_index
-                conn_bytes[conn_key] += pkt_len
-                # Header arithmetic, not len(payload): Ethernet padding under a
-                # SYN/RST would otherwise make refused connections "data-bearing".
-                ip_layer = pkt.getlayer(IP) if IP is not None else None
-                if ip_layer is None and IPv6 is not None:
-                    ip_layer = pkt.getlayer(IPv6)
-                seg_len = tcp_segment_length(tcp_layer, ip_layer)
-                if seg_len is None:
-                    try:
-                        seg_len = len(tcp_layer.payload)
-                    except Exception:
-                        seg_len = 0
-                if seg_len:
-                    conn_data_bytes[conn_key] += int(seg_len)
-                    try:
-                        tcp_payload = bytes(getattr(tcp_layer, "payload", b"") or b"")[
-                            : int(seg_len)
-                        ]
-                    except Exception:
-                        tcp_payload = b""
-                    if tcp_payload and is_openvpn_tcp_control(tcp_payload):
-                        openvpn_conn_keys.add(conn_key)
-                    # A data segment sent from the ephemeral side is a client
-                    # request (equal ports are ambiguous and skipped).
-                    if sport == client_port and sport != dport:
-                        req_times = conn_request_times[conn_key]
-                        if len(req_times) < MAX_SESSION_SAMPLES:
-                            req_times.append(ts)
-                            conn_request_sizes[conn_key].append(int(seg_len))
-                        if len(conn_request_packets[conn_key]) < MAX_BEACON_PACKET_SAMPLES:
-                            conn_request_packets[conn_key].append(pkt_index)
-                if is_synack:
-                    conn_established.add(conn_key)
-                if is_syn:
-                    conn_syn_ts[conn_key] = ts
-                    conn_syn_idx[conn_key] = pkt_index
-            elif udp_layer is not None:
-                ports = [p for p in (sport, dport) if p is not None]
-                if not ports:
-                    continue
-                client_ip, server_ip = _normalize_pair(src_ip, dst_ip)
-                session_key = (client_ip, server_ip, proto, min(ports))
-                _sample(udp_session_times, udp_session_sizes, udp_session_packets,
-                        session_key, ts, pkt_len, pkt_index)
-            elif icmp_layer is not None:
-                client_ip, server_ip = _normalize_pair(src_ip, dst_ip)
-                session_key = (client_ip, server_ip, "ICMP", None)
-                _sample(icmp_session_times, icmp_session_sizes, icmp_session_packets,
-                        session_key, ts, pkt_len, pkt_index)
-            elif proto.startswith("L2:"):
-                client_ip, server_ip = _normalize_pair(src_ip, dst_ip)
-                session_key = (client_ip, server_ip, proto, None)
-                _sample(l2_session_times, l2_session_sizes, l2_session_packets,
-                        session_key, ts, pkt_len, pkt_index)
-        except Exception as exc:  # noqa: BLE001 — one malformed packet must not end the pass
-            skipped_packets += 1
-            if first_skip_error is None:
-                first_skip_error = f"{type(exc).__name__}: {exc}"
-
-    if skipped_packets:
-        errors.append(
-            f"{skipped_packets} packet(s) skipped after a parse error "
-            f"(first: {first_skip_error}); beacon counts are lower bounds."
-        )
-    if untracked_connections:
-        errors.append(
-            f"{untracked_connections} packet(s) from TCP connections beyond the "
-            f"{MAX_TRACKED_CONNECTIONS}-connection tracking cap were not scored "
-            "(PCAPPER_MAX_BEACON_CONNECTIONS raises it); beacon counts are lower bounds."
-        )
-
-    candidates: list[BeaconCandidate] = []
-
-    # Per-TCP-session handshake/payload accounting, so a flow of failed/refused
-    # connection attempts is distinguished from a real data-bearing beacon.
-    session_tcp_established: dict[tuple[str, str, str, Optional[int]], int] = defaultdict(int)
-    session_tcp_total: dict[tuple[str, str, str, Optional[int]], int] = defaultdict(int)
-    session_request_times: dict[tuple[str, str, str, Optional[int]], list[float]] = defaultdict(list)
-    session_request_sizes: dict[tuple[str, str, str, Optional[int]], list[int]] = defaultdict(list)
-    session_request_packets: dict[tuple[str, str, str, Optional[int]], list[int]] = defaultdict(list)
-
-    for conn_key, first_ts in conn_first_ts.items():
-        if conn_key in openvpn_conn_keys:
-            continue
-        client_ip, server_ip, proto, server_port, _client_port = conn_key
-        session_key = (client_ip, server_ip, proto, server_port)
-        ts = conn_syn_ts.get(conn_key, first_ts)
-        session_conn_times[session_key].append(ts)
-        req_times = conn_request_times.get(conn_key)
-        if req_times and len(session_request_times[session_key]) < MAX_SESSION_SAMPLES:
-            session_request_times[session_key].extend(req_times)
-            session_request_sizes[session_key].extend(conn_request_sizes.get(conn_key, []))
-            if len(session_request_packets[session_key]) < MAX_BEACON_PACKET_SAMPLES:
-                session_request_packets[session_key].extend(conn_request_packets.get(conn_key, []))
-        # Size is the connection's application payload, not total frame bytes:
-        # SYN/RST overhead would otherwise make a refused-connection flow look
-        # like a perfectly stable-sized data channel (size score 1.0).
-        session_conn_sizes[session_key].append(conn_data_bytes.get(conn_key, 0))
-        session_tcp_total[session_key] += 1
-        if conn_key in conn_established:
-            session_tcp_established[session_key] += 1
-        pkt_idx = conn_syn_idx.get(conn_key, conn_first_idx.get(conn_key))
-        if (
-            pkt_idx is not None
-            and len(session_conn_packets[session_key]) < MAX_BEACON_PACKET_SAMPLES
-        ):
-            session_conn_packets[session_key].append(pkt_idx)
-
-    combined_flows: list[
-        tuple[
-            tuple[str, str, str, Optional[int], Optional[int]],
-            list[float],
-            list[int],
-            list[int],
-        ]
-    ] = []
-    request_basis_flows: set[tuple[str, str, str, Optional[int], Optional[int]]] = set()
-    for (client, server, proto, server_port), times in session_conn_times.items():
-        sizes = session_conn_sizes.get((client, server, proto, server_port), [])
-        packet_ids = session_conn_packets.get((client, server, proto, server_port), [])
-        # Too few connections to score, but the connection(s) carry enough
-        # client requests: a beacon heartbeating over one persistent socket.
-        # Its events are then the request times, not the connection starts.
-        req_times = session_request_times.get((client, server, proto, server_port), [])
-        if len(times) < min_events and len(req_times) >= max(min_events, 2 * len(times)):
-            times = req_times
-            sizes = session_request_sizes.get((client, server, proto, server_port), [])
-            packet_ids = session_request_packets.get((client, server, proto, server_port), [])
-            request_basis_flows.add((client, server, proto, server_port, None))
-        combined_flows.append(
-            ((client, server, proto, server_port, None), times, sizes, packet_ids)
-        )
-    for (client, server, proto, server_port), times in udp_session_times.items():
-        sizes = udp_session_sizes.get((client, server, proto, server_port), [])
-        packet_ids = udp_session_packets.get((client, server, proto, server_port), [])
-        combined_flows.append(
-            ((client, server, proto, server_port, None), times, sizes, packet_ids)
-        )
-    for (client, server, proto, server_port), times in icmp_session_times.items():
-        sizes = icmp_session_sizes.get((client, server, proto, server_port), [])
-        packet_ids = icmp_session_packets.get((client, server, proto, server_port), [])
-        combined_flows.append(
-            ((client, server, proto, server_port, None), times, sizes, packet_ids)
-        )
-    for (client, server, proto, server_port), times in l2_session_times.items():
-        sizes = l2_session_sizes.get((client, server, proto, server_port), [])
-        packet_ids = l2_session_packets.get((client, server, proto, server_port), [])
-        combined_flows.append(
-            ((client, server, proto, server_port, None), times, sizes, packet_ids)
-        )
-    seen_keys: set[tuple[str, str, str, Optional[int], Optional[int]]] = set()
-
-    benign_service_ports = {
-        53,
-        123,
-        137,
-        138,
-        139,
-        135,
-        389,
-        445,
-        464,
-        3268,
-        3269,
-        593,
-        88,
-    }
-
-    for (src_ip, dst_ip, proto, sport, dport), times, sizes, packet_ids in combined_flows:
-        key_id = (src_ip, dst_ip, proto, sport, dport)
-        if key_id in seen_keys:
-            continue
-        seen_keys.add(key_id)
-        times_sorted = sorted(times)
-        long_duration = (
-            (times_sorted[-1] - times_sorted[0]) if len(times_sorted) >= 2 else 0.0
-        )
-
-        # Established-handshake ratio and payload total for this flow.
-        data_bytes_total = int(sum(int(v) for v in sizes)) if sizes else 0
-        if proto == "TCP":
-            tcp_total = session_tcp_total.get((src_ip, dst_ip, proto, sport), 0)
-            tcp_est = session_tcp_established.get((src_ip, dst_ip, proto, sport), 0)
-            established_ratio = (tcp_est / tcp_total) if tcp_total else 0.0
-        else:
-            # Connectionless protocols have no handshake; datagrams carry payload.
-            established_ratio = 1.0
-
-        # A periodic, *established*, data-bearing flow crossing to a public peer
-        # is the highest-confidence beacon shape, so accept it at a lower event
-        # count than the generic threshold (a 9-request HTTP C2 check-in is a
-        # real beacon even though it is below min_events). Failed/refused
-        # connection attempts do NOT get this relaxation.
-        # Lightweight cadence check (full stats computed below) so a SMALL number
-        # of very regularly-spaced check-ins can be accepted — short captures of
-        # real C2 (e.g. Ursnif POSTs ~every 5 min) only contain 4-8 beacons.
-        # Computed once here and reused for the low-count gate, _compute_stats,
-        # and the interval metrics below (was recomputed three times per flow).
-        deltas = [b - a for a, b in zip(times_sorted, times_sorted[1:]) if b >= a]
-        _lc_med = _median(deltas) if deltas else 0.0
-        _lc_mad = _mad(deltas, _lc_med) if deltas else 0.0
-        _lc_periodicity = (
-            max(0.0, 1.0 - min(1.0, _lc_mad / _lc_med)) if _lc_med > 0 else 0.0
-        )
-        high_conf_external_data = (
-            (is_public_ip(src_ip) or is_public_ip(dst_ip))
-            and established_ratio >= 0.5
-            and data_bytes_total > 0
-            and (
-                len(times_sorted) >= 8
-                # A handful of tightly-periodic data check-ins to a public peer
-                # is a real low-volume C2 beacon (Ursnif-class). Require a
-                # C2-like interval (>=60s) so sub-30s page-load/CDN bursts don't
-                # qualify on coincidental regularity.
-                or (
-                    len(times_sorted) >= 4
-                    and _lc_periodicity >= 0.8
-                    and _lc_med >= 60.0
-                )
+            worse = new if SEVERITY_RANK[new.severity] > SEVERITY_RANK[old.severity] else old
+            count, regular = old.count + new.count, old.regular + new.regular
+            merged[key] = replace(
+                worse, servers=list(dict.fromkeys(old.servers + new.servers)), names=list(dict.fromkeys(old.names + new.names)),
+                interval=(old.interval * old.regular + new.interval * new.regular) / regular, jitter=max(old.jitter, new.jitter),
+                regular=regular, intervals=old.intervals + new.intervals, count=count, span=old.span + new.span,
+                first_seen=min(old.first_seen, new.first_seen), last_seen=max(old.last_seen, new.last_seen),
+                connections=old.connections + new.connections, answered=old.answered + new.answered,
+                sent=(old.sent * old.count + new.sent * new.count) // count,
+                received=(old.received * old.count + new.received * new.count) // count,
+                packets=[], timeline=[],  # a packet's number means nothing in another capture
             )
-        )
-        if (
-            len(times_sorted) < min_events
-            and long_duration < 1800
-            and not high_conf_external_data
-        ):
-            continue
-        mean, std, jitter = _compute_stats(times_sorted, deltas=deltas)
-        if mean <= 0:
-            continue
-        interval_range = (max(deltas) - min(deltas)) if deltas else 0.0
-        median_interval = _median(deltas)
-        mad_interval = _mad(deltas, median_interval)
-
-        avg_bytes = (sum(sizes) / len(sizes)) if sizes else 0.0
-        size_range = (max(sizes) - min(sizes)) if sizes else 0
-        median_bytes = _median([float(val) for val in sizes]) if sizes else 0.0
-        mad_bytes = _mad([float(val) for val in sizes], median_bytes) if sizes else 0.0
-        top_interval = 0
-        if deltas:
-            interval_counts = Counter(int(round(delta)) for delta in deltas)
-            top_interval = interval_counts.most_common(1)[0][0]
-        top_size = 0
-        if sizes:
-            top_size = Counter(sizes).most_common(1)[0][0]
-
-        duration_seconds = long_duration
-        periodicity_score = 0.0
-        if median_interval > 0:
-            periodicity_score = max(0.0, 1.0 - min(1.0, mad_interval / median_interval))
-        size_score = 0.0
-        if median_bytes > 0:
-            size_score = max(0.0, 1.0 - min(1.0, mad_bytes / median_bytes))
-        duration_score = (
-            min(1.0, duration_seconds / 3600.0) if duration_seconds > 0 else 0.0
-        )
-        count_score = min(1.0, len(times_sorted) / 50.0)
-        score = (
-            (0.5 * periodicity_score)
-            + (0.2 * size_score)
-            + (0.2 * duration_score)
-            + (0.1 * count_score)
-        )
-
-        port_value = sport or dport
-        is_l2_flow = proto.startswith("L2:")
-        has_public = is_public_ip(src_ip) or is_public_ip(dst_ip)
-        is_internal = is_private_ip(src_ip) and is_private_ip(dst_ip)
-        is_ot_port = port_value in OT_PORTS
-        is_mgmt_port = port_value in MGMT_PORTS
-
-        if mean < 1.0 or mean > 86400.0:
-            continue
-        if score < 0.35 and len(times_sorted) < (min_events * 2):
-            continue
-        if proto == "UDP" and (
-            len(times_sorted) < max(min_events, 15) or periodicity_score < 0.6
-        ):
-            continue
-        # Requests inside one persistent connection are held to the same
-        # cadence bar as datagrams: a keep-alive HTTP session, an SSH login
-        # or an SMB session carries hundreds of irregular requests, and
-        # "many events" alone must not make it a candidate.
-        if key_id in request_basis_flows and periodicity_score < 0.6:
-            continue
-        if not is_l2_flow:
-            if port_value in benign_service_ports:
-                if has_public:
-                    if score < 0.8 and periodicity_score < 0.8:
-                        continue
-                else:
-                    if score < 0.9 and periodicity_score < 0.85:
-                        continue
-            if not has_public:
-                if not is_internal:
-                    continue
-                if not (
-                    is_ot_port
-                    or is_mgmt_port
-                    or score >= 0.85
-                    or periodicity_score >= 0.9
-                ):
-                    continue
-        else:
-            # L2 beaconing has no routable IP context; rely on cadence/shape quality.
-            if score < 0.45 and periodicity_score < 0.65:
-                continue
-
-        packet_samples: list[int] = []
-        if packet_ids:
-            paired = sorted(zip(times, packet_ids), key=lambda item: item[0])
-            packet_samples = [
-                pkt_id for _ts, pkt_id in paired[:MAX_BEACON_PACKET_SAMPLES]
-            ]
-
-        candidates.append(
-            BeaconCandidate(
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                proto=proto,
-                src_port=sport,
-                dst_port=dport,
-                count=len(times_sorted),
-                avg_bytes=avg_bytes,
-                interval_range=interval_range,
-                size_range=size_range,
-                top_interval=top_interval,
-                top_size=top_size,
-                mean_interval=mean,
-                std_interval=std,
-                jitter=jitter,
-                median_interval=median_interval,
-                mad_interval=mad_interval,
-                median_bytes=median_bytes,
-                mad_bytes=mad_bytes,
-                duration_seconds=duration_seconds,
-                periodicity_score=periodicity_score,
-                size_score=size_score,
-                duration_score=duration_score,
-                count_score=count_score,
-                score=score,
-                first_seen=times_sorted[0],
-                last_seen=times_sorted[-1],
-                timeline=_timeline(times_sorted),
-                packet_samples=packet_samples,
-                established_ratio=round(float(established_ratio), 3),
-                data_bytes=data_bytes_total,
-                event_basis="request" if key_id in request_basis_flows else "connection",
-            )
-        )
-
-    candidates.sort(key=lambda item: (item.score, item.count), reverse=True)
-
-    def _format_duration(seconds: float) -> str:
-        if seconds <= 0:
-            return "0s"
-        if seconds >= 3600:
-            return f"{seconds / 3600:.2f}h"
-        if seconds >= 60:
-            return f"{seconds / 60:.2f}m"
-        return f"{seconds:.1f}s"
-
-    http_flow_score: dict[tuple[str, str], float] = {}
-    http_flow_interval: dict[tuple[str, str], float] = {}
-    for item in candidates:
-        port_value = item.src_port or item.dst_port
-        if port_value not in {80, 443, 8080, 8443}:
-            continue
-        key = (item.src_ip, item.dst_ip)
-        prev_score = float(http_flow_score.get(key, 0.0))
-        if item.score > prev_score:
-            http_flow_score[key] = item.score
-            http_flow_interval[key] = item.mean_interval
-
-    def _discover_http_post_beacons(
-        post_payloads: list[dict[str, object]],
-    ) -> list[dict[str, object]]:
-        aggregates: dict[tuple[str, str, str], dict[str, object]] = {}
-        suspicious_content_markers = (
-            "octet-stream",
-            "application/zip",
-            "application/gzip",
-            "x-zip",
-            "application/x-7z",
-            "application/x-rar",
-            "multipart/form-data",
-        )
-        for item in post_payloads:
-            src = str(item.get("src", "-"))
-            dst = str(item.get("dst", "-"))
-            host = str(item.get("host", "-"))
-            uri = str(item.get("uri", "-"))
-            sample = str(item.get("sample", "") or "").strip()
-            try:
-                size = int(item.get("bytes", 0) or 0)
-            except Exception:
-                size = 0
-            packet_id = item.get("packet")
-            agg_key = (src, dst, host)
-            agg = aggregates.setdefault(
-                agg_key,
-                {
-                    "src": src,
-                    "dst": dst,
-                    "host": host,
-                    "bytes": 0,
-                    "requests": 0,
-                    "sizes": [],
-                    "uris": set(),
-                    "content_types": set(),
-                    "packets": set(),
-                    "samples": [],
-                },
-            )
-            agg["bytes"] = int(agg.get("bytes", 0)) + max(size, 0)
-            agg["requests"] = int(agg.get("requests", 0)) + 1
-            sizes = agg.get("sizes")
-            if isinstance(sizes, list):
-                sizes.append(size)
-            uris = agg.get("uris")
-            if isinstance(uris, set):
-                uris.add(uri)
-            ctype = str(item.get("content_type", "-"))
-            if ctype and ctype != "-":
-                cts = agg.get("content_types")
-                if isinstance(cts, set):
-                    cts.add(ctype)
-            packets = agg.get("packets")
-            if isinstance(packets, set) and isinstance(packet_id, int):
-                packets.add(packet_id)
-            samples = agg.get("samples")
-            if isinstance(samples, list) and sample and len(samples) < 3:
-                samples.append(sample[:120])
-
-        suspects: list[dict[str, object]] = []
-        for (_src, _dst, _host), agg in aggregates.items():
-            reqs = int(agg.get("requests", 0) or 0)
-            total_bytes = int(agg.get("bytes", 0) or 0)
-            sizes = (
-                [float(v) for v in agg.get("sizes", [])]
-                if isinstance(agg.get("sizes"), list)
-                else []
-            )
-            median_size = _median(sizes)
-            mad_size = _mad(sizes, median_size)
-            size_stability = 1.0
-            if median_size > 0:
-                size_stability = max(0.0, 1.0 - min(1.0, mad_size / median_size))
-
-            src = str(agg.get("src", "-"))
-            dst = str(agg.get("dst", "-"))
-            pair = (src, dst)
-            linked_beacon_score = float(http_flow_score.get(pair, 0.0))
-            linked_beacon_interval = float(http_flow_interval.get(pair, 0.0))
-
-            risk_score = 0
-            risk_reasons: list[str] = []
-            if reqs >= 8:
-                risk_score += 1
-                risk_reasons.append(f"requests={reqs}")
-            if total_bytes >= 200_000:
-                risk_score += 1
-                risk_reasons.append(f"post_volume={total_bytes}")
-            if size_stability >= 0.88 and reqs >= 10:
-                risk_score += 1
-                risk_reasons.append(f"stable_sizes={size_stability:.2f}")
-            content_types = sorted(str(v) for v in agg.get("content_types", set()))
-            if any(
-                any(marker in ctype.lower() for marker in suspicious_content_markers)
-                for ctype in content_types
-            ):
-                risk_score += 1
-                risk_reasons.append("suspicious_content_type")
-            if linked_beacon_score >= 0.75:
-                risk_score += 2
-                risk_reasons.append(
-                    f"linked_periodic_http_score={linked_beacon_score:.2f}"
-                )
-            elif linked_beacon_score >= 0.60:
-                risk_score += 1
-                risk_reasons.append(
-                    f"linked_periodic_http_score={linked_beacon_score:.2f}"
-                )
-
-            if risk_score >= 2:
-                packet_examples = sorted(
-                    int(v) for v in (agg.get("packets") or set()) if isinstance(v, int)
-                )
-                sample_values = [
-                    str(v) for v in (agg.get("samples") or []) if str(v).strip()
-                ]
-                suspects.append(
-                    {
-                        "src": src,
-                        "dst": dst,
-                        "host": str(agg.get("host", "-")),
-                        "uri": ", ".join(
-                            sorted(str(v) for v in agg.get("uris", set()))[:3]
-                        ),
-                        "bytes": total_bytes,
-                        "requests": reqs,
-                        "median_size": median_size,
-                        "mad_size": mad_size,
-                        "size_stability": size_stability,
-                        "content_type": ", ".join(content_types[:3])
-                        if content_types
-                        else "-",
-                        "linked_beacon_score": linked_beacon_score,
-                        "linked_beacon_interval": linked_beacon_interval,
-                        "risk_score": risk_score,
-                        "risk_reasons": risk_reasons,
-                        "packet_examples": ",".join(str(v) for v in packet_examples[:5])
-                        if packet_examples
-                        else "-",
-                        "sample": " | ".join(sample_values[:2])
-                        if sample_values
-                        else "-",
-                    }
-                )
-
-        suspects.sort(
-            key=lambda item: (
-                int(item.get("risk_score", 0) or 0),
-                int(item.get("requests", 0) or 0),
-                int(item.get("bytes", 0) or 0),
-                float(item.get("size_stability", 0.0) or 0.0),
-            ),
-            reverse=True,
-        )
-        return suspects
-
-    http_summary = analyze_http(path, show_status=False, packets=packets, meta=meta)
-    dns_summary = analyze_dns(path, show_status=False, packets=packets, meta=meta)
-    http_post_beacons = _discover_http_post_beacons(
-        list(getattr(http_summary, "post_payloads", []) or [])
-    )
-
-    protocol_beacon_checks: dict[str, list[str]] = {
-        "dns": [],
-        "http_https": [],
-        "icmp": [],
-        "ntp": [],
-    }
-    deterministic_category_checks: dict[str, list[str]] = {
-        "single_target_periodic_c2": [],
-        "multi_target_synchronized": [],
-        "cross_protocol_cadence": [],
-        "burst_sleep_pattern": [],
-        "low_slow_persistence": [],
-        "benign_periodic_likely": [],
-    }
-
-    dns_candidates = [c for c in candidates if (c.src_port or c.dst_port) == 53]
-    for item in dns_candidates[:8]:
-        protocol_beacon_checks["dns"].append(
-            f"{item.src_ip}->{item.dst_ip} count={item.count} mean={item.mean_interval:.1f}s score={item.score:.2f}"
-        )
-    txt_queries = int(getattr(dns_summary, "type_counts", Counter()).get("TXT", 0))
-    if getattr(dns_summary, "query_packets", 0) and txt_queries:
-        ratio = txt_queries / max(int(getattr(dns_summary, "query_packets", 0)), 1)
-        if ratio >= 0.2 and txt_queries >= 20:
-            protocol_beacon_checks["dns"].append(
-                f"TXT query ratio {ratio * 100:.1f}% ({txt_queries}/{getattr(dns_summary, 'query_packets', 0)})"
-            )
-
-    http_candidates = [
-        c for c in candidates if (c.src_port or c.dst_port) in {80, 443, 8080, 8443}
-    ]
-    for item in http_candidates[:8]:
-        protocol_beacon_checks["http_https"].append(
-            f"{item.src_ip}->{item.dst_ip} {(item.src_port or item.dst_port) or '-'} count={item.count} mean={item.mean_interval:.1f}s score={item.score:.2f}"
-        )
-    for item in http_post_beacons[:8]:
-        risk_score = int(item.get("risk_score", 0) or 0)
-        reasons = item.get("risk_reasons", [])
-        reason_text = (
-            ",".join(str(v) for v in reasons[:2])
-            if isinstance(reasons, list) and reasons
-            else "-"
-        )
-        protocol_beacon_checks["http_https"].append(
-            f"POST {item.get('src')}->{item.get('dst')} host={item.get('host')} requests={item.get('requests')} bytes={int(item.get('bytes', 0) or 0)} stability={float(item.get('size_stability', 0.0) or 0.0):.2f} linked_score={float(item.get('linked_beacon_score', 0.0) or 0.0):.2f} risk={risk_score} why={reason_text}"
-        )
-
-    icmp_candidates = [c for c in candidates if c.proto == "ICMP"]
-    for item in icmp_candidates[:8]:
-        protocol_beacon_checks["icmp"].append(
-            f"{item.src_ip}->{item.dst_ip} count={item.count} mean={item.mean_interval:.1f}s score={item.score:.2f}"
-        )
-
-    ntp_candidates = [
-        c
-        for c in candidates
-        if c.proto == "UDP" and (c.src_port == 123 or c.dst_port == 123)
-    ]
-    for item in ntp_candidates[:8]:
-        protocol_beacon_checks["ntp"].append(
-            f"{item.src_ip}->{item.dst_ip} UDP/123 count={item.count} mean={item.mean_interval:.1f}s score={item.score:.2f}"
-        )
-
-    detections: list[dict[str, object]] = []
-    campaign_summaries: list[dict[str, object]] = []
-    host_rollups: list[dict[str, object]] = []
-    explainability: list[str] = []
-    deterministic_checks: dict[str, list[str]] = {
-        "external_periodic_beaconing": [],
-        "dns_beaconing_or_tunnel_pattern": [],
-        "http_post_checkin_pattern": [],
-        "management_port_persistence": [],
-        "ot_control_periodicity": [],
-        "l2_periodic_control_signal": [],
-        "high_stability_low_jitter_beacon": [],
-    }
-    threat_hypotheses: list[dict[str, object]] = []
-    benign_context: list[str] = []
-    if candidates:
-        severity_rank = {"info": 0, "warning": 1, "high": 2, "critical": 3}
-
-        def _port_label(port_value: Optional[int]) -> str:
-            if not port_value:
-                return "-"
-            svc = COMMON_PORTS.get(port_value)
-            if svc:
-                return f"{port_value}({svc})"
-            return str(port_value)
-
-        def _proto_label(item: BeaconCandidate) -> str:
-            port_value = item.src_port or item.dst_port
-            port_text = _port_label(port_value)
-            if port_text != "-":
-                return f"{item.proto}:{port_text}"
-            return item.proto
-
-        def _candidate_severity(item: BeaconCandidate) -> str:
-            port_value = item.src_port or item.dst_port
-            is_external = is_public_ip(item.src_ip) or is_public_ip(item.dst_ip)
-            is_ot = port_value in OT_PORTS
-            if is_external and is_ot and item.score >= 0.75 and item.count >= 15:
-                return "critical"
-            if (
-                item.score >= 0.88
-                and item.count >= 30
-                and item.duration_seconds >= 3600
-                and is_external
-            ):
-                return "critical"
-            if item.score >= 0.80 and item.count >= 20 and is_external:
-                return "high"
-            if item.score >= 0.72 and item.count >= 15:
-                return "warning"
-            return "info"
-
-        def _candidate_evidence(item: BeaconCandidate) -> str:
-            pkt_text = (
-                ",".join(str(pkt) for pkt in item.packet_samples[:5])
-                if item.packet_samples
-                else "-"
-            )
-            basis = " basis=requests-in-one-connection" if item.event_basis == "request" else ""
-            return (
-                f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} count={item.count}{basis} "
-                f"interval={item.top_interval}s size={item.top_size} pkt={pkt_text}"
-            )
-
-        src_counts: Counter[str] = Counter()
-        dst_counts: Counter[str] = Counter()
-        flow_details: list[str] = []
-        flow_evidence: list[str] = []
-        peak_severity = "info"
-        for item in candidates[:3]:
-            duration = 0.0
-            if item.first_seen is not None and item.last_seen is not None:
-                duration = max(0.0, item.last_seen - item.first_seen)
-            proto_label = _proto_label(item)
-            flow_details.append(
-                f"{item.src_ip}->{item.dst_ip} {proto_label}, {item.count} beacons, mean {item.mean_interval:.2f}s, "
-                f"median {item.median_interval:.2f}s, MAD {item.mad_interval:.2f}s, duration {_format_duration(duration)}, "
-                f"avg bytes {item.avg_bytes:.0f}, size MAD {item.mad_bytes:.0f}, score {item.score:.2f}"
-            )
-            flow_evidence.append(_candidate_evidence(item))
-            src_counts[item.src_ip] += item.count
-            dst_counts[item.dst_ip] += item.count
-            candidate_severity = _candidate_severity(item)
-            if severity_rank[candidate_severity] > severity_rank[peak_severity]:
-                peak_severity = candidate_severity
-        detections.append(
-            {
-                "type": "beaconing",
-                "severity": peak_severity,
-                "summary": f"{len(candidates)} beacon-like flows detected",
-                "details": "Periodic communication patterns may indicate C2 or scheduled tasks. "
-                f"Top flows: {'; '.join(flow_details)}",
-                "top_sources": src_counts.most_common(5),
-                "top_destinations": dst_counts.most_common(5),
-                "evidence": flow_evidence,
-            }
-        )
-
-        src_to_dsts: dict[str, set[str]] = defaultdict(set)
-        src_to_events: Counter[str] = Counter()
-        for item in candidates:
-            if item.score < 0.70:
-                continue
-            src_to_dsts[item.src_ip].add(item.dst_ip)
-            src_to_events[item.src_ip] += item.count
-        fanout_rows = [
-            (src, len(dsts), src_to_events[src])
-            for src, dsts in src_to_dsts.items()
-            if len(dsts) >= 3 and src_to_events[src] >= 15
-        ]
-        if fanout_rows:
-            fanout_rows.sort(key=lambda row: (row[1], row[2]), reverse=True)
-            detections.append(
-                {
-                    "type": "beacon_fanout",
-                    "severity": "high",
-                    "summary": "Source beaconing to multiple destinations",
-                    "details": ", ".join(
-                        f"{src} -> {dst_count} destinations ({events} events)"
-                        for src, dst_count, events in fanout_rows[:5]
-                    ),
-                    "top_sources": [
-                        (src, events) for src, _dst_count, events in fanout_rows[:5]
-                    ],
-                }
-            )
-            for src, dst_count, events in fanout_rows[:8]:
-                deterministic_category_checks["multi_target_synchronized"].append(
-                    f"{src} reached {dst_count} destinations with periodic flows ({events} events)"
-                )
-
-        by_src: dict[str, list[BeaconCandidate]] = defaultdict(list)
-        for item in candidates:
-            if item.score >= 0.65:
-                by_src[item.src_ip].append(item)
-        synchronized_rows: list[tuple[str, int, float]] = []
-        for src, items in by_src.items():
-            if len(items) < 2:
-                continue
-            means = sorted(
-                float(item.mean_interval) for item in items if item.mean_interval > 0
-            )
-            if len(means) < 2:
-                continue
-            center = _median(means)
-            close = [
-                value
-                for value in means
-                if abs(value - center) / max(center, 1.0) <= 0.2
-            ]
-            if len(close) >= 2:
-                synchronized_rows.append((src, len(close), center))
-        if synchronized_rows:
-            synchronized_rows.sort(key=lambda row: row[1], reverse=True)
-            detections.append(
-                {
-                    "type": "beacon_multi_target_sync",
-                    "severity": "high",
-                    "summary": "Synchronized multi-destination beacon cadence",
-                    "details": "; ".join(
-                        f"{src} synchronized flows={count} cadence≈{cadence:.1f}s"
-                        for src, count, cadence in synchronized_rows[:5]
-                    ),
-                }
-            )
-            for src, count, cadence in synchronized_rows[:8]:
-                deterministic_category_checks["multi_target_synchronized"].append(
-                    f"{src} synchronized {count} destinations around {cadence:.1f}s"
-                )
-
-        by_pair: dict[tuple[str, str], list[BeaconCandidate]] = defaultdict(list)
-        for item in candidates:
-            by_pair[(item.src_ip, item.dst_ip)].append(item)
-        cross_proto_rows: list[tuple[str, str, int, float]] = []
-        for (src, dst), items in by_pair.items():
-            protos = {item.proto for item in items}
-            if len(protos) < 2:
-                continue
-            means = [
-                float(item.mean_interval) for item in items if item.mean_interval > 0
-            ]
-            if len(means) < 2:
-                continue
-            center = _median(means)
-            spread = _mad(means, center)
-            if center > 0 and (spread / center) <= 0.35:
-                cross_proto_rows.append((src, dst, len(protos), center))
-        if cross_proto_rows:
-            cross_proto_rows.sort(key=lambda row: row[2], reverse=True)
-            detections.append(
-                {
-                    "type": "beacon_cross_protocol",
-                    "severity": "high",
-                    "summary": "Cross-protocol cadence reuse",
-                    "details": "; ".join(
-                        f"{src}->{dst} protocols={proto_count} cadence≈{cadence:.1f}s"
-                        for src, dst, proto_count, cadence in cross_proto_rows[:6]
-                    ),
-                }
-            )
-            for src, dst, proto_count, cadence in cross_proto_rows[:10]:
-                deterministic_category_checks["cross_protocol_cadence"].append(
-                    f"{src}->{dst} reused cadence {cadence:.1f}s across {proto_count} protocols"
-                )
-
-        low_and_slow = [
-            item
-            for item in candidates
-            if item.mean_interval >= 300
-            and item.periodicity_score >= 0.80
-            and item.duration_seconds >= 3600
-            and item.count >= 10
-        ]
-        if low_and_slow:
-            detections.append(
-                {
-                    "type": "beacon_low_slow",
-                    "severity": "high",
-                    "summary": "Low-and-slow periodic beaconing pattern",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} interval≈{item.mean_interval:.0f}s duration={_format_duration(item.duration_seconds)}"
-                        for item in low_and_slow[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in low_and_slow
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in low_and_slow
-                    ).most_common(5),
-                }
-            )
-            for item in low_and_slow[:10]:
-                deterministic_category_checks["low_slow_persistence"].append(
-                    f"{item.src_ip}->{item.dst_ip} interval≈{item.mean_interval:.0f}s duration={_format_duration(item.duration_seconds)}"
-                )
-
-        # Burst-then-sleep is a C2 *shape* (bursts of stable-sized check-ins
-        # separated by long sleeps), so it also needs a moderately stable
-        # candidate. Every candidate passes the 0.35 admission gate, and an
-        # ordinary browsing session — forty reconnects to one CDN with random
-        # gaps and random sizes — is bursty and idle by nature; without the
-        # score floor it was reported as a WARNING beacon profile.
-        burst_sleep = [
-            item
-            for item in candidates
-            if _burst_sleep_score(item.timeline) >= 0.65
-            and item.score >= 0.5
-            and item.count >= 12
-            and item.duration_seconds >= 900
-        ]
-        if burst_sleep:
-            detections.append(
-                {
-                    "type": "beacon_burst_sleep",
-                    "severity": "warning",
-                    "summary": "Burst-then-sleep beacon profile",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} cadence≈{item.mean_interval:.1f}s burst_sleep={_burst_sleep_score(item.timeline):.2f}"
-                        for item in burst_sleep[:6]
-                    ),
-                }
-            )
-            for item in burst_sleep[:10]:
-                deterministic_category_checks["burst_sleep_pattern"].append(
-                    f"{item.src_ip}->{item.dst_ip} burst_sleep={_burst_sleep_score(item.timeline):.2f}"
-                )
-
-        external_candidates = [
-            item
-            for item in candidates
-            if is_public_ip(item.src_ip) or is_public_ip(item.dst_ip)
-        ]
-        internal_candidates = [
-            item
-            for item in candidates
-            if is_private_ip(item.src_ip) and is_private_ip(item.dst_ip)
-        ]
-        ot_external = [
-            item
-            for item in external_candidates
-            if (item.src_port or item.dst_port) in OT_PORTS
-        ]
-        ot_internal = [
-            item
-            for item in internal_candidates
-            if (item.src_port or item.dst_port) in OT_PORTS
-        ]
-        mgmt_internal = [
-            item
-            for item in internal_candidates
-            if (item.src_port or item.dst_port) in MGMT_PORTS
-        ]
-        tunnel_external = [
-            item
-            for item in external_candidates
-            if (item.src_port or item.dst_port) in TUNNEL_PORTS
-            and item.avg_bytes <= 400
-        ]
-        icmp_candidates = [item for item in candidates if item.proto == "ICMP"]
-        uncommon_external = [
-            item
-            for item in external_candidates
-            if (item.src_port or item.dst_port) not in COMMON_PORTS
-            and (item.src_port or item.dst_port) is not None
-        ]
-        l2_candidates = [
-            item for item in candidates if str(item.proto).startswith("L2:")
-        ]
-
-        for item in external_candidates[:16]:
-            deterministic_checks["external_periodic_beaconing"].append(
-                f"{item.src_ip}->{item.dst_ip} {(item.src_port or item.dst_port) or '-'} "
-                f"count={item.count} interval={item.mean_interval:.1f}s score={item.score:.2f}"
-            )
-        for item in ot_external[:12]:
-            deterministic_checks["ot_control_periodicity"].append(
-                f"{item.src_ip}->{item.dst_ip} {(item.src_port or item.dst_port) or '-'} "
-                f"interval={item.mean_interval:.1f}s score={item.score:.2f}"
-            )
-        for item in mgmt_internal[:12]:
-            deterministic_checks["management_port_persistence"].append(
-                f"{item.src_ip}->{item.dst_ip} {(item.src_port or item.dst_port) or '-'} "
-                f"interval={item.mean_interval:.1f}s count={item.count}"
-            )
-        for item in l2_candidates[:12]:
-            deterministic_checks["l2_periodic_control_signal"].append(
-                f"{item.src_ip}->{item.dst_ip} {item.proto} interval={item.mean_interval:.1f}s score={item.score:.2f}"
-            )
-        for item in candidates[:20]:
-            if item.score >= 0.82 and item.jitter <= 0.20 and item.count >= 18:
-                deterministic_checks["high_stability_low_jitter_beacon"].append(
-                    f"{item.src_ip}->{item.dst_ip} score={item.score:.2f} jitter={item.jitter:.2f} interval={item.mean_interval:.1f}s"
-                )
-
-        if ot_external:
-            detections.append(
-                {
-                    "type": "beacon_ot_external",
-                    "severity": "critical",
-                    "summary": "OT/ICS beaconing to public IPs",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} interval≈{item.mean_interval:.1f}s score={item.score:.2f}"
-                        for item in ot_external[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in ot_external
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in ot_external
-                    ).most_common(5),
-                    "evidence": [_candidate_evidence(item) for item in ot_external[:8]],
-                }
-            )
-
-        if ot_internal:
-            detections.append(
-                {
-                    "type": "beacon_ot_internal",
-                    "severity": "warning",
-                    "summary": "OT/ICS periodic control-channel patterns",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} interval≈{item.mean_interval:.1f}s score={item.score:.2f}"
-                        for item in ot_internal[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in ot_internal
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in ot_internal
-                    ).most_common(5),
-                    "evidence": [_candidate_evidence(item) for item in ot_internal[:8]],
-                }
-            )
-
-        if mgmt_internal:
-            detections.append(
-                {
-                    "type": "beacon_internal_mgmt",
-                    "severity": "warning",
-                    "summary": "Internal periodic beacons on management ports",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} interval≈{item.mean_interval:.1f}s count={item.count}"
-                        for item in mgmt_internal[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in mgmt_internal
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in mgmt_internal
-                    ).most_common(5),
-                    "evidence": [
-                        _candidate_evidence(item) for item in mgmt_internal[:8]
-                    ],
-                }
-            )
-
-        if tunnel_external:
-            detections.append(
-                {
-                    "type": "beacon_tunnel_ports",
-                    "severity": "warning",
-                    "summary": "Periodic beacons over tunnel-friendly ports",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} interval≈{item.mean_interval:.1f}s avg_bytes≈{item.avg_bytes:.0f}"
-                        for item in tunnel_external[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in tunnel_external
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in tunnel_external
-                    ).most_common(5),
-                    "evidence": [
-                        _candidate_evidence(item) for item in tunnel_external[:8]
-                    ],
-                }
-            )
-
-        if icmp_candidates:
-            detections.append(
-                {
-                    "type": "beacon_icmp",
-                    "severity": "warning",
-                    "summary": "ICMP beacon-like activity",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} interval≈{item.mean_interval:.1f}s count={item.count}"
-                        for item in icmp_candidates[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in icmp_candidates
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in icmp_candidates
-                    ).most_common(5),
-                    "evidence": [
-                        _candidate_evidence(item) for item in icmp_candidates[:8]
-                    ],
-                }
-            )
-
-        if uncommon_external:
-            detections.append(
-                {
-                    "type": "beacon_uncommon_port",
-                    "severity": "warning",
-                    "summary": "Beaconing to public IPs on uncommon ports",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} interval≈{item.mean_interval:.1f}s"
-                        for item in uncommon_external[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in uncommon_external
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in uncommon_external
-                    ).most_common(5),
-                    "evidence": [
-                        _candidate_evidence(item) for item in uncommon_external[:8]
-                    ],
-                }
-            )
-
-        high_frequency = [
-            item
-            for item in candidates
-            if item.mean_interval <= 30
-            and item.periodicity_score >= 0.75
-            and item.count >= 30
-            and item.duration_seconds >= 600
-        ]
-        if high_frequency:
-            detections.append(
-                {
-                    "type": "beacon_high_frequency",
-                    "severity": "warning",
-                    "summary": "High-frequency periodic check-in pattern",
-                    "details": "; ".join(
-                        f"{item.src_ip}->{item.dst_ip} interval≈{item.mean_interval:.1f}s count={item.count}"
-                        for item in high_frequency[:5]
-                    ),
-                    "top_sources": Counter(
-                        item.src_ip for item in high_frequency
-                    ).most_common(5),
-                    "top_destinations": Counter(
-                        item.dst_ip for item in high_frequency
-                    ).most_common(5),
-                }
-            )
-
-        for item in candidates[:3]:
-            duration = 0.0
-            if item.first_seen is not None and item.last_seen is not None:
-                duration = max(0.0, item.last_seen - item.first_seen)
-            detections.append(
-                {
-                    "type": "beacon_candidate",
-                    "severity": _candidate_severity(item),
-                    "summary": f"Beacon candidate {item.src_ip} -> {item.dst_ip}",
-                    "details": f"{item.count} events, mean {item.mean_interval:.2f}s, median {item.median_interval:.2f}s, "
-                    f"MAD {item.mad_interval:.2f}s, duration {_format_duration(duration)}, avg bytes {item.avg_bytes:.0f}, "
-                    f"size MAD {item.mad_bytes:.0f}, periodicity {item.periodicity_score:.2f}, size {item.size_score:.2f}, "
-                    f"duration {item.duration_score:.2f}, count {item.count_score:.2f}, score {item.score:.2f}",
-                    "evidence": [
-                        f"timeline={','.join(str(value) for value in item.timeline[:16])}",
-                        f"top_interval={item.top_interval}s top_size={item.top_size} bytes",
-                        _candidate_evidence(item),
-                    ],
-                }
-            )
-
-        if http_post_beacons:
-            highest_risk = max(
-                (int(item.get("risk_score", 0) or 0) for item in http_post_beacons),
-                default=0,
-            )
-            detections.append(
-                {
-                    "type": "beacon_http_post",
-                    "severity": "warning",
-                    "summary": "HTTP POST beacon-like check-in activity",
-                    "details": "; ".join(
-                        f"{item.get('src')}->{item.get('dst')} host={item.get('host')} req={item.get('requests')} risk={int(item.get('risk_score', 0) or 0)}"
-                        for item in http_post_beacons[:5]
-                    )
-                    + f"; highest risk={highest_risk}",
-                    "evidence": [
-                        f"{item.get('src')}->{item.get('dst')} host={item.get('host')} uri={item.get('uri')} requests={item.get('requests')} bytes={item.get('bytes')} size_stability={float(item.get('size_stability', 0.0) or 0.0):.2f} linked_score={float(item.get('linked_beacon_score', 0.0) or 0.0):.2f} risk={int(item.get('risk_score', 0) or 0)} packets={item.get('packet_examples', '-')}"
-                        for item in http_post_beacons[:8]
-                    ],
-                }
-            )
-
-        for item in candidates:
-            if item.score >= 0.80 and item.count >= max(12, min_events):
-                deterministic_category_checks["single_target_periodic_c2"].append(
-                    f"{item.src_ip}->{item.dst_ip} score={item.score:.2f} cadence≈{item.mean_interval:.1f}s"
-                )
-
-        benign_hits: list[str] = []
-        for item in candidates:
-            port_value = item.src_port or item.dst_port
-            if (
-                port_value in benign_service_ports
-                and item.score < 0.90
-                and item.periodicity_score < 0.85
-            ):
-                benign_hits.append(
-                    f"{item.src_ip}->{item.dst_ip} {_proto_label(item)} appears service-like (score={item.score:.2f})"
-                )
-        if benign_hits:
-            detections.append(
-                {
-                    "type": "beacon_benign_periodic",
-                    "severity": "info",
-                    "summary": "Likely benign periodic service traffic",
-                    "details": "; ".join(benign_hits[:6]),
-                }
-            )
-            deterministic_category_checks["benign_periodic_likely"].extend(
-                benign_hits[:12]
-            )
-
-        dns_nx = int(getattr(dns_summary, "rcode_counts", Counter()).get("NXDOMAIN", 0))
-        dns_queries = int(getattr(dns_summary, "query_packets", 0) or 0)
-        if dns_queries > 0 and dns_nx / dns_queries >= 0.25 and dns_nx >= 30:
-            deterministic_checks["dns_beaconing_or_tunnel_pattern"].append(
-                f"NXDOMAIN ratio={dns_nx}/{dns_queries} ({(dns_nx / max(dns_queries, 1)) * 100.0:.1f}%)"
-            )
-            detections.append(
-                {
-                    "type": "beacon_dns_nxdomain",
-                    "severity": "warning",
-                    "summary": "DNS beacon semantics: elevated NXDOMAIN rate",
-                    "details": f"NXDOMAIN ratio={dns_nx}/{dns_queries} ({(dns_nx / max(dns_queries, 1)) * 100.0:.1f}%)",
-                }
-            )
-
-        by_host: dict[str, list[BeaconCandidate]] = defaultdict(list)
-        for item in candidates:
-            by_host[item.src_ip].append(item)
-        for src, items in sorted(
-            by_host.items(), key=lambda kv: len(kv[1]), reverse=True
-        ):
-            channels = sorted({item.proto for item in items})
-            destinations = sorted({item.dst_ip for item in items})
-            top = max(items, key=lambda cand: cand.score)
-            host_rollups.append(
-                {
-                    "host": src,
-                    "candidate_count": len(items),
-                    "channels": channels,
-                    "destinations": len(destinations),
-                    "top_cadence_s": round(float(top.mean_interval), 2),
-                    "max_score": round(float(top.score), 2),
-                }
-            )
-
-        campaign_map: dict[tuple[str, str], dict[str, object]] = {}
-        for item in candidates:
-            family = _cadence_family(float(item.mean_interval))
-            key = (item.src_ip, family)
-            camp = campaign_map.setdefault(
-                key,
-                {
-                    "host": item.src_ip,
-                    "cadence_family": family,
-                    "count": 0,
-                    "destinations": set(),
-                    "channels": set(),
-                    "max_score": 0.0,
-                },
-            )
-            camp["count"] = int(camp["count"]) + 1
-            cast_dests = camp.get("destinations")
-            if isinstance(cast_dests, set):
-                cast_dests.add(item.dst_ip)
-            cast_channels = camp.get("channels")
-            if isinstance(cast_channels, set):
-                cast_channels.add(item.proto)
-            camp["max_score"] = max(float(camp["max_score"]), float(item.score))
-
-        for idx, ((_host, _family), value) in enumerate(
-            sorted(
-                campaign_map.items(),
-                key=lambda row: (
-                    int(row[1].get("count", 0)),
-                    float(row[1].get("max_score", 0.0)),
-                ),
-                reverse=True,
-            ),
-            start=1,
-        ):
-            destinations = value.get("destinations")
-            channels = value.get("channels")
-            campaign_id = f"BCN-{idx:03d}"
-            campaign_summaries.append(
-                {
-                    "campaign_id": campaign_id,
-                    "host": str(value.get("host", "-")),
-                    "cadence_family": str(value.get("cadence_family", "unknown")),
-                    "flows": int(value.get("count", 0)),
-                    "destinations": len(destinations)
-                    if isinstance(destinations, set)
-                    else 0,
-                    "channels": ",".join(sorted(channels))
-                    if isinstance(channels, set)
-                    else "-",
-                    "max_score": round(float(value.get("max_score", 0.0)), 2),
-                }
-            )
-
-        for item in candidates[:15]:
-            explainability.append(
-                f"{item.src_ip}->{item.dst_ip} flagged because interval MAD={item.mad_interval:.2f}s, "
-                f"size MAD={item.mad_bytes:.1f}, persistence={_format_duration(item.duration_seconds)}, score={item.score:.2f}"
-            )
-        for item in http_post_beacons[:12]:
-            deterministic_checks["http_post_checkin_pattern"].append(
-                f"{item.get('src')}->{item.get('dst')} host={item.get('host')} uri={item.get('uri')} "
-                f"requests={int(item.get('requests', 0) or 0)} linked_score={float(item.get('linked_beacon_score', 0.0) or 0.0):.2f} "
-                f"risk={int(item.get('risk_score', 0) or 0)}"
-            )
-    else:
-        detections.append(
-            {
-                "type": "no_beaconing",
-                "severity": "info",
-                "summary": "No beacon-like flows detected",
-                "details": "No periodic flows met detection thresholds.",
-                "absence": True,
-            }
-        )
-
-    if (
-        deterministic_checks["external_periodic_beaconing"]
-        and deterministic_checks["http_post_checkin_pattern"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "External C2 check-in pattern likely (periodic network cadence plus HTTP POST check-ins)",
-                "confidence": "high",
-                "evidence": len(deterministic_checks["external_periodic_beaconing"])
-                + len(deterministic_checks["http_post_checkin_pattern"]),
-            }
-        )
-    if (
-        deterministic_checks["ot_control_periodicity"]
-        and deterministic_checks["external_periodic_beaconing"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "Potential OT/ICS telemetry beaconing beyond trust boundary",
-                "confidence": "high",
-                "evidence": len(deterministic_checks["ot_control_periodicity"])
-                + len(deterministic_checks["external_periodic_beaconing"]),
-            }
-        )
-    if (
-        deterministic_checks["dns_beaconing_or_tunnel_pattern"]
-        and deterministic_checks["high_stability_low_jitter_beacon"]
-    ):
-        threat_hypotheses.append(
-            {
-                "hypothesis": "DGA/failover-assisted beaconing likely (DNS failures plus stable periodic cadence)",
-                "confidence": "medium",
-                "evidence": len(deterministic_checks["dns_beaconing_or_tunnel_pattern"])
-                + len(deterministic_checks["high_stability_low_jitter_beacon"]),
-            }
-        )
-
-    if not deterministic_checks["external_periodic_beaconing"]:
-        benign_context.append(
-            "No strong private-to-public periodic beacon profile crossed thresholds"
-        )
-    if not deterministic_checks["dns_beaconing_or_tunnel_pattern"]:
-        benign_context.append(
-            "No strong DNS failover/tunnel-like beaconing signal identified"
-        )
-    if not deterministic_checks["ot_control_periodicity"]:
-        benign_context.append(
-            "No periodic OT/ICS control-channel beacon profile to public infrastructure observed"
-        )
-    if not deterministic_checks["high_stability_low_jitter_beacon"]:
-        benign_context.append(
-            "No high-stability low-jitter beaconing pattern dominated the capture"
-        )
-
-    names: dict[str, Counter[str]] = defaultdict(Counter)
-    for qname, answers in (getattr(dns_summary, "answers_by_qname", None) or {}).items():
-        for answer in answers or ():
-            if is_valid_ip(str(answer)):
-                names[str(answer)][str(qname).strip(".").lower()] += 1
-    for host, ips in (getattr(http_summary, "host_ip_counts", None) or {}).items():
-        bare = str(host).split(":", 1)[0].strip().lower()
-        if bare and not is_valid_ip(bare):
-            for ip_value, n in dict(ips or {}).items():
-                names[str(ip_value)][bare] += int(n or 0) + 1  # the name the client itself asked for
-    wanted = {c.dst_ip for c in candidates} | {c.src_ip for c in candidates}
-    dst_names = {ip: [n for n, _c in names[ip].most_common(2)] for ip in sorted(wanted) if names.get(ip)}
-
-    return BeaconSummary(
-        path=path,
-        total_packets=total_packets,
-        candidate_count=len(candidates),
-        candidates=candidates,
-        dst_names=dst_names,
-        http_post_beacons=http_post_beacons,
-        protocol_beacon_checks=protocol_beacon_checks,
-        deterministic_checks=deterministic_checks,
-        threat_hypotheses=threat_hypotheses,
-        benign_context=benign_context,
-        deterministic_category_checks=deterministic_category_checks,
-        campaign_summaries=campaign_summaries,
-        host_rollups=host_rollups,
-        explainability=explainability,
-        detections=detections,
-        errors=errors
-        + list(getattr(http_summary, "errors", []) or [])
-        + list(getattr(dns_summary, "errors", []) or []),
-    )
+    return _summary(rollup_path(len(summaries)), sum(summary.total_packets for summary in summaries), list(merged.values()),
+                    list(dict.fromkeys(error for summary in summaries for error in summary.errors)))

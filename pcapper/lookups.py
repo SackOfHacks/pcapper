@@ -12,6 +12,8 @@ import json
 import urllib.request
 from typing import Any, Optional
 
+from .utils import plural
+
 # The largest real answers (a VirusTotal object) are a few hundred KB.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
@@ -45,7 +47,7 @@ def read_json(resp: Any) -> Any:
     larger than :data:`MAX_RESPONSE_BYTES`."""
     raw = resp.read(MAX_RESPONSE_BYTES + 1)
     if len(raw) > MAX_RESPONSE_BYTES:
-        raise ValueError(f"answer larger than {MAX_RESPONSE_BYTES} bytes")
+        raise ValueError(f"answer larger than {plural(MAX_RESPONSE_BYTES, 'byte')}")
     return json.loads(raw.decode("utf-8", errors="ignore"))
 
 

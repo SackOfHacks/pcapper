@@ -1,104 +1,68 @@
+"""ProConOS, the runtime of KW-Software in Phoenix Contact's ILC 39x and other
+makers' controllers (TCP 20547). Public are the question who a controller is
+(Redpoint's proconos-info) and how its CPU is started and stopped
+(Metasploit's phoenix_command), not how long a message is, nor how an answer
+says no: each segment counts as one message."""
+
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, Optional
 
-from .industrial_helpers import (
-    append_public_exposure_anomaly,
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-)
+from .industrial_helpers import IndustrialAnalysis, analyze_port_protocol
+from .ot_acts import STARTED, STOPPED, Act, Exchanges, Identities, Lookers, Talk
 from .utils import memoize_analysis
 
 PRCONOS_PORT = 20547
-_PROCONOS_CPU_MODE_SERVICE = 0x400E
-
-# ProConOS / ProConOS eCLR is the IEC 61131 runtime on Phoenix Contact (and many
-# OEM) PLCs. Messages start with marker byte 0xcc. The Redpoint proconos-info
-# probe (`cc01000b4002000047ee`) reads the ladder-logic runtime, PLC type,
-# project name, boot project and a project-source status ("Project Source
-# Code: Exist" in its example output): device fingerprinting, not the logic.
+_WHO, _STATE, _MODE = 0x4002, 0x4007, 0x400E
+_NAMES = {_WHO: ("Read project information", "read"), _STATE: ("Read CPU state", "read"), _MODE: ("Set CPU mode", "control")}
+_CHANGED = Act("HIGH", "Controller mode changed over ProConOS", "Mode changed", "T0858")
 
 
-def _parse_commands(payload: bytes) -> list[str]:
-    if len(payload) < 6 or payload[0] != 0xCC:
-        return []
-    direction = "Response" if payload[1] == 0x00 else "Request"
-    # bytes 4-5 carry the service/command selector (0x4002 = read project info).
-    svc = int.from_bytes(payload[4:6], "big")
-    if svc == 0x4002:
-        label = "Read Project/Program Info"
-    elif svc == 0x4007:
-        label = "Read CPU State"
-    elif svc == _PROCONOS_CPU_MODE_SERVICE:
-        length = int.from_bytes(payload[2:4], "big")
-        if length == 4:
-            label = "Start CPU"
-        elif length == 1:
-            label = "Stop CPU"
+class _Reader(Exchanges):
+    home = frozenset({PRCONOS_PORT})
+    by_port = True
+    protocol = "ProConOS"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.acts.word = "answered"
+        self.known = Identities()
+        self.looked = Lookers()
+
+    def size(self, data: bytes) -> Optional[int]:
+        return len(data) if data[:1] == b"\xcc" and len(data) >= 6 else 0
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        service = int.from_bytes(raw[4:6], "big")
+        name, kind = _NAMES.get(service, (f"Service 0x{service:04X}", "other"))
+        if not asks:
+            numbers = self.open_numbers(talk)
+            request = self.answered(talk, numbers[0]) if numbers else None
+            if request is not None and request.about == _WHO:
+                texts = [raw[at:].split(b"\0", 1)[0].decode("latin-1").strip() for at in (12, 44)] + [text.decode("latin-1").strip()
+                    for text in raw[77:].split(b"\0")[:2]]
+                facts = [text for text in texts if text.isprintable() and text]
+                self.known.learn(talk.server, "controller", ", ".join(facts), talk.client, origin)
+            return [f"{request.name} (answer)" if request is not None else "Answer"]
+        act, number = None, int.from_bytes(raw[2:4], "big")
+        if service == _MODE:
+            act = {4: STARTED, 1: STOPPED}.get(number, _CHANGED)
+        if service == _WHO:
+            self.looked.ask(talk, origin)
         else:
-            label = "CPU Mode Change"
-    else:
-        label = f"Service 0x{svc:04x}"
-    return [f"{direction}: {label}"]
+            self.looked.busy.add(talk.client)
+        self.asked(talk, (origin[0], len(self.open_numbers(talk))), name, kind, origin, act, about=service)
+        return [name]
 
-
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    if any("Read Project/Program Info" in c and "Request" in c for c in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="ProConOS Project Information Read",
-                description=(
-                    "ProConOS read-project request (the Redpoint proconos-info probe): returns the "
-                    "runtime version, PLC type, project and boot-project names and whether the project "
-                    "source is stored on the PLC. Device fingerprinting; confirm an authorized "
-                    "engineering station."
-                ),
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-                attack="T0888 Remote System Information Discovery",
-                evidence=[c for c in commands if c],
-            )
-        )
-    if any(
-        command.startswith("Request: ")
-        and any(action in command for action in ("Start CPU", "Stop CPU", "CPU Mode Change"))
-        for command in commands
-    ):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="ProConOS CPU Mode Change",
-                description=(
-                    "ProConOS request to start or stop the PLC CPU observed. "
-                    "Confirm the change was authorized."
-                ),
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-                attack="T0858 Change Operating Mode",
-                evidence=[c for c in commands if c],
-            )
-        )
-    return anomalies
+    def tell(self) -> None:
+        super().tell()
+        self.known.tell(self)
+        self.looked.tell(self.acts, "ProConOS controllers identified")
 
 
 @memoize_analysis
 def analyze_prconos(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    analysis = analyze_port_protocol(
-        port_key="prconos",
-        path=path,
-        protocol_name="ProConOS",
-        tcp_ports={PRCONOS_PORT},
-        command_parser=_parse_commands,
-        anomaly_detector=_detect_anomalies,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    append_public_exposure_anomaly(analysis, "ProConOS")
-    return analysis
+    return analyze_port_protocol(port_key="prconos", path=path, protocol_name="ProConOS", tcp_ports={PRCONOS_PORT}, reader=_Reader(),
+                                 show_status=show_status)

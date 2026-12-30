@@ -1,50 +1,25 @@
 
 VOIP · voip_attack.pcap
 ════════════════════════════════════════════════════════════════════════════════
-  HIGH      5 findings · high-severity VoIP activity: treat recovered credentials, keys and digits as evidence
-            38 calls · 1 registration · 76 signalling / 0 RTP packets · 0.75s
-            SIP (76)
+  HIGH      2 findings · calls to investigate
+            no calls · 1 registration · 750.0 ms · 2021-01-01T00:03:20Z
+            Messages: SIP (76)
 
 Findings ───────────────────────────────────────────────────────────────────────
-  HIGH      SIP extension enumeration
-            198.18.7.44 addressed 25 distinct SIP URIs — an extension or user sweep (ATT&CK T1046, T1589.002).
-  HIGH      VoIP authentication brute force / password spray
-            14 failed authentications involving 198.18.7.44 (ATT&CK T1110 Brute Force).
-  HIGH      VoIP credentials recovered (offline-crackable)
-            14 credential(s) across SIP x14 for 1 account(s): 1001. SIP Digest lines are hashcat -m 11400 candidates…
-  HIGH      VoIP scanning/attack tool User-Agent observed
-            SIPVicious (svmap/svwar/svcrack) — User-Agent 'friendly-scanner' in 38 message(s). SIP enumeration and…
-  MEDIUM    High SIP rejection rate
-            38 403/404 responses against 0 200 OK — the shape of an extension sweep rather than normal calling…
-
-Credentials ────────────────────────────────────────────────────────────────────
-  14 credentials recovered from cleartext signalling
-  TIME                  PROTOCOL  CONTEXT          USER  REALM     FLOW
-  2021-01-01T00:03:20Z  SIP       REGISTER Digest  1001  asterisk  198.18.7.44 -> 192.168.10.5  ×14
-  Crack-ready SIP (SIP lines: hashcat -m 11400): 14 lines (-v prints them; --creds collects every secret)
-
-Calls ──────────────────────────────────────────────────────────────────────────
-  TIME                  PROTOCOL  FROM  TO    DISPOSITION  DURATION  AUTH
-  2021-01-01T00:03:20Z  SIP       100   1000  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1001  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1002  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1003  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1004  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1005  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1006  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1007  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1008  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1009  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1010  options          0.0s  no
-  2021-01-01T00:03:20Z  SIP       100   1011  options          0.0s  no
-  … 26 more calls (-v shows all)
+  HIGH      SIP password guessing   198.18.7.44 -> 192.168.10.5  T1110.001 Brute Force: Password Guessing
+            2021-01-01T00:03:20Z  14 logons refused for 1001, by SIPVicious
+  MEDIUM    SIP extensions guessed  198.18.7.44 -> 192.168.10.5  T1087 Account Discovery
+            2021-01-01T00:03:20Z  23 extensions asked for, by SIPVicious: 1000, 1002, 1003 +20; 23 not there or refused
 
 Registrations ──────────────────────────────────────────────────────────────────
-  PROTOCOL  ACCOUNT                   ATTEMPTS  OK  CHALLENGED  FAILED  SOURCES
-  SIP       sip:1001@pbx.example.com        14   0           0      14  198.18.7.44
+  ACCOUNT  PHONE        SERVER        PROTOCOL  ACCEPTED  REFUSED  PROGRAM
+  1001     198.18.7.44  192.168.10.5  SIP              0       14  friendly-scanner
 
-Devices and software ───────────────────────────────────────────────────────────
-  User-Agents:  friendly-scanner (38)
-  Servers:      Asterisk PBX 18.10.0 (38)
+Hosts ──────────────────────────────────────────────────────────────────────────
+  HOST          SPEAKS  MESSAGES  PROGRAM               NAMES
+  192.168.10.5  SIP           38  Asterisk PBX 18.10.0  -
+  198.18.7.44   SIP           38  friendly-scanner      100, 1001
 
-  -v adds  traffic · parties · threat hypotheses · false-positive context
+Next ───────────────────────────────────────────────────────────────────────────
+  pcapper <capture> --creds                     the logons that can be guessed offline
+  pcapper <capture> --timeline -ip 198.18.7.44  what else this host did

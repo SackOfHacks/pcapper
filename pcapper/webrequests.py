@@ -1,34 +1,37 @@
-from __future__ import annotations
+"""The web requests of a capture (HTTP/1), each with the answer it got, and what a
+single one shows by itself: an attack, a scanner, a program fetched, a password
+in clear. What only many of them show together is ``--http``'s to tell, which
+reads them with the same :class:`WebReader`."""
 
+from __future__ import annotations
 
 import re
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from heapq import heappop, heappush
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Union
-from urllib.parse import parse_qsl, urlsplit
+from typing import Callable, Iterable, NamedTuple, Optional, Union
+from urllib.parse import unquote, urlsplit
 
 from .dns import _vt_lookup_domains, vt_lookup_candidate
-from .pcap_cache import PcapMeta, iter_packets
+from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .reassembly import SEQ_MODULO, relative_seq
+from .rollup import rollup_path
+from .vendor_hosts import is_vendor_domain
 from .utils import (
     env_int,
-    extract_packet_endpoints,
+    form_fields,
     is_public_ip,
+    lines_of,
     memoize_analysis,
     network_egress_allowed,
-    safe_float,
-    transport_payload,
+    plural,
+    tcp_ack_of,
+    time_of,
+    transport_of,
 )
 from .utils import vt_api_key
-
-try:
-    from scapy.layers.inet import TCP  # type: ignore
-    from scapy.packet import Packet  # type: ignore
-except Exception:  # pragma: no cover
-    TCP = None  # type: ignore
-    Packet = object  # type: ignore
+from .web_attacks import asks_own_address, attacks_in, client_of, scanner_of
 
 # Every parsed request is kept as a WebRequestEntry (the report and the JSON
 # export list them); a proxy log of a busy segment can hold millions.
@@ -37,64 +40,26 @@ MAX_WEB_REQUESTS = env_int("PCAPPER_MAX_WEB_REQUESTS", 50000, minimum=1)
 _MAX_UNANSWERED = 256
 
 
+# HTTP's own methods and WebDAV's (RFC 4918, 3253, 5323).
+HTTP_METHODS = (
+    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT",
+    "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT", "SEARCH",
+)
 # The first line of a request (method, target, version) or answer (code, reason).
 _MESSAGE_RE = re.compile(
-    r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+([^\s]+)\s+HTTP/(\d(?:\.\d+)?)"
+    rf"({'|'.join(HTTP_METHODS)})\s+([^\s]+)\s+HTTP/(\d(?:\.\d+)?)"
     r"|HTTP/\d(?:\.\d+)?\s+(\d{3})(?:[ \t]+([^\r\n]*))?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,  # to Latin-1, byte 0xA0 is white space: "/voil\xc3\xa0" would end there
 )
-COMMON_HTTP_PROXY_PORTS = {
-    80,
-    81,
-    443,
-    591,
-    593,
-    8000,
-    8008,
-    8080,
-    8081,
-    8082,
-    8083,
-    8118,
-    8123,
-    8443,
-    8880,
-    8888,
-    3128,
-    3129,
-}
+# A program or script by its name, and what a script's client is told by.
+_PROGRAM_RE = re.compile(r"(?i)\.(?:exe|dll|scr|msi|pif|cpl|sys|jar|apk|elf|hta|ps1|vbs|vbe|jse|wsf|bat|cmd)$")
+_PASSWORD_PARAMETERS = frozenset({"password", "passwd", "pwd", "passphrase", "userpassword", "user_password"})
+_FETCHERS = ("PowerShell", "certutil", "BITS")  # that a person doesn't browse with
+_USER_PARAMETERS = frozenset({"user", "username", "login", "email", "uname", "userid", "user_id", "log", "account"})
 
-_SUSPICIOUS_UA_RE = re.compile(
-    r"(?i)\b(sqlmap|nikto|nmap|masscan|acunetix|havij|wpscan|dirbuster|gobuster|curl/|wget/|python-requests)\b"
-)
-_SQLI_RE = re.compile(
-    r"(?i)(\bunion\s+select\b|\bor\s+1=1\b|information_schema|sleep\(|benchmark\(|'\s*or\s*'1'='1)"
-)
-_TRAVERSAL_RE = re.compile(r"(?i)(\.\./|%2e%2e%2f|%252e%252e%252f)")
-_CMD_INJECT_RE = re.compile(
-    r"(?i)(;|\|\||&&|\$\(|`)(?:[^\\n\\r]{0,80})(cmd|sh|bash|powershell|whoami|curl|wget)"
-)
-# SSRF target indicators. Require the loopback/unspecified host to follow a
-# scheme (http://) or a param assignment (=) and be a whole token, so benign
-# paths like /api/localhost-monitor or fields like localhostname=x don't match.
-# The cloud-metadata IP (169.254.169.254) is an unambiguous SSRF target and is
-# matched wherever it appears.
-_SSRF_RE = re.compile(
-    r"(?i)(?:https?://|=)(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?![\w.-])"
-    r"|169\.254\.169\.254"
-)
-_LONG_B64_RE = re.compile(r"\b[A-Za-z0-9+/]{200,}={0,2}\b")
-_CRED_KEYS = {
-    "password",
-    "passwd",
-    "pwd",
-    "token",
-    "api_key",
-    "apikey",
-    "secret",
-    "auth",
-    "authorization",
-}
+
+# What a request shows by itself, the gravest first.
+ATTACK, SCANNER, LOGON, PROGRAM, OWN_ADDRESS, BARE_ADDRESS = MARKS = ("attack", "scanner", "logon", "program", "own address", "bare address")
 
 
 @dataclass(frozen=True)
@@ -105,7 +70,6 @@ class WebRequestEntry:
     dst_ip: str
     src_port: Optional[int]
     dst_port: Optional[int]
-    target_role: str
     method: str
     host: str
     uri: str
@@ -117,178 +81,76 @@ class WebRequestEntry:
     response_code: Optional[int]
     response_name: str
     response_location: str
-    risk_score: int
-    risk_level: str
-    risk_reasons: list[str]
+    marks: list[tuple[str, str]] = field(default_factory=list)  # (one of MARKS, what shows it)
 
 
 @dataclass(frozen=True)
 class WebRequestSummary:
     path: Path
-    target_ip: str
-    post_only: bool
-    scoped: bool
-    total_packets: int
-    http_packets: int
-    matched_requests: int
-    method_counts: Counter[str]
-    request_port_counts: Counter[int]
-    proxy_port_counts: Counter[int]
-    host_counts: Counter[str]
-    uri_counts: Counter[str]
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    risk_level_counts: Counter[str]
-    suspicious_requests: int
-    requests: list[WebRequestEntry]
-    errors: list[str]
-    high_only: bool = False
+    target_ip: str = ""  # only requests from or to it
+    post_only: bool = False
+    marked_only: bool = False
     search_query: str = ""
+    total_packets: int = 0
+    http_packets: int = 0
+    matched_requests: int = 0
+    method_counts: Counter[str] = field(default_factory=Counter)
+    host_counts: Counter[str] = field(default_factory=Counter)
+    client_counts: Counter[str] = field(default_factory=Counter)
+    server_counts: Counter[str] = field(default_factory=Counter)
+    mark_counts: Counter[str] = field(default_factory=Counter)  # requests that show it
+    marked_requests: int = 0
+    requests: list[WebRequestEntry] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
     vt_lookup_enabled: bool = False
     vt_results: dict[str, dict[str, object]] = field(default_factory=dict)
     vt_errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "target_ip": self.target_ip,
-            "scoped": self.scoped,
-            "high_only": self.high_only,
-            "search_query": self.search_query,
-            "total_packets": self.total_packets,
-            "http_packets": self.http_packets,
-            "matched_requests": self.matched_requests,
-            "method_counts": dict(self.method_counts),
-            "request_port_counts": dict(self.request_port_counts),
-            "proxy_port_counts": dict(self.proxy_port_counts),
-            "host_counts": dict(self.host_counts),
-            "uri_counts": dict(self.uri_counts),
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "risk_level_counts": dict(self.risk_level_counts),
-            "suspicious_requests": self.suspicious_requests,
-            "requests": [
-                {
-                    "packet_number": item.packet_number,
-                    "ts": item.ts,
-                    "src_ip": item.src_ip,
-                    "dst_ip": item.dst_ip,
-                    "src_port": item.src_port,
-                    "dst_port": item.dst_port,
-                    "target_role": item.target_role,
-                    "method": item.method,
-                    "host": item.host,
-                    "uri": item.uri,
-                    "http_version": item.http_version,
-                    "params": list(item.params),
-                    "headers": dict(item.headers),
-                    "request_line": item.request_line,
-                    "body": item.body,
-                    "response_code": item.response_code,
-                    "response_name": item.response_name,
-                    "response_location": item.response_location,
-                    "risk_score": item.risk_score,
-                    "risk_level": item.risk_level,
-                    "risk_reasons": list(item.risk_reasons),
-                }
-                for item in self.requests
-            ],
-            "errors": list(self.errors),
-            "vt_lookup_enabled": self.vt_lookup_enabled,
-            "vt_results": dict(self.vt_results),
-            "vt_errors": list(self.vt_errors),
-        }
+        return {**asdict(self), "path": str(self.path)}
 
 
-def _score_request(
-    method: str,
-    dst_ip: str,
-    uri: str,
-    headers: dict[str, str],
-    params: list[tuple[str, str]],
-    body: str,
-) -> tuple[int, str, list[str]]:
-    score = 0
-    reasons: list[str] = []
-    method_u = str(method or "").upper()
-    uri_t = str(uri or "")
-    body_t = str(body or "")
-    ua = str(headers.get("user-agent", "") or "")
-    content_type = str(headers.get("content-type", "") or "")
-    combined = f"{uri_t}\n{body_t}"
-
-    if method_u in {"TRACE", "CONNECT"}:
-        score += 2
-        reasons.append(f"uncommon_method={method_u}")
-    # NB: a plain POST is NOT scored — every form submit / API call / telemetry
-    # beacon is a POST, so an unconditional +3 made every benign POST "medium"
-    # and every POST-to-a-public-IP "high". POST is context only; the real
-    # indicators below (SQLi/traversal/cmd-inject/cred-in-body/encoded payload)
-    # drive the score. Outbound POST to a public IP is a weak lead (+1) that
-    # must be corroborated to reach medium/high.
-    if method_u == "POST" and is_public_ip(str(dst_ip).strip()):
-        score += 1
-        reasons.append(f"post_to_public_ip={dst_ip}")
-    if _SQLI_RE.search(combined):
-        score += 3
-        reasons.append("sqli_pattern")
-    if _TRAVERSAL_RE.search(combined):
-        score += 3
-        reasons.append("path_traversal_pattern")
-    if _CMD_INJECT_RE.search(combined):
-        score += 3
-        reasons.append("command_injection_pattern")
-    if _SSRF_RE.search(combined):
-        score += 3
-        reasons.append("ssrf_internal_target")
-    if _SUSPICIOUS_UA_RE.search(ua):
-        score += 2
-        reasons.append(f"suspicious_user_agent={ua[:60]}")
-
-    for key, value in params:
-        k = str(key or "").strip().lower()
-        v = str(value or "")
-        if k in _CRED_KEYS and v:
-            if method_u == "GET":
-                score += 3
-                reasons.append(f"credential_in_get_param={k}")
-            else:
-                score += 1
-                reasons.append(f"credential_param={k}")
-        if _SSRF_RE.search(v):
-            score += 2
-            reasons.append(f"ssrf_param={k}")
-
-    body_l = body_t.lower()
-    for key in _CRED_KEYS:
-        if f"{key}=" in body_l or f'"{key}"' in body_l:
-            score += 2 if method_u == "GET" else 1
-            reasons.append(f"credential_marker_in_body={key}")
-            break
-    if _LONG_B64_RE.search(body_t):
-        score += 2
-        reasons.append("long_base64_blob")
-    if len(body_t) >= 50000:
-        score += 1
-        reasons.append(f"large_body={len(body_t)}")
-    if "multipart/form-data" in content_type.lower() and (
-        "../" in uri_t or _TRAVERSAL_RE.search(body_t)
-    ):
-        score += 2
-        reasons.append("suspicious_upload_pattern")
-
-    if score >= 6:
-        level = "high"
-    elif score >= 3:
-        level = "medium"
-    else:
-        level = "low"
-    return score, level, reasons
+def marks_of(
+    method: str, dst_ip: str, uri: str, host: str, headers: dict[str, str], params: list[tuple[str, str]], body: str, code: Optional[int] = None,
+) -> list[tuple[str, str]]:
+    """What one request shows by itself, the gravest first."""
+    found = [(ATTACK, f"{attack.what}: {attack.text}") for attack in attacks_in(method, uri, headers, params, body)]
+    agent = str(headers.get("user-agent", "") or "")
+    tool, program = scanner_of(agent), client_of(agent)
+    name = (host or dst_ip).strip().lower()
+    outside = is_public_ip(str(dst_ip).strip()) and not is_vendor_domain(name)
+    if tool:
+        found.append((SCANNER, f"sent by the scanner {tool}"))
+    fields = list(params)
+    if body and "urlencoded" in headers.get("content-type", "").lower():
+        fields += form_fields(body[:8192], most=200)
+    names = {key.strip().lower() for key, _value in fields}
+    # "pass" is also a word: a password beside a user's name.
+    secrets = _PASSWORD_PARAMETERS | ({"pass"} if names & _USER_PARAMETERS else set())
+    secret = next((key for key, value in fields if value and key.strip().lower() in secrets), "")
+    if secret:
+        found.append((LOGON, f"password sent in clear text ({'URL' if any(key == secret for key, _v in params) else 'form'} field {secret})"))
+    elif headers.get("authorization", "").lower().startswith("basic "):
+        found.append((LOGON, "password sent in clear text (Basic logon)"))
+    path = unquote(uri.split("?", 1)[0].split("#", 1)[0]).rstrip("/")
+    if outside and method in ("GET", "POST") and _PROGRAM_RE.search(path):
+        got = "fetches" if code is not None and 200 <= code < 300 else "asks for"
+        found.append((PROGRAM, f"{got} a program ({path.rsplit('/', 1)[-1]})" + (f" with {program}" if program in _FETCHERS else "")))
+    elif outside and program in _FETCHERS:
+        found.append((PROGRAM, f"sent by {program}"))
+    if asks_own_address(_host_name(name)):
+        found.append((OWN_ADDRESS, "asks for the own public address"))
+    if outside and is_public_ip(_host_name(name)):
+        found.append((BARE_ADDRESS, "the host is given as an address"))
+    return found
 
 
-def _ip_pair(pkt: Packet) -> tuple[str, str]:
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
+def _host_name(host: str) -> str:
+    """The host of a Host header, without its port."""
+    text = str(host or "").strip().lower()
+    if text.startswith("["):
+        return text[1:].partition("]")[0]
+    return text.partition(":")[0] if text.count(":") == 1 else text
 
 
 def _parse_headers(lines: list[str]) -> tuple[dict[str, str], int]:
@@ -311,7 +173,7 @@ def _parse_headers(lines: list[str]) -> tuple[dict[str, str], int]:
 def _extract_request_from_block(
     method: str, uri: str, http_version: str, block: str, body: str
 ) -> dict[str, object]:
-    lines = block.splitlines()
+    lines = lines_of(block)
     headers, body_start = _parse_headers(lines[1:])
     host = headers.get("host", "").strip()
     parsed = None
@@ -321,15 +183,7 @@ def _extract_request_from_block(
         parsed = None
     if (not host) and parsed is not None and parsed.hostname:
         host = str(parsed.hostname)
-    params: list[tuple[str, str]] = []
-    try:
-        if parsed is None:
-            parsed = urlsplit(uri)
-        params = [
-            (str(k), str(v)) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-        ]
-    except Exception:
-        params = []
+    params = form_fields(uri.partition("?")[2].partition("#")[0], blank=True)
     return {
         "method": method,
         "uri": uri,
@@ -363,15 +217,18 @@ _MAX_HOLES = 16
 _MAX_STARTS = 16
 # Sequence numbers further apart than any window are another connection's.
 _MAX_JUMP = 1 << 26
+# Kept of what an answer's body begins with.
+_BODY_START = 2048
 
 # The first line of a message as nearly every client and server writes it.
-_MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n")
-_ASKING_RE = re.compile(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT) \S")
+_MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n", re.ASCII)
+_ASKING_RE = re.compile(rf"(?:{'|'.join(HTTP_METHODS)}) \S", re.ASCII)
 _HEADER_END_RE = re.compile(r"\r?\n\r?\n")
 # The line before each chunk of a body, with the end of the chunk before it.
 _CHUNK_RE = re.compile(r"(?:\r?\n)?([0-9A-Fa-f]{1,15})[ \t]*(?:;[^\r\n]{0,1024})?\r?\n")
 _MAX_CHUNK_LINE = 1100
-_FIRST_WORDS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "HTTP/")
+_FIRST_WORDS = (*HTTP_METHODS, "HTTP/")
+_FIRST_LETTERS = frozenset(word[0] for word in _FIRST_WORDS)
 
 _Stamp = tuple[int, Optional[float]]  # packet number, time
 
@@ -381,7 +238,7 @@ def _open_line(text: str, start: int) -> int:
     next segment; the end of ``text`` if nowhere."""
     begin = max(text.rfind("\n", start) + 1, start)
     word = text[begin : begin + 8].upper()
-    if word and any(word.startswith(first[: len(word)]) for first in _FIRST_WORDS):
+    if word and word[0] in _FIRST_LETTERS and any(word.startswith(first[: len(word)]) for first in _FIRST_WORDS):
         return begin
     return len(text)
 
@@ -436,19 +293,21 @@ class _Request:
 class _Answer:
     """A final answer, and which of the server's bytes it is."""
 
-    __slots__ = ("code", "reason", "location", "body", "end")
+    __slots__ = ("code", "reason", "location", "headers", "start", "body", "end")
 
-    def __init__(self, code: int, reason: str, location: str, body: Optional[int]) -> None:
+    def __init__(self, code: int, reason: str, headers: dict[str, str], start: str, body: Optional[int]) -> None:
         self.code = code
         self.reason = reason
-        self.location = location
+        self.location = headers.get("location", "")
+        self.headers = headers
+        self.start = start  # of its body, as far as the same segment held it
         self.body = body  # position of its body
         self.end = body  # and behind it; None while unknown
 
     @property
     def size(self) -> int:
         """About what it takes in memory."""
-        return 256 + len(self.reason) + len(self.location)
+        return 256 + len(self.reason) + len(self.start) + 160 * len(self.headers)
 
 
 class _Side:
@@ -521,6 +380,19 @@ class _Side:
         return None
 
 
+class Response(NamedTuple):
+    """A status line as it was read, also an interim one (100) and one whose
+    request (``asked``) the capture lacks."""
+
+    code: int
+    version: str
+    headers: dict[str, str]
+    source: tuple[str, int]
+    target: tuple[str, int]
+    stamp: _Stamp
+    asked: Optional[_Request]
+
+
 class _Connection:
     """The requests of a TCP connection, each with the answer it got.
 
@@ -531,13 +403,20 @@ class _Connection:
     """
 
     __slots__ = (
-        "ends", "done", "sides", "waiting", "early", "numbered", "pipelined", "lost", "unasked", "late", "last_ack",
-        "answered", "followed", "packets", "counted", "kept",
+        "ends", "done", "heard", "sides", "waiting", "early", "numbered", "pipelined", "lost", "unasked", "late", "last_ack",
+        "answered", "followed", "packets", "counted", "kept", "sent", "first", "last",
     )
 
-    def __init__(self, ends: tuple[tuple[str, int], tuple[str, int]], done: Callable[[_Request], None]) -> None:
+    def __init__(
+        self, ends: tuple[tuple[str, int], tuple[str, int]], done: Callable[[_Request], None],
+        heard: Optional[Callable[["Response"], None]] = None,
+    ) -> None:
         self.ends = ends
         self.done = done  # called with each request once all is known of it
+        self.heard = heard  # called with each status line
+        self.sent = [0, 0]  # bytes, by end
+        self.first: Optional[float] = None  # when it was first heard of
+        self.last: Optional[float] = None
         self.sides: list[Optional[_Side]] = [None, None]
         self.waiting: deque[_Request] = deque()  # for their answer, in the order sent
         # Answers without a request yet, by sequence number; for an interim one
@@ -766,7 +645,7 @@ class _Connection:
             start, searched = header_end.end(), 0
             self._message(
                 who, match, text[begin:start], None if position is None else position + begin,
-                side.head_ack if begin < held else ack, stamp,
+                side.head_ack if begin < held else ack, stamp, text[start : start + _BODY_START],
             )
         # From ``begin`` on it is a message that goes on in the next segment.
         if begin >= held:
@@ -778,9 +657,11 @@ class _Connection:
             self._cut(who)
 
     def _message(
-        self, who: int, match: re.Match[str], block: str, position: Optional[int], ack: Optional[int], stamp: _Stamp
+        self, who: int, match: re.Match[str], block: str, position: Optional[int], ack: Optional[int], stamp: _Stamp,
+        start: str = "",
     ) -> None:
-        """Take a message whose header block was read; its body comes next."""
+        """Take a message whose header block was read; its body comes next, and
+        begins with ``start``."""
         side = self.sides[who]
         assert side is not None
         self.followed = True
@@ -799,13 +680,14 @@ class _Connection:
                 self.sides[1 - who] = _Side(ack)
             return
         code = int(match.group(4))
-        headers, _body_start = _parse_headers(block.splitlines()[1:])
+        headers, _body_start = _parse_headers(lines_of(block)[1:])
         asked = self._asked(position)
         method = str(asked.message["method"]) if asked is not None else ""
+        if self.heard is not None:
+            self.heard(Response(code, block[:8].upper(), headers, self.ends[who], self.ends[1 - who], stamp, asked))
         if code >= 200 or code == 101:
             answer = side.answer = _Answer(
-                code, str(match.group(5) or "").strip(), headers.get("location", ""),
-                None if position is None else position + len(block),
+                code, str(match.group(5) or "").strip(), headers, start, None if position is None else position + len(block),
             )
             if asked is not None:
                 self.waiting.popleft()
@@ -953,6 +835,107 @@ class _Connection:
             self.done(request)
 
 
+class WebReader:
+    """The HTTP/1 messages of a capture, read from its TCP segments in the
+    order they were sent: ``asked`` is called with every request once its
+    answer is known (or known not to come), ``heard`` with every status line,
+    ``closed`` with every connection that carried a message."""
+
+    def __init__(
+        self, asked: Callable[[_Request], None], heard: Optional[Callable[[Response], None]] = None,
+        closed: Optional[Callable[[_Connection], None]] = None,
+    ) -> None:
+        self.asked = asked
+        self.heard = heard
+        self.closed = closed
+        self.packets = 0  # that completed a request
+        self.held = 0
+        self.open: dict[tuple[tuple[str, int], tuple[str, int]], _Connection] = {}
+        self.skipped = 0
+        self.first_error: Optional[str] = None
+
+    @property
+    def errors(self) -> list[str]:
+        return [
+            f"{plural(self.skipped, 'TCP segment')} skipped after a parse error "
+            f"(first: {self.first_error}); counts are lower bounds."
+        ] if self.skipped else []
+
+    def feed(self, pkt: object, number: int, only: str = "") -> bool:
+        """Read a packet; with ``only`` just those from or to that address.
+        Says whether it is of a connection that carries HTTP."""
+        try:
+            segment = transport_of(pkt)
+            if segment is None or not segment[0]:
+                return False
+            _tcp, src, dst, sport, dport, seq, flags, payload, _lost = segment
+            if only and only not in (src, dst):
+                return False
+            syn = bool(flags & 0x02 and seq)  # scapy's default is a SYN numbered 0, data or not
+            if not payload and not syn:
+                return False
+            text = payload.decode("latin-1")
+            source, target = (src, sport), (dst, dport)
+            who = int(source > target)
+            ends = (target, source) if who else (source, target)
+            connection = self.open.pop(ends, None)
+            ack: Optional[int] = None
+            if connection is not None:
+                ack = tcp_ack_of(pkt) if flags & 0x10 else None
+                self.held -= connection.held
+                if connection.superseded(who, seq, ack, syn):
+                    self._close(connection)
+                    connection = None
+            if connection is None:
+                if "HTTP/" not in text and _open_line(text, 0) == len(text):
+                    return False
+                ack = tcp_ack_of(pkt) if flags & 0x10 else None
+                connection = _Connection(ends, self.asked, self.heard)
+            try:
+                if text:
+                    ts = time_of(pkt)
+                    connection.sent[who] += len(text)
+                    connection.first = ts if connection.first is None else connection.first
+                    connection.last = ts if ts is not None else connection.last
+                    connection.segment(who, seq + 1 if syn else seq, ack, text, (number, ts))
+            finally:
+                if connection.held:  # re-inserted last: the first one is the longest idle
+                    self.open[ends] = connection
+                    self.held += connection.held
+            is_http = connection.followed
+            while self.held > _MAX_HELD_CHARS and self.open:
+                connection = self.open.pop(next(iter(self.open)))
+                self.held -= connection.held
+                self._close(connection)
+            return is_http
+        except Exception as exc:  # noqa: BLE001 — one malformed segment must not end the pass
+            self.skipped += 1
+            if self.first_error is None:
+                self.first_error = f"{type(exc).__name__}: {exc}"
+            return False
+
+    def _close(self, connection: _Connection) -> None:
+        connection.close()
+        self.packets += connection.packets
+        if self.closed is not None and connection.followed:
+            self.closed(connection)
+
+    def close(self) -> None:
+        """The capture has ended: settle every request."""
+        for connection in self.open.values():
+            self._close(connection)
+        self.open.clear()
+
+
+def _holds(entry: WebRequestEntry, text: str) -> bool:
+    """Whether a request or its answer has a text (in small letters) in it."""
+    where = f"{entry.host}{entry.uri}" if entry.host != "-" and entry.uri.startswith("/") else entry.uri
+    parts = [entry.request_line, entry.method, where, f"http://{where}", entry.body, entry.response_name, entry.response_location,
+             str(entry.response_code or "")]
+    parts += [f"{key}: {value}" for key, value in entry.headers.items()] + [f"{key}={value}" for key, value in entry.params]
+    return text in "\n".join(parts).lower()
+
+
 @memoize_analysis
 def analyze_webrequests(
     path: Path,
@@ -965,437 +948,111 @@ def analyze_webrequests(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
 ) -> WebRequestSummary:
-    requested_target_ip = str(target_ip or "").strip()
+    """``high_only`` lists the requests that show something by themselves. A
+    search goes through all requests, whatever else was asked for."""
+    wanted = str(search_query or "").strip()
+    only = "" if wanted else str(target_ip or "").strip()
+    post_only, high_only = post_only and not wanted, high_only and not wanted
     errors: list[str] = []
-    search_text = str(search_query or "").strip()
-    search_token = search_text.lower()
-    search_all_requests = bool(search_token)
-    # When search is active we must search across all HTTP requests, regardless of
-    # optional scope/high/post filters.
-    target_ip_value = "" if search_all_requests else requested_target_ip
-    scoped = bool(target_ip_value)
-    post_filter_enabled = bool(post_only and not search_all_requests)
-    high_filter_enabled = bool(high_only and not search_all_requests)
-
-    def _matches_search(
-        *,
-        method: str,
-        host: str,
-        uri: str,
-        request_line: str,
-        headers: dict[str, str],
-        params: list[tuple[str, str]],
-        body: str,
-        response_code: Optional[int],
-        response_name: str,
-        response_location: str,
-    ) -> bool:
-        if not search_token:
-            return True
-        host_t = str(host or "")
-        uri_t = str(uri or "")
-        combined_target = f"{host_t}{uri_t}" if host_t else uri_t
-        haystack_parts: list[str] = [
-            str(method or ""),
-            host_t,
-            uri_t,
-            combined_target,
-            str(request_line or ""),
-            str(body or ""),
-            str(response_name or ""),
-            str(response_location or ""),
-            str(response_code if response_code is not None else ""),
-        ]
-        if host_t and uri_t.startswith("/"):
-            haystack_parts.append(f"http://{host_t}{uri_t}")
-            haystack_parts.append(f"https://{host_t}{uri_t}")
-        if headers:
-            for key, value in headers.items():
-                haystack_parts.append(f"{key}: {value}")
-        if params:
-            for key, value in params:
-                haystack_parts.append(f"{key}={value}")
-        haystack = "\n".join(haystack_parts).lower()
-        return search_token in haystack
-
-    if TCP is None:
-        return WebRequestSummary(
-            path=path,
-            target_ip=target_ip_value or "ALL",
-            post_only=post_filter_enabled,
-            high_only=high_filter_enabled,
-            scoped=scoped,
-            total_packets=0,
-            http_packets=0,
-            matched_requests=0,
-            method_counts=Counter(),
-            request_port_counts=Counter(),
-            proxy_port_counts=Counter(),
-            host_counts=Counter(),
-            uri_counts=Counter(),
-            client_counts=Counter(),
-            server_counts=Counter(),
-            risk_level_counts=Counter(),
-            suspicious_requests=0,
-            requests=[],
-            errors=[
-                "Scapy TCP layers unavailable; install scapy for web request analysis."
-            ],
-            search_query=search_text,
-            vt_lookup_enabled=bool(vt_lookup),
-            vt_results={},
-            vt_errors=[],
-        )
-
-    total_packets = 0
-    http_packets = 0
-    method_counts: Counter[str] = Counter()
-    request_port_counts: Counter[int] = Counter()
-    proxy_port_counts: Counter[int] = Counter()
-    host_counts: Counter[str] = Counter()
-    uri_counts: Counter[str] = Counter()
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    risk_level_counts: Counter[str] = Counter()
+    methods: Counter[str] = Counter()
+    hosts: Counter[str] = Counter()
+    clients: Counter[str] = Counter()
+    servers: Counter[str] = Counter()
+    marked: Counter[str] = Counter()
     requests: list[WebRequestEntry] = []
-    connections: dict[tuple[tuple[str, int], tuple[str, int]], _Connection] = {}
-    held_chars = 0
-    listed_bodies = 0
-    cut_bodies = 0
-    dropped_requests = 0
-    skipped_packets = 0
-    first_skip_error: str | None = None
+    listed_bodies = cut_bodies = dropped = total_packets = marked_requests = 0
 
-    def _record(request: _Request) -> None:
+    def record(request: _Request) -> None:
         """Count and list a request whose answer is known, or known not to come."""
-        nonlocal dropped_requests, listed_bodies, cut_bodies
-        message = request.message
-        method = str(message["method"] or "-")
-        host = str(message["host"] or "-")
-        uri = str(message["uri"] or "-")
-        request_line = str(message["request_line"])
-        headers: dict[str, str] = message["headers"]  # type: ignore[assignment]
-        params: list[tuple[str, str]] = message["params"]  # type: ignore[assignment]
+        nonlocal dropped, listed_bodies, cut_bodies, marked_requests
+        message, answer = request.message, request.answer
+        host, uri, method = str(message["host"] or ""), str(message["uri"] or "-"), str(message["method"] or "-")
         body = "".join(request.body)
-        answer = request.answer
-        code, reason, location = (answer.code, answer.reason, answer.location) if answer else (None, "", "")
-        if not _matches_search(
-            method=method, host=host, uri=uri, request_line=request_line, headers=headers, params=params,
-            body=body, response_code=code, response_name=reason or "-", response_location=location,
-        ):
+        (src, sport), (dst, dport) = request.source, request.target
+        code = answer.code if answer else None
+        entry = WebRequestEntry(
+            packet_number=request.stamp[0], ts=request.stamp[1], src_ip=src, dst_ip=dst, src_port=sport, dst_port=dport, method=method,
+            host=host or "-", uri=uri,
+            http_version=str(message["http_version"] or "-"), params=message["params"], headers=message["headers"],  # type: ignore[arg-type]
+            request_line=str(message["request_line"]), body=body, response_code=code, response_name=answer.reason if answer else "",
+            response_location=answer.location if answer else "",
+            marks=marks_of(method, dst, uri, host, message["headers"], message["params"], body, code))  # type: ignore[arg-type]
+        if post_only and method != "POST" or high_only and not entry.marks or wanted and not _holds(entry, wanted.lower()):
             return
-        if post_filter_enabled and method != "POST":
-            return
-        (src_ip, src_port), (dst_ip, dst_port) = request.source, request.target
-        risk_score, risk_level, risk_reasons = _score_request(method, dst_ip, uri, headers, params, body)
-        if high_filter_enabled and risk_level.lower() == "low":
-            return
-        risk_level_counts[risk_level] += 1
-        method_counts[method] += 1
-        if dst_port > 0:
-            request_port_counts[dst_port] += 1
-            if dst_port in COMMON_HTTP_PROXY_PORTS:
-                proxy_port_counts[dst_port] += 1
-        if host != "-":
-            host_counts[host] += 1
-        if uri != "-":
-            uri_counts[uri] += 1
-        client_counts[src_ip] += 1
-        server_counts[dst_ip] += 1
+        methods[method] += 1
+        clients[src] += 1
+        servers[dst] += 1
+        if host:
+            hosts[host] += 1
+        marked.update({kind for kind, _text in entry.marks})
+        marked_requests += bool(entry.marks)
         if len(requests) >= MAX_WEB_REQUESTS:
-            dropped_requests += 1
+            dropped += 1
             return
         short = listed_bodies >= _MAX_LISTED_BODIES and len(body) > _SHORT_BODY
         if short:
-            body = body[:_SHORT_BODY]
-        listed_bodies += len(body)
+            entry = replace(entry, body=body[:_SHORT_BODY])
+        listed_bodies += len(entry.body)
         cut_bodies += int(short or request.room < 0)
-        role = ("client" if src_ip == target_ip_value else "server") if scoped else "unscoped"
-        requests.append(
-            WebRequestEntry(
-                packet_number=request.stamp[0], ts=request.stamp[1], src_ip=src_ip, dst_ip=dst_ip,
-                src_port=src_port, dst_port=dst_port, target_role=role, method=method, host=host, uri=uri,
-                http_version=str(message["http_version"] or "-"), params=params, headers=headers,
-                request_line=request_line, body=body, response_code=code, response_name=reason or "-",
-                response_location=location, risk_score=risk_score, risk_level=risk_level,
-                risk_reasons=risk_reasons,
-            )
-        )
+        requests.append(entry)
 
-    def _close(connection: _Connection) -> None:
-        nonlocal http_packets
-        connection.close()
-        http_packets += connection.packets
-
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
+    reader = WebReader(record)
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
         total_packets += 1
-        tcp_layer = pkt.getlayer(TCP)  # type: ignore[arg-type]
-        if tcp_layer is None:
-            continue
-        try:
-            src_ip, dst_ip = _ip_pair(pkt)  # type: ignore[arg-type]
-            if scoped and src_ip != target_ip_value and dst_ip != target_ip_value:
-                continue
-
-            payload = transport_payload(tcp_layer)
-            flags = int(getattr(tcp_layer, "flags", 0) or 0)
-            seq = int(getattr(tcp_layer, "seq", 0) or 0)
-            syn = bool(flags & 0x02 and seq)  # scapy's default is a SYN numbered 0, data or not
-            if not payload and not syn:
-                continue
-            text = payload.decode("latin-1")
-            ack = int(getattr(tcp_layer, "ack", 0) or 0) if flags & 0x10 else None
-            source = (src_ip, int(getattr(tcp_layer, "sport", 0) or 0))
-            target = (dst_ip, int(getattr(tcp_layer, "dport", 0) or 0))
-            who = int(source > target)
-            ends = (target, source) if who else (source, target)
-            connection = connections.pop(ends, None)
-            if connection is not None:
-                held_chars -= connection.held
-                if connection.superseded(who, seq, ack, syn):
-                    _close(connection)
-                    connection = None
-            if connection is None:
-                if "HTTP/" not in text and _open_line(text, 0) == len(text):
-                    continue
-                connection = _Connection(ends, _record)
-            try:
-                if text:
-                    stamp = (total_packets, safe_float(getattr(pkt, "time", None)))
-                    connection.segment(who, seq + 1 if syn else seq, ack, text, stamp)
-            finally:
-                if connection.held:  # re-inserted last: the first one is the longest idle
-                    connections[ends] = connection
-                    held_chars += connection.held
-            while held_chars > _MAX_HELD_CHARS and connections:
-                connection = connections.pop(next(iter(connections)))
-                held_chars -= connection.held
-                _close(connection)
-        except Exception as exc:  # noqa: BLE001 — one malformed segment must not end the pass
-            skipped_packets += 1
-            if first_skip_error is None:
-                first_skip_error = f"{type(exc).__name__}: {exc}"
-
-    for connection in connections.values():
-        _close(connection)
-
-    if skipped_packets:
-        errors.append(
-            f"{skipped_packets} TCP segment(s) skipped after a parse error "
-            f"(first: {first_skip_error}); counts are lower bounds."
-        )
-    if dropped_requests:
-        errors.append(
-            f"{dropped_requests} request(s) beyond the first {MAX_WEB_REQUESTS} were counted "
-            "but not listed (PCAPPER_MAX_WEB_REQUESTS)."
-        )
+        reader.feed(pkt, frame_number(pkt, total_packets), only)
+    reader.close()
+    errors.extend(reader.errors)
+    if dropped:
+        errors.append(f"{plural(dropped, 'request')} beyond the first {MAX_WEB_REQUESTS} were counted but not listed (PCAPPER_MAX_WEB_REQUESTS).")
     if cut_bodies:
         errors.append(
             f"{cut_bodies} request bod{'y is' if cut_bodies == 1 else 'ies are'} listed in part: up to "
-            f"{MAX_REQUEST_BODY} bytes of each are kept (PCAPPER_MAX_WEB_REQUEST_BODY), {_MAX_LISTED_BODIES} of all."
-        )
-
-    requests.sort(
-        key=lambda item: (
-            item.packet_number,
-            item.src_ip,
-            item.dst_ip,
-            item.method,
-            item.uri,
-        )
-    )
-
+            f"{plural(MAX_REQUEST_BODY, 'byte')} of each are kept (PCAPPER_MAX_WEB_REQUEST_BODY), {_MAX_LISTED_BODIES} of all.")
     vt_results: dict[str, dict[str, object]] = {}
     vt_errors: list[str] = []
     if vt_lookup:
+        api_key = vt_api_key()
+        # Public names only, chosen before the list is cut, so that internal
+        # hosts don't use up the lookups.
+        names = [name for name in dict.fromkeys(_host_name(host).strip(".") for host, _count in hosts.most_common())
+                 if vt_lookup_candidate(name)][:80]
         if not network_egress_allowed():
             vt_errors.append("VirusTotal lookups skipped: network egress is disabled.")
-        elif not (api_key := vt_api_key()):
+        elif not api_key:
             vt_errors.append("VT_API_KEY is not set; skipping VirusTotal lookups.")
-        else:
-            def _normalized_domain(host_value: str) -> str:
-                host_text = str(host_value or "").strip().lower()
-                if host_text.startswith("[") and "]" in host_text:
-                    host_text = host_text[1 : host_text.index("]")]
-                elif host_text.count(":") == 1:
-                    candidate, maybe_port = host_text.rsplit(":", 1)
-                    if maybe_port.isdigit():
-                        host_text = candidate
-                host_text = host_text.strip(".")
-                # Public hostnames only (no IP literals, local TLDs or
-                # single labels), decided before the top-80 slice so internal
-                # hosts do not use up the lookup slots.
-                return host_text if vt_lookup_candidate(host_text) else ""
-
-            vt_domains: list[str] = []
-            for host, _count in host_counts.most_common():
-                domain = _normalized_domain(host)
-                if domain and domain not in vt_domains:
-                    vt_domains.append(domain)
-                if len(vt_domains) >= 80:
-                    break
-            if vt_domains:
-                vt_results, vt_errors = _vt_lookup_domains(vt_domains, api_key)
-                errors.extend(vt_errors)
-
+        elif names:
+            vt_results, vt_errors = _vt_lookup_domains(names, api_key)
+            errors.extend(vt_errors)
     return WebRequestSummary(
-        path=path,
-        target_ip=target_ip_value or "ALL",
-        post_only=post_filter_enabled,
-        high_only=high_filter_enabled,
-        scoped=scoped,
-        total_packets=total_packets,
-        http_packets=http_packets,
-        matched_requests=len(requests),
-        method_counts=method_counts,
-        request_port_counts=request_port_counts,
-        proxy_port_counts=proxy_port_counts,
-        host_counts=host_counts,
-        uri_counts=uri_counts,
-        client_counts=client_counts,
-        server_counts=server_counts,
-        risk_level_counts=risk_level_counts,
-        suspicious_requests=sum(
-            1 for req in requests if req.risk_level in {"medium", "high"}
-        ),
-        requests=requests,
-        errors=errors,
-        search_query=search_text,
-        vt_lookup_enabled=bool(vt_lookup),
-        vt_results=vt_results,
-        vt_errors=vt_errors,
+        path=path, target_ip=only, post_only=post_only, marked_only=high_only, search_query=wanted, total_packets=total_packets,
+        http_packets=reader.packets,
+        matched_requests=len(requests) + dropped, method_counts=methods, host_counts=hosts, client_counts=clients, server_counts=servers,
+        mark_counts=marked,
+        marked_requests=marked_requests, requests=sorted(requests, key=lambda row: (row.packet_number, row.src_ip, row.dst_ip, row.method, row.uri)),
+        errors=errors, vt_lookup_enabled=bool(vt_lookup), vt_results=vt_results, vt_errors=vt_errors,
     )
 
 
-def merge_webrequests_summaries(
-    summaries: Iterable[WebRequestSummary],
-) -> WebRequestSummary:
-    summary_list = list(summaries)
-    if not summary_list:
-        return WebRequestSummary(
-            path=Path("ALL_PCAPS_0"),
-            target_ip="-",
-            post_only=False,
-            high_only=False,
-            scoped=False,
-            total_packets=0,
-            http_packets=0,
-            matched_requests=0,
-            method_counts=Counter(),
-            request_port_counts=Counter(),
-            proxy_port_counts=Counter(),
-            host_counts=Counter(),
-            uri_counts=Counter(),
-            client_counts=Counter(),
-            server_counts=Counter(),
-            risk_level_counts=Counter(),
-            suspicious_requests=0,
-            requests=[],
-            errors=[],
-            search_query="",
-            vt_lookup_enabled=False,
-            vt_results={},
-            vt_errors=[],
-        )
+def merge_webrequests_summaries(summaries: Iterable[WebRequestSummary]) -> WebRequestSummary:
+    items = list(summaries)
+    if not items:
+        return WebRequestSummary(rollup_path(0))
 
-    total_packets = sum(int(item.total_packets) for item in summary_list)
-    http_packets = sum(int(item.http_packets) for item in summary_list)
-    method_counts: Counter[str] = Counter()
-    request_port_counts: Counter[int] = Counter()
-    proxy_port_counts: Counter[int] = Counter()
-    host_counts: Counter[str] = Counter()
-    uri_counts: Counter[str] = Counter()
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    risk_level_counts: Counter[str] = Counter()
-    requests: list[WebRequestEntry] = []
-    errors: set[str] = set()
-    target_ip = str(summary_list[0].target_ip)
-    post_only = bool(summary_list[0].post_only)
-    high_only = bool(getattr(summary_list[0], "high_only", False))
-    search_query = str(getattr(summary_list[0], "search_query", "") or "")
-    vt_lookup_enabled = any(
-        bool(getattr(item, "vt_lookup_enabled", False)) for item in summary_list
-    )
-    merged_vt_results: dict[str, dict[str, object]] = {}
-    merged_vt_errors: set[str] = set()
-    scoped = bool(summary_list[0].scoped)
+    def added(name: str) -> Counter[str]:
+        out: Counter[str] = Counter()
+        for item in items:
+            out.update(getattr(item, name))
+        return out
 
-    seen_requests: set[tuple[object, ...]] = set()
-    for item in summary_list:
-        method_counts.update(item.method_counts)
-        request_port_counts.update(item.request_port_counts)
-        proxy_port_counts.update(item.proxy_port_counts)
-        host_counts.update(item.host_counts)
-        uri_counts.update(item.uri_counts)
-        client_counts.update(item.client_counts)
-        server_counts.update(item.server_counts)
-        risk_level_counts.update(
-            getattr(item, "risk_level_counts", Counter()) or Counter()
-        )
-        errors.update(str(err) for err in item.errors if str(err).strip())
-        merged_vt_results.update(dict(getattr(item, "vt_results", {}) or {}))
-        merged_vt_errors.update(
-            str(err).strip()
-            for err in list(getattr(item, "vt_errors", []) or [])
-            if str(err).strip()
-        )
-        for req in item.requests:
-            key = (
-                int(req.packet_number),
-                req.src_ip,
-                req.dst_ip,
-                req.src_port,
-                req.dst_port,
-                req.method,
-                req.host,
-                req.uri,
-                req.http_version,
-                req.request_line,
-                req.response_code,
-                req.response_name,
-                req.response_location,
-                req.risk_score,
-                req.risk_level,
-            )
-            if key in seen_requests:
-                continue
-            seen_requests.add(key)
-            requests.append(req)
-
-    requests.sort(
-        key=lambda item: (
-            item.packet_number,
-            item.src_ip,
-            item.dst_ip,
-            item.method,
-            item.uri,
-        )
-    )
-    return WebRequestSummary(
-        path=Path(f"ALL_PCAPS_{len(summary_list)}"),
-        target_ip=target_ip,
-        post_only=post_only,
-        high_only=high_only,
-        scoped=scoped,
-        total_packets=total_packets,
-        http_packets=http_packets,
-        matched_requests=len(requests),
-        method_counts=method_counts,
-        request_port_counts=request_port_counts,
-        proxy_port_counts=proxy_port_counts,
-        host_counts=host_counts,
-        uri_counts=uri_counts,
-        client_counts=client_counts,
-        server_counts=server_counts,
-        risk_level_counts=risk_level_counts,
-        suspicious_requests=sum(
-            1 for req in requests if req.risk_level in {"medium", "high"}
-        ),
-        requests=requests,
-        errors=sorted(errors),
-        search_query=search_query,
-        vt_lookup_enabled=vt_lookup_enabled,
-        vt_results=merged_vt_results,
-        vt_errors=sorted(merged_vt_errors),
+    return replace(
+        items[0], path=rollup_path(len(items)), total_packets=sum(item.total_packets for item in items),
+        http_packets=sum(item.http_packets for item in items),
+        matched_requests=sum(item.matched_requests for item in items), method_counts=added("method_counts"), host_counts=added("host_counts"),
+        client_counts=added("client_counts"), server_counts=added("server_counts"), mark_counts=added("mark_counts"),
+        marked_requests=sum(item.marked_requests for item in items),
+        requests=sorted((row for item in items for row in item.requests), key=lambda row: (row.ts or 0.0, row.packet_number, row.src_ip, row.dst_ip,
+                                                                                           row.uri)),
+        errors=list(dict.fromkeys(error for item in items for error in item.errors)), vt_lookup_enabled=any(item.vt_lookup_enabled for item in items),
+        vt_results={name: row for item in items for name, row in item.vt_results.items()},
+        vt_errors=list(dict.fromkeys(error for item in items for error in item.vt_errors)),
     )

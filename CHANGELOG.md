@@ -6,6 +6,184 @@ Every change adds its entry under **Unreleased**. A release adds its `## X.Y.Z �
 
 ## Unreleased
 
+## 4.0.0 — 2026-12-30
+
+### Every report rebuilt on what the packets prove
+
+Every report was read against the packets it speaks of: its counts compared with tshark's, message by message where tshark reads the protocol, its findings traced back to the bytes, its parsers fed with damaged input. More than 2,000 captures went through each of them, and the 268 of [Pb-22/Network_Detections](https://github.com/Pb-22/Network_Detections), which say what should be found in them and what shouldn't. Most reports were rewritten. What came out of it:
+
+- **A finding is something that happened**, not a word that matched or a number that looked high. It names who did it, to whom, when, the proof and the outcome: accepted, refused, or no answer captured. What was refused is graded lower. A weakness nobody used has no ATT&CK technique.
+- **Each thing is told once**, by the report that can prove it. `--threats`, `--mitre`, `--compromised`, `--hostdetails` and `--timeline` pass it on in the same words.
+- **One layout, one vocabulary, one way to write** a duration (`5.2 s`, `37m 57s`), a share (`12.5%`, `<0.1%`), a flow (`a -> b`) and a list of hosts (`10.0.0.5 +2`). Default views fit 120 columns.
+- **Gone are** scores, confidence, "Analyst verdict", "Assessment", "Deterministic checks", "Threat hypotheses", "False-positive context" and rows of INFO that restated a count.
+
+#### Attacks that were missed
+
+- **Malware that hides.** Programs under an encoding (Base64, XOR, reversed) or a harmless name, scripts without an extension, commands behind PowerShell's `-EncodedCommand`. The files of a share rewritten under one new extension, as ransomware does it (T1486).
+- **Zerologon** (CVE-2020-1472), with its outcome, also where every call is sealed. **PsExec and its relatives**, by the pipe of their service. **TRITON**: code of the malware sent to a Triconex safety controller.
+- **Meterpreter**, by the header of its packets, and which side obeys. **What malware tells its server in clear HTTP**: the computer's name, the output of `systeminfo`, the same data to one hacked website after another as CryptoWall does it, binary data posted as a web form. **A host that serves somebody outside as a web proxy**, as the Bunitu trojan makes it.
+- **What was done to controllers.** Programs downloaded over CIP, S7, UMAS, OPC UA or BACnet, for how long the controller stood, devices reset to factory settings, clocks set, forced points, network settings changed over PROFINET or CIP, PMU data turned off by a host that doesn't receive it. Each with the device's answer.
+- **Logins** in a form whose body comes in its own packet, in a link that spans packets, or sent as JSON.
+- **A pivot into the plant**: traffic to controllers that begins after a remote session came in. The rule existed and could never fire.
+- **Tools and implants, by what they say to each other**: tunnels of iodine and dnscat2 and the malware CAV3RN in DNS; BPFDoor, by the packet that wakes it and by its shell over ICMP, with the orders and what they printed; two implants of Sliver that join as a pivot; EarthWorm's reverse proxy; RedFlick; WinRM clients of evil-winrm's and Metasploit's kind, whatever they call themselves.
+- **Tunnel services** such as trycloudflare.com, ngrok and Microsoft's dev tunnels, in DNS, TLS, QUIC and HTTP: a host that visits one, and one whose program keeps a tunnel open for strangers. A script from there, or from free space for pages (pages.dev, github.io and others), is HIGH.
+- **A program in an archive** from a public host, also under the name of a document, and **a program opened from a WebDAV share**, as malware has Windows do it. JavaScript that a server sends to be saved.
+- **Data cut into small segments** to get past a sensor: logons, tokens, command lines and names were looked for in single packets.
+- **The NT hash behind a certificate** (Certipy, Rubeus): an account that takes a Kerberos ticket for itself after a logon with a certificate. **Computer and user name sent in Base64.** **Recovery switched off** before files are encrypted (T1490).
+
+#### What was wrong
+
+- **Extracted files could be corrupt**, with a wrong hash, when a TCP segment was partly repeated. Streams are now put together by their sequence numbers in every report.
+- **Alarms without a cause**: `--udp`'s amplification alarm (wrong in all 15 captures that raised it), "Traffic concentration" (523 of 566 captures), QUIC as OpenVPN, fast flux for Yahoo and Apple, every write to unit 0 of a Modbus gateway CRITICAL, ordinary polling "read-then-write", a workgroup PC as domain controller, style sheets and PLC tag names as credentials.
+- **Names that were made up or missed.** TLS server names and JA3 were read from one packet only: 36 of 81 names were missing in one capture. Host names from chance text. Kerberos accounts with parts of the message stuck to them.
+- **Counts.** Requests and replies counted together, packets instead of messages, SYN-ACKs as SYNs, any UDP traffic to a client's port that a plant protocol happens to use. Retransmissions had three rules in three reports; they are `--health`'s now, by Wireshark's rules.
+- **Ports and codes taken for protocols.** S7 and MMS share port 102 and each report claimed all of it. From 0x4B up a CIP service code means something else on every object, so a Forward_Close was a "Read_Modify_Write_Tag". An S7 diagnostic read was graded as a write.
+- **Answers of controllers to old Windows stations** (client ports below 32768) were dropped, and with them whether a command was accepted.
+- **Errors that never reached `--threats`**: an analysis that failed left no trace there. Now it is named.
+- **`--protocols` and `--services` didn't say WMI.** It travels as calls of RPC, on a port that a server picks anew, so the tables had "TCP" and "RPC". WMI and OPC Classic are now named by their calls, SOCKS by its handshake, with the report that shows them. Wi-Fi frames were listed under the name of the last element in them ("802.11 Rates"); now they are management, control or data, and point to `--wlan`.
+- **Lines that a script only echoes or has as a remark** counted as commands that were run.
+- **The first segments of a connection in the wrong order** cost their content. The SYN says which byte is the first.
+- **A capture of one direction** hid what was done: the answers of a Modbus device alone tell of a write and of a refusal, but the report said "nothing was written".
+- **Addresses for documentation** (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) counted as internal. In captures made for a lesson, or with replaced addresses, they are the hosts of the internet.
+
+#### New
+
+- **`--overview` tells what happened**, before it lists anything: who is there and where most of the data went, who did what to whom in order of time, which hosts look infected, attacked or like the attacker, and how much of it all is encrypted. It claims no more than the findings prove.
+- **`--wmi`** is the report on Windows Management Instrumentation (`--wmic` still works): the program that was started on another computer, with command, process number and account; services, registry, tasks, event subscriptions, Defender and firewall settings that were changed; what was asked for and how many rows came back. It also tells what followed: the client that fetched the output over SMB, the pipe it talked through, the host that the computer called next. That gives `wmiexec` away even where every call is sealed.
+- **`--compromised`** tells infected, attacked and attacking hosts apart and tells the story of each in order of time.
+- **`--timeline`** puts together what every report knows about one host. It had parsers of its own that disagreed with them.
+- **`--malware`** lists each program that moved with its hash, and the findings that speak of malicious software. No more score.
+- **`-ip`, `--bpf` and a window of time limit every report**, and the title says so. `-ip` used to be ignored by about 75 reports without a word, `--bpf` refused by 88. An address is also found inside tunnels, in ARP and in DHCP.
+- **MPLS, ERSPAN and Geneve are opened**, as GRE, VXLAN, IP in IP and PPPoE were.
+- **`--csv` and `--sqlite` have tables with fixed columns**: findings, files, changes to devices, a host's timeline, artifacts, hosts.
+- **`--help`** says what each report shows, in one line, wrapped to the terminal.
+- **`--ot-commands`** is one table of what changed a device, over every plant protocol. `--control-loop` follows values of ten protocols.
+- **ATT&CK v20.2**, Enterprise and ICS, from one table. Retired ids are still accepted.
+- **Faster.** `--overview` of the capture in the README takes 5 seconds instead of 56, one of 42 MB takes 6 instead of 158 (Windows, 32 processors). Long runs use several processes on Windows as well; `--jobs 1` keeps them in one. The report is the same.
+
+### Report by report
+
+#### The capture and its hosts
+
+- **`--overview`** says what kind of capture it is, what happened in it, the gravest findings, which hosts matter and why, and where to go on.
+- **`--health`** tells on which side of the capture point a segment got lost, how long each service takes to answer, whose buffer was full, and whether control traffic keeps its cycle. It finds segments that somebody slipped into another's connection.
+- **`--services`** lists only what answered, by what it speaks. Port 443 that begins with something else is "not HTTPS": malware with a protocol of its own stands out.
+- **`--protocols`** takes the same names, so OpenVPN on port 443 is no longer HTTPS.
+- **`--pcapmeta`** tells a file that breaks off or is damaged from one whose packets were cut, and shows who made the file, with what, and how many packets were dropped.
+- **`--sizes`**, **`--qos`** show sizes and priorities by protocol, direction and host, and where the network changed a mark on the way. They don't raise findings any more.
+- **`--hostnames`** weighs its sources. **`--mac`**, **`--ip`** don't take an address that a PC gave itself for ARP poisoning. **`--packet`** shows time, headers and bytes.
+
+#### Web, names, mail
+
+- **`--http`**, **`--webrequests`** pair each request with its answer and grade attacks by it. A request has marks for what it proves by itself, no risk score. **`--http2`** lists the requests of clear-text HTTP/2.
+- **`--tls`**, **`--certificates`**, **`--quic`** read a handshake over as many packets as it takes, on any port, QUIC in more than 15 versions.
+- **`--dns`** tells data that is tunnelled, domains made up by an algorithm, fast flux, scripts in TXT records, forged answers, zone transfers with their outcome. **`--dnsqueries`** shows the address a name led to.
+- **`--encrypted-dns`** shows who asks which resolver, past which name server of the network.
+- **`--email`** has each mail with its outcome, files and links, and looks into the files: macros, programs in archives, scripts in OneNote files.
+- **`--files`** puts streams together by their numbers, names a file by its bytes and looks behind Base64 and XOR. **`--carve`** ends a file where its own structure does.
+- **`--exfil`** has one row for what a host sent to a server: how much, over what, which share of all it sends, with which files.
+- **`--obfuscation`** names what stands behind an encoding instead of listing high entropy.
+
+#### Logons and Windows
+
+- **`--creds`** has each logon with the server's answer, and a line for hashcat where the capture holds all it takes. It reads HTTP/2 in clear text, gRPC among it, and knows the tokens of GitHub, GitLab, Slack, Discord, Telegram, Stripe, SendGrid and npm by their form. A guessing attack is one finding, not hundreds. After a gap in the capture, an FTP reply is no longer booked to the wrong command.
+- **`--kerberos`**, **`--ntlm`**, **`--ldap`** name each account with what it asked for, where its tickets went and what came back; they find tickets collected for guessing, logons passed on to another server, changes to the directory.
+- **`--domain`** puts together what they know.
+- **`--smb`** tells programs copied to administrative shares, commands run through PsExec and its relatives, files rewritten by ransomware. All reads or writes of an open file are one operation, so a long transfer no longer crowds out what comes later. It takes a tenth of the time.
+- **`--rpc`** tells what a call did: services, tasks, registry, replication, accounts, forced logons, with the answer. **`--wmi`** reads what goes on inside WMI, over DCOM and over WinRM.
+- **`--netbios`** lists hosts with names, roles and systems, and finds a host that answers for the names of others.
+- **`--powershell`** names scripts by hash and purpose, and what an encoded command hides.
+
+#### Remote access and network services
+
+- **`--ssh`**, **`--rdp`** read from the size and number of the encrypted answers whether a logon was accepted. HASSH fingerprints were wrong and match Wireshark's now.
+- **`--telnet`**, **`--vnc`**, **`--winrm`** list what was typed or run. **`--ftp`** has sessions, files, changes and refused commands; its false alarm on PASV came 688 times in one capture.
+- **`--vpn`**, **`--socks`**, **`--teamviewer`** know a tunnel by its messages, not by its port.
+- **`--voip`** has calls with outcome and length, the sound that belongs to each, guessed extensions and passwords. **`--aim`** reads the messages of AIM and ICQ.
+- **`--snmp`** names 600 objects, and what a write did: a configuration copied out, an interface switched off. **`--syslog`** reads whole messages, not single words.
+- **`--routing`** lists routers, neighbours and networks, and finds a gateway role that is taken over while its owner is still there. **`--nfs`** has whole paths, users and answers.
+- **`--arp`**, **`--dhcp`**, **`--icmp`**, **`--ntp`**, **`--ssdp`**, **`--vlan`**, **`--lldp`**, **`--wlan`** name the two hosts and the time of each finding. Ordinary traffic no longer raises any.
+
+#### Plant
+
+- **`--modbus`**, **`--dnp3`**, **`--iec104`**, **`--s7`**, **`--cip`**, **`--enip`**, **`--bacnet`**, **`--opc`**, **`--mms`**, **`--iccp`**, **`--profinet`**, **`--ethercat`**, **`--fins`**, **`--hart`**, **`--ads`**, **`--niagara`**, **`--modicon`**, **`--safety`** read the messages themselves, over as many segments as they take: what was asked, of which device, what it answered. Written values are shown with the one before.
+- **`--melsec`** reads MELSOFT, the protocol of GX Works: stops, downloads, online changes. **`--srtp`**, **`--c1222`**, **`--coap`**, **`--dlms`**, **`--knx`**, **`--lontalk`**, **`--pcworx`**, **`--prconos`**, **`--powerlink`**, **`--rocplus`**, **`--codesys`**, **`--pccc`**, **`--df1`** used to count packets by their port; they tell what was written, switched or stopped, and the answer.
+- **`--bsap`** shows signals by name with their values; it only counted packets. **`--genisys`** reads all messages of CISA's sample, not a third of them. **`--xgt`** has the values, **`--crimson`** the model of the panel.
+- **`--csp`**, **`--honeywell`**, **`--yokogawa`**: these protocols aren't public. The reports say what they can't read, where a port used to be enough for a finding.
+- **`--goose`**, **`--sv`**, **`--ptp`** follow each publisher and clock: a forged or replayed message is told from the publisher's own, a busy substation raises no warnings.
+- **`--mqtt`** lists clients, logons, topics with who published and who received them, and Sparkplug B commands. **`--opc-classic`** names the items that are written.
+- Any UDP traffic to a client's port that happened to be a plant protocol's counted as that protocol. No more.
+
+#### Looking for something
+
+- **`--strings`**, **`--search`**, **`--ctf`**, **`--streams`** read connections in the order they were sent, so a text that runs on into the next segment is found. Streams have Wireshark's numbers.
+- **`--ioc`** knows networks, links, mail addresses, SHA-1, JA3 and JA4 too, reads CSV, STIX 2 and MISP, and tells who had to do with an indicator, and how.
+- **`--rules`** names a rule it can't read instead of matching nothing, and can ask for hosts, networks and techniques.
+- **`--secrets`** reads web tokens and finds forged ones. **`--decode`** names the encoding that makes a text readable, several deep.
+- **`--baseline-diff`** says for every finding what is now and what was before, and names host, peer, time and technique. It finds floods, an address taken over by another host, contact with the internet and points never written before. Baselines of 3.0 to 3.7.0 are still read.
+- **`--correlate`** says in which captures an address, host or service turned up, and tells a machine whose address changed.
+
+### Safe with captures made to do harm
+
+The rewritten code went through an audit of its own: every pattern was timed on the text that is worst for it, 285 kinds of hostile captures went through every report, and thousands of damaged files through both readers. All of what was found is fixed, most of it with a test:
+
+- **Programs planted beside a capture were run.** On Windows `tshark.exe`, `suricata.exe` and `windump.exe` were also taken from the current folder, which may well hold the evidence. They come from the `PATH` only, as do the modules of `python -m pcapper`.
+- **A suggested command could do more than it said.** "Next" shows commands to copy, with names of files from the capture in them: `$(reboot).exe` ran `reboot` in bash and PowerShell. Now only a harmless part of such a name stands there; `-extract` finds the file by it.
+- **Invisible characters are shown.** `invoice_exe.pdf` in a report could really be named `invoice_[U+202E]fdp.exe`: the character that turns the direction of the text around was passed on in about a dozen reports.
+- **A compressed capture that was cut off had no packets**, and nothing said so. Now everything before the damage is read, as Wireshark does it, and the summary names what is wrong: cut short, damaged, or a wrong checksum.
+- **One odd number, and a report broke off.** To Python `²` is a digit that is no number, and one of more than 4,300 digits is an error: a single TFTP option, SNMP message or time stamp was enough. After `Content-Length: ²` a connection's files were not found.
+- **A login could be planted.** Byte 0x85 or a form feed inside a header's value began another one, `Authorization` for example, which no server would have seen. The other way round, an unencoded `/voilà` in the address hid the login that the request carried.
+- **One name that is no valid Unicode, and there was no CSV and no database.** Both exports ended in a traceback. Formulas in full-width characters are made harmless as well.
+- **Captures joined into one pcapng** (`cat a.pcapng b.pcapng`) gave the packets of the second one the clock, link type and interface of the first: some were dated to the year 55,840. A second section that is cut short ends the capture there, no longer the analysis.
+- **Hangs.** About 30 patterns needed time that grew with the square of a text's length, two of them exponentially: one web request, or one user name, could keep a report busy for ever. So could `--carve` with a stream made of beginnings of files, `--files` with many small programs, and `--arp`, `--smb`, `--netbios`, `--ftp` and `--health` with a few thousand hosts, names or lost segments, or a file over DNP3 that claims two billion blocks. All of them now take a time that grows with the capture.
+- **Compression bombs share their room.** Each could unpack to 10 MB, but any number of them: a capture of 2 MB took 2 GB of memory. `PCAPPER_FILES_TOTAL_INFLATED_BYTES` limits them all together, and the report says when that is reached.
+- **Frames made of nothing but tags, labels or tunnels** made scapy copy the rest of the frame for each: eight frames took 1.4 GB. Beyond eight such headers a frame isn't dissected, and the report says how many there are.
+- **A mail with parts nested a thousand deep** lost its sender, subject and links, and `../etc/passwd` in a web request was missed for having a single step up.
+
+And what the same audit found wrong in ordinary captures:
+
+- `--files` and `--http` list what a server sent when **the capture lacks the client's side**, or when the request lies outside the window of time. They listed nothing.
+- `--carve` found **the files of a connection again** in the next one that used the same ports, and `--threats` counted a program twice. A program sent over an unknown protocol is now also reported when the same one came from a web server.
+- `--health` stopped counting **missing segments** at 64 for each stream.
+- **`-ip`, `--bpf` and windows of time take a third of the time and less than half of the memory.** Every packet of the host was dissected and kept: `--http -ip` on 55 MB took 16 seconds and 800 MB, now 5 and 335.
+- **Many reports at once no longer wait for each other** at every packet that scapy has to dissect (NTP, ICMP errors, spanning tree): `--hostdetails` with `--search` took 16 seconds for 3,000 such packets, now 2. An analysis that failed half-way could stop the whole run.
+- **`--creds` reads a capture twice**, not up to eight times, and takes a third less time. `--overview` and `--threats` take a quarter less in one process: what two dozen analyses ask of each packet is worked out once.
+- `--mac` and `--ip` take a twentieth of the time.
+- **A capture in memory takes a fifth of the room it took**, and is there at once: its packets are dissected only where a report needs that. Read from disk, packets of 64 KB (a loopback interface has them) no longer pile up to 1 GB while the reports catch up. Captures of a loopback interface (macOS, BSD) were read wrongly by `--sizes` when held in memory.
+- All reports of a small capture take 0.4 seconds instead of 2.8 on Windows: the path of the capture was looked up 15,000 times.
+- `--wlan` listed the made-up networks of a beacon flood in another order each time.
+
+### Fixed in the tool itself
+
+- **A report that fails is named and costs no other one.** `--smb` beside `--quic` ended a run in a `TypeError`. With `-summarize` a crash was hidden behind a raw dump.
+- **Packets of more than 65,535 bytes lost their end.** A full segment on Linux's loopback interface has 65,549, so every file taken out of such a capture was damaged.
+- **A damaged capture says so** in the summary, `--overview`, `--threats` and `--pcapmeta`, with the packet from which on it can't be read. The bytes behind were read as packets: one capture of a few seconds lasted 13,963 days.
+- **Packet times.** Those moved by a tool (negative microseconds) were 71 minutes late. Packets that the file has no time for (Simple Packet Blocks) got the time of the run; now they have none.
+- `--suricata` no longer shows how long the scan took or how old the rules are today, so two runs over one capture give the same report.
+- **`pcapper x.pcap --dns | head`** and Ctrl-C end without a traceback.
+- **Nothing is sent, whatever a capture holds.** scapy looks up missing hardware addresses by ARP; that is switched off while pcapper runs. An empty frame was read as 14 made-up bytes.
+- **`-summarize`** gives every capture's size, time and hash, where it said "multiple".
+- **`--decrypt` wrote empty files and called them decrypted** when other connections stood before the TLS ones, and counted connections it had no key for. `--ssh-keylog` never worked at all. Both do now. What TLS carried also becomes a capture that every other report can read.
+- **A second run for the same case overwrote the record of the first** in `case.json`: who examined which file, with what hash. Now each run is added, with the files it wrote.
+- **Options without the one they belong to are an error**: `-extract NAME` without `--files` printed a summary and extracted nothing. A mistyped option is answered in four lines, not forty. Captures may stand anywhere on the command line.
+- **A plugin that can't be loaded or fails is named**, and costs no other report.
+- **A limit that a capture reaches** is told in one sentence, with what is missing and the variable that raises it. Some were passed in silence.
+- `--self-check` says what each part is for, tshark and Suricata among them.
+- Wi-Fi captures take about half the time, captures full of LDAP less than half.
+
+### Removed
+
+- Options: none. `--timeline-storyline-off` and `--oui` are accepted and have no effect.
+- `--domain`, `--qos`, `--sizes` and `--health` no longer raise findings that other reports tell.
+- Fields of the JSON export with scores, verdicts, hypotheses, checks and "benign context" are gone; most reports have new fields, named in their data classes.
+- The dependency `pydicom`, which nothing used.
+
+### For scripts that read the output
+
+- **Titles of findings are in sentence case**, most have a new wording, and ATT&CK ids are no longer part of them. A rule that compares titles needs the new ones. In `--rules` packs `source`, `attack`, `severity` and `host` don't depend on the wording, and addresses may be networks.
+- Flows are written `a -> b` everywhere, the keys of exported data included. A table that leaves out the date for room has it in its section title (`Files · 2020-07-19`).
+- The exit code is 1 when a report or plugin failed, 2 for a command line that can't work, 130 after Ctrl-C.
+
 ### Repository
 
 - **The `.gitignore` allow-list matches the repository root only.** `!README.md`, `!LICENSE` and `!pyproject.toml` matched in every directory, and `!pcapper/*.json` let a JSON report through, so a case folder inside the checkout could be committed in part. Every allow rule is now anchored and the data tables are named one by one; `tests/test_repo_hygiene.py` checks both the tracked files and a list of strays.

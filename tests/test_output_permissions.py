@@ -123,6 +123,5 @@ class TestCarveOutput:
         out = tmp_path / "carved"
         summary = analyze_carving(pcap("carve_wrap.pcap"), show_status=False, output_dir=out)
         assert _mode(out) == 0o700
-        assert summary.extracted
-        for artifact in summary.extracted:
-            assert _mode(artifact) == 0o600
+        written = [Path(hit.saved_as) for hit in summary.hits if hit.saved_as]
+        assert written and all(_mode(path) == 0o600 for path in written)

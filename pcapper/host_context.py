@@ -8,11 +8,11 @@ packet pass for header-level OS signals), so each is testable on its own.
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable, Optional
 
-from .utils import extract_packet_endpoints, is_public_ip, memoize_analysis, shannon_entropy
+from .utils import extract_packet_endpoints, is_public_ip, memoize_analysis, plural
 
 
 def _ts(value: object) -> Optional[float]:
@@ -26,17 +26,18 @@ def peer_name_map(
 ) -> dict[str, list[str]]:
     """Names the capture gives each peer: DNS answers / hostname findings /
     browser names (``ips_summary.ip_hostnames``) and the SNI this host sent it."""
-    wanted = {str(p) for p in peers if p}
-    names: dict[str, Counter[str]] = {p: Counter() for p in wanted}
-    for ip_value, counter in (getattr(ips_summary, "ip_hostnames", None) or {}).items():
-        if str(ip_value) in names:
-            names[str(ip_value)].update({str(k).strip(".").lower(): int(v) for k, v in dict(counter).items() if str(k).strip()})
+    known = getattr(ips_summary, "ip_hostnames", None) or {}
+    asked: dict[str, Counter[str]] = defaultdict(Counter)  # the names this host itself asked for come first
     for conv in getattr(tls_summary, "conversations", None) or []:
-        server = str(getattr(conv, "server_ip", "") or "")
-        sni = str(getattr(conv, "sni", "") or "").strip(".").lower()
-        if server in names and sni and str(getattr(conv, "client_ip", "")) == target_ip:
-            names[server][sni] += 5  # the name this host itself asked for wins
-    return {ip: [n for n, _c in c.most_common(per_peer)] for ip, c in names.items() if c}
+        if conv.sni and conv.client_ip == target_ip:
+            asked[conv.server_ip][conv.sni.strip(".").lower()] += 1
+    out: dict[str, list[str]] = {}
+    for peer in dict.fromkeys(str(p) for p in peers if p):
+        names = dict.fromkeys([name for name, _count in asked[peer].most_common()] + list(known.get(peer, ())))
+        names.pop(peer, None)  # asked for by its address
+        if names:
+            out[peer] = list(names)[:per_peer]
+    return out
 
 
 # --- network context ---------------------------------------------------------
@@ -59,7 +60,7 @@ def network_context(
     macs = {str(m).lower() for m in mac_addresses if m}
 
     # Gateway: the MAC that frames pair with many public IPs (a router), named
-    # by the private IP that answered ARP from it; else the ARP analyzer's guess.
+    # by the private IP that answered ARP from it; else what the ARP analysis found.
     gw_macs: set[str] = set()
     if gateway_macs_fn is not None:
         try:
@@ -72,9 +73,7 @@ def network_context(
             gw_ip, gw_mac = str(conv.src_ip), str(conv.src_mac).lower()
             break
     if not gw_ip and getattr(arp_summary, "gateway_ip", ""):
-        gw_ip = str(arp_summary.gateway_ip)
-        cands = getattr(arp_summary, "gateway_mac_candidates", None) or Counter()
-        gw_mac = cands.most_common(1)[0][0] if cands else ""
+        gw_ip, gw_mac = str(arp_summary.gateway_ip), str(getattr(arp_summary, "gateway_mac", ""))
     if gw_ip and gw_ip != target_ip:
         out["gateway"] = gw_ip
         out["gateway_mac"] = gw_mac
@@ -104,64 +103,6 @@ def network_context(
     if vendor:
         out["vendor_class"] = [v for v, _ in vendor.most_common(3)]
     return out
-
-
-# --- DNS lookups -------------------------------------------------------------
-
-SUSPICIOUS_TLDS = (".ru", ".cn", ".top", ".xyz", ".gq", ".tk", ".ml", ".ga", ".cf", ".zip", ".mov", ".su", ".onion")
-_SKIP_SUFFIXES = (".arpa", ".local")
-
-
-def dns_flags(name: str) -> list[str]:
-    """Why a looked-up name deserves a look: DGA-like randomness, tunnel-like
-    length, a cheap/abused TLD, deep nesting or a raw-IP-shaped label."""
-    flags: list[str] = []
-    labels = [label for label in name.split(".") if label]
-    if not labels:
-        return flags
-    longest = max(labels, key=len)
-    # DGA output is one unbroken run of letters/digits with few vowels or
-    # scattered digits; hyphenated words ("evoke-windowsservices-tas") are not.
-    if (len(longest) >= 12 and "-" not in longest and shannon_entropy(longest) >= 3.5
-            and (sum(ch in "aeiou" for ch in longest) / len(longest) < 0.3
-                 or sum(ch.isdigit() for ch in longest) >= 3)):
-        flags.append("random-looking")
-    if len(longest) >= 40 or len(name) >= 100:
-        flags.append("long (tunnel?)")
-    if name.endswith(SUSPICIOUS_TLDS):
-        flags.append("abused TLD")
-    # Service labels ("_ldap", "_tcp", "_msdcs") are structure: the DC
-    # locator's names are seven labels deep by design.
-    if len([label for label in labels if not label.startswith("_")]) >= 7:
-        flags.append("deep subdomain")
-    if sum(ch.isdigit() for ch in longest) >= max(6, len(longest) // 2):
-        flags.append("digit-heavy")
-    return flags
-
-
-def dns_lookup_profile(dns_queries: Iterable[dict], target_ip: str) -> list[dict[str, object]]:
-    """One row per name the host looked up: count, record types, first time and
-    flags; flagged names first, then the most-asked."""
-    rows: dict[str, dict[str, object]] = {}
-    for q in dns_queries:
-        if str(q.get("src_ip", "")) != target_ip:
-            continue
-        name = str(q.get("name", "") or "").strip(".").lower()
-        if not name:
-            continue
-        row = rows.setdefault(name, {"name": name, "count": 0, "qtypes": [], "first": None,
-                                     "protocol": str(q.get("protocol", "DNS") or "DNS")})
-        row["count"] = int(row["count"]) + 1
-        qtype = str(q.get("qtype", "") or "").split(" ")[0]
-        if qtype and qtype not in row["qtypes"]:
-            row["qtypes"].append(qtype)
-        ts = _ts(q.get("ts"))
-        if ts is not None and (row["first"] is None or ts < row["first"]):
-            row["first"] = ts
-    for row in rows.values():
-        name = str(row["name"])
-        row["flags"] = [] if name.endswith(_SKIP_SUFFIXES) else dns_flags(name)
-    return sorted(rows.values(), key=lambda r: (not r["flags"], -int(r["count"]), str(r["name"])))
 
 
 # --- what a scan by this host found ------------------------------------------
@@ -320,7 +261,7 @@ def os_from_signals(ttl_counts: Counter, syn_hints: Counter, mac_vendors: Iterab
     if ttl_counts:
         ttl, n = ttl_counts.most_common(1)[0]
         family = _TTL_FAMILY.get(_initial_ttl(ttl), "")
-        evidence.append(f"IP TTL {ttl} (initial {_initial_ttl(ttl)}) in {n} sent packet(s) -> {family}")
+        evidence.append(f"IP TTL {ttl} (initial {_initial_ttl(ttl)}) in {plural(n, 'sent packet')} -> {family}")
         label = family
     if syn_hints:
         hint = syn_hints.most_common(1)[0][0]
@@ -346,25 +287,24 @@ def tls_client_fingerprints(tls_summary: object, target_ip: str) -> list[dict[st
         if str(getattr(conv, "client_ip", "")) != target_ip:
             continue
         sni = str(getattr(conv, "sni", "") or "") or "(no SNI)"
-        row = rows.setdefault(sni, {"sni": sni, "count": 0, "servers": [], "ja3": [], "ja4": []})
-        row["count"] = int(row["count"]) + max(1, int(getattr(conv, "client_hellos", 0) or 0))
-        server = f"{conv.server_ip}:{conv.server_port}"
-        if server not in row["servers"]:
-            row["servers"].append(server)
+        row = rows.setdefault(sni, {"sni": sni, "count": 0, "servers": {}, "ja3": {}, "ja4": {}})
+        row["count"] = int(row["count"]) + int(getattr(conv, "session_count", 0) or 0)
+        row["servers"][f"{conv.server_ip}:{conv.server_port}"] = None  # type: ignore[index]
         for key in ("ja3", "ja4"):
-            for value in getattr(conv, key, ()) or ():
-                if value and value not in row[key]:
-                    row[key].append(str(value))
+            row[key].update((str(value), None) for value in getattr(conv, key, ()) or () if value)  # type: ignore[attr-defined]
+    for row in rows.values():
+        row.update((key, list(row[key])) for key in ("servers", "ja3", "ja4"))  # type: ignore[call-overload]
     return sorted(rows.values(), key=lambda r: -int(r["count"]))
 
 
 # --- CTF ---------------------------------------------------------------------
 
 def ctf_findings(ctf_summary: object, target_ip: str) -> list[dict[str, object]]:
-    """Flag-shaped candidates in this host's traffic, best first."""
-    out = [
-        {k: f.get(k) for k in ("candidate", "confidence", "score", "decode_chain", "protocol", "src", "dst", "packet", "ts")}
-        for f in getattr(ctf_summary, "candidate_findings", None) or []
-        if target_ip in (str(f.get("src", "")), str(f.get("dst", "")))
-    ]
-    return sorted(out, key=lambda f: -int(f.get("score") or 0))[:50]
+    """The flags in this host's traffic, the first sighting of each."""
+    out: dict[str, dict[str, object]] = {}
+    for hit in getattr(ctf_summary, "flags", None) or []:
+        if target_ip in (hit.src, hit.dst):
+            out.setdefault(hit.flag, {
+                "flag": hit.flag, "how": hit.how, "where": hit.where or hit.protocol, "src": hit.src, "dst": hit.dst, "packet": hit.packet,
+                "ts": hit.first_seen})
+    return list(out.values())[:50]

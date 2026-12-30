@@ -5,18 +5,20 @@ from .utils import is_public_ip as _is_public_ip
 from .utils import gateway_macs
 import ipaddress
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterable, Optional
 
 from .arp import analyze_arp
-from .creds import analyze_creds
+from .compromised import CompromisedHost, judge, joined_judgement
+from .creds import analyze_creds, credential_material
 from .tls import analyze_tls
 from .smb import analyze_smb
 from .email import analyze_email
 from .dhcp import analyze_dhcp
+from .dnsqueries import analyze_dns_queries
 from .enip import analyze_enip
 from .files import analyze_files
 from .hostname import analyze_hostname
@@ -26,14 +28,12 @@ from .kerberos import analyze_kerberos
 from .progress import run_with_busy_status
 from .services import analyze_services
 from .threats import analyze_threats
-from .timeline import analyze_timeline
 from .webrequests import analyze_webrequests
 from .ctf import analyze_ctf
 from .host_context import (
     analyze_host_os_signals,
     ctf_findings,
     discovered_hosts,
-    dns_lookup_profile,
     network_context,
     os_from_signals,
     peer_name_map,
@@ -41,7 +41,6 @@ from .host_context import (
 )
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_SEVERITY_WEIGHT = {"critical": 8, "high": 5, "warning": 3, "medium": 3, "info": 1}
 
 _NO_OS_EVIDENCE = "no reliable passive OS indicators observed"
 
@@ -57,30 +56,12 @@ _GENERIC_DEVICE_LABELS = {
 
 
 def _enip_identity_text(ident) -> tuple[str, str]:
-    """``(label, evidence)`` of an EtherNet/IP ListIdentity reply: the product
-    name the device gives itself (``1756-ENBT/A``), with the vendor, device
-    type and revision the identity object resolves to -- as --enip lists it."""
-    vendor = ident.vendor_name or (f"Vendor {ident.vendor_id}" if ident.vendor_id is not None else "")
-    device_type = ident.device_type_name or (
-        f"DeviceType {ident.device_type}" if ident.device_type is not None else ""
-    )
-    model = ident.product_code_name or (
-        f"Product {ident.product_code}" if ident.product_code is not None else ""
-    )
-    product = str(ident.product_name or "").strip() or model or "EtherNet/IP device"
-    maker = " ".join(part for part in (vendor, device_type) if part)
-    qualifiers = [part for part in (maker, f"rev {ident.revision}" if ident.revision else "") if part]
-    label = f"{product} ({', '.join(qualifiers)})" if qualifiers else product
-    fields = [
-        ("vendor", vendor),
-        ("product", ident.product_name or ""),
-        ("model", model),
-        ("type", device_type),
-        ("revision", ident.revision or ""),
-        ("serial", str(ident.serial_number) if ident.serial_number is not None else ""),
-    ]
-    evidence = "EtherNet/IP ListIdentity: " + " ".join(f"{k}={v}" for k, v in fields if v)
-    return label, evidence
+    """``(label, evidence)`` of a device's EtherNet/IP identity: the product
+    name it gives itself (``1756-ENBT/A``), its vendor, device type, revision
+    and serial number -- as --enip lists it."""
+    product = ident.product_name or f"product code {ident.product_code}"
+    label = f"{product} ({ident.vendor_name} {ident.device_type_name}, revision {ident.revision})"
+    return label, f"EtherNet/IP identity: {label}, serial number {ident.serial_number:08X}"
 
 
 def _detection_pair_ips(detection: dict[str, object], field: str) -> list[str]:
@@ -91,39 +72,13 @@ def _detection_pair_ips(detection: dict[str, object], field: str) -> list[str]:
     return out
 
 
-def _detection_role_for_host(
-    detection: dict[str, object], target_ip: str
-) -> Optional[str]:
-    """Return the target host's role in a threat detection: 'actor' (the source
-    of the activity), 'target' (the destination/victim), 'involved' (named in
-    evidence/details), or None when the host is not referenced. Source vs target
-    is the key triage distinction (is this host the scanner or the scanned?)."""
-    sources = _detection_pair_ips(detection, "top_sources")
-    destinations = _detection_pair_ips(detection, "top_destinations")
-    src = str(detection.get("src", "") or "")
-    dst = str(detection.get("dst", "") or "")
-    if target_ip in sources or target_ip == src:
+def _role_in(row: dict[str, object], ip: str) -> str:
+    """"actor" for the host that a finding begins with, "target" for the one
+    at its other end, "" for one that it doesn't name. A mention in the text
+    is no role (an ARP storm lists everyone who asked)."""
+    if ip == row.get("src") or ip in _detection_pair_ips(row, "top_sources"):
         return "actor"
-    if target_ip in destinations or target_ip == dst:
-        return "target"
-    blob = str(detection.get("details", "") or "")
-    evidence = detection.get("evidence")
-    if isinstance(evidence, list):
-        blob += " " + " ".join(str(v) for v in evidence)
-    elif isinstance(evidence, str):
-        blob += " " + evidence
-    # Word-boundary IP match so 10.0.0.1 doesn't match 10.0.0.10.
-    if target_ip and re.search(rf"(?<![\d.]){re.escape(target_ip)}(?![\d.])", blob):
-        # Determine side from "src->dst" ordering in the text when possible.
-        for s, d in re.findall(
-            r"(\d{1,3}(?:\.\d{1,3}){3})\s*->\s*(\d{1,3}(?:\.\d{1,3}){3})", blob
-        ):
-            if s == target_ip:
-                return "actor"
-            if d == target_ip:
-                return "target"
-        return "involved"
-    return None
+    return "target" if ip == row.get("dst") or ip in _detection_pair_ips(row, "top_destinations") else ""
 
 
 @dataclass(frozen=True)
@@ -157,18 +112,8 @@ class HostDetailsSummary:
     port_counts: Counter[int]
     conversations: list[dict[str, object]]
     services: list[dict[str, object]]
-    attack_categories: Counter[str]
     detections: list[dict[str, object]]
     artifacts: list[str]
-    deterministic_checks: dict[str, list[str]]
-    sequence_violations: list[str]
-    attack_path_steps: list[str]
-    peer_risk: Counter[str]
-    evidence_anchors: list[dict[str, object]]
-    host_verdict: str
-    host_confidence: str
-    host_verdict_score: int
-    host_verdict_reasons: list[str]
     errors: list[str]
     # Browser (MS-BRWS) announced identity for the target host.
     netbios_roles: list[str] = field(default_factory=list)
@@ -184,9 +129,9 @@ class HostDetailsSummary:
     # chronology is --timeline -ip's, not repeated here.
     peer_names: dict[str, list[str]] = field(default_factory=dict)
     network: dict[str, object] = field(default_factory=dict)
-    dns_lookups: list[dict[str, object]] = field(default_factory=list)
     discovery: dict[str, object] = field(default_factory=dict)
     ctf_findings: list[dict[str, object]] = field(default_factory=list)
+    judgement: Optional[CompromisedHost] = None  # what the findings make of it, as --compromised reads them
 
 
 def _canonical_ip(value: str | None) -> str | None:
@@ -237,17 +182,13 @@ def _extract_mac_values(
     # so on captures without ARP (e.g. a mid-session HTTP capture) those alone
     # report no MAC even though every packet has one.
     bound: set[str] = set()  # ARP / DHCP: the address owner's own MAC
-    for convo in getattr(arp_summary, "conversations", []) or []:
-        if convo.src_ip == target_ip and convo.src_mac:
-            bound.add(convo.src_mac.lower())
-        if convo.dst_ip == target_ip and convo.dst_mac:
-            bound.add(convo.dst_mac.lower())
+    for row in getattr(arp_summary, "hosts", []) or []:
+        if row.get("ip") == target_ip and row.get("mac"):
+            bound.add(str(row["mac"]).lower())
 
-    for session in getattr(dhcp_summary, "sessions", []) or []:
-        if (
-            session.client_ip == target_ip or session.server_ip == target_ip
-        ) and session.client_mac:
-            bound.add(str(session.client_mac).lower())
+    for client in getattr(dhcp_summary, "clients", []) or []:
+        if client.client_ip == target_ip and client.client_mac:
+            bound.add(str(client.client_mac).lower())
 
     # ...except that frames to or from an off-link address carry the
     # gateway's MAC, which is not that address's unless ARP or DHCP says so.
@@ -258,6 +199,8 @@ def _extract_mac_values(
         if mac_text and (mac_text not in gateways or mac_text in bound):
             macs.add(mac_text)
     macs |= bound
+    macs -= {str(row["mac"]).lower() for row in getattr(arp_summary, "contested", []) or []
+             if row.get("ip") == target_ip and row.get("poisons")}  # frames that an ARP poisoner forwarded in its name
 
     def _is_real_host_mac(mac: str) -> bool:
         # A host's own NIC address is unicast; drop the all-zero placeholder and
@@ -515,6 +458,13 @@ def _infer_operating_system(
     return os_scores.most_common(1)[0][0], evidence[:8]
 
 
+def _distinct_names(names: Iterable[str]) -> list[str]:
+    """Each name of a host once: not DESKTOP-7 beside desktop-7.corp.example."""
+    by_text = {name.casefold(): name for name in sorted(names, key=str.casefold)}
+    whole = {text.partition(".")[0] for text in by_text if "." in text}
+    return [name for text, name in by_text.items() if "." in text or text not in whole]
+
+
 def merge_hostdetails_summaries(
     summaries: Iterable[HostDetailsSummary],
 ) -> HostDetailsSummary:
@@ -550,18 +500,8 @@ def merge_hostdetails_summaries(
             port_counts=Counter(),
             conversations=[],
             services=[],
-            attack_categories=Counter(),
             detections=[],
             artifacts=[],
-            deterministic_checks={},
-            sequence_violations=[],
-            attack_path_steps=[],
-            peer_risk=Counter(),
-            evidence_anchors=[],
-            host_verdict="NO STRONG SIGNAL - NO CONVINCING HIGH-CONFIDENCE HOST ABUSE PATTERN",
-            host_confidence="low",
-            host_verdict_score=0,
-            host_verdict_reasons=[],
             errors=[],
         )
 
@@ -598,16 +538,6 @@ def merge_hostdetails_summaries(
     peer_counts: Counter[str] = Counter()
     protocol_counts: Counter[str] = Counter()
     port_counts: Counter[int] = Counter()
-    attack_categories: Counter[str] = Counter()
-    deterministic_checks: dict[str, list[str]] = defaultdict(list)
-    sequence_violations: list[str] = []
-    attack_path_steps: list[str] = []
-    peer_risk: Counter[str] = Counter()
-    evidence_anchors: list[dict[str, object]] = []
-    host_verdict = "NO STRONG SIGNAL - NO CONVINCING HIGH-CONFIDENCE HOST ABUSE PATTERN"
-    host_confidence = "low"
-    host_verdict_score = 0
-    host_verdict_reasons: list[str] = []
 
     convo_seen: set[tuple[str, str, str, str]] = set()
     conversations: list[dict[str, object]] = []
@@ -633,7 +563,6 @@ def merge_hostdetails_summaries(
     dossier_seen: dict[str, set[str]] = {key: set() for key in dossier}
     peer_names: dict[str, list[str]] = {}
     network: dict[str, object] = {}
-    dns_rows: dict[str, dict[str, object]] = {}
     discovered: dict[str, dict[str, object]] = {}
     asked = arp_asked = 0
 
@@ -643,16 +572,6 @@ def merge_hostdetails_summaries(
             merged_names.extend(n for n in names if n not in merged_names)
         for key, value in (getattr(summary, "network", None) or {}).items():
             network.setdefault(key, value)
-        for row in getattr(summary, "dns_lookups", None) or []:
-            name = str(row.get("name", ""))
-            have = dns_rows.get(name)
-            if have is None:
-                dns_rows[name] = dict(row, qtypes=list(row.get("qtypes") or []))
-                continue
-            have["count"] = int(have.get("count", 0) or 0) + int(row.get("count", 0) or 0)
-            have["qtypes"] = list(dict.fromkeys(list(have["qtypes"]) + list(row.get("qtypes") or [])))
-            if row.get("first") is not None and (have.get("first") is None or row["first"] < have["first"]):
-                have["first"] = row["first"]
         disc = getattr(summary, "discovery", None) or {}
         asked = max(asked, int(disc.get("asked", 0) or 0))
         arp_asked = max(arp_asked, int(disc.get("arp_asked", 0) or 0))
@@ -799,31 +718,6 @@ def merge_hostdetails_summaries(
         peer_counts.update(summary.peer_counts)
         protocol_counts.update(summary.protocol_counts)
         port_counts.update(summary.port_counts)
-        attack_categories.update(summary.attack_categories)
-        for key, values in (summary.deterministic_checks or {}).items():
-            for value in values or []:
-                deterministic_checks[str(key)].append(str(value))
-        for value in summary.sequence_violations or []:
-            text = str(value)
-            if text and text not in sequence_violations:
-                sequence_violations.append(text)
-        for value in summary.attack_path_steps or []:
-            text = str(value)
-            if text and text not in attack_path_steps:
-                attack_path_steps.append(text)
-        peer_risk.update(summary.peer_risk or Counter())
-        for row in summary.evidence_anchors or []:
-            if row not in evidence_anchors:
-                evidence_anchors.append(dict(row))
-        # The first capture's own assessment is the baseline (its wording and
-        # reasons), replaced by any capture that scores higher.
-        if summary is summary_list[0] or int(summary.host_verdict_score or 0) > host_verdict_score:
-            host_verdict_score = int(summary.host_verdict_score or 0)
-            host_verdict = str(summary.host_verdict or host_verdict)
-            host_confidence = str(summary.host_confidence or host_confidence)
-            host_verdict_reasons = [
-                str(v) for v in (summary.host_verdict_reasons or [])
-            ]
         if summary.operating_system and summary.operating_system != "Unknown":
             os_counter[summary.operating_system] += 1
         for item in summary.os_evidence:
@@ -931,12 +825,6 @@ def merge_hostdetails_summaries(
     if first_seen is not None and last_seen is not None:
         duration_seconds = max(0.0, float(last_seen) - float(first_seen))
 
-    dedup_checks: dict[str, list[str]] = {}
-    for key, values in deterministic_checks.items():
-        dedup_checks[key] = list(
-            dict.fromkeys([str(v) for v in values if str(v).strip()])
-        )[:80]
-
     return HostDetailsSummary(
         path=Path(f"ALL_PCAPS_{len(summary_list)}"),
         target_ip=target_ip,
@@ -957,7 +845,7 @@ def merge_hostdetails_summaries(
         last_seen=last_seen,
         duration_seconds=duration_seconds,
         mac_addresses=sorted(macs),
-        hostnames=sorted(hostnames),
+        hostnames=_distinct_names(hostnames),
         user_agents=sorted(user_agents),
         hostname_findings=hostname_findings,
         user_evidence=user_evidence,
@@ -969,18 +857,8 @@ def merge_hostdetails_summaries(
         port_counts=port_counts,
         conversations=conversations,
         services=services,
-        attack_categories=attack_categories,
         detections=detections,
         artifacts=artifacts,
-        deterministic_checks=dedup_checks,
-        sequence_violations=sequence_violations[:40],
-        attack_path_steps=attack_path_steps[:16],
-        peer_risk=peer_risk,
-        evidence_anchors=evidence_anchors[:150],
-        host_verdict=host_verdict,
-        host_confidence=host_confidence,
-        host_verdict_score=host_verdict_score,
-        host_verdict_reasons=host_verdict_reasons[:16],
         errors=errors,
         netbios_roles=netbios_roles,
         netbios_domain=netbios_domain,
@@ -992,9 +870,9 @@ def merge_hostdetails_summaries(
         peer_intel=dossier["peer_intel"][:200],
         peer_names=peer_names,
         network=network,
-        dns_lookups=sorted(dns_rows.values(), key=lambda r: (not r.get("flags"), -int(r.get("count", 0) or 0), str(r.get("name")))),
         discovery={"asked": asked, "arp_asked": arp_asked, "hosts": list(discovered.values())} if (asked or discovered) else {},
         ctf_findings=dossier["ctf_findings"][:50],
+        judgement=joined_judgement(summary.judgement for summary in summary_list),
     )
 
 
@@ -1011,7 +889,6 @@ def analyze_hostdetails(
     smb_summary=None,
     file_summary=None,
     threats_summary=None,
-    timeline_summary=None,
 ) -> HostDetailsSummary:
     hostname_query_text = str(hostname_query or "").strip()
     search_query_text = str(search_query or "").strip()
@@ -1047,25 +924,14 @@ def analyze_hostdetails(
             port_counts=Counter(),
             conversations=[],
             services=[],
-            attack_categories=Counter(),
             detections=[],
             artifacts=[],
-            deterministic_checks={},
-            sequence_violations=[],
-            attack_path_steps=[],
-            peer_risk=Counter(),
-            evidence_anchors=[],
-            host_verdict="NO STRONG SIGNAL - NO CONVINCING HIGH-CONFIDENCE HOST ABUSE PATTERN",
-            host_confidence="low",
-            host_verdict_score=0,
-            host_verdict_reasons=[],
             errors=[f"Invalid target IP: {target_ip}"],
         )
 
     peer_counts: Counter[str] = Counter()
     protocol_counts: Counter[str] = Counter()
     port_counts: Counter[int] = Counter()
-    attack_categories: Counter[str] = Counter()
     detections: list[dict[str, object]] = []
     artifacts: list[str] = []
     hostname_findings: list[dict[str, object]] = []
@@ -1147,14 +1013,18 @@ def analyze_hostdetails(
             }
         )
 
-    def file_direction(src_ip: str, dst_ip: str) -> str:
-        if src_ip == target_ip and dst_ip == target_ip:
+    def file_direction(artifact: object) -> str:
+        """What the host did with a file: as the client it took it (download)
+        or handed it over (upload); as the server it gave it out (served) or
+        was given it (received)."""
+        if artifact.src_ip == artifact.dst_ip:
             return "loopback"
-        if src_ip == target_ip:
-            return "upload"
-        if dst_ip == target_ip:
-            return "download"
-        return "transit"
+        up = artifact.to_server
+        if up is None:
+            up = (artifact.dst_port or 0) < (artifact.src_port or 0)
+        if artifact.src_ip == target_ip:
+            return "upload" if up else "served"
+        return "received" if up else "download"
 
     def _busy(desc: str, func, *args, **kwargs):
         return run_with_busy_status(
@@ -1169,7 +1039,6 @@ def analyze_hostdetails(
         path,
         target_ip,
         show_status=False,
-        include_related=False,
         hostname_query=hostname_query_text or None,
         port_filter=port_filter,
         search_query=search_query_text or None,
@@ -1194,11 +1063,7 @@ def analyze_hostdetails(
         if file_summary is not None
         else _busy("Files", analyze_files, path, show_status=False)
     )
-    timeline_summary = (
-        timeline_summary
-        if timeline_summary is not None
-        else _busy("Timeline", analyze_timeline, path, target_ip, show_status=False)
-    )
+    dns_summary = _busy("DNS lookups", analyze_dns_queries, path, show_status=False)
     arp_summary = _busy("ARP", analyze_arp, path, show_status=False)
     dhcp_summary = _busy("DHCP", analyze_dhcp, path, show_status=False)
     tls_summary = _busy("TLS", analyze_tls, path, show_status=False)
@@ -1211,7 +1076,7 @@ def analyze_hostdetails(
     errors.extend(getattr(netbios_summary, "errors", []))
     errors.extend(getattr(webrequests_summary, "errors", []))
     errors.extend(getattr(file_summary, "errors", []))
-    errors.extend(getattr(timeline_summary, "errors", []))
+    errors.extend(getattr(dns_summary, "errors", []))
     errors.extend(getattr(arp_summary, "errors", []))
     errors.extend(getattr(dhcp_summary, "errors", []))
 
@@ -1310,9 +1175,7 @@ def analyze_hostdetails(
             or src_canonical == target_canonical
             or dst_canonical == target_canonical
         )
-        # DHCP option 15 is the network's DNS domain, not the host's name:
-        # keep it as evidence, never as an identity hostname.
-        if mapped_canonical == target_canonical and finding.method != "DHCP domain option":
+        if mapped_canonical == target_canonical:
             hostnames.add(finding.hostname)
         if involves_target:
             hostname_findings.append(
@@ -1345,10 +1208,12 @@ def analyze_hostdetails(
             name_value = str(getattr(nb_name, "name", "") or "").strip()
             if not name_value:
                 continue
+            if not nb_name.is_computer:
+                continue
             suffix_value = int(getattr(nb_name, "suffix", 0) or 0)
-            scope_value = str(getattr(nb_name, "scope", "UNKNOWN") or "UNKNOWN")
-            source_value = str(getattr(nb_name, "source", "NBNS") or "NBNS")
-            type_value = str(getattr(nb_name, "type_str", "") or "")
+            scope_value = "UNIQUE"
+            source_value = str(nb_name.known_by)
+            type_value = str(nb_name.meaning)
             hostnames.add(name_value)
             nb_name_counts[
                 (name_value, suffix_value, scope_value, source_value, type_value)
@@ -1361,10 +1226,8 @@ def analyze_hostdetails(
             source_value,
             type_value,
         ), count in nb_name_counts.items():
-            confidence = "high" if source_value.upper() == "NBSTAT" else "medium"
-            details = f"NetBIOS {source_value} name {name_value}<{suffix_value:02X}> ({scope_value})"
-            if type_value:
-                details = f"{details} type={type_value}"
+            confidence = "high" if source_value == "listed" else "medium"
+            details = f"NetBIOS name {name_value}<{suffix_value:02X}>, {source_value}" + (f": {type_value}" if type_value else "")
             hostname_findings.append(
                 {
                     "hostname": name_value,
@@ -1422,18 +1285,12 @@ def analyze_hostdetails(
         netbios_os = str(facts.get("os", "") or "")
         break
 
-    for query in timeline_summary.dns_queries:
-        dns_queries.append(
-            {
-                "ts": query.ts,
-                "name": query.name,
-                "qtype": query.qtype,
-                "src_ip": query.src_ip,
-                "dst_ip": query.dst_ip,
-                "protocol": query.protocol,
-                "dst_port": query.dst_port,
-            }
-        )
+    for query in dns_summary.queries:
+        if target_ip in (query["client"], query["server"]):
+            dns_queries.append({
+                "ts": query["ts"], "name": query["name"], "qtype": query["qtype"], "src_ip": query["client"], "dst_ip": query["server"],
+                "protocol": query["protocol"], "dst_port": query["server_port"], "rcode": query["rcode"],
+            })
 
     # User-Agent strings the host SENT are a high-value passive signal: they
     # reveal the OS/build, the browser/tooling, and often malware (custom or
@@ -1466,8 +1323,6 @@ def analyze_hostdetails(
                 "user_agent": user_agent,
                 "response_code": getattr(req, "response_code", None),
                 "response_name": str(getattr(req, "response_name", "") or ""),
-                "risk_level": str(getattr(req, "risk_level", "") or ""),
-                "risk_score": int(getattr(req, "risk_score", 0) or 0),
             }
         )
 
@@ -1507,7 +1362,7 @@ def analyze_hostdetails(
         if target_ip not in {src_ip, dst_ip}:
             continue
         add_file_transfer(
-            direction=file_direction(src_ip, dst_ip),
+            direction=file_direction(artifact),
             kind="artifact",
             protocol=str(getattr(artifact, "protocol", "-")),
             src_ip=src_ip,
@@ -1529,33 +1384,6 @@ def analyze_hostdetails(
             packet_index=getattr(artifact, "packet_index", None),
         )
 
-    for transfer in getattr(file_summary, "candidates", []) or []:
-        src_ip = str(getattr(transfer, "src_ip", "") or "")
-        dst_ip = str(getattr(transfer, "dst_ip", "") or "")
-        if target_ip not in {src_ip, dst_ip}:
-            continue
-        add_file_transfer(
-            direction=file_direction(src_ip, dst_ip),
-            kind="candidate",
-            protocol=str(getattr(transfer, "protocol", "-")),
-            src_ip=src_ip,
-            dst_ip=dst_ip,
-            src_port=getattr(transfer, "src_port", None),
-            dst_port=getattr(transfer, "dst_port", None),
-            filename="-",
-            size_bytes=None,
-            bytes_count=getattr(transfer, "bytes", None),
-            packets=getattr(transfer, "packets", None),
-            first_seen=getattr(transfer, "first_seen", None),
-            last_seen=getattr(transfer, "last_seen", None),
-            note=str(getattr(transfer, "note", "") or ""),
-            file_type="",
-            hostname=None,
-            content_type=None,
-            sha256=None,
-            md5=None,
-        )
-
     def _row_matches_port(row: dict[str, object], port: int | None) -> bool:
         if not isinstance(port, int) or port <= 0:
             return True
@@ -1564,14 +1392,12 @@ def analyze_hostdetails(
             if isinstance(value, int) and value == port:
                 return True
             if isinstance(value, str):
-                text = value.strip()
-                if text.isdigit() and int(text) == port:
+                if value.strip() == str(port):
                     return True
         ports_blob = str(row.get("ports", "") or "")
         if ports_blob:
             for token in ports_blob.split(","):
-                token = token.strip()
-                if token.isdigit() and int(token) == port:
+                if token.strip() == str(port):
                     return True
         return False
 
@@ -1686,7 +1512,7 @@ def analyze_hostdetails(
     identities = [
         ident
         for ident in getattr(enip_summary, "identities", None) or []
-        if (_canonical_ip(ident.src_ip) or ident.src_ip) == target_canonical
+        if (_canonical_ip(ident.src_ip) or ident.src_ip) == target_canonical and not ident.place
     ]
     if identities:
         label, _evidence = _enip_identity_text(identities[0])
@@ -1742,124 +1568,46 @@ def analyze_hostdetails(
     if host_first_seen is not None and host_last_seen is not None:
         host_duration_seconds = max(0.0, float(host_last_seen) - float(host_first_seen))
 
-    deterministic_checks: dict[str, list[str]] = {}
-    sequence_violations: list[str] = []
-    attack_path_steps: list[str] = []
-    peer_risk: Counter[str] = Counter()
-    evidence_anchors: list[dict[str, object]] = []
 
-    # --- Host-attributed detections + verdict -----------------------------
-    # The whole point of scoping a single host is "what did this host do / have
-    # done to it, and is it a threat?". Pull the cross-protocol threat detections
-    # and attribute the ones that reference this host, separating where the host
-    # is the ACTOR (source) from where it is the TARGET (victim).
+    # The findings of all reports that name this host at either end.
     if threats_summary is None:
-        threats_summary = _busy(
-            "Threat correlation", analyze_threats, path, show_status=False
-        )
-    errors.extend(getattr(threats_summary, "errors", []) or [])
-
-    actor_detections: list[dict[str, object]] = []
-    target_detections: list[dict[str, object]] = []
-    for det in getattr(threats_summary, "detections", []) or []:
-        if not isinstance(det, dict):
-            continue
-        role = _detection_role_for_host(det, target_ip)
-        if role is None:
-            continue
-        enriched = dict(det)
-        enriched["host_role"] = role
-        detections.append(enriched)
-        attack_categories[str(det.get("source", "threats") or "threats")] += 1
-        if role == "actor":
-            actor_detections.append(enriched)
-        elif role == "target":
-            target_detections.append(enriched)
-
-    # Peer risk: how many distinct public vs private peers this host talked to.
-    public_peers = sorted(
-        {peer for peer in peer_counts if _is_public_ip(str(peer))}
-    )
-    for peer in public_peers:
-        peer_risk[peer] = int(peer_counts.get(peer, 0) or 0)
+        threats_summary = _busy("Threats", analyze_threats, path, show_status=False)
+    errors.extend(threats_summary.errors)
+    for row in threats_summary.detections:
+        role = _role_in(row, target_ip)
+        if role:
+            detections.append({**row, "host_role": role})
 
     # User/identity evidence from NetBIOS logged-on-user (<03>) name records.
     if target_netbios_host is not None:
         for nb_name in getattr(target_netbios_host, "names", []) or []:
             if int(getattr(nb_name, "suffix", -1) or -1) == 0x03:
                 uname = str(getattr(nb_name, "name", "") or "").strip()
-                if uname:
+                if uname and uname.upper() != target_netbios_host.hostname.upper():
                     user_evidence.append(
                         {
                             "username": uname,
-                            "domain": str(getattr(nb_name, "scope", "") or ""),
+                            "domain": str(target_netbios_host.workgroup),
                             "full_name": "",
                             "method": "NetBIOS <03> logged-on user",
                             "location": target_ip,
                         }
                     )
 
-    # Kerberos client principal = the AD user logged on to this host (the most
-    # reliable identity source in a domain; this is how the "Windows user
-    # account name" answer is found). Attribute principals whose AS/TGS exchange
-    # involves the target IP.
-    _krb_user_realm: dict[str, str] = {}
-    _service_prefixes = (
-        "host",
-        "http",
-        "ldap",
-        "cifs",
-        "gc",
-        "krbtgt",
-        "rpcss",
-        "termsrv",
-        "dns",
-        "restrictedkrbhost",
-        "wsman",
-    )
-    for item in getattr(kerberos_summary, "principal_evidence", []) or []:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("kind", "")) != "CNameString":
-            continue
-        if target_ip not in (str(item.get("src_ip", "")), str(item.get("dst_ip", ""))):
-            continue
-        principal = str(item.get("principal", "") or "").strip()
-        if not principal:
-            continue
-        user_part, _, realm = principal.partition("@")
-        user_part = user_part.strip()
-        low = user_part.lower()
-        # Skip machine ($) / service-principal (SPN) names — those identify the
-        # host or a service, not the human user. A user sAMAccountName is not an
-        # FQDN, so reject names with >=2 dots or a service-class prefix.
-        if (
-            not user_part
-            or "$" in user_part
-            or "/" in user_part
-            or user_part.count(".") >= 2
-            or low.startswith(_service_prefixes)
-        ):
-            continue
-        _krb_user_realm[user_part] = realm
-    # Collapse the Kerberos trailing-digit extraction artifact (e.g.
-    # "momia.juanita0" alongside "momia.juanita") — drop the digit variant when
-    # the base name is also present.
-    for user_part in sorted(_krb_user_realm, key=len):
-        if (
-            user_part[-1:].isdigit()
-            and user_part[:-1] in _krb_user_realm
-        ):
-            continue
-        user_evidence.append(
-            {
-                "username": user_part,
-                "domain": _krb_user_realm[user_part],
-                "full_name": "",
-                "method": "Kerberos CNameString (logged-on AD user)",
-                "location": target_ip,
-            }
-        )
+    # Who got tickets of the domain on this host, or showed some to it: the
+    # KDC's answers name the account.
+    for account, client, server, _ts in kerberos_summary.accounts():
+        if target_ip in (client, server):
+            user_part, _at, realm = account.rpartition("@")
+            user_evidence.append(
+                {
+                    "username": user_part or account,
+                    "domain": realm,
+                    "full_name": "",
+                    "method": "Kerberos logon",
+                    "location": f"{client} -> {server} " + ("as client (account in use on host)" if client == target_ip else "as server (account authenticating to host)"),
+                }
+            )
 
     # Credential-borne identities: analyze_creds already extracts usernames from
     # HTTP Basic / form fields, NTLMSSP (binary + HTTP), FTP USER, SMTP/POP3/IMAP
@@ -1901,7 +1649,7 @@ def analyze_hostdetails(
                 "domain": domain.strip(),
                 "full_name": "",
                 "method": method,
-                "location": f"{src_ip}->{dst_ip} {seen_as}".strip(),
+                "location": f"{src_ip} -> {dst_ip} {seen_as}".strip(),
             }
         )
 
@@ -1922,67 +1670,6 @@ def analyze_hostdetails(
     user_evidence = _deduped_users
 
     # --- Host verdict -----------------------------------------------------
-    sev_counts: Counter[str] = Counter(
-        str(d.get("severity", "info") or "info").lower() for d in detections
-    )
-    host_verdict_score = 0
-    host_verdict_reasons = []
-    crit = int(sev_counts.get("critical", 0))
-    high = int(sev_counts.get("high", 0))
-    warn_ct = int(sev_counts.get("warning", 0)) + int(sev_counts.get("medium", 0))
-    if crit:
-        host_verdict_score += min(6, crit * 3)
-        host_verdict_reasons.append(f"{crit} critical detection(s) involving this host")
-    if high:
-        host_verdict_score += min(6, high * 2)
-        host_verdict_reasons.append(f"{high} high-severity detection(s)")
-    # Any medium/warning detection is a signal: the verdict may not read "no
-    # strong signal" under a MEDIUM headline that the same detection set.
-    if warn_ct:
-        host_verdict_score += 1 if warn_ct < 3 else 2
-        host_verdict_reasons.append(f"{warn_ct} medium/warning-level detection(s)")
-    if actor_detections:
-        actor_sev = [
-            str(d.get("severity", "info") or "info").lower() for d in actor_detections
-        ]
-        if any(s in {"critical", "high"} for s in actor_sev):
-            host_verdict_score += 2
-            host_verdict_reasons.append(
-                f"Host is the ACTOR/source in {len(actor_detections)} detection(s)"
-            )
-    if public_peers and (crit or high):
-        host_verdict_reasons.append(
-            f"Communicates with {len(public_peers)} public peer(s)"
-        )
-
-    if host_verdict_score >= 8 and actor_detections and (crit or high):
-        host_verdict = "LIKELY COMPROMISED / HOSTILE - high-confidence malicious activity attributed to this host"
-        host_confidence = "high"
-    elif host_verdict_score >= 8:
-        host_verdict = "HIGH RISK - this host is central to high-severity detections (verify actor vs victim)"
-        host_confidence = "high"
-    elif host_verdict_score >= 4:
-        host_verdict = "SUSPICIOUS - notable detections involve this host; corroborate before escalating"
-        host_confidence = "medium"
-    elif host_verdict_score >= 1:
-        host_verdict = "LOW SIGNAL - minor/uncorroborated detections involve this host"
-        host_confidence = "low"
-    else:
-        host_verdict = (
-            "NO STRONG SIGNAL - no threat detections attributed to this host"
-        )
-        host_confidence = "low"
-    if not host_verdict_reasons:
-        host_verdict_reasons.append("No host-attributed threat detections crossed threshold")
-
-    # Order detections most-severe first for triage.
-    detections.sort(
-        key=lambda d: _SEVERITY_WEIGHT.get(
-            str(d.get("severity", "info") or "info").lower(), 0
-        ),
-        reverse=True,
-    )
-
     # ---- Deep host-centric detail sections (best-effort, host-scoped) -------
     auth_events: list[dict[str, object]] = []
     try:
@@ -1991,7 +1678,6 @@ def analyze_hostdetails(
             d_ip = str(getattr(hit, "dst_ip", "") or "")
             if target_ip not in (s_ip, d_ip):
                 continue
-            secret = getattr(hit, "secret", None)
             auth_events.append(
                 {
                     "ts": getattr(hit, "ts", None),
@@ -2000,7 +1686,7 @@ def analyze_hostdetails(
                     "direction": "outbound" if s_ip == target_ip else "inbound",
                     "peer": d_ip if s_ip == target_ip else s_ip,
                     "username": str(getattr(hit, "username", "") or "-"),
-                    "secret_exposed": bool(secret),
+                    "secret_exposed": credential_material(hit) == "cleartext",
                     "evidence": str(getattr(hit, "evidence", "") or ""),
                 }
             )
@@ -2041,8 +1727,7 @@ def analyze_hostdetails(
     except Exception:
         pass
 
-    # Per-SNI client fingerprints from the TLS conversations this host opened
-    # (JA3/JA4 were always "-" when read from sni_to_clients, which has none).
+    # Per-SNI client fingerprints from the TLS conversations this host opened.
     tls_fingerprints: list[dict[str, object]] = []
     try:
         for row in tls_client_fingerprints(tls_summary, target_ip):
@@ -2050,12 +1735,6 @@ def analyze_hostdetails(
                 "sni": row["sni"], "count": row["count"], "servers": ", ".join(row["servers"][:3]),
                 "ja3": ", ".join(row["ja3"][:2]) or "-", "ja4": ", ".join(row["ja4"][:2]) or "-",
             })
-        if not tls_fingerprints:
-            for sni, clients in (getattr(tls_summary, "sni_to_clients", {}) or {}).items():
-                if target_ip in (clients or {}):
-                    tls_fingerprints.append({"sni": str(sni), "count": int(clients.get(target_ip, 0)),
-                                             "servers": "-", "ja3": "-", "ja4": "-"})
-            tls_fingerprints.sort(key=lambda r: -int(r.get("count", 0)))
     except Exception:
         pass
 
@@ -2070,7 +1749,6 @@ def analyze_hostdetails(
     peer_names = _safe(lambda: peer_name_map(list(peer_counts), ips_summary, tls_summary, target_ip), {})
     network = _safe(lambda: network_context(target_ip, mac_addresses, dns_queries, arp_summary, dhcp_summary,
                                             ips_summary, gateway_macs_fn=gateway_macs), {})
-    dns_lookups = _safe(lambda: dns_lookup_profile(dns_queries, target_ip), [])
     discovery = _safe(lambda: discovered_hosts(target_ip, arp_summary, conversations), {})
     ctf_summary = _safe(lambda: _busy("CTF flags", analyze_ctf, path, show_status=False), None)
     ctf_rows = _safe(lambda: ctf_findings(ctf_summary, target_ip), []) if ctf_summary is not None else []
@@ -2125,30 +1803,17 @@ def analyze_hostdetails(
         pass
 
     email_activity: list[dict[str, object]] = []
-    try:
-        e_clients = getattr(email_summary, "client_counts", {}) or {}
-        e_servers = getattr(email_summary, "server_counts", {}) or {}
-        if target_ip in e_clients or target_ip in e_servers:
-            role = "client (sender)" if target_ip in e_clients else "server"
-            for field_name, counter in (
-                ("From", getattr(email_summary, "from_counts", {}) or {}),
-                ("To", getattr(email_summary, "to_counts", {}) or {}),
-                ("Subject", getattr(email_summary, "subject_counts", {}) or {}),
-                ("Account", getattr(email_summary, "username_counts", {}) or {}),
-            ):
-                for value, cnt in list(
-                    counter.most_common(4) if hasattr(counter, "most_common") else list(counter.items())[:4]
-                ):
-                    if str(value).strip():
-                        email_activity.append(
-                            {"role": role, "field": field_name, "value": str(value), "count": int(cnt)}
-                        )
-            if getattr(email_summary, "password_counts", None):
-                email_activity.append(
-                    {"role": role, "field": "Password", "value": "EXPOSED", "count": 1}
-                )
-    except Exception:
-        pass
+    their_mail = [mail for mail in email_summary.messages if target_ip in (mail.client, mail.server)]
+    roles = {"client" if row.client == target_ip else "server" for row in email_summary.connections if target_ip in (row.client, row.server)}
+    if roles:
+        for field_name, values in (
+            ("From", [mail.sender or mail.envelope_from for mail in their_mail]),
+            ("To", [mail.to or address for mail in their_mail for address in mail.recipients[:1] or [""]]),
+            ("Subject", [mail.subject for mail in their_mail]),
+            ("Account", [row.account for row in email_summary.logons if target_ip in (row.client, row.server)]),
+        ):
+            email_activity += [{"role": " and ".join(sorted(roles)), "field": field_name, "value": value, "count": n}
+                               for value, n in Counter(value for value in values if value).most_common(4)]
 
     return HostDetailsSummary(
         path=path,
@@ -2168,7 +1833,7 @@ def analyze_hostdetails(
         last_seen=host_last_seen,
         duration_seconds=host_duration_seconds,
         mac_addresses=mac_addresses,
-        hostnames=sorted(hostnames),
+        hostnames=_distinct_names(hostnames),
         user_agents=[ua for ua, _ in host_user_agents.most_common(12)],
         hostname_findings=hostname_findings,
         user_evidence=user_evidence,
@@ -2180,18 +1845,8 @@ def analyze_hostdetails(
         port_counts=port_counts,
         conversations=conversations,
         services=services,
-        attack_categories=attack_categories,
         detections=detections,
         artifacts=artifacts[:200],
-        deterministic_checks=deterministic_checks,
-        sequence_violations=sequence_violations,
-        attack_path_steps=attack_path_steps,
-        peer_risk=peer_risk,
-        evidence_anchors=evidence_anchors,
-        host_verdict=host_verdict,
-        host_confidence=host_confidence,
-        host_verdict_score=host_verdict_score,
-        host_verdict_reasons=host_verdict_reasons,
         # Re-deduplicated: threat correlation and the context sections append
         # after dedup_errors was taken, and their errors were being dropped.
         errors=list(dict.fromkeys(dedup_errors + errors)),
@@ -2205,7 +1860,7 @@ def analyze_hostdetails(
         peer_intel=peer_intel,
         peer_names=peer_names,
         network=network,
-        dns_lookups=dns_lookups,
         discovery=discovery,
         ctf_findings=ctf_rows,
+        judgement=judge(threats_summary.detections, target_ip, next(iter(sorted(hostnames)), "")),
     )

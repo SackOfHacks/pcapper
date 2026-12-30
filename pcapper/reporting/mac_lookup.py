@@ -20,7 +20,7 @@ def _vendor(mac: str) -> str:
 def render_mac_lookup_summary(summary: MacLookupSummary) -> str:
     rep = st.Report("IP -> MAC", summary.path)
     inv = l2_inventory(list(summary.associations or []))
-    searched = f"{st.count(summary.total_packets)} packets searched"
+    searched = f"{st.plural(summary.total_packets, 'packet')} searched"
     query = summary.query_ip
 
     if query:
@@ -32,8 +32,7 @@ def render_mac_lookup_summary(summary: MacLookupSummary) -> str:
             rep.headline(False, st.caution(text + " claim it") if len(pairs) > 1 else text, searched)
         if not is_private_ip(query):
             rep.scope("a public address: its frames carry the next hop's MAC (the gateway), not the host's")
-        if summary.errors:
-            rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+        rep.errors(summary.errors)
         rep.section("MACs", st.table(
             ["MAC", "Manufacturer", "Seen as", "Frames", "ARP claims"],
             [[p.mac, _vendor(p.mac), ", ".join(p.methods), st.count(p.frames), st.count(p.arp_claims)] for p in pairs],
@@ -64,8 +63,7 @@ def render_mac_lookup_summary(summary: MacLookupSummary) -> str:
                                 "(proxy ARP, aliases or ARP poisoning)"))
     if scope:
         rep.scope(st.join(scope))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
+    rep.errors(summary.errors)
 
     rep.section("Hosts", st.table(
         ["IP", "MAC", "Manufacturer", "Seen as", "Frames"],

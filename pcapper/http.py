@@ -1,171 +1,85 @@
+"""HTTP/1 requests with the answers they got.
+
+The messages are read by :class:`pcapper.webrequests.WebReader`, the reader
+``--webrequests`` uses: a request sent again is one request, one spread over
+several segments is whole, and each has its own answer, so that an attack can
+be graded by what the server said to it.
+"""
+
 from __future__ import annotations
 
-from .utils import shannon_entropy as _shannon_entropy, packet_length
-
 import base64
-import ipaddress
+import binascii
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, OrderedDict, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
-from urllib.parse import urlparse
+from typing import Iterable, Iterator, Optional
+from urllib.parse import unquote, urlparse
 
-from .device_detection import append_device_fingerprints, device_fingerprints_from_text
 from .dns import vt_lookup_candidate
-from .lite import UNSUPPORTED, LitePacket
-from .skeptical import is_software_update_host
+from .file_types import disguise
+from .files import _safe_decompress
 from .lookups import api_request, read_json, vt_attributes
-from .pcap_cache import PcapMeta, iter_packets
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .vendor_hosts import is_vendor_domain, registered_domain, tunnel_finding, tunnel_service
 from .utils import (
+    limit_note,
     counter_inc,
-    decode_payload,
-    detect_file_type_bytes,
     env_int,
-    extract_packet_endpoints,
+    form_fields,
+    is_outside,
+    is_public_ip,
     memoize_analysis,
     network_egress_allowed,
-    safe_float,
-    set_add_cap,
-    setdict_add,
+    packet_length,
+    plural,
+    some,
+    text_of,
+    vt_api_key,
 )
-from .utils import vt_api_key
+from .web_attacks import asks_own_address, attacks_in, client_of, opens_shares, scanner_of
+from .webrequests import MAX_REQUEST_BODY, Response, WebReader, _Answer, _Connection, _Request
 
 try:
-    from scapy.layers.inet import IP, TCP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
+    from scapy.layers.inet import TCP  # type: ignore
 except Exception:  # pragma: no cover
-    IP = None  # type: ignore
     TCP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Raw = None  # type: ignore
 
-
-HTTP_METHODS = {
-    "GET",
-    "POST",
-    "PUT",
-    "DELETE",
-    "HEAD",
-    "OPTIONS",
-    "PATCH",
-    "TRACE",
-    "CONNECT",
-    # WebDAV (RFC 4918/3253/5323). The method-misuse detection below tests
-    # for PROPFIND, which could never fire while the verb was not parsed.
-    "PROPFIND",
-    "PROPPATCH",
-    "MKCOL",
-    "COPY",
-    "MOVE",
-    "LOCK",
-    "UNLOCK",
-    "REPORT",
-    "SEARCH",
-}
-# Cheap gate applied to the first bytes of a TCP payload before any decoding:
-# an HTTP request start line or a status line. Everything else in the capture
-# (TLS, SMB, RDP, ...) is skipped without being UTF-8 decoded and split.
-_HTTP_START_RE = re.compile(
-    rb"^(?:" + b"|".join(sorted(m.encode() for m in HTTP_METHODS)) + rb") \S"
-    rb"|^HTTP/\S+ \d"
-)
 _WINDOWS_NT_RE = re.compile(r"Windows NT (\d+\.\d+)")
-_URI_SPLIT_RE = re.compile(r"[/?&=]")
-_HAS_ALPHA_RE = re.compile(r"[A-Za-z]")
-_HAS_DIGIT_RE = re.compile(r"\d")
-_IPV4_LITERAL_RE = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
-_TOKEN_RE = re.compile(
-    r"(?i)(session|sessid|jsessionid|phpsessid|token|auth|sid)=([A-Za-z0-9._-]{6,})"
-)
+_WINDOWS = {
+    "5.0": "Windows 2000", "5.1": "Windows XP", "5.2": "Windows Server 2003", "6.0": "Windows Vista", "6.1": "Windows 7",
+    "6.2": "Windows 8", "6.3": "Windows 8.1", "10.0": "Windows 10 or 11",
+}
+_TOKEN_RE = re.compile(r"(?i)(session|sessid|jsessionid|phpsessid|token|auth|sid)=([A-Za-z0-9._-]{6,})")
+_SESSION_COOKIE_RE = re.compile(r"(?i)sess|sid$|token|auth|ticket|remember|jwt")
+_UNIQUE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{16,}")  # a value nobody else gets, not "s_cc=true; s_sq=;"
 _FILENAME_DISPOSITION_RE = re.compile(r"filename=\"?([^\";]+)", re.IGNORECASE)
 _EXTENSIONLESS_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,}")
+_IP_ALONE_RE = re.compile(r"\s*\"?(\d{1,3}(?:\.\d{1,3}){3})\"?\s*")
+_PASSWORD_FIELD_RE = re.compile(r"(?i)pass|pwd")
+_USER_FIELD_RE = re.compile(r"(?i)user|login|e?mail|^uname$|^log$|^account$|^name$")
+# A file that the web server would run if somebody asked for it.
+_SERVER_SCRIPT = r"\.(?:php\d?|phtml|jspx?|aspx?|ashx|asmx|cfm|war|cgi|pl)"
+_SCRIPT_UPLOAD_RE = re.compile(rf"filename=\"([^\"\r\n]{{1,200}}{_SERVER_SCRIPT}(?:[;.][^\"\r\n]{{0,20}})?)\"", re.IGNORECASE)
+_SCRIPT_NAME_RE = re.compile(rf"/([^/]+{_SERVER_SCRIPT})/?$", re.IGNORECASE)
+_WEB_PORTS = frozenset({"80", "443", "563", "8080", "8443"})
 # Bounded per-entity sample lists; see the DNS analyzer for the same pattern.
-_MAX_CHANNEL_TIMES = 512
 _MAX_POST_PAYLOADS = 2000
-SUSPICIOUS_UA = (
-    "sqlmap",
-    "nikto",
-    "nmap",
-    "acunetix",
-    "python-requests",
-    "curl",
-    "wget",
-    "masscan",
-)
-# Extensions worth surfacing as "suspicious file artifacts" when served over
-# HTTP. `.js` is deliberately excluded: JavaScript is ubiquitous in normal web
-# traffic (jquery, plugins, etc.) and flagging every script resource buries the
-# real executable/dropper downloads. Malicious script delivery still surfaces
-# via high-entropy URI, content-type mismatch, and the file-carving module.
-SUSPICIOUS_EXT = {
-    ".exe",
-    ".dll",
-    ".ps1",
-    ".vbs",
-    ".jar",
-    ".bat",
-    ".scr",
-    ".zip",
-    ".rar",
-}
-# Content types that are executable code. A download whose magic bytes resolve
-# to one of these while the filename/Content-Type claims a non-executable type
-# is the high-confidence "masquerading" case (e.g. an EXE served as image.gif).
-EXECUTABLE_FILE_TYPES = {"EXE/DLL", "ELF"}
-
-# Webshell / command-injection URI markers. Tokens are bounded by non-alnum so
-# "exec" doesn't fire on "/execute", "eval" on "/evaluation", "curl" on "curly",
-# etc. (the old `token in uri` substring test produced heavy false positives).
-SUSPICIOUS_URI_RE = re.compile(
-    r"(?<![a-z0-9])cmd=|(?<![a-z0-9])"
-    r"(?:exec|eval|powershell|whoami|wget|curl|nc -|/bin/sh|/bin/bash)"
-    r"(?![a-z0-9])|/(?:shell|webshell|c99|r57|wso|b374k)(?![a-z0-9])",
-    re.IGNORECASE,
-)
-SUSPICIOUS_UPLOAD_PATH_KEYWORDS = {
-    "upload",
-    "import",
-    "sync",
-    "backup",
-    "dump",
-    "export",
-    "submit",
-    "collect",
-    "exfil",
-    "archive",
-}
-WEB_SHELL_EXTS = {
-    ".php",
-    ".jsp",
-    ".jspx",
-    ".asp",
-    ".aspx",
-    ".ashx",
-    ".cfm",
-    ".pl",
-    ".cgi",
-}
-COMMON_AUTH_SCHEMES = {
-    "BASIC",
-    "BEARER",
-    "DIGEST",
-    "NEGOTIATE",
-    "NTLM",
-    "AWS4-HMAC-SHA256",
-}
+_MAX_PAGES = 5000
+_MAX_AGENTS = 50
+_MAX_COOKIES = 50000
+# Pages that are not there: a scan asks for many, a broken site for a few.
+_SCAN_PAGES = 20
+_GUESSES = 10
+_SPRAYED_USERS = 5
 
 MAX_HTTP_UNIQUE = env_int("PCAPPER_MAX_HTTP_UNIQUE", 50000, minimum=1)
 MAX_HTTP_CONVERSATIONS = env_int("PCAPPER_MAX_HTTP_CONVERSATIONS", 50000, minimum=1)
-MAX_HTTP_PENDING = env_int("PCAPPER_MAX_HTTP_PENDING", 200, minimum=1)
-MAX_HTTP_CHANNELS = env_int("PCAPPER_MAX_HTTP_CHANNELS", 10000, minimum=1)
-MIN_HTTP_DOWNLOAD_BYTES = env_int("PCAPPER_MIN_HTTP_DOWNLOAD_BYTES", 512, minimum=0)
-MAX_HTTP_DETECTION_EVIDENCE = env_int("PCAPPER_MAX_HTTP_DETECTION_EVIDENCE", 12, minimum=1)
 MAX_VT_CACHE = env_int("PCAPPER_VT_CACHE_SIZE", 2048, minimum=1)
 MAX_VT_LOOKUPS = env_int("PCAPPER_VT_MAX_LOOKUPS", 500, minimum=1)
 VT_TIMEOUT = float(env_int("PCAPPER_VT_TIMEOUT", 8, minimum=1))
@@ -174,17 +88,46 @@ VT_BUDGET_SECONDS = float(env_int("PCAPPER_VT_BUDGET_SECONDS", 120, minimum=1))
 _VT_CACHE: "OrderedDict[str, dict[str, object]]" = OrderedDict()
 
 
-@dataclass(frozen=True)
+@dataclass
 class HttpConversation:
+    """What one client asked of one server; the bytes are those of the
+    connections that carried it, headers and bodies."""
+
     client_ip: str
     server_ip: str
-    requests: int
-    responses: int
-    bytes: int
-    methods: Counter[str]
-    statuses: Counter[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
+    requests: int = 0
+    responses: int = 0
+    sent_bytes: int = 0
+    received_bytes: int = 0
+    methods: Counter[str] = field(default_factory=Counter)
+    statuses: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class HttpHost:
+    """A web host: the name requests put in their Host header, or the address
+    of a server that was asked without one."""
+
+    host: str
+    requests: int = 0
+    addresses: Counter[str] = field(default_factory=Counter)
+    clients: Counter[str] = field(default_factory=Counter)
+    methods: Counter[str] = field(default_factory=Counter)
+    statuses: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
+class HttpAgent:
+    """A User-Agent, who sent it and which hosts it was sent to."""
+
+    user_agent: str
+    requests: int = 0
+    clients: Counter[str] = field(default_factory=Counter)
+    hosts: Counter[str] = field(default_factory=Counter)
 
 
 @dataclass(frozen=True)
@@ -198,31 +141,22 @@ class HttpSummary:
     unique_servers: int
     method_counts: Counter[str]
     status_counts: Counter[str]
+    version_counts: Counter[str]
+    hosts: list[HttpHost]
     host_counts: Counter[str]
     host_ip_counts: dict[str, Counter[str]]
     url_counts: Counter[str]
     referrer_counts: Counter[str]
     referrer_request_host_counts: dict[str, Counter[str]]
-    referrer_host_counts: Counter[str]
-    referrer_scheme_counts: Counter[str]
-    referrer_path_counts: Counter[str]
-    referrer_token_counts: Counter[str]
-    referrer_ip_hosts: Counter[str]
-    referrer_present: int
-    referrer_missing: int
-    referrer_cross_host: int
-    referrer_https_to_http: int
+    agents: list[HttpAgent]
     user_agents: Counter[str]
     server_headers: Counter[str]
-    device_fingerprints: Counter[str]
     content_types: Counter[str]
     file_artifacts: Counter[str]
     session_tokens: Counter[str]
     client_counts: Counter[str]
     server_counts: Counter[str]
-    client_host_counts: dict[str, Counter[str]]
     server_host_counts: dict[str, Counter[str]]
-    version_counts: Counter[str]
     post_payloads: list[dict[str, object]]
     downloads: list[dict[str, object]]
     conversations: list[HttpConversation]
@@ -233,90 +167,23 @@ class HttpSummary:
     duration_seconds: Optional[float]
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "path": str(self.path),
-            "total_packets": self.total_packets,
-            "total_bytes": self.total_bytes,
-            "total_requests": self.total_requests,
-            "total_responses": self.total_responses,
-            "unique_clients": self.unique_clients,
-            "unique_servers": self.unique_servers,
-            "method_counts": dict(self.method_counts),
-            "status_counts": dict(self.status_counts),
-            "host_counts": dict(self.host_counts),
-            "host_ip_counts": {
-                host: dict(ips) for host, ips in self.host_ip_counts.items()
-            },
-            "url_counts": dict(self.url_counts),
-            "referrer_counts": dict(self.referrer_counts),
-            "referrer_request_host_counts": {
-                ref: dict(hosts)
-                for ref, hosts in self.referrer_request_host_counts.items()
-            },
-            "referrer_host_counts": dict(self.referrer_host_counts),
-            "referrer_scheme_counts": dict(self.referrer_scheme_counts),
-            "referrer_path_counts": dict(self.referrer_path_counts),
-            "referrer_token_counts": dict(self.referrer_token_counts),
-            "referrer_ip_hosts": dict(self.referrer_ip_hosts),
-            "referrer_present": self.referrer_present,
-            "referrer_missing": self.referrer_missing,
-            "referrer_cross_host": self.referrer_cross_host,
-            "referrer_https_to_http": self.referrer_https_to_http,
-            "user_agents": dict(self.user_agents),
-            "server_headers": dict(self.server_headers),
-            "device_fingerprints": dict(self.device_fingerprints),
-            "content_types": dict(self.content_types),
-            "file_artifacts": dict(self.file_artifacts),
-            "session_tokens": dict(self.session_tokens),
-            "client_counts": dict(self.client_counts),
-            "server_counts": dict(self.server_counts),
-            "client_host_counts": {
-                ip: dict(hosts) for ip, hosts in self.client_host_counts.items()
-            },
-            "server_host_counts": {
-                ip: dict(hosts) for ip, hosts in self.server_host_counts.items()
-            },
-            "version_counts": dict(self.version_counts),
-            "post_payloads": list(self.post_payloads),
-            "downloads": list(self.downloads),
-            "conversations": [
-                {
-                    "client_ip": conv.client_ip,
-                    "server_ip": conv.server_ip,
-                    "requests": conv.requests,
-                    "responses": conv.responses,
-                    "bytes": conv.bytes,
-                    "methods": dict(conv.methods),
-                    "statuses": dict(conv.statuses),
-                    "first_seen": conv.first_seen,
-                    "last_seen": conv.last_seen,
-                }
-                for conv in self.conversations
-            ],
-            "detections": list(self.detections),
-            "errors": list(self.errors),
-            "first_seen": self.first_seen,
-            "last_seen": self.last_seen,
-            "duration_seconds": self.duration_seconds,
-        }
+        def plain(value: object) -> object:
+            if isinstance(value, dict):
+                return {key: plain(item) for key, item in value.items()}
+            return [plain(item) for item in value] if isinstance(value, list) else value
 
-
-def _parse_headers(lines: list[str]) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    for line in lines:
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        headers[key.strip().lower()] = value.strip()
-    return headers
+        rows = ("hosts", "agents", "conversations")
+        out = {name: plain(value) for name, value in vars(self).items() if name not in rows}
+        out.update({name: [{key: plain(value) for key, value in vars(row).items()} for row in getattr(self, name)] for name in rows})
+        out["path"] = str(self.path)
+        return out
 
 
 def _extract_url(host: str, uri: str) -> str:
-    if uri.startswith("http://") or uri.startswith("https://"):
+    """The URL of a request: absolute as a proxy is asked, "OPTIONS *", or a path."""
+    if uri.startswith(("http://", "https://")):
         return uri
-    if host:
-        return f"http://{host}{uri}"
-    return uri
+    return f"http://{host}" + (uri if uri.startswith("/") else "" if uri == "*" else f"/{uri}")
 
 
 def _safe_urlparse(url: str):
@@ -335,26 +202,8 @@ def _normalize_host(host: str) -> str:
     return parsed.hostname or value.split(":", 1)[0]
 
 
-def _parse_referrer(referrer: str) -> tuple[str, str, str]:
-    ref = referrer.strip()
-    if not ref or ref == "-":
-        return "", "", ""
-    parsed = _safe_urlparse(ref)
-    if not parsed.scheme and not parsed.netloc and ref.startswith("/"):
-        return "", "", ref
-    if not parsed.scheme and not parsed.netloc:
-        parsed = _safe_urlparse(f"http://{ref}")
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    return scheme, host, path
-
-
 def _extract_filename(headers: dict[str, str], uri: str) -> Optional[str]:
-    content_disp = headers.get("content-disposition", "")
-    match = _FILENAME_DISPOSITION_RE.search(content_disp)
+    match = _FILENAME_DISPOSITION_RE.search(headers.get("content-disposition", ""))
     if match:
         return match.group(1)
     if "/" in uri:
@@ -368,84 +217,8 @@ def _extract_filename(headers: dict[str, str], uri: str) -> Optional[str]:
     return None
 
 
-def _expected_type_from_filename(
-    filename: str | None,
-    content_type: str | None,
-) -> Optional[str]:
-    ext = ""
-    if filename and "." in filename:
-        ext = "." + filename.lower().rsplit(".", 1)[-1]
-    if ext in {".exe", ".dll", ".sys", ".scr"}:
-        return "EXE/DLL"
-    if ext in {".zip", ".rar", ".7z", ".iso", ".img"}:
-        return "ZIP/Office"
-    if ext == ".pdf":
-        return "PDF"
-    if ext == ".png":
-        return "PNG"
-    if ext in {".jpg", ".jpeg"}:
-        return "JPG"
-    if ext == ".gif":
-        return "GIF"
-
-    ctype = (content_type or "").lower()
-    if "pdf" in ctype:
-        return "PDF"
-    if "zip" in ctype:
-        return "ZIP/Office"
-    if "msword" in ctype or "word" in ctype:
-        return "DOC"
-    if "excel" in ctype:
-        return "XLS"
-    if "powerpoint" in ctype:
-        return "PPT"
-    if "png" in ctype:
-        return "PNG"
-    if "jpeg" in ctype or "jpg" in ctype:
-        return "JPG"
-    if "gif" in ctype:
-        return "GIF"
-    return None
-
-
 def _extract_tokens(text: str) -> list[str]:
     return [match.group(0) for match in _TOKEN_RE.finditer(text)]
-
-
-def _token_fingerprint(token: str) -> str:
-    # Token redaction intentionally disabled: session/auth tokens are shown in
-    # full by default (this is a forensic tool). The value is still used as the
-    # grouping key for replay/reuse detection, so behavior is unchanged.
-    return token
-
-
-def _median(values: list[float]) -> float:
-    if not values:
-        return 0.0
-    sorted_vals = sorted(values)
-    mid = len(sorted_vals) // 2
-    if len(sorted_vals) % 2 == 0:
-        return (sorted_vals[mid - 1] + sorted_vals[mid]) / 2.0
-    return sorted_vals[mid]
-
-
-def _mad(values: list[float], center: float) -> float:
-    if not values:
-        return 0.0
-    return _median([abs(v - center) for v in values])
-
-
-def _parse_content_length(headers: dict[str, str]) -> Optional[int]:
-    value = headers.get("content-length", "")
-    if not value:
-        return None
-    try:
-        length = int(value.strip())
-    except Exception:
-        return None
-    if length < 0:
-        return None
-    return length
 
 
 def _vt_url_id(url: str) -> str:
@@ -571,12 +344,12 @@ def _vt_lookup_targets(
     withheld = len(targets) - len(allowed)
     if withheld:
         errors.append(
-            f"VT: {withheld} internal/non-public target(s) withheld from lookup "
+            f"VT: {plural(withheld, 'internal/non-public target')} withheld from lookup "
             "(local TLDs, IP-literal and single-label hosts are never sent)."
         )
     if len(allowed) > max_lookups:
         errors.append(
-            f"VT lookups capped at {max_lookups} targets (set PCAPPER_VT_MAX_LOOKUPS to raise)."
+            f"VT lookups capped at {plural(max_lookups, 'target')} (set PCAPPER_VT_MAX_LOOKUPS to raise)."
         )
         allowed = allowed[:max_lookups]
 
@@ -610,26 +383,520 @@ def _vt_lookup_targets(
     return results, errors
 
 
-def _append_evidence(bucket: list[dict[str, object]], item: dict[str, object]) -> None:
-    if len(bucket) >= MAX_HTTP_DETECTION_EVIDENCE:
+class _Quote:
+    """A request as a finding quotes it."""
+
+    __slots__ = ("packet", "ts", "method", "host", "uri", "code", "server")
+
+    def __init__(self, packet: int, ts: Optional[float], method: str, host: str, uri: str, code: Optional[int], server: str) -> None:
+        self.packet, self.ts, self.method, self.host, self.uri, self.code, self.server = packet, ts, method, host, uri, code, server
+
+    def __str__(self) -> str:
+        uri = self.uri if len(self.uri) <= 90 else self.uri[:89] + "…"
+        target = uri if "://" in uri[:9] or self.method == "CONNECT" else f"{self.host}{uri}"
+        return f"packet {self.packet:,}: {self.method} {target}, {f'answered {self.code}' if self.code else 'no answer seen'}"
+
+    @property
+    def accepted(self) -> bool:
+        return self.code is not None and 200 <= self.code < 300
+
+
+class _Kind:
+    """The requests of one kind that one client sent to one server."""
+
+    __slots__ = ("codes", "first", "worked")
+
+    def __init__(self) -> None:
+        self.codes: Counter[Optional[int]] = Counter()
+        self.first: list[tuple[_Quote, str]] = []
+        self.worked: Optional[tuple[_Quote, str]] = None
+
+    def note(self, quote: _Quote, text: str) -> None:
+        entry = (quote, text)
+        self.codes[quote.code] += 1
+        if len(self.first) < 4:
+            self.first.append(entry)
+        if self.worked is None and quote.accepted:
+            self.worked = entry
+
+    @property
+    def count(self) -> int:
+        return sum(self.codes.values())
+
+    @property
+    def shown(self) -> list[tuple[_Quote, str]]:
+        """What to quote: a request the server went along with before others."""
+        return ([self.worked] if self.worked else []) + [entry for entry in self.first if entry is not self.worked]
+
+
+def _outcome(codes: Counter[Optional[int]]) -> str:
+    said = [f"{n:,} answered {code}" for code, n in codes.most_common(4) if code is not None]
+    return ", ".join(said + ([f"{codes[None]:,} without an answer in the capture"] if codes[None] else []))
+
+
+def _ending(kinds: Iterable[_Kind]) -> str:
+    """What to add to a title when the server did not go along."""
+    kinds = list(kinds)
+    if any(kind.worked for kind in kinds):
+        return ""
+    return ", refused" if any(code for kind in kinds for code in kind.codes) else ", no answer seen"
+
+
+class _Logons:
+    """Logons of one client: HTTP's own at one server, or those at one form."""
+
+    __slots__ = ("tries", "refused", "users", "secrets", "ways", "first", "known", "won")
+
+    def __init__(self) -> None:
+        self.tries = self.refused = 0
+        self.users: Counter[str] = Counter()  # of refused logons, or of all at a form
+        self.secrets: set[int] = set()
+        self.ways: dict[str, list[object]] = {}  # how a form answered -> count, first logon, its user
+        self.first: list[_Quote] = []
+        self.known: set[tuple[str, int]] = set()
+        self.won: Optional[tuple[str, _Quote]] = None  # accepted after refusals
+
+    def note(self, user: str, secret: str, quote: _Quote) -> None:
+        self.tries += 1
+        key = (user, hash(secret))
+        if quote.code in (401, 407):
+            self.refused += 1
+            counter_inc(self.users, user)
+            if len(self.secrets) < _MAX_PAGES:
+                self.secrets.add(key[1])
+            if len(self.first) < 3:
+                self.first.append(quote)
+        elif quote.code is not None:
+            if self.refused and self.won is None and key not in self.known:
+                self.won = (user, quote)
+            if len(self.known) < _MAX_PAGES:
+                self.known.add(key)
+
+    def note_form(self, user: str, secret: str, how: str, quote: _Quote) -> None:
+        self.tries += 1
+        counter_inc(self.users, user)
+        if len(self.secrets) < _MAX_PAGES:
+            self.secrets.add(hash((user, secret)))
+        if len(self.first) < 2:
+            self.first.append(quote)
+        if how in self.ways or len(self.ways) < 50:
+            way = self.ways.setdefault(how, [0, quote, user])
+            way[0] = int(way[0]) + 1  # type: ignore[call-overload]
+
+
+class _Asked:
+    """What one client asked of one server, as far as a finding needs it."""
+
+    __slots__ = ("requests", "host", "pages", "missing", "first_missing", "attacks", "proof", "scanners", "logons", "forms", "uploads", "scripts",
+                 "ordered")
+
+    def __init__(self, host: str) -> None:
+        self.requests = 0
+        self.host = host
+        self.pages: set[str] = set()
+        self.missing: set[str] = set()
+        self.first_missing: Optional[_Quote] = None
+        self.attacks: dict[str, _Kind] = defaultdict(_Kind)
+        self.proof = ""
+        self.scanners: dict[str, _Quote] = {}
+        self.logons = _Logons()
+        self.forms: dict[str, _Logons] = {}
+        self.uploads = _Kind()
+        self.scripts: set[str] = set()  # names of uploaded scripts
+        self.ordered: dict[str, tuple[int, _Quote]] = {}  # sites asked for over a connection that the "server" opened, and the port it called
+
+
+def _finding(severity: str, summary: str, details: str, *, kind: str, src: str, dst: str = "", quotes: Iterable[_Quote] = (),
+             attack: str = "", **extra: object) -> dict[str, object]:
+    quotes = list(quotes)
+    item: dict[str, object] = {"severity": severity, "summary": summary, "details": details, "type": kind, "src": src, **extra}
+    if dst:
+        item["dst"] = dst
+    if quotes:
+        item["ts"] = min((quote.ts for quote in quotes if quote.ts is not None), default=None)
+        item["evidence"] = [str(quote) for quote in quotes[:8]]
+    if attack and severity not in ("info", "low"):
+        item["attack"] = attack
+    return item
+
+
+# They turn on whoever reads the page or on another server, not on this one.
+_INDIRECT = frozenset({"Cross-site scripting", "Request forgery (SSRF)"})
+
+
+def _attack_findings(client: str, server: str, asked: _Asked) -> Iterator[dict[str, object]]:
+    attacks = dict(asked.attacks)
+    tool = f"; sent by {next(iter(asked.scanners))}" if asked.scanners else ""
+    commands = attacks.pop("Web shell command", None)
+    if commands:
+        ending = _ending([commands])
+        yield _finding(
+            "warning" if ending else "high", f"Command sent to a web shell{ending}",
+            f"{', '.join(dict.fromkeys(text for _quote, text in commands.shown[:3]))} to {asked.host}: {_outcome(commands.codes)}{tool}",
+            kind="web_shell", src=client, dst=server, quotes=[quote for quote, _text in commands.shown], attack="T1505.003",
+            count=commands.count)
+    if not attacks:
         return
-    bucket.append(item)
+    direct = [what for what in attacks if what not in _INDIRECT]
+    ranked = sorted(attacks, key=lambda what: (what in _INDIRECT, not attacks[what].worked, -attacks[what].count))
+    if any(attacks[what].worked for what in direct):
+        severity = "high"
+    else:
+        severity = "warning" if direct or any(kind.worked for kind in attacks.values()) else "low"
+    title = f"{ranked[0]} in a web request" if len(ranked) == 1 else "Several kinds of web attack on one server"
+    quote, text = attacks[ranked[0]].shown[0]
+    if len(ranked) == 1:
+        told = f"{asked.proof}{text!r} in {quote}"
+        if attacks[ranked[0]].count > 1:
+            told += f"; {plural(attacks[ranked[0]].count, 'request')}, {_outcome(attacks[ranked[0]].codes)}"
+    else:
+        kinds = ", ".join(f"{what} ({attacks[what].count:,})" for what in ranked)
+        told = f"{asked.proof}{kinds}, such as {text!r} in {quote}"
+    yield _finding(
+        severity, title + _ending(attacks.values()), told + tool, kind="web_attack", src=client, dst=server,
+        quotes=[quote for what in ranked for quote, _text in attacks[what].shown[:3]],
+        attack="T1190" if is_public_ip(client) or is_public_ip(server) else "T1210", count=sum(kind.count for kind in attacks.values()))
 
 
-def _summarize_evidence(
-    evidence: list[dict[str, object]],
-) -> tuple[Counter[str], list[int]]:
-    ip_counts: Counter[str] = Counter()
-    packets: list[int] = []
-    for item in evidence:
-        for key in ("src", "dst", "client", "server", "ip"):
-            value = item.get(key)
-            if value:
-                ip_counts[str(value)] += 1
-        pkt = item.get("packet")
-        if isinstance(pkt, int):
-            packets.append(pkt)
-    return ip_counts, packets
+def _scan_findings(client: str, server: str, asked: _Asked) -> Iterator[dict[str, object]]:
+    if asked.attacks:
+        return  # the same probing, told with its worst part
+    more = "+" if len(asked.pages) >= _MAX_PAGES else ""
+    pages = (f"{plural(asked.requests, 'request')} for {len(asked.pages):,}{more} {'page' if len(asked.pages) == 1 else 'pages'}, "
+             f"{len(asked.missing) or 'none'} of them missing")
+    if asked.scanners:
+        # The internet asks every public server for its front page all day.
+        passing = is_public_ip(client) and len(asked.pages) < _SCAN_PAGES
+        yield _finding("low" if passing else "warning", f"Web server probed with {next(iter(asked.scanners))}",
+                       f"{pages}; {next(iter(asked.scanners.values()))}", kind="web_scan", src=client, dst=server,
+                       quotes=asked.scanners.values(), attack="T1595.002")
+    elif len(asked.missing) >= _SCAN_PAGES and 2 * len(asked.missing) >= len(asked.pages) and asked.first_missing:
+        yield _finding("warning", "Web server searched for pages", f"{pages}, such as {', '.join(sorted(asked.missing)[:4])}",
+                       kind="web_scan", src=client, dst=server, quotes=[asked.first_missing], attack="T1595.003")
+
+
+def _accounts(users: Counter[str]) -> str:
+    return ", ".join(user or "(no name)" for user, _n in users.most_common(5)) + (" …" if len(users) > 5 else "")
+
+
+def _logon_findings(client: str, server: str, asked: _Asked) -> Iterator[dict[str, object]]:
+    """Refused logons on the scale of the other protocols: five accounts is
+    spraying, ten passwords for one is guessing, fewer is a typo."""
+    own = asked.logons
+    if own.refused:
+        text = f"{plural(own.refused, 'refused logon')} to {asked.host} as {_accounts(own.users)}"
+        spray = len(own.users) >= _SPRAYED_USERS
+        quotes = own.first + ([own.won[1]] if own.won else [])
+        if spray or len(own.secrets) >= _GUESSES:
+            title = "HTTP password spraying" if spray else "HTTP password guessing"
+            if own.won:
+                title += ", one accepted"
+                text += f"; then accepted as {own.won[0]} (packet {own.won[1].packet:,})"
+            yield _finding("critical" if own.won else "high", title, text, kind="logon", src=client, dst=server, quotes=quotes,
+                           attack="T1110.003" if spray else "T1110.001", count=own.refused)
+        elif not own.won:
+            yield _finding("low", "HTTP logon refused", text, kind="logon", src=client, dst=server, quotes=quotes, count=own.refused)
+    for page, tries in asked.forms.items():
+        if len(tries.secrets) < _GUESSES:
+            continue
+        spray = len(tries.users) >= _SPRAYED_USERS
+        text = f"{plural(tries.tries, 'logon')} at {asked.host}{page} as {_accounts(tries.users)}"
+        ways = sorted(tries.ways.items(), key=lambda way: -int(way[1][0]))  # type: ignore[call-overload]
+        quotes = list(tries.first)
+        if len(ways) == 2 and int(ways[1][1][0]) <= max(1, tries.tries // 10):  # type: ignore[call-overload]
+            how, (_n, quote, user) = ways[1]
+            text += f"; {user or 'one'} was answered {how} (packet {quote.packet:,}), the others {ways[0][0]}"  # type: ignore[attr-defined]
+            quotes.append(quote)  # type: ignore[arg-type]
+        yield _finding("high", "Web form password spraying" if spray else "Web form password guessing", text, kind="logon", src=client,
+                       dst=server, quotes=quotes, attack="T1110.003" if spray else "T1110.001", count=tries.tries)
+
+
+def _upload_findings(client: str, server: str, asked: _Asked, pages: Counter[tuple[str, str]]) -> Iterator[dict[str, object]]:
+    if not asked.scripts:
+        return
+    refused = all(code is None or code >= 400 for code in asked.uploads.codes)
+    ending = "" if not refused else ", refused" if any(asked.uploads.codes) else ", no answer seen"
+    called = sum(n for (host, page), n in pages.items() if host == server and page in asked.scripts)
+    yield _finding(
+        "warning" if ending else "high", f"Server-side script uploaded to a web server{ending}",
+        f"{', '.join(sorted(asked.scripts)[:4])} to {asked.host}: {_outcome(asked.uploads.codes)}"
+        + (f"; asked for {plural(called, 'time')}" if called else ""),
+        kind="web_shell", src=client, dst=server, quotes=[quote for quote, _text in asked.uploads.shown], attack="T1505.003")
+
+
+class _Browser:
+    """What a client's requests say about the program that sent them."""
+
+    __slots__ = ("versions", "typed", "system", "bare", "clients", "lookups")
+
+    def __init__(self) -> None:
+        self.versions: dict[str, dict[str, _Quote]] = {}  # Windows version -> host -> request
+        self.typed: Counter[str] = Counter()  # Windows version -> requests with a language, as a browser sends them
+        self.system = ""  # the version that Windows itself names when it checks a certificate
+        self.bare: dict[str, _Quote] = {}  # hosts asked as a browser without a browser's headers
+        self.clients: dict[str, dict[str, _Quote]] = {}  # command-line client -> host -> request
+        self.lookups: dict[str, tuple[_Quote, bool]] = {}  # services asked for the own address, by a browser or not
+
+    def forget(self, sites: set[str]) -> None:
+        """Leave out what the host asked for somebody else, as a proxy."""
+        for hosts in (*self.versions.values(), self.bare, *self.clients.values(), self.lookups):
+            for site in sites & hosts.keys():
+                del hosts[site]  # type: ignore[attr-defined]
+        self.versions = {version: hosts for version, hosts in self.versions.items() if hosts}
+        self.clients = {program: hosts for program, hosts in self.clients.items() if hosts}
+
+    def own(self) -> tuple[str, str]:
+        """The host's own Windows version, and how it is known."""
+        if self.system:
+            return self.system, f"runs {_windows(self.system)}, as its certificate checks say"
+        version = max(self.versions, key=lambda name: (self.typed[name], len(self.versions[name])), default="")
+        return version, f"{_windows(version)} to {plural(len(self.versions.get(version, ())), 'other host')}"
+
+
+def _windows(version: str) -> str:
+    return _WINDOWS.get(version, f"Windows NT {version}")
+
+
+# An old program is told by Windows 8.1 and later that it runs on Windows 8.
+_SAME_WINDOWS = ({"6.2", "6.3"}, {"6.2", "10.0"})
+_CRYPTO_API_RE = re.compile(r"Microsoft-CryptoAPI/(\d+\.\d+)(?:\.(\d+))?")
+_CRYPTO_API_BUILDS = {"2195": "5.0", "2600": "5.1", "3790": "5.2"}  # Windows 2000, XP and 2003 say 5.131.<build>
+
+
+def _named(hosts: Iterable[str], limit: int = 5) -> str:
+    listed = list(hosts)
+    return ", ".join(listed[:limit]) + (f" and {plural(len(listed) - limit, 'other host')}" if len(listed) > limit else "")
+
+
+def _proxy_findings(client: str, server: str, asked: _Asked, hosts: dict[str, HttpHost]) -> Iterator[dict[str, object]]:
+    """An infected host as the way out for others (Bunitu and its like): it
+    calls somebody outside, gets web requests back over that connection and
+    makes them itself."""
+    sites = {site: quote for site, (_port, quote) in asked.ordered.items() if site in hosts and server in hosts[site].clients}
+    if not sites:
+        return
+    port = next(iter(asked.ordered.values()))[0]
+    went_to = {site: [address for address in hosts[site].addresses if address != server] for site in sites}
+    inner = [site for site, addresses in went_to.items() if any(not is_outside(address, server) for address in addresses)]
+    yield {**_finding(
+        "high", "Reverse HTTP proxy", f"called {client}:{port} and serves as its proxy; {plural(asked.requests, 'request')}: {_named(sites, 3)}"
+        + (f"; of this network: {_named(inner, 3)}" if inner else ""), kind="proxy", src=server, dst=client, quotes=sites.values(), attack="T1090"),
+        "evidence": [f"{quote}; {server} asked {some(went_to[site], 2) or 'it'} for the site itself" for site, quote in list(sites.items())[:8]]}
+
+
+_SHARE = "WebDAV"
+
+
+def _program_findings(client: str, seen: _Browser) -> Iterator[dict[str, object]]:
+    said: list[str] = []
+    quotes: dict[str, _Quote] = {}
+    own, known_by = seen.own()
+    for version, hosts in seen.versions.items():
+        if version == own or {version, own} in _SAME_WINDOWS:
+            continue
+        said.append(f"names {_windows(version)} to {_named(hosts)}, but {known_by}")
+        quotes.update(hosts)
+    bare = [host for host in seen.bare if host not in quotes]
+    if bare:
+        said.append(f"claims to be a browser to {_named(bare)} without the Accept headers that every browser sends")
+        quotes.update({host: seen.bare[host] for host in bare})
+    if said:
+        first = min(quotes.values(), key=lambda quote: quote.packet)
+        yield _finding(
+            "warning", "Program poses as a browser", f"{client} {'; it '.join(said)}", kind="user_agent", src=client,
+            dst=first.server, quotes=sorted(quotes.values(), key=lambda quote: quote.packet), attack="T1071.001",
+            top_destinations=[(server, 1) for server in dict.fromkeys(quote.server for quote in quotes.values())][:5])
+    if _SHARE in seen.clients:
+        first = next(iter(seen.clients[_SHARE].values()))
+        yield _finding("warning", "Share on a public web server opened", f"Windows asked {_named(seen.clients[_SHARE])} as for a file share, by WebDAV: "
+                       f"what opens a path like \\\\{first.host}\\… or a shortcut to it does so; {first}",
+                       kind="user_agent", src=client, dst=first.server, quotes=seen.clients[_SHARE].values(), attack="T1105")
+    techniques = {"PowerShell": "T1059.001", "certutil": "T1105", "BITS": "T1197"}
+    for program, hosts in seen.clients.items():
+        if program in techniques:
+            first = next(iter(hosts.values()))
+            # Many updaters fetch with BITS: from a named host that is routine.
+            routine = program == "BITS" and not any(is_public_ip(_normalize_host(host)) for host in hosts)
+            yield _finding("low" if routine else "warning", f"{program} fetched from a public host", f"{program} asked {_named(hosts)}; {first}",
+                           kind="user_agent", src=client, dst=first.server, quotes=hosts.values(), attack=techniques[program])
+    for by_browser in (False, True):
+        asked = [quote for quote, browser in seen.lookups.values() if browser == by_browser]
+        if asked:
+            yield _finding(
+                "info" if by_browser else "warning", "Host asks a web service for its public address",
+                f"{'a browser' if by_browser else 'a program'} on {client} asked {_named(dict.fromkeys(q.host for q in asked))}",
+                kind="own_address", src=client, dst=asked[0].server, quotes=asked, attack="T1016")
+
+
+def _cookie_findings(
+    cookies: dict[tuple[str, str], dict[str, tuple[str, _Quote]]], pairs: Iterable[tuple[str, str]], names: dict[str, set[str]],
+) -> Iterator[dict[str, object]]:
+    """One session cookie sent by two hosts: the session was taken over, unless
+    one of them passes the other's requests on (a proxy, an address
+    translation), or they are one computer that got another address."""
+    talked = set(pairs)
+    shared: dict[tuple[str, str, str], list[tuple[str, _Quote, _Quote, str]]] = {}
+    for (host, cookie), senders in cookies.items():
+        ordered = sorted(senders.items(), key=lambda item: item[1][1].packet)
+        for index, (second, (server, quote)) in enumerate(ordered[1:], start=1):
+            first, (_server, before) = ordered[index - 1]
+            relayed = before.uri == quote.uri and abs((quote.ts or 0.0) - (before.ts or 0.0)) < 2.0
+            if relayed or (first, second) in talked or (second, first) in talked:
+                continue
+            shared.setdefault((first, second, host), []).append((cookie, before, quote, server))
+    for (first, second, host), found in shared.items():
+        if names.get(first, set()) & names.get(second, set()):
+            continue
+        cookie, before, quote, server = found[0]
+        told = _finding(
+            "warning", "One session cookie used by two hosts",
+            f"{second} sends {host} a cookie that {first} was using"
+            + (f" (and {plural(len(found) - 1, 'more')})" if len(found) > 1 else "") + f": {cookie[:40]}{'…' if len(cookie) > 40 else ''}",
+            kind="cookie", src=second, dst=server, quotes=[before, quote], attack="T1550.004")
+        yield {**told, "ts": quote.ts}  # when the second host sends it, not when the first one did
+
+
+# A name as Windows keeps it: up to 15 characters, all of them large.
+_COMPUTER_NAME_RE = re.compile(r"(?<![A-Za-z0-9-])(?=[0-9-]*[A-Z])[A-Z0-9][A-Z0-9-]{4,14}(?![A-Za-z0-9-])")
+_SYSTEM_LISTING_RE = re.compile(r"Host Name {0,40}[:-][ \t][^\r\n]{1,80}[\r\n]{1,4}OS Name {0,40}[:-][ \t]")  # what systeminfo prints
+_ALIKE = 16  # characters, from which on the same data is no coincidence
+_MOST_SITES = 200  # that are kept for what a client tells
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")  # in no text, and a ninth of encrypted data
+_HEX_FIELD_RE = re.compile(r"([A-Za-z_]\w{0,15})=([0-9A-F]{65,}|[0-9a-f]{65,})")
+_TOKEN_RE = re.compile(r"(?i)token|csrf|xsrf|sess|sid|hash|nonce|key|sign")  # what a page puts into a form of its own
+
+
+def _odd_form(body: str, headers: dict[str, str]) -> Optional[tuple[str, str]]:
+    """What no browser sends, as a title and in short: raw bytes, which it
+    escapes in a form and has a type for elsewhere, or one field with nothing
+    but hex digits. Malware packs what it encrypted that way (Zeus, Asprox,
+    SmokeLoader; CryptoWall and TeslaCrypt), so does a careless program."""
+    kind, sample = headers.get("content-type", ""), body[:2048]
+    if len(body) < 2 * _ALIKE or "content-encoding" in headers or kind and "urlencoded" not in kind:
+        return None
+    if len(_CONTROL_RE.findall(sample)) >= 0.05 * len(sample) and sample[:2] not in ("\xff\xfe", "\xfe\xff"):  # UTF-16
+        return ("Binary data posted as a web form" if kind else "Binary data posted without a content type"), f"{len(body):,} B"
+    field = _HEX_FIELD_RE.fullmatch(body.strip()) if kind else None
+    if field and not _TOKEN_RE.search(field[1]) and len(field[2]) not in (96, 128):  # as long as a hash
+        return "Web form that holds nothing but hex data", f"{field[1]}= with {len(field[2]):,} hex digits"
+    return None
+
+
+# What malware calls itself in the User-Agent, exactly so, in nothing else
+# (dslua.org on RedFlick's DNSObserver and WindowsUpdatesMonitor, 2026).
+_MALWARE_AGENTS = {"DNSObserver": "RedFlick", "WindowsUpdatesMonitor": "RedFlick"}
+_CODED_RE = re.compile(r"(?<=[=/])[A-Za-z0-9+/_-]{12,344}(?:=|%3[Dd]){0,2}(?=[&/?#.]|$)")
+# DOMAIN\COMPUTER\user or COMPUTER\user, as Windows writes them.
+_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,62}\\[\w.$-][\w .$-]{0,62}(?:\\[\w.$-][\w .$-]{0,62})?")
+
+
+def _identity_in(coded: str) -> str:
+    """Who works at a computer, where Base64 text in an address says so."""
+    plain = unquote(coded).rstrip("=").replace("-", "+").replace("_", "/")
+    try:
+        data = base64.b64decode(plain + "=" * (-len(plain) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return ""
+    if b"\\" not in data:
+        return ""
+    if data[1:2] == b"\x00":  # as PowerShell keeps text
+        data = data.decode("utf-16-le", "replace").encode()
+    text = text_of(data).strip("\x00\r\n ")
+    return text if _IDENTITY_RE.fullmatch(text) else ""
+
+
+class _Told:
+    """What clients tell web servers outside about themselves, whether they
+    tell several the same, and what they tell in an odd form."""
+
+    def __init__(self) -> None:
+        self.words: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and what may be its name -> site -> request
+        self.listings: dict[str, dict[str, _Quote]] = {}  # client -> site -> request with the output of systeminfo
+        self.posted: dict[tuple[str, int, int], dict[str, _Quote]] = {}  # client and the data -> site -> request
+        self.odd: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and title -> site -> request
+        self.tunnels: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and service -> site -> request
+        self.identities: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and who works there -> site -> request
+        self.malware: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and what malware calls itself -> site -> request
+        self.said: dict[tuple[str, str], str] = {}  # client and title -> what the first of them is
+
+    @staticmethod
+    def _keep(kept: dict, key: object, site: str, quote: _Quote) -> None:
+        sites = kept.get(key)
+        if sites is None:
+            if len(kept) >= MAX_HTTP_UNIQUE:
+                return
+            sites = kept[key] = {}
+        if len(sites) < _MOST_SITES:
+            sites.setdefault(site, quote)
+
+    def note(self, client: str, site: str, quote: _Quote, headers: dict[str, str], body: str) -> None:
+        text = f"{quote.uri}\n{headers.get('user-agent', '')}\n{body[:8192]}"
+        for word in _COMPUTER_NAME_RE.findall(unquote(text) if "%" in text else text):
+            self._keep(self.words, (client, word), site, quote)
+        if _SYSTEM_LISTING_RE.search(text):
+            self._keep(self.listings, client, site, quote)
+        if service := tunnel_service(quote.host):
+            self._keep(self.tunnels, (client, service), quote.host, quote)
+        if (agent := headers.get("user-agent", "")) in _MALWARE_AGENTS:
+            self._keep(self.malware, (client, agent), site, quote)
+        for coded in _CODED_RE.findall(f"{quote.uri}&{body[:2048]}"):
+            if identity := _identity_in(coded):
+                self._keep(self.identities, (client, identity), site, quote)
+        if quote.method != "POST" or len(body) < _ALIKE:
+            return
+        if "ocsp" not in headers.get("content-type", ""):
+            self._keep(self.posted, (client, len(body), hash(body)), site, quote)
+        if odd := _odd_form(body, headers):
+            self._keep(self.odd, (client, odd[0]), site, quote)
+            self.said.setdefault((client, odd[0]), odd[1])
+
+    def findings(self, names: dict[str, set[str]]) -> Iterator[dict[str, object]]:
+        for client, sites in self.listings.items():
+            yield self._finding("high", "System details sent to a public web server", "the output of systeminfo", client, sites, "T1048.003")
+        for (client, word), sites in self.words.items():
+            listed = {quote.packet for quote in self.listings.get(client, {}).values()}
+            left = {site: quote for site, quote in sites.items() if quote.packet not in listed}
+            if left and word.lower() in names.get(client, ()) and (len(word) > 5 or not word.isalpha()):
+                yield self._finding("warning", "Computer name sent to a public web server", word, client, left, "T1071.001")
+        for (client, _service), sites in self.tunnels.items():
+            severity, title, text = tunnel_finding(sites, True, str(next(iter(sites.values()))))
+            yield _finding(severity, title, text, kind="told", src=client, dst=next(iter(sites.values())).server, quotes=sites.values(), attack="T1572")
+        by_malware: dict[str, set[str]] = {}
+        for (client, agent), sites in self.malware.items():
+            known = [identity for (who, identity), seen in self.identities.items() if who == client and seen.keys() & sites.keys()]
+            by_malware.setdefault(client, set()).update(known)
+            quotes = list(sites.values())
+            yield _finding("critical", f"{_MALWARE_AGENTS[agent]} malware asks for orders", f"it calls itself {agent}"
+                           + (f' and tells who it is, "{known[0]}" in Base64' if known else "") + f"; {_named(sites, 3)}: {quotes[0]}",
+                           kind="told", src=client, dst=quotes[0].server, quotes=quotes, attack="T1071.001")
+        for (client, identity), sites in self.identities.items():
+            if identity not in by_malware.get(client, ()):
+                yield self._finding("high", "Computer and user name sent in Base64", f'"{identity}"', client, sites, "T1132.001")
+        alike: dict[str, dict[str, _Quote]] = {}
+        messages: Counter[str] = Counter()
+        sizes: dict[str, int] = {}
+        for (client, size, _hash), sites in self.posted.items():
+            if len(sites) > 1:
+                messages[client] += 1
+                sizes.setdefault(client, size)
+                for site, quote in sites.items():
+                    alike.setdefault(client, {}).setdefault(site, quote)
+        for client, sites in alike.items():
+            more = f"; so were {plural(messages[client] - 1, 'other message')}" if messages[client] > 1 else ""
+            yield self._finding("high" if len(sites) > 2 or more else "warning", "Same data posted to several websites",
+                                f"the same {sizes[client]:,} B", client, sites, "T1071.001", f", as malware tries its servers in turn{more}")
+        for (client, title), sites in self.odd.items():
+            left = {site: quote for site, quote in sites.items() if site not in alike.get(client, {})}
+            if left:
+                yield self._finding("warning", title, self.said[client, title], client, left, "T1071.001")
+
+    @staticmethod
+    def _finding(severity: str, title: str, what: str, client: str, sites: dict[str, _Quote], attack: str, remark: str = "") -> dict[str, object]:
+        quotes = sorted(sites.values(), key=lambda quote: quote.packet)
+        servers = Counter(quote.server for quote in quotes)
+        ends: dict[str, object] = {"dst": quotes[0].server} if len(servers) == 1 else {"top_destinations": servers.most_common(10)}
+        return _finding(severity, title, f"{what} to {_named(dict.fromkeys(quote.host for quote in quotes), 3)}{remark}; {quotes[0]}", kind="told",
+                        src=client, quotes=quotes, attack=attack, **ends)
 
 
 @memoize_analysis
@@ -645,1666 +912,324 @@ def analyze_http(
     search_query: str | None = None,
     discover_files: bool = True,
 ) -> HttpSummary:
-    """``discover_files=False`` skips the file analysis that replaces the
-    file transfers seen packet by packet with the reassembled ones (and the
-    suspicious-file and masquerading evidence drawn from them): for callers
-    that read only the requests and URLs."""
+    """``discover_files=False`` skips the file and beacon analyses behind the
+    downloads and their findings: for callers that read only the requests."""
     errors: list[str] = []
-    if IP is None and IPv6 is None:
+    if TCP is None:
         errors.append("Scapy IP layers unavailable; install scapy for HTTP analysis.")
-        return HttpSummary(
-            path=path,
-            total_packets=0,
-            total_bytes=0,
-            total_requests=0,
-            total_responses=0,
-            unique_clients=0,
-            unique_servers=0,
-            method_counts=Counter(),
-            status_counts=Counter(),
-            host_counts=Counter(),
-            host_ip_counts={},
-            url_counts=Counter(),
-            referrer_counts=Counter(),
-            referrer_request_host_counts={},
-            referrer_host_counts=Counter(),
-            referrer_scheme_counts=Counter(),
-            referrer_path_counts=Counter(),
-            referrer_token_counts=Counter(),
-            referrer_ip_hosts=Counter(),
-            referrer_present=0,
-            referrer_missing=0,
-            referrer_cross_host=0,
-            referrer_https_to_http=0,
-            user_agents=Counter(),
-            server_headers=Counter(),
-            device_fingerprints=Counter(),
-            content_types=Counter(),
-            file_artifacts=Counter(),
-            session_tokens=Counter(),
-            client_counts=Counter(),
-            server_counts=Counter(),
-            client_host_counts={},
-            server_host_counts={},
-            version_counts=Counter(),
-            post_payloads=[],
-            downloads=[],
-            conversations=[],
-            detections=[],
-            errors=errors,
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = 0
-    total_bytes = 0
-    total_requests = 0
-    total_responses = 0
+        packets = []
+    total_packets = total_bytes = total_requests = total_responses = 0
     method_counts: Counter[str] = Counter()
     status_counts: Counter[str] = Counter()
+    version_counts: Counter[str] = Counter()
     host_counts: Counter[str] = Counter()
     host_ip_counts: dict[str, Counter[str]] = defaultdict(Counter)
     url_counts: Counter[str] = Counter()
     referrer_counts: Counter[str] = Counter()
     referrer_request_host_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    referrer_host_counts: Counter[str] = Counter()
-    referrer_scheme_counts: Counter[str] = Counter()
-    referrer_path_counts: Counter[str] = Counter()
-    referrer_token_counts: Counter[str] = Counter()
-    referrer_ip_hosts: Counter[str] = Counter()
-    referrer_present = 0
-    referrer_missing = 0
-    referrer_cross_host = 0
-    referrer_https_to_http = 0
-    user_agents: Counter[str] = Counter()
     server_headers: Counter[str] = Counter()
-    device_fingerprints: Counter[str] = Counter()
     content_types: Counter[str] = Counter()
     file_artifacts: Counter[str] = Counter()
     session_tokens: Counter[str] = Counter()
     client_counts: Counter[str] = Counter()
     server_counts: Counter[str] = Counter()
-    # client_host_counts is derived after the loop from server_host_counts (see
-    # the summary construction) -- the Host header names servers, not clients.
+    # The Host header names the server: never the client that sent it.
     server_host_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    version_counts: Counter[str] = Counter()
     post_payloads: list[dict[str, object]] = []
     downloads: list[dict[str, object]] = []
-    risky_method_evidence: list[dict[str, object]] = []
-    suspicious_ua_evidence: list[dict[str, object]] = []
-    long_url_evidence: list[dict[str, object]] = []
-    suspicious_file_evidence: list[dict[str, object]] = []
-    error_response_evidence: list[dict[str, object]] = []
-    referrer_https_to_http_evidence: list[dict[str, object]] = []
-    referrer_token_evidence: list[dict[str, object]] = []
-    referrer_ip_evidence: list[dict[str, object]] = []
-    referrer_cross_host_evidence: list[dict[str, object]] = []
-    auth_evidence: list[dict[str, object]] = []
-    unusual_auth_evidence: list[dict[str, object]] = []
-    upload_profile_evidence: list[dict[str, object]] = []
-    webshell_evidence: list[dict[str, object]] = []
-    beacon_http_evidence: list[dict[str, object]] = []
-    uri_entropy_evidence: list[dict[str, object]] = []
-    host_header_anomaly_evidence: list[dict[str, object]] = []
-    ua_spoof_evidence: list[dict[str, object]] = []
-    token_replay_evidence: list[dict[str, object]] = []
-    burst_fanout_evidence: list[dict[str, object]] = []
-    content_type_mismatch_evidence: list[dict[str, object]] = []
-
-    auth_scheme_counts: Counter[str] = Counter()
-    auth_attempts_by_src: Counter[str] = Counter()
-    auth_failures_by_client: Counter[str] = Counter()
-    upload_profiles: dict[tuple[str, str, str, str, str], dict[str, object]] = {}
-    request_channel_times: dict[tuple[str, str, str, str, str], list[float]] = (
-        defaultdict(list)
-    )
-    suspicious_exec_uri_hits: Counter[str] = Counter()
-    token_to_sources: dict[str, set[str]] = defaultdict(set)
-    source_to_hosts: dict[str, set[str]] = defaultdict(set)
-    client_user_agents: dict[str, set[str]] = defaultdict(set)
-    source_to_urls: dict[str, set[str]] = defaultdict(set)
-    source_requests: Counter[str] = Counter()
-    source_error_responses: Counter[str] = Counter()
-    uri_to_targets: dict[str, set[str]] = defaultdict(set)
-
-    conversations: dict[tuple[str, str], dict[str, object]] = defaultdict(
-        lambda: {
-            "requests": 0,
-            "responses": 0,
-            "bytes": 0,
-            "methods": Counter(),
-            "statuses": Counter(),
-            "first_seen": None,
-            "last_seen": None,
-        }
-    )
-    pending_requests: dict[tuple[str, int, str, int], list[dict[str, str]]] = (
-        defaultdict(list)
-    )
-
-    clients: set[str] = set()
-    servers: set[str] = set()
-
-    skipped_conversations = 0
-    skipped_pending_flows = 0
-    skipped_upload_profiles = 0
-    skipped_channel_keys = 0
-
+    hosts: dict[str, HttpHost] = {}
+    agents: dict[str, HttpAgent] = {}
+    conversations: dict[tuple[str, str], HttpConversation] = {}
+    pairs: dict[tuple[str, str], _Asked] = {}
+    browsers: dict[str, _Browser] = defaultdict(_Browser)
+    cookies: dict[tuple[str, str], dict[str, tuple[str, _Quote]]] = {}
+    tunnels: list[tuple[str, str, _Quote]] = []
+    pages_asked: Counter[tuple[str, str]] = Counter()  # (server, name of the page)
+    told = _Told()
+    server_of: dict[str, str] = {}  # host -> the address that was asked for it
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
+    skipped_conversations = 0
 
-    target_ip_value = str(target_ip or "").strip()
-    hostname_token = str(hostname_query or "").strip().lower()
-    search_token = str(search_query or "").strip().lower()
-    port_filter_value = int(port_filter) if isinstance(port_filter, int) else None
-    skipped_packets = 0
-    first_skip_error: str | None = None
+    only_ip = str(target_ip or "").strip()
+    only_name = str(hostname_query or "").strip().lower()
+    only_text = str(search_query or "").strip().lower()
+    only_port = int(port_filter) if isinstance(port_filter, int) and port_filter > 0 else 0
 
-    for pkt_index, pkt in enumerate(
-        iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True),
-        start=1,
-    ):
+    def _wanted(ends: tuple[tuple[str, int], tuple[str, int]], names: str, text: str) -> bool:
+        if only_port and only_port not in (ends[0][1], ends[1][1]):
+            return False
+        address = f"{ends[0][0]} {ends[0][1]} {ends[1][0]} {ends[1][1]}".lower()
+        if only_name and only_name not in names.lower() and only_name not in address:
+            return False
+        return not only_text or only_text in text.lower() or only_text in address
+
+    def _request_wanted(request: _Request) -> bool:
+        if not (only_port or only_name or only_text):
+            return True
+        message, headers = request.message, request.message["headers"]
+        names = f"{message['host']}{message['uri']} {headers.get('referer', '')}"  # type: ignore[attr-defined]
+        text = "\n".join([str(message["request_line"]), *(f"{k}: {v}" for k, v in headers.items()), "".join(request.body)[:8192]])  # type: ignore[attr-defined]
+        return _wanted((request.source, request.target), names, text)
+
+    def _conversation(client: str, server: str, ts: Optional[float]) -> Optional[HttpConversation]:
+        nonlocal first_seen, last_seen, skipped_conversations
+        if ts is not None:
+            first_seen = ts if first_seen is None else min(first_seen, ts)
+            last_seen = ts if last_seen is None else max(last_seen, ts)
+        row = conversations.get((client, server))
+        if row is None:
+            if len(conversations) >= MAX_HTTP_CONVERSATIONS:
+                skipped_conversations += 1
+                return None
+            row = conversations[(client, server)] = HttpConversation(client, server)
+        _widen(row, ts)
+        return row
+
+    def _heard(response: Response) -> None:
+        nonlocal total_responses
+        request = response.asked
+        text = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
+        if not (_request_wanted(request) if request is not None else _wanted((response.source, response.target), "", text)):
+            return
+        server, client = response.source[0], response.target[0]
+        total_responses += 1
+        code = str(response.code)
+        counter_inc(status_counts, code)
+        counter_inc(version_counts, response.version)
+        counter_inc(server_counts, server)
+        counter_inc(client_counts, client, 0)
+        row = _conversation(client, server, response.stamp[1])
+        if row is not None:
+            row.responses += 1
+            counter_inc(row.statuses, code)
+        if response.headers.get("server"):
+            counter_inc(server_headers, response.headers["server"])
+        if response.headers.get("content-type"):
+            counter_inc(content_types, response.headers["content-type"])
+        name = _extract_filename(response.headers, "")
+        if name:
+            counter_inc(file_artifacts, name)
+        for token in _extract_tokens(response.headers.get("set-cookie", "")):
+            counter_inc(session_tokens, token)
+
+    def _asked(request: _Request) -> None:
+        nonlocal total_requests
+        if not _request_wanted(request):
+            return
+        message = request.message
+        headers: dict[str, str] = message["headers"]  # type: ignore[assignment]
+        params: list[tuple[str, str]] = message["params"]  # type: ignore[assignment]
+        method, uri, host = str(message["method"]), str(message["uri"]), str(message["host"])
+        (client, sport), (server, dport) = request.source, request.target
+        packet, ts = request.stamp
+        answer = request.answer
+        code = answer.code if answer is not None else None
+        name = _normalize_host(host) if host else server
+        body = "".join(request.body)
+        quote = _Quote(packet, ts, method, host or server, uri, code, server)
+        total_requests += 1
+        counter_inc(method_counts, method)
+        if message["http_version"]:
+            counter_inc(version_counts, f"HTTP/{message['http_version']}")
+        counter_inc(client_counts, client)
+        counter_inc(server_counts, server, 0)
+        if host:
+            counter_inc(host_counts, host)
+            counter_inc(host_ip_counts[name], server)
+            counter_inc(server_host_counts[server], name)
+        url = uri if method == "CONNECT" else _extract_url(host or (f"[{server}]" if ":" in server else server), uri)
+        counter_inc(url_counts, url)
+        if len(server_of) < MAX_HTTP_UNIQUE:
+            server_of.setdefault(host or server, server)
+        conversation = _conversation(client, server, ts)
+        if conversation is not None:
+            conversation.requests += 1
+            counter_inc(conversation.methods, method)
+        if (host or server) in hosts or len(hosts) < MAX_HTTP_UNIQUE:
+            row = hosts.setdefault(host or server, HttpHost(host or server))
+            row.requests += 1
+            counter_inc(row.addresses, server)
+            counter_inc(row.clients, client)
+            counter_inc(row.methods, method)
+            counter_inc(row.statuses, str(code) if code else "no answer")
+            _widen(row, ts)
+        referrer = headers.get("referer", "")
+        if referrer:
+            counter_inc(referrer_counts, referrer)
+            counter_inc(referrer_request_host_counts[referrer], name)
+        for token in _extract_tokens(uri):
+            counter_inc(session_tokens, token)
+        file_name = _extract_filename(headers, uri)
+        if file_name:
+            counter_inc(file_artifacts, file_name)
+        page = uri.split("?", 1)[0]
+        counter_inc(pages_asked, (server, page.rsplit("/", 1)[-1]))
+
+        # -- what a finding needs ---------------------------------------
+        if (client, server) not in pairs:
+            if len(pairs) >= MAX_HTTP_CONVERSATIONS:
+                return
+            pairs[(client, server)] = _Asked(host or server)
+        asked = pairs[(client, server)]
+        asked.requests += 1
+        if sport < 1024 <= dport and name != server and len(asked.ordered) < _MAX_PAGES and is_outside(client, server):
+            asked.ordered.setdefault(host, (sport, quote))
+        if len(asked.pages) < _MAX_PAGES:
+            asked.pages.add(page)
+            if code in (404, 410):
+                asked.missing.add(page)
+                asked.first_missing = asked.first_missing or quote
+        for attack in attacks_in(method, uri, headers, params, body):
+            asked.attacks[attack.what].note(quote, attack.text)
+            if answer is not None and not asked.proof and "root:x:0:0:" in _answer_text(answer):
+                asked.proof = "the answer holds the server's /etc/passwd; "
+        agent = headers.get("user-agent", "")
+        public = is_public_ip(server) or uri.startswith("http://")
+        visitor = is_public_ip(client) and not is_public_ip(server)  # there may be many computers behind that address
+        if agent:
+            if agent in agents or len(agents) < MAX_HTTP_UNIQUE:
+                sender = agents.setdefault(agent, HttpAgent(agent))
+                sender.requests += 1
+                counter_inc(sender.clients, client)
+                counter_inc(sender.hosts, host or server)
+            tool, program = scanner_of(agent), client_of(agent)
+            browser = browsers[client]
+            if tool:
+                asked.scanners.setdefault(tool, quote)
+            elif visitor:
+                pass
+            elif program or opens_shares(agent):
+                program = program or _SHARE
+                if public and not is_vendor_domain(name):
+                    browser.clients.setdefault(program, {}).setdefault(host or server, quote)
+            elif system := _CRYPTO_API_RE.match(agent):
+                browser.system = _CRYPTO_API_BUILDS.get(system.group(2) or "", system.group(1))
+            elif agent.startswith("Mozilla/"):
+                version = _WINDOWS_NT_RE.search(agent)
+                if version and len(browser.versions) < _MAX_AGENTS:
+                    browser.versions.setdefault(version.group(1), {}).setdefault(host or server, quote)
+                    browser.typed[version.group(1)] += "accept-language" in headers
+                if public and "accept" not in headers and "accept-language" not in headers and not is_vendor_domain(name):
+                    browser.bare.setdefault(host or server, quote)
+        if public and not visitor:
+            alone = _IP_ALONE_RE.fullmatch(_answer_text(answer)) if answer is not None and code == 200 and len(answer.start) < 100 else None
+            if asks_own_address(name) or (alone and is_public_ip(alone.group(1))):
+                browsers[client].lookups.setdefault(host or server, (quote, "accept-language" in headers))
+            if not is_vendor_domain(name):
+                told.note(client, name if is_public_ip(name) else registered_domain(name), quote, headers, body)
+        for part in headers.get("cookie", "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if _SESSION_COOKIE_RE.search(key) and _UNIQUE_RE.search(unquote(value)) and ((name, part.strip()) in cookies or len(cookies) < _MAX_COOKIES):
+                cookies.setdefault((name, part.strip()), {}).setdefault(client, (server, quote))
+        if method == "CONNECT" and quote.accepted and uri.rpartition(":")[2] not in _WEB_PORTS:
+            tunnels.append((client, server, quote))
+        _note_logon(asked, headers, body, page, answer.location if answer is not None else "", quote)
+        size = MAX_REQUEST_BODY - request.room
+        scripts: list[str] = []
+        if method == "PUT" and size and _SCRIPT_NAME_RE.search(page):
+            scripts = [page.rstrip("/").rsplit("/", 1)[-1]]
+        elif method == "POST" and "multipart" in headers.get("content-type", ""):
+            scripts = [re.split(r"[\\/]", found)[-1] for found in _SCRIPT_UPLOAD_RE.findall(body)]
+        if scripts:
+            asked.uploads.note(quote, scripts[0])
+            asked.scripts.update(scripts[:100])
+        if method == "POST" and size and len(post_payloads) < _MAX_POST_PAYLOADS:
+            post_payloads.append({
+                "src": client, "dst": server, "host": host, "uri": uri, "packet": packet, "ts": ts, "bytes": size,
+                "content_type": headers.get("content-type", ""), "sample": " ".join(body[:160].split()),
+            })
+
+    def _closed(connection: _Connection) -> None:
+        first, second = connection.ends
+        row = conversations.get((first[0], second[0]))
+        sent, received = connection.sent
+        side = connection.sides[1]
+        if row is None or (side is not None and side.asks and (second[0], first[0]) in conversations):
+            row = conversations.get((second[0], first[0]))
+            sent, received = received, sent
+        if row is not None and (not only_port or only_port in (first[1], second[1])):
+            row.sent_bytes += sent
+            row.received_bytes += received
+
+    reader = WebReader(_asked, _heard, _closed)
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
         total_packets += 1
-        pkt_len = packet_length(pkt)
-        total_bytes += pkt_len
-
-        if TCP is None or Raw is None:
-            continue
-        if type(pkt) is LitePacket:
-            # Only a TCP segment whose payload opens like HTTP goes further:
-            # decided from the record's bytes, the rest is never dissected.
-            l4 = pkt.lite_l4()
-            if l4 is None:
-                continue  # no TCP layer
-            if l4 is not UNSUPPORTED:
-                if not l4[0]:
-                    continue  # UDP: getlayer(TCP) finds nothing
-                if l4[5] >= 0 and (
-                    l4[6] <= l4[5]  # empty segment: no Raw layer
-                    # bytes(Raw)[:64]: the payload, then any padding behind it
-                    or not _HTTP_START_RE.match(pkt.original[l4[5] : l4[5] + 64])
-                ):
-                    continue
-            pkt = pkt.materialize()
-        tcp_layer = pkt.getlayer(TCP)  # type: ignore[arg-type]
-        if tcp_layer is None:
-            continue
-        raw_layer = tcp_layer.getlayer(Raw)
-        if raw_layer is None:
-            continue
-        payload = bytes(raw_layer)
-        # Start-line gate before any decoding: the vast majority of TCP
-        # payloads in a capture are not HTTP and used to be UTF-8 decoded
-        # and CRLF-split anyway.
-        if not payload or not _HTTP_START_RE.match(payload[:64]):
-            continue
-        try:
-            sport = getattr(tcp_layer, "sport", None)
-            dport = getattr(tcp_layer, "dport", None)
-            if sport is None or dport is None:
-                continue
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-
-            if not src_ip or not dst_ip:
-                continue
-            if target_ip_value and target_ip_value not in {src_ip, dst_ip}:
-                continue
-            if (
-                isinstance(port_filter_value, int)
-                and port_filter_value > 0
-                and int(sport) != port_filter_value
-                and int(dport) != port_filter_value
-            ):
-                continue
-
-            text = decode_payload(payload, encoding="utf-8", limit=8192)
-            if not text:
-                continue
-            text_lc = text.lower()
-            if search_token and not (
-                search_token in text_lc
-                or search_token in src_ip.lower()
-                or search_token in dst_ip.lower()
-                or search_token in str(sport)
-                or search_token in str(dport)
-            ):
-                continue
-
-            lines = text.split("\r\n")
-            if not lines:
-                continue
-
-            start = lines[0]
-            headers = _parse_headers(lines[1:])
-            ts = safe_float(getattr(pkt, "time", None))
-            if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
-
-            if any(start.startswith(m + " ") for m in HTTP_METHODS):
-                parts = start.split(" ")
-                if len(parts) >= 2:
-                    method = parts[0]
-                    uri = parts[1]
-                    version = parts[2] if len(parts) >= 3 else "HTTP/1.1"
-                    if version.startswith("HTTP/"):
-                        counter_inc(version_counts, version)
-                    host = headers.get("host", "")
-                    host_norm = _normalize_host(host) if host else ""
-                    url = _extract_url(host, uri)
-                    uri_lc = uri.lower()
-                    if hostname_token:
-                        ref = headers.get("referer") or headers.get("referrer", "")
-                        name_blob = f"{host_norm} {host} {uri} {url} {ref}".lower()
-                        if (
-                            hostname_token not in name_blob
-                            and hostname_token not in src_ip.lower()
-                            and hostname_token not in dst_ip.lower()
-                        ):
-                            continue
-
-                    source_requests[src_ip] += 1
-                    if host_norm:
-                        setdict_add(source_to_hosts, src_ip, host_norm)
-                    setdict_add(source_to_urls, src_ip, url)
-                    if uri:
-                        setdict_add(uri_to_targets, uri, dst_ip)
-
-                    channel_key = (src_ip, dst_ip, host_norm or host, uri, method)
-                    if ts is not None:
-                        if (
-                            channel_key not in request_channel_times
-                            and len(request_channel_times) >= MAX_HTTP_CHANNELS
-                        ):
-                            skipped_channel_keys += 1
-                        else:
-                            channel_times = request_channel_times[channel_key]
-                            if len(channel_times) < _MAX_CHANNEL_TIMES:
-                                channel_times.append(ts)
-
-                    auth_header = headers.get("authorization", "")
-                    if auth_header:
-                        scheme = (
-                            auth_header.split(" ", 1)[0].strip().upper()
-                            if " " in auth_header
-                            else auth_header.strip().upper()
-                        )
-                        counter_inc(auth_scheme_counts, scheme or "UNKNOWN")
-                        auth_attempts_by_src[src_ip] += 1
-                        _append_evidence(
-                            auth_evidence,
-                            {
-                                "packet": pkt_index,
-                                "src": src_ip,
-                                "dst": dst_ip,
-                                "method": method,
-                                "host": host_norm or host,
-                                "uri": uri,
-                                "scheme": scheme or "UNKNOWN",
-                            },
-                        )
-                        if scheme and scheme not in COMMON_AUTH_SCHEMES:
-                            _append_evidence(
-                                unusual_auth_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "method": method,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                    "scheme": scheme,
-                                },
-                            )
-
-                    # Track token reuse across multiple client IPs for session replay heuristics.
-                    cookie_header = headers.get("cookie", "")
-                    for raw_token in (
-                        _extract_tokens(uri)
-                        + _extract_tokens(cookie_header)
-                        + _extract_tokens(auth_header)
-                    ):
-                        token_fp = _token_fingerprint(raw_token)
-                        setdict_add(token_to_sources, token_fp, src_ip)
-
-                    if host_norm:
-                        try:
-                            host_ip = ipaddress.ip_address(host_norm)
-                        except ValueError:
-                            host_ip = None  # a hostname, not an IP literal
-                        if host_ip is not None and host_norm != dst_ip:
-                            _append_evidence(
-                                host_header_anomaly_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "host": host_norm,
-                                    "uri": uri,
-                                },
-                            )
-
-                    if SUSPICIOUS_URI_RE.search(uri_lc):
-                        counter_inc(suspicious_exec_uri_hits, uri)
-                        _append_evidence(
-                            webshell_evidence,
-                            {
-                                "packet": pkt_index,
-                                "src": src_ip,
-                                "dst": dst_ip,
-                                "host": host_norm or host,
-                                "uri": uri,
-                                "method": method,
-                            },
-                        )
-
-                    # An OCSP GET carries its DER request base64-encoded in
-                    # the path (RFC 6960 A.1): high entropy by design.
-                    ocsp = str(host_norm or host or "").lower().startswith(("ocsp.", "status.", "crl.")) or uri.startswith("/MF")
-                    for chunk in ([] if ocsp else _URI_SPLIT_RE.split(uri)):
-                        token = chunk.strip()
-                        if len(token) < 24:
-                            continue
-                        if not _HAS_ALPHA_RE.search(token) or not _HAS_DIGIT_RE.search(token):
-                            continue
-                        entropy = _shannon_entropy(token)
-                        if entropy >= 3.9:
-                            _append_evidence(
-                                uri_entropy_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                    "token": token[:48],
-                                    "entropy": round(entropy, 2),
-                                },
-                            )
-                            break
-
-                    if method in ("TRACE", "CONNECT"):
-                        _append_evidence(
-                            risky_method_evidence,
-                            {
-                                "packet": pkt_index,
-                                "src": src_ip,
-                                "dst": dst_ip,
-                                "method": method,
-                                "host": host_norm or host,
-                                "uri": uri,
-                                "url": url,
-                            },
-                        )
-
-                    if len(url) > 200:
-                        _append_evidence(
-                            long_url_evidence,
-                            {
-                                "packet": pkt_index,
-                                "src": src_ip,
-                                "dst": dst_ip,
-                                "url": url,
-                                "length": len(url),
-                            },
-                        )
-
-                    referrer = headers.get("referer") or headers.get("referrer", "")
-                    if referrer:
-                        referrer_present += 1
-                        counter_inc(referrer_counts, referrer)
-                        if host_norm:
-                            counter_inc(
-                                referrer_request_host_counts[referrer], host_norm
-                            )
-                        scheme, ref_host, ref_path = _parse_referrer(referrer)
-                        if scheme:
-                            counter_inc(referrer_scheme_counts, scheme)
-                        if ref_host:
-                            counter_inc(referrer_host_counts, ref_host)
-                            if _IPV4_LITERAL_RE.fullmatch(ref_host) or ":" in ref_host:
-                                counter_inc(referrer_ip_hosts, ref_host)
-                                _append_evidence(
-                                    referrer_ip_evidence,
-                                    {
-                                        "packet": pkt_index,
-                                        "src": src_ip,
-                                        "dst": dst_ip,
-                                        "referrer_host": ref_host,
-                                        "referrer": referrer,
-                                        "host": host_norm or host,
-                                        "uri": uri,
-                                    },
-                                )
-                        if ref_path:
-                            counter_inc(referrer_path_counts, ref_path)
-                        if host_norm and ref_host and ref_host != host_norm:
-                            referrer_cross_host += 1
-                            _append_evidence(
-                                referrer_cross_host_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "referrer_host": ref_host,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                    "referrer": referrer,
-                                },
-                            )
-                        if scheme == "https":
-                            referrer_https_to_http += 1
-                            _append_evidence(
-                                referrer_https_to_http_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "referrer": referrer,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                },
-                            )
-                        for token in _extract_tokens(referrer):
-                            token_fp = _token_fingerprint(token)
-                            counter_inc(referrer_token_counts, token_fp)
-                            _append_evidence(
-                                referrer_token_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "token_fp": token_fp,
-                                    "referrer": referrer,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                },
-                            )
-                    else:
-                        referrer_missing += 1
-
-                    total_requests += 1
-                    counter_inc(method_counts, method)
-                    if host:
-                        counter_inc(host_counts, host)
-                    host_key = host_norm or host.lower()
-                    if host_key:
-                        # The HTTP Host header names the SERVER (request target),
-                        # so it maps to the destination IP only. Do NOT attribute
-                        # it to the client (src_ip) -- that stamped every client
-                        # with the hostname of the server it was talking to.
-                        counter_inc(host_ip_counts[host_key], dst_ip)
-                        counter_inc(server_host_counts[dst_ip], host_key)
-                    counter_inc(url_counts, url)
-
-                    ua = headers.get("user-agent", "")
-                    if ua:
-                        counter_inc(user_agents, ua)
-                        set_add_cap(client_user_agents[src_ip], ua, max_size=50)
-                        append_device_fingerprints(
-                            device_fingerprints,
-                            device_fingerprints_from_text(ua, source="HTTP User-Agent"),
-                        )
-                        if any(tag in ua.lower() for tag in SUSPICIOUS_UA):
-                            _append_evidence(
-                                suspicious_ua_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "user_agent": ua,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                },
-                            )
-                        ua_lc = ua.lower()
-                        if "mozilla/" in ua_lc:
-                            has_accept = bool(headers.get("accept", ""))
-                            has_lang = bool(headers.get("accept-language", ""))
-                            has_modern_hint = bool(
-                                headers.get("sec-ch-ua", "")
-                                or headers.get("sec-fetch-site", "")
-                            )
-                            if not has_accept or not has_lang:
-                                _append_evidence(
-                                    ua_spoof_evidence,
-                                    {
-                                        "packet": pkt_index,
-                                        "src": src_ip,
-                                        "dst": dst_ip,
-                                        "host": host_norm or host,
-                                        "uri": uri,
-                                        "user_agent": ua,
-                                        "accept": headers.get("accept", "-"),
-                                        "accept_language": headers.get(
-                                            "accept-language", "-"
-                                        ),
-                                        "sec_ch_ua": headers.get("sec-ch-ua", "-")
-                                        if has_modern_hint
-                                        else "-",
-                                    },
-                                )
-
-                    tokens = _extract_tokens(uri)
-                    for token in tokens:
-                        counter_inc(session_tokens, _token_fingerprint(token))
-
-                    filename = _extract_filename(headers, uri)
-                    if filename:
-                        counter_inc(file_artifacts, filename)
-                        if any(
-                            filename.lower().endswith(ext) for ext in SUSPICIOUS_EXT
-                        ):
-                            _append_evidence(
-                                suspicious_file_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "filename": filename,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                },
-                            )
-                    pending_key = (src_ip, int(sport), dst_ip, int(dport))
-                    if (
-                        pending_key not in pending_requests
-                        and len(pending_requests) >= MAX_HTTP_CONVERSATIONS
-                    ):
-                        skipped_pending_flows += 1
-                    elif len(pending_requests[pending_key]) < MAX_HTTP_PENDING:
-                        pending_requests[pending_key].append(
-                            {
-                                "uri": uri,
-                                "filename": filename or "",
-                                "host": host_norm or host.lower(),
-                            }
-                        )
-
-                    conv_key = (src_ip, dst_ip)
-                    conv = None
-                    if (
-                        conv_key not in conversations
-                        and len(conversations) >= MAX_HTTP_CONVERSATIONS
-                    ):
-                        skipped_conversations += 1
-                    else:
-                        conv = conversations[conv_key]
-                        conv["requests"] = int(conv["requests"]) + 1
-                        counter_inc(conv["methods"], method)
-                        conv["bytes"] = int(conv["bytes"]) + pkt_len
-                    if conv is not None:
-                        if conv["first_seen"] is None or (
-                            ts is not None and ts < conv["first_seen"]
-                        ):
-                            conv["first_seen"] = ts
-                        if conv["last_seen"] is None or (
-                            ts is not None and ts > conv["last_seen"]
-                        ):
-                            conv["last_seen"] = ts
-
-                    set_add_cap(clients, src_ip, max_size=MAX_HTTP_UNIQUE)
-                    set_add_cap(servers, dst_ip, max_size=MAX_HTTP_UNIQUE)
-                    counter_inc(client_counts, src_ip)
-                    counter_inc(server_counts, dst_ip)
-
-                    if method == "POST":
-                        body = b""
-                        if b"\r\n\r\n" in payload:
-                            body = payload.split(b"\r\n\r\n", 1)[1]
-                        if body and len(post_payloads) < _MAX_POST_PAYLOADS:
-                            content_length = headers.get("content-length", "")
-                            content_type = headers.get("content-type", "")
-                            sample = body[:160]
-                            sample_text = (
-                                decode_payload(sample, encoding="latin-1")
-                                .replace("\r", " ")
-                                .replace("\n", " ")
-                            )
-                            post_payloads.append(
-                                {
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "host": host,
-                                    "uri": uri,
-                                    "packet": pkt_index,
-                                    "bytes": len(body),
-                                    "content_type": content_type,
-                                    "content_length": content_length,
-                                    "sample": sample_text,
-                                }
-                            )
-
-                    if method in {"POST", "PUT", "PATCH"}:
-                        content_length = _parse_content_length(headers)
-                        content_type = headers.get("content-type", "")
-                        body = b""
-                        if b"\r\n\r\n" in payload:
-                            body = payload.split(b"\r\n\r\n", 1)[1]
-                        req_body_size = int(
-                            content_length if content_length is not None else len(body)
-                        )
-
-                        if req_body_size > 0:
-                            profile_key = (
-                                src_ip,
-                                dst_ip,
-                                host_norm or host,
-                                uri,
-                                method,
-                            )
-                            profile = upload_profiles.get(profile_key)
-                            if profile is None and len(upload_profiles) < MAX_HTTP_CONVERSATIONS:
-                                profile = {
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "host": host_norm or host,
-                                    "uri": uri,
-                                    "method": method,
-                                    "requests": 0,
-                                    "bytes": 0,
-                                    "content_types": set(),
-                                }
-                                upload_profiles[profile_key] = profile
-                            elif profile is None:
-                                skipped_upload_profiles += 1
-                            if profile is not None:
-                                profile["requests"] = int(profile.get("requests", 0)) + 1
-                                profile["bytes"] = (
-                                    int(profile.get("bytes", 0)) + req_body_size
-                                )
-                                cset = profile.get("content_types")
-                                if isinstance(cset, set) and content_type:
-                                    set_add_cap(cset, content_type, max_size=32)
-
-                            is_uploadish = any(
-                                key in uri_lc for key in SUSPICIOUS_UPLOAD_PATH_KEYWORDS
-                            )
-                            if is_uploadish or req_body_size >= 150_000:
-                                _append_evidence(
-                                    upload_profile_evidence,
-                                    {
-                                        "packet": pkt_index,
-                                        "src": src_ip,
-                                        "dst": dst_ip,
-                                        "host": host_norm or host,
-                                        "uri": uri,
-                                        "method": method,
-                                        "bytes": req_body_size,
-                                        "content_type": content_type or "-",
-                                    },
-                                )
-
-                            if content_type:
-                                ctype_lc = content_type.lower()
-                                if (
-                                    any(
-                                        tag in ctype_lc
-                                        for tag in (
-                                            "application/json",
-                                            "text/",
-                                            "xml",
-                                            "x-www-form-urlencoded",
-                                        )
-                                    )
-                                    and body
-                                ):
-                                    non_printable = sum(
-                                        1 for b in body[:512] if b < 9 or (13 < b < 32)
-                                    )
-                                    ratio = non_printable / max(1, min(len(body), 512))
-                                    if ratio >= 0.20:
-                                        _append_evidence(
-                                            content_type_mismatch_evidence,
-                                            {
-                                                "packet": pkt_index,
-                                                "src": src_ip,
-                                                "dst": dst_ip,
-                                                "host": host_norm or host,
-                                                "uri": uri,
-                                                "content_type": content_type,
-                                                "bytes": req_body_size,
-                                                "ratio": round(ratio, 2),
-                                            },
-                                        )
-
-            elif start.startswith("HTTP/"):
-                parts = start.split(" ")
-                if len(parts) >= 2 and parts[1].isdigit():
-                    if hostname_token:
-                        pending_key = (dst_ip, int(dport), src_ip, int(sport))
-                        req_preview = (
-                            pending_requests.get(pending_key, [{}])[0]
-                            if pending_requests.get(pending_key)
-                            else {}
-                        )
-                        host_value = str(req_preview.get("host", "") or "")
-                        uri_value = str(req_preview.get("uri", "") or "")
-                        name_blob = (
-                            f"{host_value} {uri_value} {src_ip} {dst_ip}"
-                        ).lower()
-                        if hostname_token not in name_blob:
-                            continue
-                    version = parts[0]
-                    if version.startswith("HTTP/"):
-                        counter_inc(version_counts, version)
-                    status_code = parts[1]
-                    total_responses += 1
-                    counter_inc(status_counts, status_code)
-
-                    server = headers.get("server", "")
-                    if server:
-                        counter_inc(server_headers, server)
-                        append_device_fingerprints(
-                            device_fingerprints,
-                            device_fingerprints_from_text(server, source="HTTP Server"),
-                        )
-
-                    content_type = headers.get("content-type", "")
-                    if content_type:
-                        counter_inc(content_types, content_type)
-                    if status_code.startswith("4") or status_code.startswith("5"):
-                        source_error_responses[dst_ip] += 1
-                        _append_evidence(
-                            error_response_evidence,
-                            {
-                                "packet": pkt_index,
-                                "src": src_ip,
-                                "dst": dst_ip,
-                                "status": status_code,
-                                "server": server,
-                                "content_type": content_type,
-                            },
-                        )
-                        if status_code in {"401", "403"}:
-                            auth_failures_by_client[dst_ip] += 1
-
-                    filename = _extract_filename(headers, "")
-                    if filename:
-                        counter_inc(file_artifacts, filename)
-                        if any(
-                            filename.lower().endswith(ext) for ext in SUSPICIOUS_EXT
-                        ):
-                            _append_evidence(
-                                suspicious_file_evidence,
-                                {
-                                    "packet": pkt_index,
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "filename": filename,
-                                },
-                            )
-
-                    set_cookie = headers.get("set-cookie", "")
-                    if set_cookie:
-                        tokens = _extract_tokens(set_cookie)
-                        for token in tokens:
-                            token_fp = _token_fingerprint(token)
-                            counter_inc(session_tokens, token_fp)
-                            setdict_add(token_to_sources, token_fp, dst_ip)
-
-                    conv_key = (dst_ip, src_ip)
-                    conv = None
-                    if (
-                        conv_key not in conversations
-                        and len(conversations) >= MAX_HTTP_CONVERSATIONS
-                    ):
-                        skipped_conversations += 1
-                    else:
-                        conv = conversations[conv_key]
-                        conv["responses"] = int(conv["responses"]) + 1
-                        counter_inc(conv["statuses"], status_code)
-                        conv["bytes"] = int(conv["bytes"]) + pkt_len
-                    if conv is not None:
-                        if conv["first_seen"] is None or (
-                            ts is not None and ts < conv["first_seen"]
-                        ):
-                            conv["first_seen"] = ts
-                        if conv["last_seen"] is None or (
-                            ts is not None and ts > conv["last_seen"]
-                        ):
-                            conv["last_seen"] = ts
-
-                    set_add_cap(servers, src_ip, max_size=MAX_HTTP_UNIQUE)
-                    set_add_cap(clients, dst_ip, max_size=MAX_HTTP_UNIQUE)
-                    counter_inc(server_counts, src_ip)
-                    counter_inc(client_counts, dst_ip)
-
-                    body = b""
-                    if b"\r\n\r\n" in payload:
-                        body = payload.split(b"\r\n\r\n", 1)[1]
-                    if body:
-                        content_length = _parse_content_length(headers)
-                        transfer_encoding = headers.get("transfer-encoding", "").lower()
-                        is_chunked = "chunked" in transfer_encoding
-                        body_complete = True
-                        if content_length is not None:
-                            body_complete = len(body) >= content_length
-                            if body_complete and len(body) > content_length:
-                                body = body[:content_length]
-                        elif is_chunked:
-                            body_complete = b"\r\n0\r\n" in body
-                        detected_type = detect_file_type_bytes(body)
-                        fname = _extract_filename(headers, "")
-                        pending_key = (dst_ip, int(dport), src_ip, int(sport))
-                        req_info = None
-                        if pending_requests.get(pending_key):
-                            req_info = pending_requests[pending_key].pop(0)
-                            if not pending_requests[pending_key]:
-                                del pending_requests[pending_key]
-                        if req_info and not fname:
-                            fname = req_info.get("filename") or fname
-                            if not fname:
-                                uri = req_info.get("uri", "")
-                                fname = _extract_filename({}, uri) or fname
-                        expected_type = _expected_type_from_filename(
-                            fname,
-                            headers.get("content-type", ""),
-                        )
-                        # Only executable content disguised as a non-executable
-                        # type is masquerading. Image<->image (gif named, png
-                        # bytes) and Office docs (which are ZIP/Office by magic)
-                        # are benign and must not raise a CRITICAL.
-                        mismatch = bool(
-                            body_complete
-                            and expected_type
-                            and detected_type in EXECUTABLE_FILE_TYPES
-                            and expected_type not in EXECUTABLE_FILE_TYPES
-                        )
-                        allow_small = content_length is not None and content_length > 0
-                        if (
-                            body_complete
-                            and (fname or detected_type not in ("BINARY", "HTML"))
-                            and (len(body) >= MIN_HTTP_DOWNLOAD_BYTES or allow_small)
-                        ):
-                            downloads.append(
-                                {
-                                    "src": src_ip,
-                                    "dst": dst_ip,
-                                    "filename": fname or "-",
-                                    "detected_type": detected_type,
-                                    "expected_type": expected_type or "-",
-                                    "bytes": len(body),
-                                    "content_type": headers.get("content-type", ""),
-                                    "status": status_code,
-                                    "mismatch": mismatch,
-                                    "packet": pkt_index,
-                                }
-                            )
-        except Exception as exc:  # noqa: BLE001 — one malformed message must not end the pass
-            skipped_packets += 1
-            if first_skip_error is None:
-                first_skip_error = f"{type(exc).__name__}: {exc}"
-
-    duration_seconds = None
-    if first_seen is not None and last_seen is not None:
-        duration_seconds = max(0.0, last_seen - first_seen)
-    if skipped_packets:
-        errors.append(
-            f"{skipped_packets} HTTP message(s) skipped after a parse error "
-            f"(first: {first_skip_error}); counts are lower bounds."
-        )
+        total_bytes += packet_length(pkt)
+        reader.feed(pkt, frame_number(pkt, total_packets), only_ip)
+    reader.close()
+    errors.extend(reader.errors)
     if skipped_conversations:
-        errors.append(
-            f"HTTP conversation cap reached; {skipped_conversations} updates skipped."
-        )
-    if skipped_pending_flows:
-        errors.append(
-            f"HTTP pending-request flow cap reached; {skipped_pending_flows} requests "
-            "were not queued for response correlation."
-        )
-    if skipped_upload_profiles:
-        errors.append(
-            f"HTTP upload-profile cap reached; {skipped_upload_profiles} request "
-            "profile update(s) were omitted."
-        )
-    if skipped_channel_keys:
-        errors.append(
-            f"HTTP beacon-channel cap reached; {skipped_channel_keys} channel "
-            "observation(s) were omitted."
-        )
+        errors.append(limit_note(MAX_HTTP_CONVERSATIONS, "pairs of hosts", "PCAPPER_MAX_HTTP_CONVERSATIONS",
+                                 f"{plural(skipped_conversations, 'message')} of later ones counted, but not listed or judged"))
+    if max(len(hosts), len(agents)) >= MAX_HTTP_UNIQUE:
+        errors.append(limit_note(MAX_HTTP_UNIQUE, "sites or client programs", "PCAPPER_MAX_HTTP_UNIQUE"))
 
-    conversation_rows: list[HttpConversation] = []
-    for (client, server), data in conversations.items():
-        conversation_rows.append(
-            HttpConversation(
-                client_ip=client,
-                server_ip=server,
-                requests=int(data["requests"]),
-                responses=int(data["responses"]),
-                bytes=int(data["bytes"]),
-                methods=data["methods"],
-                statuses=data["statuses"],
-                first_seen=data["first_seen"],
-                last_seen=data["last_seen"],
-            )
-        )
-
-    # Reuse --files discovery, sharing the packet view when the caller has one.
-    try:
-        from .files import analyze_files
-
-        dpkt_summary = (
-            analyze_files(path, show_status=False, packets=packets, meta=meta)
-            if discover_files
-            else None
-        )
-    except Exception as exc:
-        dpkt_summary = None
-        errors.append(
-            f"HTTP file discovery failed: {type(exc).__name__}: {exc}"
-        )
-
-    if dpkt_summary is not None:
-        file_artifacts = Counter()
-        downloads = []
-        for art in dpkt_summary.artifacts:
-            if getattr(art, "protocol", "") != "HTTP":
-                continue
-            filename = getattr(art, "filename", "") or "-"
-            file_artifacts[filename] += 1
-            if filename and any(
-                filename.lower().endswith(ext) for ext in SUSPICIOUS_EXT
-            ):
-                _append_evidence(
-                    suspicious_file_evidence,
-                    {
-                        "packet": getattr(art, "packet_index", None),
-                        "src": getattr(art, "src_ip", "-"),
-                        "dst": getattr(art, "dst_ip", "-"),
-                        "filename": filename,
-                    },
-                )
-            detected_type = getattr(art, "file_type", "") or "UNKNOWN"
-            content_type = getattr(art, "content_type", "") or ""
-            expected_type = _expected_type_from_filename(filename, content_type)
-            # Masquerading = executable content claiming a non-executable type;
-            # image<->image and Office(=ZIP) differences are benign (see above).
-            mismatch = bool(
-                expected_type
-                and detected_type in EXECUTABLE_FILE_TYPES
-                and expected_type not in EXECUTABLE_FILE_TYPES
-            )
-            size_bytes = getattr(art, "size_bytes", None)
-            downloads.append(
-                {
-                    "src": getattr(art, "src_ip", "-"),
-                    "dst": getattr(art, "dst_ip", "-"),
-                    "filename": filename,
-                    "detected_type": detected_type,
-                    "expected_type": expected_type or "-",
-                    "bytes": int(size_bytes) if size_bytes is not None else 0,
-                    "content_type": content_type,
-                    "status": "-",
-                    "mismatch": mismatch,
-                    "packet": getattr(art, "packet_index", "-"),
-                }
-            )
-        if dpkt_summary.errors:
-            errors.extend(
-                [f"HTTP file discovery (dpkt): {err}" for err in dpkt_summary.errors]
-            )
-
+    # The files that were carried, and what is wrong with them, are the file
+    # analysis's to say; --threats has its findings from there.
     detections: list[dict[str, object]] = []
+    own_names: dict[str, set[str]] = defaultdict(set)  # what the hosts call themselves
+    if discover_files:
+        try:
+            from .files import analyze_files
 
-    def _append_detection(
-        severity: str,
-        summary: str,
-        details: str | None = None,
-        *,
-        evidence: list[dict[str, object]] | None = None,
-        artifacts: list[str] | None = None,
-    ) -> None:
-        item: dict[str, object] = {
-            "severity": severity,
-            "summary": summary,
-        }
-        if details:
-            item["details"] = details
-        if artifacts:
-            item["artifacts"] = artifacts
-        if evidence:
-            ip_counts, packets = _summarize_evidence(evidence)
-            if ip_counts:
-                item["ip_counts"] = dict(ip_counts)
-            if packets:
-                item["packets"] = sorted(set(packets))[:MAX_HTTP_DETECTION_EVIDENCE]
-            item["evidence"] = list(evidence)
-        detections.append(item)
-
-    error_responses = sum(
-        count
-        for code, count in status_counts.items()
-        if code.startswith("4") or code.startswith("5")
-    )
-    if total_responses and (error_responses / total_responses) > 0.3:
-        error_codes = Counter(
-            {
-                code: count
-                for code, count in status_counts.items()
-                if code.startswith("4") or code.startswith("5")
-            }
-        )
-        top_codes = [f"{code}({count})" for code, count in error_codes.most_common(5)]
-        details = f"{error_responses}/{total_responses} responses are 4xx/5xx."
-        if top_codes:
-            details = f"{details} Top: {', '.join(top_codes)}."
-        _append_detection(
-            "warning",
-            "High HTTP error rate",
-            details,
-            evidence=error_response_evidence,
-            artifacts=top_codes or None,
-        )
-
-    risky_methods = Counter(
-        {m: method_counts[m] for m in method_counts if m in ("TRACE", "CONNECT")}
-    )
-    if risky_methods:
-        detail_methods = ", ".join(f"{m}({c})" for m, c in risky_methods.most_common())
-        _append_detection(
-            "warning",
-            "Risky HTTP methods observed",
-            f"Methods: {detail_methods}.",
-            evidence=risky_method_evidence,
-            artifacts=[m for m, _ in risky_methods.most_common(5)],
-        )
-
-    suspicious_ua_counts = Counter(
-        {
-            ua: count
-            for ua, count in user_agents.items()
-            if any(tag in ua.lower() for tag in SUSPICIOUS_UA)
-        }
-    )
-    if suspicious_ua_counts:
-        ua_details = ", ".join(
-            f"{ua}({count})" for ua, count in suspicious_ua_counts.most_common(5)
-        )
-        _append_detection(
-            "warning",
-            "Suspicious user agents observed",
-            ua_details,
-            evidence=suspicious_ua_evidence,
-            artifacts=[ua for ua, _ in suspicious_ua_counts.most_common(5)],
-        )
-
-    long_urls = [url for url in url_counts if len(url) > 200]
-    if long_urls:
-        artifacts = [url for url in long_urls[:5]]
-        _append_detection(
-            "info",
-            "Long URLs observed",
-            f"{len(long_urls)} URL(s) longer than 200 chars.",
-            evidence=long_url_evidence,
-            artifacts=artifacts,
-        )
-
-    suspicious_files = [
-        name
-        for name in file_artifacts
-        if any(name.lower().endswith(ext) for ext in SUSPICIOUS_EXT)
-    ]
-    if suspicious_files:
-        _append_detection(
-            "warning",
-            "Suspicious file artifacts observed",
-            ", ".join(suspicious_files[:5]),
-            evidence=suspicious_file_evidence,
-            artifacts=suspicious_files[:10],
-        )
-
-    mismatch_downloads = [item for item in downloads if item.get("mismatch")]
-    if mismatch_downloads:
-        mismatch_evidence: list[dict[str, object]] = []
-        mismatch_artifacts: list[str] = []
-        for item in mismatch_downloads:
-            filename = str(item.get("filename", "-"))
-            mismatch_artifacts.append(filename)
-            _append_evidence(
-                mismatch_evidence,
-                {
-                    "packet": item.get("packet"),
-                    "src": item.get("src"),
-                    "dst": item.get("dst"),
-                    "filename": filename,
-                    "detected_type": item.get("detected_type"),
-                    "expected_type": item.get("expected_type"),
-                    "bytes": item.get("bytes"),
-                    "status": item.get("status"),
-                },
-            )
-        _append_detection(
-            "critical",
-            "HTTP file type discrepancies",
-            f"{len(mismatch_downloads)} downloads where filename/type mismatched (possible masquerading).",
-            evidence=mismatch_evidence,
-            artifacts=mismatch_artifacts[:10],
-        )
-
-    if post_payloads:
-        post_evidence: list[dict[str, object]] = []
-        for item in post_payloads:
-            _append_evidence(
-                post_evidence,
-                {
-                    "packet": item.get("packet"),
-                    "src": item.get("src"),
-                    "dst": item.get("dst"),
-                    "host": item.get("host"),
-                    "uri": item.get("uri"),
-                    "bytes": item.get("bytes"),
-                    "content_type": item.get("content_type"),
-                },
-            )
-        _append_detection(
-            "info",
-            "HTTP POST payloads observed",
-            f"{len(post_payloads)} POST payload(s) captured.",
-            evidence=post_evidence,
-        )
-
-    if referrer_counts:
-        if referrer_https_to_http:
-            _append_detection(
-                "info",
-                "HTTPS referrer to HTTP request",
-                f"{referrer_https_to_http} HTTP requests referenced HTTPS pages (mixed content/downgrade).",
-                evidence=referrer_https_to_http_evidence,
-            )
-        if referrer_token_counts:
-            token_artifacts = [
-                token for token, _ in referrer_token_counts.most_common(8)
-            ]
-            _append_detection(
-                "warning",
-                "Potential tokens in HTTP referrers",
-                f"{sum(referrer_token_counts.values())} referrer token(s) observed.",
-                evidence=referrer_token_evidence,
-                artifacts=token_artifacts,
-            )
-        if referrer_ip_hosts:
-            ip_artifacts = [host for host, _ in referrer_ip_hosts.most_common(8)]
-            _append_detection(
-                "warning",
-                "IP-literal HTTP referrers observed",
-                f"{len(referrer_ip_hosts)} referrer host(s) are IP addresses.",
-                evidence=referrer_ip_evidence,
-                artifacts=ip_artifacts,
-            )
-        if referrer_cross_host and referrer_present:
-            ratio = referrer_cross_host / max(1, referrer_present)
-            if ratio > 0.7:
-                _append_detection(
-                    "info",
-                    "High cross-site HTTP referrer rate",
-                    f"{referrer_cross_host}/{referrer_present} referrers point to different hosts.",
-                    evidence=referrer_cross_host_evidence,
-                )
-
-    # 1) HTTP authentication abuse / spray heuristics.
-    auth_bruteforce_sources = [
-        src
-        for src, attempts in auth_attempts_by_src.items()
-        if attempts >= 10
-        and auth_failures_by_client.get(src, 0) >= 5
-        and (auth_failures_by_client.get(src, 0) / max(attempts, 1)) >= 0.4
-    ]
-    if auth_bruteforce_sources:
-        _append_detection(
-            "warning",
-            "Potential HTTP authentication abuse",
-            ", ".join(
-                f"{src} failures={auth_failures_by_client.get(src, 0)} attempts={auth_attempts_by_src.get(src, 0)}"
-                for src in auth_bruteforce_sources[:6]
-            ),
-            evidence=auth_evidence,
-            artifacts=auth_bruteforce_sources[:10],
-        )
-
-    unusual_auth_schemes = [
-        scheme
-        for scheme, count in auth_scheme_counts.items()
-        if scheme and scheme not in COMMON_AUTH_SCHEMES and count >= 2
-    ]
-    if unusual_auth_schemes:
-        _append_detection(
-            "warning",
-            "Unusual HTTP authorization schemes observed",
-            ", ".join(
-                f"{scheme}({auth_scheme_counts.get(scheme, 0)})"
-                for scheme in unusual_auth_schemes[:8]
-            ),
-            evidence=unusual_auth_evidence,
-            artifacts=unusual_auth_schemes[:10],
-        )
-
-    # 2) Suspicious upload endpoint profiling.
-    suspicious_upload_profiles: list[dict[str, object]] = []
-    for (_src, _dst, _host, _uri, _method), profile in upload_profiles.items():
-        reqs = int(profile.get("requests", 0) or 0)
-        sent = int(profile.get("bytes", 0) or 0)
-        uri = str(profile.get("uri", "") or "")
-        if reqs >= 3 and (
-            sent >= 1_000_000
-            or any(key in uri.lower() for key in SUSPICIOUS_UPLOAD_PATH_KEYWORDS)
-        ):
-            suspicious_upload_profiles.append(profile)
-    suspicious_upload_profiles.sort(
-        key=lambda item: (
-            int(item.get("bytes", 0) or 0),
-            int(item.get("requests", 0) or 0),
-        ),
-        reverse=True,
-    )
-    if suspicious_upload_profiles:
-        _append_detection(
-            "warning",
-            "Suspicious HTTP upload profile",
-            "; ".join(
-                f"{p.get('src')}->{p.get('dst')} {p.get('method')} {p.get('uri')} req={p.get('requests')} bytes={p.get('bytes')}"
-                for p in suspicious_upload_profiles[:6]
-            ),
-            evidence=upload_profile_evidence,
-            artifacts=[str(p.get("uri", "-")) for p in suspicious_upload_profiles[:10]],
-        )
-
-    # 3) Web shell/dropper behavior.
-    webshell_uri_hits = [
-        uri for uri, count in suspicious_exec_uri_hits.items() if count >= 2
-    ]
-    if webshell_uri_hits:
-        _append_detection(
-            "warning",
-            "Web shell-like HTTP request patterns",
-            ", ".join(webshell_uri_hits[:6]),
-            evidence=webshell_evidence,
-            artifacts=webshell_uri_hits[:10],
-        )
-
-    script_downloads = [
-        item
-        for item in downloads
-        if str(item.get("filename", "")).lower().endswith(tuple(WEB_SHELL_EXTS))
-    ]
-    if script_downloads:
-        followup_hits: list[str] = []
-        for item in script_downloads:
-            fname = str(item.get("filename", "")).lower()
-            for uri, count in suspicious_exec_uri_hits.items():
-                if fname and fname != "-" and fname in uri.lower() and count >= 1:
-                    followup_hits.append(fname)
-                    break
-        if followup_hits:
-            _append_detection(
-                "high",
-                "Potential web shell/dropper follow-up activity",
-                ", ".join(sorted(set(followup_hits))[:8]),
-                evidence=webshell_evidence,
-                artifacts=sorted(set(followup_hits))[:10],
-            )
-
-    # 4) Periodic HTTP beaconing-like patterns.
-    beacon_channels: list[dict[str, object]] = []
-    for (src, dst, host, uri, method), times in request_channel_times.items():
-        if len(times) < 8 or method not in {"GET", "POST"}:
-            continue
-        ts = sorted(times)
-        deltas = [b - a for a, b in zip(ts, ts[1:]) if b > a]
-        if len(deltas) < 6:
-            continue
-        med = _median(deltas)
-        mad = _mad(deltas, med)
-        periodicity = 1.0 - min(1.0, mad / med) if med > 0 else 0.0
-        # A vendor's updater fetching ranges and a certificate check (OCSP,
-        # CRL) poll at a cadence of their own: not an implant's check-in.
-        host_name = str(host or "").lower().split(":", 1)[0]
-        if host_name and (is_software_update_host(host_name)
-                          or host_name.split(".", 1)[0].rstrip("0123456789") in ("ocsp", "crl", "oneocsp")):
-            continue
-        if med >= 5 and med <= 900 and periodicity >= 0.80:
-            beacon_channels.append(
-                {
-                    "src": src,
-                    "dst": dst,
-                    "host": host,
-                    "uri": uri,
-                    "method": method,
-                    "count": len(ts),
-                    "median_interval": round(med, 2),
-                    "mad_interval": round(mad, 2),
-                    "periodicity": round(periodicity, 2),
-                }
-            )
-            _append_evidence(
-                beacon_http_evidence,
-                {
-                    "src": src,
-                    "dst": dst,
-                    "host": host,
-                    "uri": uri,
-                    "method": method,
-                    "count": len(ts),
-                    "median_interval": round(med, 2),
-                    "mad_interval": round(mad, 2),
-                    "periodicity": round(periodicity, 2),
-                },
-            )
-    if beacon_channels:
-        beacon_channels.sort(
-            key=lambda row: (
-                float(row.get("periodicity", 0.0) or 0.0),
-                int(row.get("count", 0) or 0),
-            ),
-            reverse=True,
-        )
-        # Ten or more check-ins at a steady cadence is how an implant polls
-        # its C2 (--malware rates the same channel HIGH).
-        strong = any(float(row.get("periodicity", 0) or 0) >= 0.9 and int(row.get("count", 0) or 0) >= 10
-                     for row in beacon_channels)
-        _append_detection(
-            "high" if strong else "warning",
-            "Periodic HTTP check-in behavior",
-            "; ".join(
-                f"{row.get('src')}->{row.get('dst')} {row.get('method')} {row.get('uri')} count={row.get('count')} period={row.get('median_interval')}s score={row.get('periodicity')}"
-                for row in beacon_channels[:6]
-            ),
-            evidence=beacon_http_evidence,
-            artifacts=[
-                f"{row.get('host')} {row.get('uri')}" for row in beacon_channels[:10]
-            ],
-        )
-        detections[-1]["top_sources"] = Counter(str(r.get("src")) for r in beacon_channels).most_common(3)
-        detections[-1]["top_destinations"] = Counter(str(r.get("dst")) for r in beacon_channels).most_common(3)
-        detections[-1]["attack"] = "T1071.001 Web Protocols"
-
-    # 5) High-entropy URI/cookie/token indicators.
-    if uri_entropy_evidence:
-        _append_detection(
-            "warning",
-            "High-entropy URI/token patterns",
-            f"{len(uri_entropy_evidence)} high-entropy token observations in request paths/queries.",
-            evidence=uri_entropy_evidence,
-        )
-
-    # 6) Host header anomalies / potential fronting.
-    high_churn_hosts = [host for host, ips in host_ip_counts.items() if len(ips) >= 8]
-    if high_churn_hosts or host_header_anomaly_evidence:
-        details_bits: list[str] = []
-        if high_churn_hosts:
-            details_bits.append(
-                "host-to-IP churn: "
-                + ", ".join(
-                    f"{host}({len(host_ip_counts.get(host, {}))} IPs)"
-                    for host in high_churn_hosts[:6]
-                )
-            )
-        if host_header_anomaly_evidence:
-            details_bits.append(
-                f"host header IP mismatch events={len(host_header_anomaly_evidence)}"
-            )
-        _append_detection(
-            "warning",
-            "Host header / destination anomalies",
-            "; ".join(details_bits),
-            evidence=host_header_anomaly_evidence,
-            artifacts=high_churn_hosts[:10] if high_churn_hosts else None,
-        )
-
-    # 7) Method misuse and tunneling patterns.
-    method_misuse_counts = Counter(
-        {
-            m: method_counts[m]
-            for m in method_counts
-            if m
-            in {"PUT", "DELETE", "PROPFIND", "OPTIONS", "PATCH", "TRACE", "CONNECT"}
-        }
-    )
-    method_misuse_total = sum(method_misuse_counts.values())
-    if method_misuse_total >= 10:
-        _append_detection(
-            "warning",
-            "HTTP method misuse/tunneling indicators",
-            ", ".join(f"{m}({c})" for m, c in method_misuse_counts.most_common(8)),
-            evidence=risky_method_evidence,
-            artifacts=[m for m, _ in method_misuse_counts.most_common(10)],
-        )
-
-    # 8) UA impersonation quality checks.
-    if ua_spoof_evidence:
-        _append_detection(
-            "warning",
-            "Potential browser UA impersonation",
-            f"{len(ua_spoof_evidence)} request(s) used browser-like UA strings but missing expected companion headers.",
-            evidence=ua_spoof_evidence,
-        )
-
-    # 8b) Multiple distinct User-Agents from a single client. A normal host
-    # presents one (or a couple of) UA(s); several different browser UA strings
-    # from one source is a strong malware/C2 indicator (different modules use
-    # different hardcoded UAs, or the UA is rotated to evade fingerprinting).
-    # Browser strings only: a Windows host also speaks as BITS, CryptoAPI,
-    # Windows Update and the like, which no one hardcodes into an implant.
-    browser_uas = {client: sorted(ua for ua in uas if str(ua).startswith("Mozilla/"))
-                   for client, uas in client_user_agents.items()}
-    multi_ua_clients = [
-        (client, uas)
-        for client, uas in browser_uas.items()
-        if len(uas) >= 3
-    ]
-    if multi_ua_clients:
-        multi_ua_clients.sort(key=lambda row: len(row[1]), reverse=True)
-        multi_ua_evidence: list[dict[str, object]] = []
-        for client, uas in multi_ua_clients[:MAX_HTTP_DETECTION_EVIDENCE]:
-            _append_evidence(
-                multi_ua_evidence,
-                {"src": client, "ua_count": len(uas), "user_agents": uas[:6]},
-            )
-        top = multi_ua_clients[0]
-        _append_detection(
-            "warning",
-            "Multiple User-Agents from a single host",
-            (
-                f"{top[0]} presented {len(top[1])} distinct User-Agents. A single host "
-                "using several browser UA strings is a common malware/C2 indicator "
-                "(per-module UAs or UA rotation)."
-            ),
-            evidence=multi_ua_evidence,
-            artifacts=[c for c, _ in multi_ua_clients[:10]],
-        )
-
-    # 8c) User-Agents naming different Windows versions from one host: a host
-    # runs one OS, so a UA claiming another (Windows NT 6.1 from a Windows 10
-    # host) is a hardcoded string -- Cobalt Strike's and many loaders' default.
-    nt_mismatch: list[tuple[str, list[str]]] = []
-    for client, uas in browser_uas.items():
-        versions = sorted({m.group(1) for ua in uas for m in [_WINDOWS_NT_RE.search(str(ua))] if m})
-        if len(versions) >= 2:
-            nt_mismatch.append((client, versions))
-    if nt_mismatch:
-        client, versions = nt_mismatch[0]
-        _append_detection(
-            "warning",
-            "User-Agents claim different Windows versions",
-            (
-                f"{client} sent browser User-Agents for Windows NT {', '.join(versions)}: one host runs one "
-                "Windows, so the others are hardcoded strings (an implant's or a tool's default UA)."
-            ),
-            evidence=[{"src": c, "windows_nt": v} for c, v in nt_mismatch[:MAX_HTTP_DETECTION_EVIDENCE]],
-            artifacts=[c for c, _ in nt_mismatch[:10]],
-        )
-        detections[-1]["top_sources"] = [(c, len(v)) for c, v in nt_mismatch[:3]]
-        detections[-1]["attack"] = "T1071.001 Web Protocols"
-
-    # 9) Session hijack/token replay heuristics.
-    replay_tokens = [
-        token for token, sources in token_to_sources.items() if len(sources) >= 2
-    ]
-    if replay_tokens:
-        for token in replay_tokens[:MAX_HTTP_DETECTION_EVIDENCE]:
-            _append_evidence(
-                token_replay_evidence,
-                {
-                    "token_fp": token,
-                    "src": ",".join(sorted(token_to_sources[token])[:5]),
-                    "dst": "-",
-                },
-            )
-        _append_detection(
-            "warning",
-            "Potential session token replay",
-            f"{len(replay_tokens)} token fingerprint(s) reused across multiple source IPs.",
-            evidence=token_replay_evidence,
-            artifacts=replay_tokens[:10],
-        )
-
-    # 10) Burst + fan-out anomaly checks.
-    fanout_sources = []
-    for src, req_count in source_requests.items():
-        host_count = len(source_to_hosts.get(src, set()))
-        url_count = len(source_to_urls.get(src, set()))
-        err_count = int(source_error_responses.get(src, 0) or 0)
-        err_ratio = (err_count / max(req_count, 1)) if req_count else 0.0
-        if req_count >= 100 and (
-            host_count >= 20 or url_count >= 80 or err_ratio >= 0.4
-        ):
-            fanout_sources.append((src, req_count, host_count, url_count, err_ratio))
-            _append_evidence(
-                burst_fanout_evidence,
-                {
-                    "src": src,
-                    "dst": "-",
-                    "requests": req_count,
-                    "hosts": host_count,
-                    "urls": url_count,
-                    "error_ratio": round(err_ratio, 2),
-                },
-            )
-    if fanout_sources:
-        fanout_sources.sort(key=lambda row: (row[1], row[2], row[3]), reverse=True)
-        _append_detection(
-            "warning",
-            "HTTP burst/fan-out reconnaissance pattern",
-            "; ".join(
-                f"{src} req={req} hosts={hosts} urls={urls} err_ratio={err_ratio:.2f}"
-                for src, req, hosts, urls, err_ratio in fanout_sources[:6]
-            ),
-            evidence=burst_fanout_evidence,
-            artifacts=[src for src, _req, _hosts, _urls, _err in fanout_sources[:10]],
-        )
-
-    wide_uri_targets = [
-        uri
-        for uri, targets in uri_to_targets.items()
-        if len(targets) >= 15 and url_counts.get(uri, 0) >= 30
-    ]
-    if wide_uri_targets:
-        _append_detection(
-            "info",
-            "Single HTTP URI reached many targets",
-            ", ".join(
-                f"{uri}({len(uri_to_targets.get(uri, set()))} targets)"
-                for uri in wide_uri_targets[:6]
-            ),
-            artifacts=wide_uri_targets[:10],
-        )
-
-    # 11) Content-type vs payload mismatch checks.
-    if content_type_mismatch_evidence:
-        _append_detection(
-            "warning",
-            "HTTP content-type/payload mismatch patterns",
-            f"{len(content_type_mismatch_evidence)} request body mismatch observation(s) (declared text/json but binary-like body).",
-            evidence=content_type_mismatch_evidence,
-        )
-
-    if vt_lookup:
-        api_key = vt_api_key()
-        if not api_key:
-            errors.append("VT_API_KEY is not set; skipping VirusTotal lookups.")
+            files = analyze_files(path, show_status=False, packets=packets, meta=meta)
+        except Exception as exc:
+            errors.append(f"HTTP file discovery failed: {type(exc).__name__}: {exc}")
         else:
-            target_counts: dict[tuple[str, str], int] = {}
-            # Non-public hosts (local TLDs, IP literals, single labels) are
-            # dropped here silently; _vt_lookup_targets re-checks and reports.
-            for host, count in host_counts.items():
-                host_key = host.lower().split(":", 1)[0]
-                if not vt_lookup_candidate(host_key):
+            file_artifacts = Counter()
+            for art in files.artifacts:
+                if art.protocol != "HTTP":
                     continue
-                target_counts[("domain", host_key)] = target_counts.get(
-                    ("domain", host_key), 0
-                ) + int(count)
-            for url, count in url_counts.items():
-                if not url or not _vt_target_allowed("url", url):
+                file_artifacts[art.filename] += 1
+                if art.to_server:
                     continue
-                target_counts[("url", url)] = target_counts.get(("url", url), 0) + int(
-                    count
-                )
+                downloads.append({
+                    "src": art.src_ip,
+                    "dst": art.dst_ip,
+                    "filename": art.filename,
+                    "detected_type": art.file_type,
+                    "disguise": art.encoding or disguise(art.filename, art.file_type, art.content_type or "") or "",
+                    "bytes": int(art.size_bytes or 0),
+                    "content_type": art.content_type or "",
+                    "packet": art.packet_index,
+                })
+            detections = [{**item, "from": "Files"} for item in files.detections if item.get("protocol") == "HTTP"]
+            errors.extend(files.errors)
+        from .beacon import beacons_over
 
-            ranked_targets = [
-                target
-                for target, _count in sorted(
-                    target_counts.items(), key=lambda item: item[1], reverse=True
-                )
-            ]
-            vt_findings, vt_errors = _vt_lookup_targets(ranked_targets, api_key)
-            errors.extend(vt_errors)
-            if vt_findings:
-                vt_findings.sort(
-                    key=lambda item: (
-                        int(item.get("malicious", 0) or 0) > 0,
-                        int(item.get("suspicious", 0) or 0) > 0,
-                        int(item.get("malicious", 0) or 0),
-                        int(item.get("suspicious", 0) or 0),
-                        int(item.get("harmless", 0) or 0),
-                    ),
-                    reverse=True,
-                )
-                severity = (
-                    "warning"
-                    if any(
-                        int(item.get("malicious", 0) or 0) > 0
-                        or int(item.get("suspicious", 0) or 0) > 0
-                        for item in vt_findings
-                    )
-                    else "info"
-                )
-                detections.append(
-                    {
-                        "severity": severity,
-                        "summary": "VirusTotal URL/Domain reputation",
-                        "vt_findings": vt_findings,
-                    }
-                )
+        check_ins, beacon_errors = beacons_over("HTTP", path, packets, meta, only_ip)
+        detections += check_ins
+        errors.extend(beacon_errors)
+        from .hostname import analyze_hostname
 
-                malicious_targets = [
-                    str(item.get("target", "-"))
-                    for item in vt_findings
-                    if int(item.get("malicious", 0) or 0) > 0
-                ]
-                suspicious_targets = [
-                    str(item.get("target", "-"))
-                    for item in vt_findings
-                    if int(item.get("malicious", 0) or 0) == 0
-                    and int(item.get("suspicious", 0) or 0) > 0
-                ]
-                if malicious_targets:
-                    _append_detection(
-                        "high",
-                        "Threat intelligence malicious HTTP targets",
-                        ", ".join(malicious_targets[:8]),
-                        artifacts=malicious_targets[:12],
-                    )
-                elif suspicious_targets:
-                    _append_detection(
-                        "warning",
-                        "Threat intelligence suspicious HTTP targets",
-                        ", ".join(suspicious_targets[:8]),
-                        artifacts=suspicious_targets[:12],
-                    )
+        for name_row in analyze_hostname(path, None, show_status=False, packets=packets, meta=meta).findings:
+            if name_row.basis == "itself":
+                own_names[name_row.mapped_ip].add(name_row.hostname.lower().partition(".")[0])
+
+    for (client, server), asked in pairs.items():
+        detections += _attack_findings(client, server, asked)
+        detections += _scan_findings(client, server, asked)
+        detections += _logon_findings(client, server, asked)
+        detections += _upload_findings(client, server, asked, pages_asked)
+        proxied = list(_proxy_findings(client, server, asked, hosts))
+        if proxied and server in browsers:
+            browsers[server].forget(set(asked.ordered))
+        detections += proxied
+    for client, seen in browsers.items():
+        detections += _program_findings(client, seen)
+
+    detections += _cookie_findings(cookies, pairs, own_names)
+    detections += told.findings(own_names)
+    for client, server, quote in tunnels:
+        detections.append(_finding(
+            "warning", f"Proxy opened a connection to port {quote.uri.rpartition(':')[2]}",
+            f"{client} had the proxy {server} connect it to {quote.uri}; {quote}", kind="tunnel", src=client, dst=server, quotes=[quote],
+            attack="T1090"))
+    if vt_lookup:
+        found, vt_errors = _reputation(host_counts, url_counts, server_of)
+        detections += found
+        errors.extend(vt_errors)
 
     return HttpSummary(
         path=path,
@@ -2312,51 +1237,106 @@ def analyze_http(
         total_bytes=total_bytes,
         total_requests=total_requests,
         total_responses=total_responses,
-        unique_clients=len(clients),
-        unique_servers=len(servers),
+        unique_clients=len(client_counts),
+        unique_servers=len(server_counts),
         method_counts=method_counts,
         status_counts=status_counts,
+        version_counts=version_counts,
+        hosts=sorted(hosts.values(), key=lambda row: (-row.requests, row.host)),
         host_counts=host_counts,
         host_ip_counts=dict(host_ip_counts),
         url_counts=url_counts,
         referrer_counts=referrer_counts,
         referrer_request_host_counts=dict(referrer_request_host_counts),
-        referrer_host_counts=referrer_host_counts,
-        referrer_scheme_counts=referrer_scheme_counts,
-        referrer_path_counts=referrer_path_counts,
-        referrer_token_counts=referrer_token_counts,
-        referrer_ip_hosts=referrer_ip_hosts,
-        referrer_present=referrer_present,
-        referrer_missing=referrer_missing,
-        referrer_cross_host=referrer_cross_host,
-        referrer_https_to_http=referrer_https_to_http,
-        user_agents=user_agents,
+        agents=sorted(agents.values(), key=lambda row: (-row.requests, row.user_agent)),
+        user_agents=Counter({agent: row.requests for agent, row in agents.items()}),
         server_headers=server_headers,
-        device_fingerprints=device_fingerprints,
         content_types=content_types,
         file_artifacts=file_artifacts,
         session_tokens=session_tokens,
         client_counts=client_counts,
         server_counts=server_counts,
-        # A client's own hostname is not exposed by HTTP request headers (the
-        # Host header names the server). The only HTTP-derived name for an IP is
-        # the vhost it serves, so a client IP gets a hostname here only when that
-        # same IP is independently observed acting as a named HTTP server (e.g. a
-        # proxy or an internal service that also makes requests). Pure clients
-        # correctly show "-" instead of their destination's name.
-        client_host_counts={
-            ip: Counter(server_host_counts[ip])
-            for ip in client_counts
-            if ip in server_host_counts
-        },
         server_host_counts=dict(server_host_counts),
-        version_counts=version_counts,
         post_payloads=post_payloads,
         downloads=downloads,
-        conversations=conversation_rows,
+        conversations=list(conversations.values()),
         detections=detections,
         errors=errors,
         first_seen=first_seen,
         last_seen=last_seen,
-        duration_seconds=duration_seconds,
+        duration_seconds=None if first_seen is None or last_seen is None else max(0.0, last_seen - first_seen),
     )
+
+
+def _answer_text(answer: _Answer) -> str:
+    """How the body of an answer starts, without its compression."""
+    encoding = answer.headers.get("content-encoding", "").strip().lower()
+    return _safe_decompress(answer.start.encode("latin-1", "replace"), encoding, 4096).decode("latin-1") if encoding else answer.start
+
+
+def _widen(row: object, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen  # type: ignore[attr-defined]
+        row.first_seen = ts if first is None else min(first, ts)  # type: ignore[attr-defined]
+        row.last_seen = ts if last is None else max(last, ts)  # type: ignore[attr-defined]
+
+
+def _note_logon(asked: _Asked, headers: dict[str, str], body: str, page: str, location: str, quote: _Quote) -> None:
+    """Take down a logon: HTTP's own, or a form with a password field."""
+    scheme, _, value = (headers.get("authorization") or headers.get("proxy-authorization", "")).partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            user, _, secret = text_of(base64.b64decode(value.strip() + "=" * (-len(value.strip()) % 4))).partition(":")
+        except (binascii.Error, ValueError):
+            return
+        asked.logons.note(user, secret, quote)
+    elif scheme.lower() == "digest":
+        user_match, response = re.search(r'username="([^"]*)"', value), re.search(r'response="([^"]*)"', value)
+        if user_match and response:
+            # The answer to one challenge: a new one each time, right or wrong.
+            asked.logons.note(user_match.group(1), response.group(1), quote)
+    if quote.method == "POST" and body and "urlencoded" in headers.get("content-type", "").lower() and _PASSWORD_FIELD_RE.search(body):
+        fields = form_fields(body[:8192], most=200)
+        secret = next((v for k, v in fields if _PASSWORD_FIELD_RE.search(k)), "")
+        if secret and (page in asked.forms or len(asked.forms) < 100):
+            user = next((v for k, v in fields if _USER_FIELD_RE.search(k) and not _PASSWORD_FIELD_RE.search(k)), "")
+            how = (str(quote.code) if quote.code else "nothing") + (f" to {location[:60]}" if location else "")
+            asked.forms.setdefault(page, _Logons()).note_form(user, secret, how, quote)
+
+
+def _reputation(
+    host_counts: Counter[str], url_counts: Counter[str], servers: dict[str, str]
+) -> tuple[list[dict[str, object]], list[str]]:
+    """What VirusTotal says about the public hosts and URLs that were asked."""
+    api_key = vt_api_key()
+    if not api_key:
+        return [], ["VT_API_KEY is not set; skipping VirusTotal lookups."]
+    # Non-public hosts (local TLDs, IP literals, single labels) are dropped
+    # here silently; _vt_lookup_targets re-checks and reports.
+    counts: Counter[tuple[str, str]] = Counter()
+    addresses: dict[str, str] = {}
+    for host, count in host_counts.items():
+        name = host.lower().split(":", 1)[0]
+        if vt_lookup_candidate(name):
+            counts[("domain", name)] += count
+            addresses.setdefault(name, servers.get(host, ""))
+    for url, count in url_counts.items():
+        if url and _vt_target_allowed("url", url):
+            counts[("url", url)] += count
+    found, errors = _vt_lookup_targets([target for target, _count in counts.most_common()], api_key)
+    found.sort(key=lambda item: tuple(-int(item.get(key, 0) or 0) for key in ("malicious", "suspicious", "harmless")))
+    bad = [item for item in found if item.get("malicious")] or [item for item in found if item.get("suspicious")]
+    if not found:
+        return [], errors
+    word = "malicious" if bad and bad[0].get("malicious") else "suspicious"
+    item: dict[str, object] = {
+        "severity": ("high" if word == "malicious" else "warning") if bad else "info",
+        "summary": f"VirusTotal calls a host or URL {word}" if bad else "VirusTotal knows nothing bad of these hosts",
+        "details": f"{_named(str(entry.get('target', '-')) for entry in bad)}" if bad else plural(len(found), "host or URL looked up", "hosts and URLs looked up"),
+        "type": "reputation",
+        "vt_findings": found,
+    }
+    if bad:
+        where = [addresses.get(_normalize_host(str(entry.get("target", "")).split("://")[-1].split("/")[0]), "") for entry in bad]
+        item["top_destinations"] = [(address, 1) for address in dict.fromkeys(where) if address][:5]
+    return [item], errors

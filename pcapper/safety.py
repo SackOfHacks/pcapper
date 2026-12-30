@@ -1,566 +1,402 @@
+"""Triconex safety controllers: what the engineering station did over
+TriStation, what operator stations wrote over TSAA, and what the controllers
+answered (:mod:`pcapper.triconex_wire` reads the messages).
+
+A safety controller brings a plant to a safe stop when something goes wrong.
+Its program is changed over the network only while the key switch at the
+controller stands in PROGRAM, which is what TRITON made use of in 2017.
+"""
+
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
-from .industrial_helpers import IndustrialCommandEvent, _strip_padding
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PassStats, PcapMeta, iter_packets
-from .tristation import (
-    CONFIG_CHANGE,
-    MODE_CHANGE,
-    POINT_WRITE,
-    PROGRAM_CHANGE,
-    PROGRAM_UPLOAD,
-    SAFETY_DISABLE,
-    STATUS_READ,
-    function_name,
-    parse_frame,
-)
-from .utils import extract_packet_endpoints, is_public_ip, memoize_analysis, safe_float
+from . import triconex_wire as wire
+from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
+from .ot_acts import STARTED, STOPPED, Act, Exchanges, Identities, Talk, Tally
+from .pcap_cache import PcapMeta
+from .triconex_wire import TRISTATION_PORT, TSAA_PORT, Status, Write
+from .utils import is_unicast_host_ip, memoize_analysis, plural, some
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
+_MANY = 1_000  # programs on their way, and controllers' states, that are kept
 
+_CLOCK = Act("LOW", "Clock set over TriStation", "Clock set")
+_MODE = Act("HIGH", "Controller mode changed over TriStation", "Mode changed", "T0858")
+_VALUES = Act("HIGH", "Values written over TriStation", "Values written", "T0836")
+_SETTINGS = Act("MEDIUM", "Settings changed over TriStation", "Settings changed", "T0836")
+_CHECKED = Act("", "", "Safety diagnostics enabled")
+_UNCHECKED = Act("HIGH", "Safety diagnostics disabled over TriStation", "Safety diagnostics disabled", "T0880")
+_VOTERS = "output voter diagnostics"
 
-SAFETY_PORTS: dict[int, str] = {
-    1500: "Triconex TSAA",        # Triconex System Access Application
-    1501: "Triconex TSAA",
-    1502: "Triconex/TriStation",  # the engineering protocol Triton/TRISIS abused
+# What a TriStation command does to a controller, and to what.
+_DOES: dict[int, tuple[Act, str]] = {
+    0x02: (_SETTINGS, "configuration"), 0x04: (_SETTINGS, "I/O addresses"), 0x05: (_SETTINGS, "network"), 0x06: (_SETTINGS, "vector table"),
+    0x07: (_CLOCK, ""), 0x09: (_SETTINGS, "scan time"), 0x0E: (_SETTINGS, "I/O address limits"), 0x0F: (_SETTINGS, "module"),
+    0x10: (_VALUES, "points"), 0x11: (Act("MEDIUM", "Forced points released over TriStation", "Forced points released", "T0831"), "all points"),
+    0x14: (STARTED, ""), 0x15: (STOPPED, ""), 0x16: (STOPPED, "paused"), 0x17: (_MODE, "single scan"), 0x1A: (_SETTINGS, "node number"),
+    0x1B: (Act("HIGH", "Inputs or outputs written over TriStation", "I/O written", "T0835"), "I/O points"), 0x1E: (_VALUES, "retentive values"),
+    0x1F: (_CLOCK, ""), 0x20: (Act("", "", "Module alarms cleared"), ""), 0x22: (_SETTINGS, "SOE block"),
+    0x25: (_CHECKED, _VOTERS), 0x26: (_UNCHECKED, _VOTERS), 0x27: (_CHECKED, f"{_VOTERS} of all modules"),
+    0x28: (_UNCHECKED, f"{_VOTERS} of all modules"), 0x2B: (_SETTINGS, "label"), 0x2C: (_SETTINGS, "system variables"),
+    0x2D: (_SETTINGS, "module taken out"), 0x34: (_SETTINGS, "ICM status"), 0x39: (_VALUES, "retentive values cleared"),
+    0x3A: (_VALUES, "initial values"), 0x50: (_MODE, "download mode"),
 }
-_MAX_SAFETY_HITS = 200
-_MAX_TIMELINE = 5000
+_WRITES = frozenset({0x10, 0x1B, 0x1E, 0x39, 0x3A})
+_ATTACH = 0x0D
+
+# A program goes into a controller in many requests, which are told as one act.
+_BEGINS = {0x00: "all", 0x3B: "all", 0x01: "change"}
+_ENDS = {0x0A: "accepted", 0x0B: "accepted", 0x0C: "cancelled"}
+_PARTS = frozenset({0x30, 0x31, 0x32, 0x37, 0x38, 0x3C, 0x3E, 0x3F, 0x44, 0x46, 0x48})
+_PARTS_TOO = frozenset({0x02, 0x04, 0x05, 0x06, 0x09, 0x0E, 0x0F, 0x1A, 0x22, 0x2B, 0x2C, 0x2D, 0x39, 0x3A})  # when one is on its way
+_CODE = {0x37: "program", 0x38: "function", 0xA2: "program", 0xA3: "function"}  # these carry it: into the controller, out of it
+_UPLOADS = frozenset({0x41, 0x42})
+
+_OUTPUTS_WRITTEN = Act("HIGH", "Inputs or outputs written over TSAA", "I/O written", "T0835")
+_POINTS_WRITTEN = Act("MEDIUM", "Values written over TSAA", "Values written", "T0836")
+_TSAA_CLOCK = Act("LOW", "Clock set over TSAA", "Clock set")
+_BINS, _WRITE, _SET, _ADJUST, _EVENTS, _STATUS = 2, 3, 7, 9, 13, 15  # requests of TSAA
 
 
-@dataclass(frozen=True)
-class SafetyHit:
-    ts: Optional[float]
-    protocol: str
-    src: str
-    dst: str
-    src_port: int
-    dst_port: int
-    service: str
+@dataclass
+class TriconexController:
+    """The control program of a safety controller, as its status answers tell
+    it: a row for each that it ran."""
+
+    device: str
+    project: str
+    version: str = ""
+    loaded: str = ""  # by the controller's own clock
+    loaded_by: str = ""
+    key_switch: Counter[str] = field(default_factory=Counter)  # how often it said so
+    states: Counter[str] = field(default_factory=Counter)
+    max_disabled: int = 0  # points that no longer follow the field
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-@dataclass(frozen=True)
-class SafetySummary:
-    path: Path
-    total_packets: int
-    hits: list[SafetyHit]
-    source_counts: Counter[str]
-    destination_counts: Counter[str]
-    service_counts: Counter[str]
-    detections: list[dict[str, object]] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
-    # Decoded TriStation (Triconex engineering protocol)
-    tristation_frames: int = 0
-    tristation_requests: Counter[str] = field(default_factory=Counter)
-    tristation_replies: Counter[str] = field(default_factory=Counter)
-    tristation_rejects: Counter[str] = field(default_factory=Counter)
-    tristation_tcm: Counter[str] = field(default_factory=Counter)
-    key_states: Counter[str] = field(default_factory=Counter)
-    run_states: Counter[str] = field(default_factory=Counter)
-    projects: Counter[str] = field(default_factory=Counter)
-    tristation_timeline: list[tuple[float | None, str, str, str]] = field(default_factory=list)
-    # IndustrialAnalysis-compatible views for --ot-commands / --overview.
-    commands: Counter[str] = field(default_factory=Counter)
-    command_events: list[object] = field(default_factory=list)
-
-    @property
-    def protocol_packets(self) -> int:
-        return self.tristation_frames or len(self.hits)
+@dataclass
+class TriconexAnalysis(IndustrialAnalysis):
+    controllers: list[TriconexController] = field(default_factory=list)
 
 
-def merge_safety_summaries(summaries: list[SafetySummary]) -> SafetySummary:
-    if not summaries:
-        return SafetySummary(
-            path=Path("ALL_PCAPS"),
-            total_packets=0,
-            hits=[],
-            source_counts=Counter(),
-            destination_counts=Counter(),
-            service_counts=Counter(),
-            detections=[],
-            errors=[],
-        )
-    total_packets = sum(item.total_packets for item in summaries)
-    hits: list[SafetyHit] = []
-    source_counts: Counter[str] = Counter()
-    destination_counts: Counter[str] = Counter()
-    service_counts: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    counters = {
-        name: Counter()
-        for name in (
-            "tristation_requests", "tristation_replies", "tristation_rejects",
-            "tristation_tcm", "key_states", "run_states", "projects", "commands",
-        )
-    }
-    timeline: list = []
-    events: list = []
-    frames = 0
-    for summary in summaries:
-        hits.extend(summary.hits)
-        source_counts.update(summary.source_counts)
-        destination_counts.update(summary.destination_counts)
-        service_counts.update(summary.service_counts)
-        detections.extend(summary.detections)
-        errors.extend(summary.errors)
-        frames += summary.tristation_frames
-        for name, counter in counters.items():
-            counter.update(getattr(summary, name))
-        timeline.extend(summary.tristation_timeline)
-        events.extend(summary.command_events)
-    return SafetySummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        hits=hits[:200],
-        source_counts=source_counts,
-        destination_counts=destination_counts,
-        service_counts=service_counts,
-        detections=detections,
-        errors=list(dict.fromkeys(err for err in errors if err)),
-        tristation_frames=frames,
-        tristation_timeline=timeline[:_MAX_TIMELINE],
-        command_events=events[:_MAX_TIMELINE],
-        **counters,
-    )
+def _kind(code: int) -> str:
+    """As in :class:`.ot_acts.OtOperation`."""
+    if code in _WRITES:
+        return "write"
+    if code in _DOES or code in _BEGINS or code in _ENDS or code in _PARTS:
+        return "control"
+    return "setup" if code == _ATTACH else "read" if wire.COMMANDS.get(code, "").startswith(("Get ", "Upload ")) else "other"
 
 
-def _safety_service(
-    sport: int, dport: int, extra: frozenset[int] = frozenset()
-) -> Optional[str]:
-    """Service name when a safety-system port is on the server side: the
-    destination, or the source paired with an ephemeral destination.
-    ``extra`` are --decode-as ports for TriStation."""
-    service = SAFETY_PORTS.get(dport) or ("Triconex/TriStation" if dport in extra else None)
-    if service:
-        return service
-    if dport >= 1024:
-        return SAFETY_PORTS.get(sport) or ("Triconex/TriStation" if sport in extra else None)
-    return None
+def _code_text(project: str, sizes: dict[tuple[str, int], int]) -> str:
+    """ "NOZOMI": 2 programs and 5 functions, 1,234 bytes."""
+    kinds = Counter(kind for kind, _ident in sizes)
+    text = " and ".join(plural(kinds[kind], kind) for kind in ("program", "function") if kinds[kind])
+    text = f"{text}, {plural(sum(sizes.values()), 'byte')}" if text else ""
+    return ": ".join(part for part in (f'"{project}"' if project else "", text) if part)
 
 
-def _safety_prefilter(extra: frozenset[int]):  # type: ignore[no-untyped-def]
-    """Records whose transport ports name a safety service (or that only
-    scapy can settle); the rest count toward the capture totals alone."""
+class _Download:
+    """A program on its way into a controller."""
 
-    def keep(record: LitePacket) -> bool:
-        l4 = record.lite_l4()
-        if l4 is UNSUPPORTED:
-            return True
-        return l4 is not None and _safety_service(l4[1], l4[2], extra) is not None
+    def __init__(self, talk: Talk, about: str, project: str) -> None:
+        self.talk, self.about, self.project = talk, about, project  # "all", "change", "" when its beginning was not captured
+        self.tally = Tally()
+        self.sizes: dict[tuple[str, int], int] = {}
+        self.end = ""
 
-    return keep
+    def tell(self, acts: Any, project: str) -> None:
+        detail = _code_text(self.project or project, self.sizes)
+        if not self.sizes and not self.tally.failed:
+            detail = ", ".join(filter(None, (detail, "no program captured")))
+        if self.end == "cancelled":
+            acts.tell(*self.talk.pair, self.tally, "MEDIUM", "Program download cancelled over TriStation", "Program download cancelled", detail, "",
+                      outcome="cancelled")
+            return
+        if not self.end and not self.tally.failed:
+            detail += ", not complete"
+        title, action, attack = (("Program changed online over TriStation", "Program changed online", "T0843.002") if self.about == "change" else
+                                 ("Program downloaded over TriStation", "Program downloaded", "T0843.001" if self.about else "T0843"))
+        acts.tell(*self.talk.pair, self.tally, "HIGH", title, action, detail, attack,
+                  outcome=self.end or ("accepted" if self.tally.accepted and not self.tally.refused else ""))
+
+
+class _Upload:
+    """The program that a client read out of a controller."""
+
+    def __init__(self) -> None:
+        self.tally = Tally()
+        self.sizes: dict[tuple[str, int], int] = {}
+
+
+class _Part(NamedTuple):
+    """A request that belongs to a download; ``whole`` is the program or
+    function that ends with it."""
+
+    download: _Download
+    code: int
+    whole: Optional[tuple[str, int, bytes]]
+
+
+class _Controllers(Identities):
+    order = ("model", "project", "loaded")
+
+
+class _Reader(Exchanges):
+    size = staticmethod(wire.message_size)
+    home = frozenset({TRISTATION_PORT, TSAA_PORT})
+    protocol = "TriStation"
+    unknown = frozenset({wire.REJECTS[0xC8], wire.REJECTS[0xF5], wire.REJECTS[0xF6]})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.known = _Controllers()
+        self.projects: dict[str, str] = {}
+        self.controllers: dict[str, list[TriconexController]] = {}
+        self.shown: dict[str, tuple[Counter[str], dict[str, tuple[str, Any]]]] = {}  # the key switch of each, and who heard of a position first
+        self.downloads: list[_Download] = []
+        self.running: dict[Talk, _Download] = {}
+        self.uploads: dict[tuple[str, str], _Upload] = {}
+        self.pieces: dict[tuple[Talk, int], tuple[int, bytearray]] = {}
+        self.signed: dict[tuple[str, str, bool], dict[tuple[str, int, bytes], Tally]] = {}  # TRITON's code: written, or read out
+        self.polls: dict[str, list[tuple[Talk, Any]]] = {}
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        said = wire.read(payload)
+        if said is not None:
+            return not said.answer
+        frame = wire.read_tsaa(payload)
+        return None if frame is None else frame.kind in wire.TSAA_REQUESTS
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        said = wire.read(raw)
+        if said is None:
+            frame = wire.read_tsaa(raw)
+            return [self._tsaa(frame, talk, origin) if frame is not None else "Damaged message"]
+        if said.kind != wire.COMMAND:
+            return [self._link(said.kind, talk, origin)]
+        if not said.answer:
+            return [self._ask(said, talk, origin)]
+        refusal = wire.reason(said.data[0]) if said.code == wire.REJECTED and said.data else wire.reason(said.code) if said.code >= 0xC8 else ""
+        request = self.answered(talk, said.number, refusal)
+        self._learn(said, talk, origin)
+        return [f"{request.name if request is not None else wire.ANSWERS.get(said.code, 'Answer').removesuffix(' response')} (answer)"]
+
+    # ---- TriStation ----
+
+    def _link(self, kind: int, talk: Talk, origin: Any) -> str:
+        name = wire.LINKS[kind]
+        if kind in (wire.CONNECT, wire.DISCONNECT):
+            if kind == wire.CONNECT:
+                self.begins(talk)
+            self.running.pop(talk, None)
+            self.asked(talk, "link", name, "setup", origin)
+        elif kind == wire.PING:
+            self.done(talk, name, "setup", origin)
+        elif kind in (2, 3):
+            self.answered(talk, "link")
+        else:
+            self.dropped(talk, wire.LINKS[kind].lower() if kind != 9 else wire.LINKS[kind])
+        return name
+
+    def _ask(self, said: wire.Message, talk: Talk, origin: Any) -> str:
+        code, about = said.code, None
+        name = wire.COMMANDS.get(code, f"Command 0x{code:02X}")
+        act, detail = _DOES.get(code, (None, ""))
+        running = self.running.get(talk)
+        if code in _BEGINS or code in _ENDS or code in _PARTS or code in _PARTS_TOO and running is not None and not running.end:
+            act, detail, about = None, "", _Part(self._download(talk, said), code, self._piece(talk, said))
+            if about.whole is not None:
+                kind, ident, body = about.whole
+                about.download.sizes[kind, ident] = len(body)
+        elif code in _UPLOADS:
+            about = self.uploads.setdefault(talk.pair, _Upload())
+        self.asked(talk, said.number, name, _kind(code), origin, act, detail, about)
+        return name
+
+    def _download(self, talk: Talk, said: wire.Message) -> _Download:
+        """The download that a request belongs to."""
+        running = self.running.get(talk)
+        if running is None or said.code in _BEGINS or running.end:
+            running = self.running[talk] = _Download(talk, _BEGINS.get(said.code, ""), wire.project(said.code, said.data))
+            self.downloads.append(running)
+        return running
+
+    def _piece(self, talk: Talk, said: wire.Message) -> Optional[tuple[str, int, bytes]]:
+        """The program or function that a message completes."""
+        piece = wire.block(said.data) if said.code in _CODE else None
+        if piece is None:
+            return None
+        key = (talk, said.code)
+        if not piece.offset:
+            self.pieces.pop(key, None)
+            if len(self.pieces) >= _MANY:
+                del self.pieces[next(iter(self.pieces))]
+            self.pieces[key] = piece.ident, bytearray()
+        ident, body = self.pieces.get(key, (-1, bytearray()))
+        if ident != piece.ident or len(body) != 4 * piece.offset:
+            return None  # one before it is missing
+        body += piece.body
+        if len(body) < 4 * piece.total:
+            return None
+        del self.pieces[key]
+        return _CODE[said.code], ident, bytes(body)
+
+    def _settle(self, talk: Talk, request: Any, refusal: Optional[str]) -> None:
+        super()._settle(talk, request, refusal)
+        about = request.about
+        if isinstance(about, _Part):
+            about.download.tally.add(request.origin, refusal)
+            if about.code in _ENDS and refusal == "":
+                about.download.end = _ENDS[about.code]
+            if about.whole is not None:
+                self._judge(talk, about.whole, request.origin, refusal, True)
+        elif isinstance(about, _Upload):
+            about.tally.add(request.origin, refusal)
+        elif isinstance(about, Write) and not refusal:
+            for index, value in enumerate(about.values):
+                self.values.wrote((talk.server, f"alias {wire.alias(about.bin, about.offset + index)}"), value, talk.client, request.origin)
+
+    def _judge(self, talk: Talk, whole: tuple[str, int, bytes], origin: Any, refusal: Optional[str], written: bool) -> None:
+        if wire.is_triton(whole[2]):
+            rows = self.signed.setdefault((*talk.pair, written), {})
+            if whole in rows or len(rows) < _MANY:
+                rows.setdefault(whole, Tally()).add(origin, refusal)
+
+    def _learn(self, said: wire.Message, talk: Talk, origin: Any) -> None:
+        """What an answer says about the controller or its program."""
+        if said.code == 0x6C:
+            self._stands(wire.status(said.data[2:]), talk, origin)
+        elif said.code == 0x77:
+            self._stands(wire.chassis(said.data), talk, origin)
+        elif said.code == 0x6A:
+            self.known.learn(talk.server, "model", wire.model(said.data), talk.client, origin)
+        elif said.code in _CODE:
+            whole = self._piece(talk, said)
+            if whole is not None:
+                self.uploads.setdefault(talk.pair, _Upload()).sizes[whole[:2]] = len(whole[2])
+                self._judge(talk, whole, origin, "", False)
+
+    def _stands(self, status: Optional[Status], talk: Talk, origin: Any) -> None:
+        if status is None or not is_unicast_host_ip(talk.server):
+            return
+        if status.project:
+            self.projects[talk.server] = status.project
+            if status.version or f'"{status.project}"' not in self.known.facts.get(talk.server, {}).get("project", ""):
+                self.known.learn(talk.server, "project", f'project "{status.project}" {status.version}'.rstrip(), talk.client, origin)
+        if status.loaded:
+            self.known.learn(talk.server, "loaded", f"loaded {status.loaded}" + (f' by "{status.loaded_by}"' if status.loaded_by else ""),
+                             talk.client, origin)
+        if status.key:
+            positions, first = self.shown.setdefault(talk.server, (Counter(), {}))
+            positions[status.key] += 1
+            first.setdefault(status.key, (talk.client, origin))
+        rows = self.controllers.setdefault(talk.server, [])
+        for row in rows:
+            if row.project == status.project and all(not old or not new or old == new for old, new in (
+                    (row.version, status.version), (row.loaded, status.loaded), (row.loaded_by, status.loaded_by))):
+                break
+        else:
+            row = TriconexController(talk.server, status.project, first_seen=origin[1])
+            if len(rows) < _MANY:
+                rows.append(row)
+        row.version, row.loaded, row.loaded_by = row.version or status.version, row.loaded or status.loaded, row.loaded_by or status.loaded_by
+        for counted, text in ((row.key_switch, status.key), (row.states, status.state)):
+            if text:
+                counted[text] += 1
+        row.max_disabled, row.last_seen = max(row.max_disabled, status.disabled), origin[1]
+
+    # ---- TSAA ----
+
+    def _tsaa(self, frame: wire.Frame, talk: Talk, origin: Any) -> str:
+        if frame.kind in wire.TSAA_REQUESTS:
+            return self._tsaa_ask(frame, talk, origin)
+        kind = wire.TSAA_ANSWERS.get(frame.kind)
+        if kind is None:
+            return "TSAA Events available"
+        if kind == _BINS:
+            for asked in self.polls.pop(talk.server, ()) if not is_unicast_host_ip(talk.client) else ():
+                self.answered(*asked)  # one answer for everybody who asked
+        refusal = "" if kind == _BINS else wire.response(frame.data[1:] if kind == _EVENTS else frame.data)
+        self.answered_each(talk, ("TSAA", kind, frame.number), refusal, [])
+        if kind == _STATUS and not refusal:
+            self._stands(wire.status(frame.data[4:], whole=False), talk, origin)
+        return f"{wire.TSAA_REQUESTS[kind][0]} (answer)"
+
+    def _tsaa_ask(self, frame: wire.Frame, talk: Talk, origin: Any) -> str:
+        name, number = wire.TSAA_REQUESTS[frame.kind][0], ("TSAA", frame.kind, frame.number)
+        writes = wire.writes(frame.data) if frame.kind == _WRITE else []
+        act = {_WRITE: None if writes else _POINTS_WRITTEN, _SET: _TSAA_CLOCK, _ADJUST: _TSAA_CLOCK}.get(frame.kind)
+        detail = wire.clock(frame.data) if frame.kind == _SET else wire.shift(frame.data) if frame.kind == _ADJUST else ""
+        self.asked(talk, number, name, "write" if frame.kind == _WRITE else "control" if act else "read", origin, act, detail)
+        for index, write in enumerate(writes):
+            self.asked(talk, (number, index), "", "write", origin, _OUTPUTS_WRITTEN if write.bin in wire.OUTPUTS else _POINTS_WRITTEN,
+                       wire.write_text(write), write)
+        if frame.kind == _BINS and len(self.polls.setdefault(talk.server, [])) < _MANY:
+            self.polls[talk.server].append((talk, number))
+        return name
+
+    # ---- the end ----
+
+    def tell(self) -> None:
+        super().tell()
+        self._signatures_told()
+        for download in self.downloads:
+            download.tell(self.acts, self.projects.get(download.talk.server, ""))
+        for (client, device), upload in self.uploads.items():
+            if upload.tally.asked:
+                self.acts.tell(client, device, upload.tally, "MEDIUM", "Program uploaded over TriStation", "",
+                               _code_text(self.projects.get(device, ""), upload.sizes), "T0845", outcome="accepted" if upload.tally.accepted else "")
+        for device, (positions, first) in self.shown.items():
+            self._key_told(device, positions, first)
+        for device, rows in self.controllers.items():
+            most = max(rows, key=lambda row: row.max_disabled, default=None)
+            if most is not None and most.max_disabled:
+                self.acts.anomalies.append(IndustrialAnomaly(
+                    "MEDIUM", "Points forced in a safety controller", f"{plural(most.max_disabled, 'point')} disabled, which the field no longer changes",
+                    "", device, most.first_seen or 0.0))
+        self.known.tell(self)
+
+    def _signatures_told(self) -> None:
+        """Programs that carry TRITON's own signature. What was written and
+        then read back is told once."""
+        written = {(device, whole) for (_client, device, into), rows in self.signed.items() if into
+                   for whole, tally in rows.items() if not tally.failed}
+        for (client, device, into), rows in self.signed.items():
+            total, texts = Tally(), []
+            for whole, tally in rows.items():
+                if into or (device, whole) not in written:
+                    total.join(tally)
+                    texts.append(f"{whole[0]} {whole[1]} ({len(whole[2]):,} bytes, packet {tally.packet:,})")
+            if texts:
+                title, attack, more = (("TRITON code written to a safety controller", "T0843.003", "") if into else
+                                       ("TRITON code in a safety controller", "T0889", f", read out by {client}"))
+                # Who reads it out has not put it there.
+                self.acts.tell(client if into else "", device, total, "CRITICAL", title, "", f"the malware's signature in {some(texts)}{more}", attack,
+                               outcome="" if into else "accepted")
+
+    def _key_told(self, device: str, positions: Counter[str], first: dict[str, tuple[str, Any]]) -> None:
+        opened = [position for position in ("PROGRAM", "REMOTE") if position in positions]
+        if not opened:
+            return
+        said, total = sum(positions[position] for position in opened), sum(positions.values())
+        often = "" if total == 1 else f"; in all {total:,} answers" if said == total else f"; in {said:,} of {total:,} answers"
+        _client, origin = min((first[position] for position in opened), key=lambda heard: heard[1][0])
+        self.acts.anomalies.append(IndustrialAnomaly(
+            "MEDIUM", "Safety controller open to changes", f"key switch in {' and '.join(opened)}, which allows changes over the network{often}",
+            "", device, origin[1] or 0.0, evidence=[f"packet {origin[0]}"]))
 
 
 @memoize_analysis
-def analyze_safety(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> SafetySummary:
-    if TCP is None and UDP is None:
-        return SafetySummary(
-            path=path,
-            total_packets=0,
-            hits=[],
-            source_counts=Counter(),
-            destination_counts=Counter(),
-            service_counts=Counter(),
-            detections=[],
-            errors=["Scapy TCP/UDP unavailable"],
-        )
-
-    total_packets = 0
-    hits: list[SafetyHit] = []
-    source_counts: Counter[str] = Counter()
-    destination_counts: Counter[str] = Counter()
-    service_counts: Counter[str] = Counter()
-    errors: list[str] = []
-    total_hits = 0
-    public_hit_seen = False
-    public_evidence_hits: list[SafetyHit] = []
-
-    from .port_overrides import extra_ports
-
-    tristation_extra = extra_ports("safety", "udp", path) | extra_ports("safety", "tcp", path)
-    ts_frames = 0
-    ts_requests: Counter[str] = Counter()
-    ts_replies: Counter[str] = Counter()
-    ts_rejects: Counter[str] = Counter()
-    ts_tcm: Counter[str] = Counter()
-    key_states: Counter[str] = Counter()
-    run_states: Counter[str] = Counter()
-    projects: Counter[str] = Counter()
-    timeline: list[tuple[float | None, str, str, str]] = []
-    command_events: list[object] = []
-    category_hosts: dict[str, Counter[str]] = {}
-    category_first: dict[str, float | None] = {}
-
-    def decode_tristation(payload: bytes, src: str, dst: str, ts: float | None) -> None:
-        nonlocal ts_frames
-        frame = parse_frame(payload)
-        if frame is None:
-            return
-        ts_frames += 1
-        ts_tcm[frame.tcm_name] += 1
-        if frame.command is None:
-            return
-        name = function_name(frame.command)
-        if frame.is_reply:
-            ts_replies[name] += 1
-            if frame.is_reject:
-                ts_rejects[name] += 1
-            if frame.key_state:
-                key_states[frame.key_state] += 1
-            if frame.run_state:
-                run_states[frame.run_state] += 1
-            if frame.project_name:
-                projects[frame.project_name] += 1
-            return
-        ts_requests[name] += 1
-        category = _category(frame.command)
-        if category:
-            category_hosts.setdefault(category, Counter())[f"{src} -> {dst}"] += 1
-            category_first.setdefault(category, ts)
-        if len(timeline) < _MAX_TIMELINE and category != "status":
-            timeline.append((ts, src, dst, name))
-        if len(command_events) < _MAX_TIMELINE:
-            command_events.append(IndustrialCommandEvent(ts=ts or 0.0, src=src, dst=dst, command=name))
-
-    def record_hit(hit: SafetyHit) -> None:
-        nonlocal total_hits, public_hit_seen
-        total_hits += 1
-        if len(hits) < _MAX_SAFETY_HITS:
-            hits.append(hit)
-        elif "Safety hit detail limit reached; counters include all matches." not in errors:
-            errors.append("Safety hit detail limit reached; counters include all matches.")
-        source_counts[hit.src] += 1
-        destination_counts[hit.dst] += 1
-        service_counts[hit.service] += 1
-        if is_public_ip(hit.src) or is_public_ip(hit.dst):
-            public_hit_seen = True
-            if len(public_evidence_hits) < 8:
-                public_evidence_hits.append(hit)
-
-    skipped = 0
-    first_error = None
-    # Read from disk, only packets on a safety port are handed over (the
-    # totals come from the pass), as lite records parsed from their bytes.
-    stats = PassStats()
-    for pkt in iter_packets(
-        path,
-        packets=packets,
-        meta=meta,
-        show_status=show_status,
-        lite=True,
-        prefilter=_safety_prefilter(frozenset(tristation_extra)),
-        stats=stats,
-    ):
-        try:
-            total_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-
-            lite = pkt.lite_l4() if type(pkt) is LitePacket else UNSUPPORTED
-            if lite is None:
-                continue  # no TCP/UDP layer anywhere
-            if lite is not UNSUPPORTED:
-                # The packet's only transport layer: TCP or UDP, not both.
-                sport, dport = lite[1], lite[2]  # type: ignore[index]
-                service = _safety_service(sport, dport, tristation_extra)
-                if service:
-                    record_hit(
-                        SafetyHit(
-                            ts=ts, protocol="TCP" if lite[0] else "UDP",  # type: ignore[index]
-                            src=src_ip, dst=dst_ip,
-                            src_port=sport, dst_port=dport, service=service,
-                        )
-                    )
-                    if service == "Triconex/TriStation":
-                        if lite[5] >= 0:  # type: ignore[index]
-                            payload = pkt.original[lite[5] : lite[6]]  # type: ignore[index]
-                        else:  # scapy dissects that port's payload into a layer
-                            layer = pkt.materialize().getlayer(TCP if lite[0] else UDP)  # type: ignore[index]
-                            payload = _strip_padding(layer.payload)
-                        decode_tristation(payload, src_ip, dst_ip, ts)
-                continue
-            if type(pkt) is LitePacket:
-                pkt = pkt.materialize()
-
-            if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                tcp = pkt[TCP]  # type: ignore[index]
-                sport = int(getattr(tcp, "sport", 0) or 0)
-                dport = int(getattr(tcp, "dport", 0) or 0)
-                service = _safety_service(sport, dport, tristation_extra)
-                if service:
-                    record_hit(
-                        SafetyHit(
-                            ts=ts, protocol="TCP", src=src_ip, dst=dst_ip,
-                            src_port=sport, dst_port=dport, service=service,
-                        )
-                    )
-                    if service == "Triconex/TriStation":
-                        decode_tristation(_strip_padding(tcp.payload), src_ip, dst_ip, ts)
-
-            if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                udp = pkt[UDP]  # type: ignore[index]
-                sport = int(getattr(udp, "sport", 0) or 0)
-                dport = int(getattr(udp, "dport", 0) or 0)
-                service = _safety_service(sport, dport, tristation_extra)
-                if service:
-                    record_hit(
-                        SafetyHit(
-                            ts=ts, protocol="UDP", src=src_ip, dst=dst_ip,
-                            src_port=sport, dst_port=dport, service=service,
-                        )
-                    )
-                    if service == "Triconex/TriStation":
-                        decode_tristation(_strip_padding(udp.payload), src_ip, dst_ip, ts)
-        except Exception as exc:  # noqa: BLE001 - one bad packet must not end the pass
-            skipped += 1
-            if first_error is None:
-                first_error = f"{type(exc).__name__}: {exc}"
-    if stats.active:
-        total_packets = stats.packets
-    if skipped:
-        errors.append(
-            f"{skipped} packet(s) skipped by the safety parser (first error: {first_error})."
-        )
-
-    detections: list[dict[str, object]] = []
-    if total_hits:
-        severity = "high" if public_hit_seen else "warning"
-        # When public endpoints drive the high-severity escalation, show them
-        # first in the evidence sample — otherwise hits[:8] can omit the very
-        # hosts the "Public endpoints observed" claim is about.
-        ordered_hits = public_evidence_hits + [
-            hit for hit in hits if not (is_public_ip(hit.src) or is_public_ip(hit.dst))
-        ]
-        evidence = [
-            f"{hit.protocol} {hit.src}:{hit.src_port}->{hit.dst}:{hit.dst_port} {hit.service}"
-            for hit in ordered_hits[:8]
-        ]
-        details = (
-            f"{total_hits} packet(s) across {len(service_counts)} safety service(s). "
-            "Safety Instrumented Systems are the highest-consequence OT target "
-            "(Triton/TRISIS) — any TriStation/SIS engineering traffic from a "
-            "non-engineering host, or program-download activity, warrants "
-            "investigation (ATT&CK ICS T0843 Program Download to a SIS)."
-        )
-        if public_hit_seen:
-            details = f"{details} Public endpoints observed."
-        detections.append(
-            {
-                "severity": severity,
-                "summary": "Safety PLC/SIS protocol traffic observed",
-                "details": details,
-                "source": "Safety",
-                "top_sources": source_counts.most_common(5),
-                "top_destinations": destination_counts.most_common(5),
-                "evidence": evidence,
-            }
-        )
-
-    detections.extend(
-        _tristation_detections(
-            ts_requests, ts_rejects, key_states, projects, category_hosts, category_first
-        )
-    )
-    return SafetySummary(
-        path=path,
-        total_packets=total_packets,
-        hits=hits,
-        source_counts=source_counts,
-        destination_counts=destination_counts,
-        service_counts=service_counts,
-        detections=detections,
-        errors=errors,
-        tristation_frames=ts_frames,
-        tristation_requests=ts_requests,
-        tristation_replies=ts_replies,
-        tristation_rejects=ts_rejects,
-        tristation_tcm=ts_tcm,
-        key_states=key_states,
-        run_states=run_states,
-        projects=projects,
-        tristation_timeline=timeline,
-        commands=Counter(ts_requests),
-        command_events=command_events,
-    )
-
-
-def _category(code: int) -> str | None:
-    if code in PROGRAM_CHANGE:
-        return "program_change"
-    if code in MODE_CHANGE:
-        return "mode_change"
-    if code in POINT_WRITE:
-        return "point_write"
-    if code in SAFETY_DISABLE:
-        return "safety_disable"
-    if code in PROGRAM_UPLOAD:
-        return "program_upload"
-    if code in CONFIG_CHANGE:
-        return "config_change"
-    if code in STATUS_READ:
-        return "status"
-    return None
-
-
-def _hosts(category_hosts: dict[str, Counter[str]], category: str) -> str:
-    return ", ".join(f"{pair} ({n})" for pair, n in category_hosts[category].most_common(3))
-
-
-def _tristation_detections(
-    requests: Counter[str],
-    rejects: Counter[str],
-    key_states: Counter[str],
-    projects: Counter[str],
-    category_hosts: dict[str, Counter[str]],
-    category_first: dict[str, float | None],
-) -> list[dict[str, object]]:
-    """Findings for a Triconex SIS, worst first.
-
-    The TRITON sequence (Nozomi/Mandiant/Dragos write-ups): the key switch
-    left in PROGRAM, repeated 'Get CP status' polling, program/function
-    upload to learn the controller, a 'download change' that allocates a new
-    program (the implant appended to the running logic), then Run.
-    """
-    found: list[dict[str, object]] = []
-    if not requests:
-        return found
-
-    def ops(codes: set[int]) -> str:
-        names = {function_name(code) for code in codes}
-        return ", ".join(f"{name} x{requests[name]}" for name in sorted(names) if requests.get(name))
-
-    def evidence(category: str) -> list[str]:
-        return [f"{pair}: {count}" for pair, count in category_hosts.get(category, Counter()).most_common(5)]
-
-    program = "program_change" in category_hosts
-    # The TRITON finding names the upload and the mode change it was built
-    # from; separate findings for them would restate it.
-    triton = program and ("mode_change" in category_hosts or "program_upload" in category_hosts)
-    if triton:
-        first_upload = category_first.get("program_upload")
-        first_change = category_first.get("program_change")
-        ordered = first_upload is not None and first_change is not None and first_upload <= first_change
-        found.append(
-            {
-                "severity": "critical",
-                "summary": "TRITON-pattern safety controller reprogramming (TriStation)",
-                "details": (
-                    "Program/function upload"
-                    + (" followed by" if ordered else " and")
-                    + f" a program download/change ({ops(PROGRAM_CHANGE)})"
-                    + (f" and {ops(MODE_CHANGE)}" if "mode_change" in category_hosts else "")
-                    + (f" while the key switch read {', '.join(key_states)}" if key_states else "")
-                    + ". This is the TRITON/TRISIS sequence against a Triconex SIS "
-                    "(ATT&CK for ICS T0845 Program Upload, T0843 Program Download, "
-                    "T0821 Modify Controller Tasking, T0880 Loss of Safety)."
-                ),
-                "evidence": evidence("program_change") + evidence("program_upload")[:2],
-            }
-        )
-    elif program:
-        found.append(
-            {
-                "severity": "high",
-                "summary": "Safety controller program download/change (TriStation)",
-                "details": f"{ops(PROGRAM_CHANGE)} (ATT&CK for ICS T0843 Program Download).",
-                "evidence": evidence("program_change"),
-            }
-        )
-    if "safety_disable" in category_hosts:
-        found.append(
-            {
-                "severity": "high",
-                "summary": "Safety diagnostics disabled (TriStation OVD)",
-                "details": f"{ops(SAFETY_DISABLE)} (ATT&CK for ICS T0880 Loss of Safety).",
-                "evidence": evidence("safety_disable"),
-            }
-        )
-    if "point_write" in category_hosts:
-        found.append(
-            {
-                "severity": "high",
-                "summary": "Safety controller point/retentive values written (TriStation)",
-                "details": f"{ops(POINT_WRITE)} (ATT&CK for ICS T0836 Modify Parameter, T0855 Unauthorized Command Message).",
-                "evidence": evidence("point_write"),
-            }
-        )
-    if "mode_change" in category_hosts and not triton:
-        found.append(
-            {
-                "severity": "high",
-                "summary": "Safety controller run state changed (TriStation)",
-                "details": f"{ops(MODE_CHANGE)} (ATT&CK for ICS T0858 Change Operating Mode).",
-                "evidence": evidence("mode_change"),
-            }
-        )
-    if "program_upload" in category_hosts and not triton:
-        found.append(
-            {
-                "severity": "warning",
-                "summary": "Safety controller logic uploaded (TriStation)",
-                "details": f"{ops(PROGRAM_UPLOAD)} (ATT&CK for ICS T0845 Program Upload).",
-                "evidence": evidence("program_upload"),
-            }
-        )
-    if "config_change" in category_hosts:
-        found.append(
-            {
-                "severity": "warning",
-                "summary": "Safety controller configuration changed (TriStation)",
-                "details": f"{ops(CONFIG_CHANGE)} (ATT&CK for ICS T0836 Modify Parameter).",
-                "evidence": evidence("config_change"),
-            }
-        )
-    risky_keys = [state for state in ("PROGRAM", "REMOTE") if key_states.get(state)]
-    if risky_keys:
-        found.append(
-            {
-                "severity": "warning",
-                "summary": f"Triconex key switch in {'/'.join(risky_keys)} (accepts remote changes)",
-                "details": (
-                    "CP status replies report the key switch in "
-                    + ", ".join(f"{state} x{key_states[state]}" for state in risky_keys)
-                    + "; TRITON needed PROGRAM to write logic. RUN would have blocked it."
-                    + (f" Project: {', '.join(projects)}." if projects else "")
-                ),
-            }
-        )
-    polls = requests.get("Get CP status", 0)
-    if polls:
-        found.append(
-            {
-                "severity": "info",
-                "summary": "TriStation status polling",
-                "details": f"{polls} 'Get CP status' request(s); {_hosts(category_hosts, 'status') if 'status' in category_hosts else ''}.",
-            }
-        )
-    if rejects:
-        found.append(
-            {
-                "severity": "info",
-                "summary": "TriStation commands rejected by the controller",
-                "details": ", ".join(f"{name} x{count}" for name, count in rejects.most_common(6)) + ".",
-            }
-        )
-    return found
+def analyze_safety(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> TriconexAnalysis:
+    reader = _Reader()
+    seen = analyze_port_protocol(
+        port_key="safety", path=path, protocol_name="Triconex", udp_ports={TRISTATION_PORT, TSAA_PORT}, reader=reader, show_status=show_status,
+        packets=packets, meta=meta)
+    return TriconexAnalysis(
+        **{part.name: getattr(seen, part.name) for part in fields(IndustrialAnalysis)},
+        controllers=[row for rows in reader.controllers.values() for row in rows])

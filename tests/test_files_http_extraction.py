@@ -10,12 +10,10 @@ Four defects hid or mislabelled the executables in that capture:
 
 from __future__ import annotations
 
-import re
 
 import pytest
 
 from pcapper.files import _http_body_note, _parse_http_stream
-from pcapper.reporting_format import format_table
 from test_review_batches import _tcp, _write
 
 CLIENT, SERVER = "10.10.110.131", "10.10.110.135"
@@ -37,18 +35,6 @@ def _response(status: str, body: bytes = b"", headers: str = "") -> bytes:
 
 def _get(path: str) -> bytes:
     return f"GET {path} HTTP/1.1\r\nHost: {SERVER}\r\n\r\n".encode()
-
-
-def test_format_table_keeps_colour_but_escapes_other_controls() -> None:
-    coloured = "\x1b[1m\x1b[33mncsi.txt\x1b[0m"
-    out = format_table([["A", "B"], [coloured, "x"], ["evil\x1b]0;pwn\x07", "y"]])
-    assert coloured in out
-    assert "\\x1b[1m" not in out
-    assert "\\x1b]0;pwn\\x07" in out
-    # Width is computed on visible text, so columns still line up once the
-    # colour codes are stripped.
-    visible = re.sub(r"\x1b\[[0-9;]*m", "", out).splitlines()
-    assert visible[1].rindex("x") == visible[0].index("B")
 
 
 def test_304_response_has_no_body() -> None:
@@ -106,9 +92,8 @@ def test_large_exe_download_and_pairing_end_to_end(tmp_path) -> None:
     # The 304 no longer swallows the 403 as a fake x.gif body.
     assert "x.gif" not in by_name
 
-    checks = summary.deterministic_checks
-    assert any("wannacry.exe" in e for e in checks.get("known_malware_filename", []))
-    assert any("wannacry.exe" in e for e in checks.get("internal_executable_staging", []))
+    assert [(row["severity"], "wannacry.exe" in row["details"], row.get("attack")) for row in summary.detections if "malware" in row["summary"]] == [
+        ("high", True, "T1570")]
 
 
 def test_named_internal_server_is_not_staging(tmp_path) -> None:
@@ -123,8 +108,7 @@ def test_named_internal_server_is_not_staging(tmp_path) -> None:
     ])
     summary = analyze_files(pcap, show_status=False)
     assert any(a.filename == "setup.exe" for a in summary.artifacts)
-    assert not summary.deterministic_checks.get("internal_executable_staging")
-    assert not summary.deterministic_checks.get("known_malware_filename")
+    assert [row["summary"] for row in summary.detections] == ["Executable moved between internal hosts"]
 
 
 def _analyze_files_disk_and_memory(pcap, monkeypatch):
@@ -148,15 +132,12 @@ def _files_view(summary):
     return (
         [(a.protocol, a.filename, a.size_bytes, a.packet_index, a.file_type) for a in summary.artifacts],
         [d.get("summary") for d in summary.detections],
-        summary.total_candidates,
     )
 
 
 def test_files_same_from_disk_and_memory(tmp_path, monkeypatch) -> None:
-    """The stream pass ran only for packets in memory (or from disk only when
-    dpkt found nothing), so --overview from memory reported a "Files extracted
-    via Scapy fallback" detection that --overview from disk did not, although
-    the pass found nothing new. Both now run it and agree."""
+    """One of two passes used to run only for packets in memory, so --overview
+    from memory reported what --overview from disk did not."""
     pytest.importorskip("scapy.all")
     exe = b"MZ" + b"\x90" * 3000
     pcap = _write(tmp_path, "download.pcap", [
@@ -166,43 +147,28 @@ def test_files_same_from_disk_and_memory(tmp_path, monkeypatch) -> None:
     disk, memory = _analyze_files_disk_and_memory(pcap, monkeypatch)
     assert _files_view(disk) == _files_view(memory)
     assert [a.filename for a in disk.artifacts] == ["a.exe"]
-    assert "Files extracted via Scapy fallback" not in _files_view(disk)[1]
+    assert _files_view(disk)[1] == ["Executable pulled over HTTP from an internal IP-addressed server"]
 
 
-def test_stream_pass_file_already_found_by_dpkt_is_listed_once() -> None:
-    """dpkt names an HTTP body after its URL (Cerber's "404.bin"), the stream
-    pass after its content ("extracted_pe_http.exe"): one file, listed once."""
-    from pathlib import Path
+def test_a_program_under_a_plain_name_is_listed_once_by_it(tmp_path) -> None:
+    """Two passes listed Cerber's "404.bin" twice: by its URL, and by its
+    content as "extracted_pe_http.exe"."""
+    from pcapper.files import analyze_files
 
-    from pcapper.files import FileArtifact, FileTransferSummary, _reconcile_scapy_pass
-
-    def artifact(name: str, index: int = 8, size: int = 522922) -> FileArtifact:
-        return FileArtifact(
-            protocol="HTTP", src_ip=SERVER, dst_ip=CLIENT, src_port=80, dst_port=49182,
-            filename=name, size_bytes=size, packet_index=index,
-            note="HTTP Response Body", file_type="EXE/DLL", payload=None,
-        )
-
-    def summary(*arts: FileArtifact) -> FileTransferSummary:
-        return FileTransferSummary(Path("x.pcap"), 0, [], list(arts), [], [], [], [])
-
-    dpkt_pass = summary(artifact("404.bin"))
-    stream_pass = summary(artifact("extracted_pe_http.exe"))
-    _reconcile_scapy_pass(dpkt_pass, stream_pass)
-    assert stream_pass.artifacts == [] and stream_pass.detections == []
-
-    stream_pass = summary(artifact("extracted_pe_http.exe"), artifact("tftp_file.bin", index=30, size=99))
-    _reconcile_scapy_pass(dpkt_pass, stream_pass)
-    assert [a.filename for a in stream_pass.artifacts] == ["tftp_file.bin"]
-    assert [d["summary"] for d in stream_pass.detections] == ["Files extracted via Scapy fallback"]
+    exe = b"MZ" + b"\x90" * 3000
+    pcap = _write(tmp_path, "cerber.pcap", [
+        _tcp(CLIENT, SERVER, 50005, 80, _get("/404.bin"), seq=100),
+        *_segments(SERVER, CLIENT, 80, 50005, _response("200 OK", exe), seq=700),
+    ])
+    [found] = analyze_files(pcap, show_status=False).artifacts
+    assert (found.filename, found.file_type, found.size_bytes, found.packet_index) == ("404.bin", "EXE/DLL", len(exe), 2)
 
 
-def test_stream_pass_retained_payload_is_budgeted(tmp_path, monkeypatch) -> None:
-    """Streamed from disk, the stream pass held every TCP payload of the
-    capture; it now keeps the same budget as the dpkt pass."""
-    pytest.importorskip("scapy.all")
+@pytest.mark.parametrize("lite", [False, True])
+def test_the_streams_held_are_budgeted(tmp_path, monkeypatch, lite: bool) -> None:
     from pcapper import files
     from pcapper.pcap_cache import iter_packets
+    from pcapper.utils import transport_of
 
     monkeypatch.setattr(files, "FILES_TOTAL_STREAM_BYTES", 1000)
     exe = b"MZ" + b"\x90" * 5000
@@ -210,13 +176,16 @@ def test_stream_pass_retained_payload_is_budgeted(tmp_path, monkeypatch) -> None
         _tcp(CLIENT, SERVER, 50004, 80, _get("/big.exe"), seq=100),
         *_segments(SERVER, CLIENT, 80, 50004, _response("200 OK", exe), seq=700),
     ])
-    for lite in (False, True):
-        extractor = files.FileExtractor(pcap)
-        for idx, pkt in enumerate(iter_packets(pcap, show_status=False, lite=lite), start=1):
-            extractor.process_packet(pkt, idx)
-        retained = sum(len(chunk[1]) for chunks in extractor.tcp_streams.values() for chunk in chunks)
-        assert retained == 1000
-        assert any("Stream reconstruction budget of 1000 bytes" in e for e in extractor.errors)
+    wire = files._Wire()
+    for number, packet in enumerate(iter_packets(pcap, show_status=False, lite=lite), start=1):
+        wire.add(transport_of(packet), number)
+    assert sum(len(chunk[1]) for chunks in wire.tcp.flows.values() for chunk in chunks) == 1000
+    [error] = wire.errors
+    assert "budget of 1,000 bytes reached at packet 2" in error
+
+    # What was captured is listed, as part of the file.
+    [found] = files.analyze_files(pcap, show_status=False).artifacts
+    assert found.filename == "big.exe" and files.is_partial_artifact(found)
 
 
 # BITS (Windows Update, Adobe and others) downloads with a HEAD, then

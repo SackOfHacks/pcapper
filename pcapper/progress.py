@@ -610,10 +610,12 @@ def run_with_busy_status(
     *args,
     **kwargs,
 ) -> _T:
+    if not enabled:  # --no-status, or one analysis asked by another that shows its own
+        return func(*args, **kwargs)
     label = f"{desc} {path.name}".strip() if desc else path.name
     _emit_progress(f"[pcapper] {label}: starting...")
     started = time.monotonic()
-    status = build_busy_statusbar(path, enabled=enabled, desc=desc)
+    status = build_busy_statusbar(path, desc=desc)
     try:
         with status:
             result = func(*args, **kwargs)

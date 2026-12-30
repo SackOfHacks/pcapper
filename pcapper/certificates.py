@@ -1,92 +1,54 @@
+"""The certificates that TLS handshakes show: whose they are, who vouches for
+them, and which clients went on although nobody does. A browser stops at a
+certificate that is signed by itself, has expired or names another host; a
+program that sends its data all the same does not look, as malware does not.
+
+TLS 1.3 encrypts certificates: a capture shows those of older versions only."""
+
 from __future__ import annotations
 
-import logging
-import os
+import functools
+import hashlib
+import re
 import warnings
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .openvpn import iter_openvpn_tcp_control_payloads
-from .utils import x509_names
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-try:
-    from scapy import error as scapy_error  # type: ignore
-    from scapy.config import conf  # type: ignore
-    from scapy.layers.inet import IP, TCP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Raw = None  # type: ignore
-    conf = None  # type: ignore
-    scapy_error = None  # type: ignore
+from .pcap_cache import PcapMeta
+from .tls_wire import OtherTalk, TlsSession, analyze_tls_sessions
+from .utils import env_int, ip_object, is_public_ip, memoize_analysis, plural, x509_names
 
-try:
-    from scapy.layers.tls.handshake import TLSCertificate  # type: ignore
-    from scapy.layers.tls.record import TLS  # type: ignore
-except Exception:  # pragma: no cover
-    TLSCertificate = None  # type: ignore
-    TLS = None  # type: ignore
+MAX_CERTIFICATES = env_int("PCAPPER_MAX_CERTIFICATES", 10_000, minimum=1)
 
-try:
-    from cryptography import x509  # type: ignore
-    from cryptography.hazmat.backends import default_backend  # type: ignore
-    from cryptography.hazmat.primitives import hashes  # type: ignore
-except Exception:  # pragma: no cover
-    x509 = None  # type: ignore
-    default_backend = None  # type: ignore
-    hashes = None  # type: ignore
+# Certificates that attack tools bring along, by SHA-256 and serial number.
+_TOOL_SHA256 = {"87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c": "Cobalt Strike's default certificate"}
+_TOOL_SERIALS = {146473198: "Cobalt Strike's default certificate"}
+# Authorities that machines came with, private key included (CERT/CC VU#529496
+# and VU#870761): anybody can sign in their name.
+_PUBLIC_KEYS = {"Superfish, Inc.": "Superfish", "eDellRoot": "eDellRoot"}
+# A Tor relay's certificate: a made-up name in base32, issued by another one.
+_TOR_NAMED = re.compile(r"www\.[a-z2-7]{4,25}\.net")
+_TOR_ISSUER = re.compile(r"www\.[a-z2-7]{4,25}\.com")
+# Where a self-signed certificate says nothing: mail between servers, remote
+# desktops, chat, databases and VPNs take what they get or know it already.
+_LENIENT_PORTS = frozenset({
+    21, 25, 110, 143, 389, 465, 587, 636, 990, 993, 995, 1194, 3306, 3389, 5061, 5222, 5269, 5432, 6667, 6697,
+})
+_OWN_CURVE = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x30"  # an EC key whose curve is spelled out, not named
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_SHA1_ENDED = datetime(2016, 1, 1, tzinfo=timezone.utc).timestamp()  # authorities stopped signing with it
 
 
-def is_weak_pubkey(pubkey_type: str, pubkey_size: int) -> bool:
-    """True only for cryptographically weak public keys.
-
-    `pubkey_size` is the key's `key_size`, whose meaning depends on the algorithm:
-    RSA/DSA/DH report modulus bits (weak < 2048) while elliptic-curve keys report
-    the curve bits (P-256 = 256, which is strong). A flat `< 2048` test wrongly
-    flags every modern ECDSA/EdDSA certificate — and modern TLS is overwhelmingly
-    ECDSA P-256 — so weakness must be judged per key family.
-    """
-    size = int(pubkey_size or 0)
-    if size <= 0:
-        return False
-    t = (pubkey_type or "").upper()
-    if "ED25519" in t or "ED448" in t:
-        return False  # modern EdDSA, always strong
-    if "ELLIPTIC" in t or "ECPUBLIC" in t or "ECDSA" in t:
-        return size < 256  # weak curves only (e.g. P-192)
-    if "RSA" in t or "DSA" in t or "DH" in t:
-        return size < 2048  # finite-field crypto
-    # Unknown key family: only flag clearly tiny keys to avoid false positives.
-    return size < 1024
-
-
-# Known-malicious X.509 certificates (default/leaked C2 framework certs). These
-# are very high-confidence IOCs: a lazy operator who ships the default cert.
-# Keyed by SHA-256 fingerprint and (separately) by the well-known serial number.
-# Sources: abuse.ch, Elastic/Te-k Cobalt Strike research.
-_KNOWN_BAD_CERT_SHA256: dict[str, str] = {
-    "87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c": (
-        "Cobalt Strike default Team Server certificate"
-    ),
-}
-# Default serial numbers shipped by C2 frameworks (operators rarely change them).
-_KNOWN_BAD_CERT_SERIALS: dict[str, str] = {
-    "0x8bb00ee": "Cobalt Strike default certificate (serial 146473198)",
-    "146473198": "Cobalt Strike default certificate",
-}
-
-
-@dataclass(frozen=True)
+@dataclass
 class CertificateInfo:
+    """One certificate, whoever showed it."""
+
     subject: str
     issuer: str
     serial: str
@@ -98,1084 +60,496 @@ class CertificateInfo:
     san: str
     sha1: str
     sha256: str
-    src_ip: str
-    dst_ip: str
-    sni: Optional[str]
     is_ca: bool = False
     transport: str = "TLS"
+    role: str = "server"  # or "client", or "authority": sent along to vouch for one of them
+    holder: str = ""  # subject and issuer in short
+    authority: str = ""
+    servers: Counter[str] = field(default_factory=Counter)  # address:port
+    clients: Counter[str] = field(default_factory=Counter)
+    names: Counter[str] = field(default_factory=Counter)  # the hosts that clients asked for
+    flags: List[str] = field(default_factory=list)
+    session_count: int = 0
+    accepted_count: int = 0  # sessions in which the client sent data afterwards
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+    @property
+    def src_ip(self) -> str:
+        """Who showed it."""
+        ends = self.clients if self.role == "client" else self.servers
+        return next(iter(ends), "").rsplit(":", 1)[0] if self.role != "client" else next(iter(ends), "")
+
+    @property
+    def dst_ip(self) -> str:
+        ends = self.servers if self.role == "client" else self.clients
+        return next(iter(ends), "").rsplit(":", 1)[0] if self.role == "client" else next(iter(ends), "")
+
+    @property
+    def sni(self) -> Optional[str]:
+        return next((name for name, _n in self.names.most_common(1)), None)
 
 
-@dataclass(frozen=True)
+@dataclass
 class CertificateSummary:
     path: Path
-    total_packets: int
-    tls_packets: int
-    cert_count: int
-    subjects: Counter[str]
-    issuers: Counter[str]
-    sas: Counter[str]
-    weak_keys: list[dict[str, object]]
-    expired: list[dict[str, object]]
-    self_signed: list[dict[str, object]]
-    artifacts: list[CertificateInfo]
-    weak_signatures: list[dict[str, object]] = field(default_factory=list)
-    eku_mismatches: list[dict[str, object]] = field(default_factory=list)
-    key_usage_issues: list[dict[str, object]] = field(default_factory=list)
-    name_mismatches: list[dict[str, object]] = field(default_factory=list)
-    validity_outliers: list[dict[str, object]] = field(default_factory=list)
-    serial_reuse: list[dict[str, object]] = field(default_factory=list)
-    fingerprint_reuse: list[dict[str, object]] = field(default_factory=list)
-    issuer_impersonation: list[dict[str, object]] = field(default_factory=list)
-    revocation_gaps: list[dict[str, object]] = field(default_factory=list)
-    chain_gaps: list[dict[str, object]] = field(default_factory=list)
-    endpoint_profiles: list[dict[str, object]] = field(default_factory=list)
-    timeline: list[dict[str, object]] = field(default_factory=list)
-    known_bad_certs: list[dict[str, object]] = field(default_factory=list)
-    openvpn_certificates: list[dict[str, object]] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
+    total_packets: int = 0
+    tls_packets: int = 0
+    sessions: int = 0  # that showed a certificate
+    hidden: int = 0  # sessions of TLS 1.3, which encrypts them
+    artifacts: List[CertificateInfo] = field(default_factory=list)
+    issuers: Counter[str] = field(default_factory=Counter)  # of the servers' own
+    detections: List[Dict[str, object]] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+    @property
+    def cert_count(self) -> int:
+        return len(self.artifacts)
+
+    def flagged(self, flag: str) -> List[CertificateInfo]:
+        """The servers' and clients' own certificates with this flag."""
+        return [row for row in self.artifacts if row.role != "authority" and flag in row.flags]
 
 
-_SCAPY_TLS_QUIETED = False
-MAX_CERTIFICATE_ARTIFACTS = max(
-    1, int(os.getenv("PCAPPER_MAX_CERTIFICATES", "10000"))
-)
-MAX_CERTIFICATE_FLOWS = max(
-    1, int(os.getenv("PCAPPER_MAX_CERTIFICATE_FLOWS", "50000"))
-)
-MAX_CERTIFICATE_BUFFER_BYTES = max(
-    1024, int(os.getenv("PCAPPER_MAX_CERTIFICATE_BUFFER_BYTES", str(64 * 1024 * 1024)))
-)
-MAX_CERTIFICATE_PACKET_IDS = max(
-    1, int(os.getenv("PCAPPER_MAX_CERTIFICATE_PACKET_IDS", "100000"))
-)
-MAX_CERTIFICATE_ERRORS = 1000
-MAX_CERTIFICATE_CONTEXTS = 256
-MAX_CERTIFICATE_REUSE_EVENTS = 20000
+# ---- one certificate -----------------------------------------------------
 
 
-def _quiet_scapy_tls() -> None:
-    """Silence scapy's per-record TLS warnings once per process.
+class _Certificate(NamedTuple):
+    subject: str
+    issuer: str
+    holder: str
+    authority: str
+    serial: int
+    start: float
+    end: float
+    signature: str
+    key_type: str
+    key_size: int
+    names: Tuple[str, ...]
+    is_ca: bool
+    own_curve: bool
 
-    ``warnings.filterwarnings`` appends to the global filter list, so calling
-    it on every analysis (each ``--tls`` also runs this) grew the list.
-    """
-    global _SCAPY_TLS_QUIETED
-    if _SCAPY_TLS_QUIETED:
-        return
-    _SCAPY_TLS_QUIETED = True
-    warnings.filterwarnings("ignore", message=r".*Unknown cipher suite.*")
-    warnings.filterwarnings("ignore", message=r".*serial number which wasn't positive.*")
-    logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
-    logging.getLogger("scapy.layers.tls").setLevel(logging.ERROR)
+    @property
+    def self_signed(self) -> bool:
+        return self.subject == self.issuer
+
+    def names_host(self, host: str) -> bool:
+        host = host.lower().rstrip(".")
+        bare = host.removeprefix("www.")
+        for name in self.names:
+            name = name.lower().rstrip(".")
+            if name in (host, bare, f"www.{bare}"):
+                return True
+            if name.startswith("*.") and host.partition(".")[2] == name[2:]:
+                return True
+        return False
 
 
-def _is_tls_record_start(payload: bytes) -> bool:
-    return (
-        len(payload) >= 5
-        and payload[0] in (20, 21, 22, 23)
-        and payload[1] == 0x03
+def _in_short(name: x509.Name) -> str:
+    """ "R3 (Let's Encrypt)": the common name and the organization."""
+    def value(oid: x509.ObjectIdentifier) -> str:
+        return next((str(a.value).strip() for a in name.get_attributes_for_oid(oid) if str(a.value).strip()), "")
+
+    common, organization = value(x509.NameOID.COMMON_NAME), value(x509.NameOID.ORGANIZATION_NAME)
+    if common and organization and organization.lower() not in common.lower():
+        return f"{common} ({organization})"
+    return common or organization or value(x509.NameOID.ORGANIZATIONAL_UNIT_NAME) or name.rfc4514_string() or "nobody"
+
+
+def _key_of(certificate: x509.Certificate) -> Tuple[str, int]:
+    try:
+        key = certificate.public_key()
+    except Exception:  # noqa: BLE001 — a key cryptography does not know
+        return "unknown", 0
+    for kind, name in ((rsa.RSAPublicKey, "RSA"), (ec.EllipticCurvePublicKey, "EC")):
+        if isinstance(key, kind):
+            return name, key.key_size
+    # By its name: cryptography is about to drop DSA and warns whoever mentions the class.
+    return type(key).__name__.strip("_").replace("PublicKey", ""), int(getattr(key, "key_size", 0) or 0)
+
+
+@functools.lru_cache(maxsize=2048)
+def _read(der: bytes) -> Optional[_Certificate]:
+    """The certificate, or None if it cannot be read."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            certificate = x509.load_der_x509_certificate(der)
+            start, end = certificate.not_valid_before_utc.timestamp(), certificate.not_valid_after_utc.timestamp()
+    except Exception:  # noqa: BLE001 — malformed on purpose, or cut
+        return None
+    names: List[str] = []
+    is_ca = False
+    signature = ""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        short = []
+        for name in ("subject", "issuer"):
+            try:
+                short.append(_in_short(getattr(certificate, name)))
+            except Exception:  # noqa: BLE001 — a name that is no text
+                short.append("unreadable")
+        try:
+            for extension in certificate.extensions:
+                if isinstance(extension.value, x509.SubjectAlternativeName):
+                    names = [str(getattr(entry, "value", "")) for entry in extension.value
+                             if isinstance(entry, (x509.DNSName, x509.IPAddress))]
+                elif isinstance(extension.value, x509.BasicConstraints):
+                    is_ca = bool(extension.value.ca)
+        except Exception:  # noqa: BLE001 — an extension that cannot be read
+            pass
+        try:
+            names = names or [str(a.value) for a in certificate.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)]
+            signature = getattr(certificate.signature_hash_algorithm, "name", "") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        subject, issuer = x509_names(certificate)
+        key_type, key_size = _key_of(certificate)
+        serial = certificate.serial_number
+    own_curve = _OWN_CURVE in der
+    return _Certificate(subject, issuer, short[0], short[1], serial, start, end, signature,
+                        "EC, own curve" if own_curve else key_type, key_size, tuple(names), is_ca, own_curve)
+
+
+def read_certificate(der: bytes) -> Optional[_Certificate]:
+    """What a certificate says, or None if it cannot be read."""
+    return _read(der)
+
+
+def is_tor_certificate(certificate: _Certificate) -> bool:
+    """A Tor relay makes up both names: ``www.<random>.net`` by ``www.<random>.com``."""
+    return bool(_TOR_NAMED.fullmatch(certificate.holder) and _TOR_ISSUER.fullmatch(certificate.authority))
+
+
+def certificate_names(der: bytes) -> Tuple[str, str]:
+    """Whom a certificate is for and who issued it, in short."""
+    certificate = _read(der)
+    if certificate is None:
+        return "unreadable", ""
+    return certificate.holder, "itself" if certificate.self_signed else certificate.authority
+
+
+def _breakable(certificate: _Certificate) -> int:
+    """0: a key that holds; 1: shorter than it should be; 2: breakable."""
+    if certificate.key_type in ("RSA", "DSA") and certificate.key_size:
+        return 2 if certificate.key_size < 1024 else int(certificate.key_size < 2048)
+    return int(certificate.key_type == "EC" and 0 < certificate.key_size < 224)
+
+
+def _flags_of(certificate: _Certificate, ts: Optional[float]) -> List[str]:
+    """What is wrong with a certificate whoever shows it."""
+    flags = ["self-signed"] if certificate.self_signed else []
+    if ts is not None and not certificate.start <= ts <= certificate.end:
+        flags.append("expired" if ts > certificate.end else "not valid yet")
+    if certificate.own_curve:
+        flags.append("own curve")
+    if _breakable(certificate):
+        flags.append(f"{certificate.key_type} {certificate.key_size}")
+    if certificate.signature in ("md5", "md2") and not certificate.self_signed:
+        flags.append("MD5")
+    if certificate.signature == "sha1" and certificate.start >= _SHA1_ENDED and not certificate.self_signed:
+        flags.append("SHA-1")
+    return flags
+
+
+def _iso(ts: float) -> str:
+    # Not datetime.fromtimestamp(): on Windows that ends with the year 3000,
+    # and certificates that never run out say 9999.
+    return (_EPOCH + timedelta(seconds=int(ts))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _day(ts: float) -> str:
+    try:
+        return _iso(ts)[:10]
+    except OverflowError:  # a file can claim any time for a packet
+        return f"in the year {1970 + ts / 31_556_952:,.0f}"
+
+
+# ---- findings ------------------------------------------------------------
+
+
+class _Shown(NamedTuple):
+    """A session in which the server showed a certificate."""
+
+    session: TlsSession
+    own: _Certificate
+
+    @property
+    def accepted(self) -> bool:
+        return self.session.data[True] > 0
+
+    @property
+    def names_another(self) -> bool:
+        return bool(self.session.name) and not self.own.names_host(self.session.name)
+
+    @property
+    def when(self) -> Optional[float]:
+        return self.session.chain_ts
+
+    @property
+    def public(self) -> bool:
+        """A server on the internet that a client should not trust blindly."""
+        return (self.session.carrier == "TCP" and is_public_ip(self.session.server)
+                and self.session.server_port not in _LENIENT_PORTS)
+
+
+def _tool_of(shown: _Shown) -> str:
+    for der in shown.session.chain:
+        certificate = _read(der)
+        label = _TOOL_SHA256.get(hashlib.sha256(der).hexdigest()) or _TOOL_SERIALS.get(certificate.serial if certificate else 0)
+        if label:
+            return label
+    return ""
+
+
+def _forged_curve(shown: _Shown) -> bool:
+    return any(_OWN_CURVE in der for der in shown.session.chain)
+
+
+def _public_key_of(shown: _Shown) -> str:
+    return next((label for name, label in _PUBLIC_KEYS.items() if name in shown.own.authority), "")
+
+
+def _is_tor(shown: _Shown) -> bool:
+    return is_tor_certificate(shown.own)
+
+
+def _outside_validity(shown: _Shown) -> bool:
+    return shown.when is not None and not shown.own.start <= shown.when <= shown.own.end
+
+
+def _outcome(group: List[_Shown]) -> str:
+    refusals = Counter(s.session.refusal.name for s in group if s.session.certificate_refused and s.session.refusal)
+    if refusals:
+        return f"the client refused it ({refusals.most_common(1)[0][0]})"
+    return "the client went on" if any(s.accepted for s in group) else "the client did not go on"
+
+
+def session_finding(severity: str, title: str, details: str, group: Sequence[Union[TlsSession, OtherTalk]], evidence: List[str],
+                    attack: str = "", ts: Optional[float] = None) -> Dict[str, object]:
+    """A finding on some sessions, client -> server."""
+    first = group[0]
+    out: Dict[str, object] = {
+        "severity": severity, "summary": title, "details": details, "src": first.client, "dst": first.server,
+        "ts": first.first if ts is None else ts, "evidence": evidence,
+    }
+    clients, servers = Counter(s.client for s in group), Counter(s.server for s in group)
+    if len(clients) > 1:
+        out["top_sources"] = clients.most_common(10)
+    if len(servers) > 1:
+        out["top_destinations"] = servers.most_common(10)
+    if attack:
+        out["attack"] = attack
+    return out
+
+
+def _finding(severity: str, title: str, details: str, group: List[_Shown], attack: str = "") -> Dict[str, object]:
+    first = group[0]
+    different = {shown.session.chain[0]: shown.own for shown in reversed(group)}
+    evidence = [
+        f"{own.holder}: valid {_day(own.start)} to {_day(own.end)}, sha1 {hashlib.sha1(der, usedforsecurity=False).hexdigest()}"
+        for der, own in list(reversed(different.items()))[:8]
+    ] + [f"first in packet {first.session.chain_packet:,}, from port {first.session.server_port}"]
+    return session_finding(severity, title, details, [shown.session for shown in group], evidence, attack, first.when)
+
+
+def _connections(group: List[_Shown]) -> str:
+    different = len({shown.session.chain[0] for shown in group})
+    return plural(len(group), "connection") + (f", {different:,} different certificates" if different > 1 else "")
+
+
+def certificate_findings(sessions: Iterable[TlsSession]) -> Tuple[List[Dict[str, object]], List[TlsSession]]:
+    """What is wrong with the servers' certificates, and the sessions that this
+    explains. Each is told of once, by the first rule that fits."""
+    groups: Dict[tuple, List[_Shown]] = {}
+    seen: Dict[tuple, bool] = {}
+    for session in sessions:
+        own = _read(session.chain[0]) if session.chain else None
+        if own is None:
+            continue
+        item = _Shown(session, own)
+        server = (session.server, session.server_port)
+        tool = _tool_of(item)
+        if tool:
+            key: tuple = ("tool", tool, *server)
+        elif _forged_curve(item):
+            key = ("curve", *server)
+        elif _public_key_of(item):
+            key = ("authority", _public_key_of(item), *server)
+        elif _is_tor(item):
+            key = ("tor", session.client)
+        elif own.self_signed and item.public:
+            key = ("self-signed", session.client, *server)
+        elif session.certificate_refused:
+            key = ("refused", session.client, *server)
+        elif item.names_another and item.public and item.accepted:
+            key = ("another", session.client, *server)
+        elif _outside_validity(item) and item.accepted:
+            key = ("validity", session.client, *server)
+        else:
+            key = ("weak", *server)
+            if not _breakable(own) and not {"MD5", "SHA-1"} & set(_flags_of(own, None)):
+                continue
+        groups.setdefault(key, []).append(item)
+        seen[server] = seen.get(server, False) or key[0] != "weak"
+    out, told = [], []
+    for key, group in groups.items():
+        if key[0] != "weak" or not seen[key[1:]]:
+            out += _RULES[key[0]](group)
+        if key[0] not in ("weak", "refused"):
+            told += [item.session for item in group]
+    return out, told
+
+
+def _tell_tool(group: List[_Shown]) -> List[Dict[str, object]]:
+    return [_finding("critical", "Certificate of an attack tool", f"{_tool_of(group[0])}; {_connections(group)}", group,
+                     "T1573.002")]
+
+
+def _tell_curve(group: List[_Shown]) -> List[Dict[str, object]]:
+    text = (f"signed with a curve of its own, which an unpatched Windows takes for a known authority's; {_outcome(group)}: "
+            f"{group[0].own.holder}, issued by {group[0].own.authority}")
+    return [_finding("high" if any(s.accepted for s in group) else "warning", "Forged certificate (CVE-2020-0601)", text, group,
+                     "T1557")]
+
+
+def _tell_authority(group: List[_Shown]) -> List[Dict[str, object]]:
+    text = f"anybody can sign as {_public_key_of(group[0])}; {_outcome(group)}: {group[0].own.holder}, {_connections(group)}"
+    severity = "high" if any(s.accepted for s in group) else "warning"
+    return [_finding(severity, "Certificate signed with a leaked key", text, group, "T1557")]
+
+
+def _tell_tor(group: List[_Shown]) -> List[Dict[str, object]]:
+    relays = len({(shown.session.server, shown.session.server_port) for shown in group})
+    text = (f"{plural(relays, 'relay')}, {plural(len(group), 'connection')}: certificates with made-up names such as "
+            f"{group[0].own.holder}, issued by {group[0].own.authority}")
+    return [_finding("warning", "Tor connection", text, group, "T1090.003")]
+
+
+def _tell_self_signed(group: List[_Shown]) -> List[Dict[str, object]]:
+    accepted = [shown for shown in group if shown.accepted]
+    if not accepted:
+        return [_finding("low", "Self-signed certificate on a public server", f"{group[0].own.holder}; {_outcome(group)}", group)]
+    own, session = accepted[0].own, accepted[0].session
+    asked = (f"asked for {session.name}" if accepted[0].names_another else "no name asked for" if not session.name
+             else "asked for by its address" if ip_object(session.name) else "")
+    text = "; ".join(part for part in (f"issued by {own.holder} to itself", asked, _connections(accepted)) if part)
+    severity = "high" if asked else "warning"
+    return [_finding(severity, "Self-signed certificate accepted", text, accepted,
+                     "T1573.002")]
+
+
+def _tell_refused(group: List[_Shown]) -> List[Dict[str, object]]:
+    own, refusal = group[0].own, group[0].session.refusal
+    faults = _flags_of(own, group[0].when) + (["for another name"] if group[0].names_another else [])
+    text = f"{refusal.name if refusal else 'refused'}: {own.holder}, issued by {own.authority}"
+    text += f" ({', '.join(faults)}); " if faults else "; "
+    return [_finding("low", "Certificate refused by the client", text + _connections(group), group)]
+
+
+def _tell_another(group: List[_Shown]) -> List[Dict[str, object]]:
+    own = group[0].own
+    names = own.names[0] + (f" and {len(own.names) - 1:,} more" if len(own.names) > 1 else "") if own.names else own.holder
+    text = f"asked for {group[0].session.name}, got the one of {names}, issued by {own.authority}; {_connections(group)}"
+    return [_finding("warning", "Certificate for another name accepted", text, group)]
+
+
+def _tell_validity(group: List[_Shown]) -> List[Dict[str, object]]:
+    shown, own = group[0], group[0].own
+    when = shown.when or 0.0
+    late = when > own.end
+    text = (f"{'ran out ' + _day(own.end) if late else 'starts ' + _day(own.start)}, used {_day(when)}: {own.holder}, "
+            f"issued by {own.authority}; {_connections(group)}")
+    title = "Expired certificate accepted" if late else "Certificate accepted before its time"
+    return [_finding("warning" if late and shown.public else "low", title, text, group)]
+
+
+def _tell_weak(group: List[_Shown]) -> List[Dict[str, object]]:
+    own = group[0].own
+    text = f"{own.holder}, issued by {own.authority}; {_connections(group)}"
+    if _breakable(own):
+        severity, kind = ("warning", "breakable") if _breakable(own) == 2 else ("low", "short")
+        return [_finding(severity, f"Certificate with a {kind} key", f"{own.key_type} {own.key_size} bits: {text}", group)]
+    old = own.signature in ("md5", "md2")
+    return [_finding("warning" if old else "low", f"Certificate signed with {'MD5' if old else 'SHA-1'}", text, group)]
+
+
+_RULES: Dict[str, Callable[[List[_Shown]], List[Dict[str, object]]]] = {
+    "tool": _tell_tool, "curve": _tell_curve, "authority": _tell_authority, "tor": _tell_tor, "self-signed": _tell_self_signed,
+    "refused": _tell_refused, "another": _tell_another, "validity": _tell_validity, "weak": _tell_weak,
+}
+
+
+# ---- the capture ---------------------------------------------------------
+
+
+def _row_of(der: bytes, role: str, transport: str) -> CertificateInfo:
+    certificate = _read(der)
+    hashes = {"sha1": hashlib.sha1(der, usedforsecurity=False).hexdigest(), "sha256": hashlib.sha256(der).hexdigest()}
+    if certificate is None:
+        return CertificateInfo("", "", "", "", "", "", "", 0, "", **hashes, transport=transport, role=role,
+                               holder="unreadable", flags=["unreadable"])
+    return CertificateInfo(
+        certificate.subject, certificate.issuer, f"0x{certificate.serial:x}", _iso(certificate.start), _iso(certificate.end),
+        certificate.signature, certificate.key_type, certificate.key_size, ", ".join(certificate.names), **hashes,
+        is_ca=certificate.is_ca, transport=transport, role=role, holder=certificate.holder, authority=certificate.authority,
     )
 
 
-def _contains_tls_record(payload: bytes) -> bool:
-    for idx in range(0, max(0, len(payload) - 4)):
-        if _is_tls_record_start(payload[idx:]):
-            return True
-    return False
-
-
-def _lite_no_certificate(
-    record: LitePacket, openvpn_tls_buffers: dict[tuple[str, str, int, int], bytearray]
-) -> bool:
-    """True when the loop of :func:`analyze_certificates` reaches its
-    ``continue`` for ``record`` without counting it, read from its bytes: no
-    TLS layer (scapy binds TLS under TCP only), and a TCP payload that neither
-    starts a TLS record nor carries one in an OpenVPN control frame, on a flow
-    with no OpenVPN TLS bytes buffered. A payload scapy dissects further is
-    left to scapy."""
-    l4 = record.lite_l4()
-    if l4 is None:
-        return True  # no TCP layer, hence no TLS layer either
-    if l4 is UNSUPPORTED or l4[5] < 0:
-        return False
-    if not l4[0]:
-        return True  # UDP with a Raw payload: no TCP, no TLS layer
-    # bytes(tcp.getlayer(Raw)), or bytes(tcp.payload) without one: the
-    # payload and any padding behind it.
-    payload = record.original[l4[7] :]
-    if _is_tls_record_start(payload):
-        return False
-    if payload and any(
-        _contains_tls_record(item.data)
-        for item in iter_openvpn_tcp_control_payloads(payload)
-        if item.data
-    ):
-        return False
-    if openvpn_tls_buffers:
-        src_ip, dst_ip = extract_packet_endpoints(record)
-        flow_key = (src_ip or "0.0.0.0", dst_ip or "0.0.0.0", l4[1], l4[2])
-        if openvpn_tls_buffers.get(flow_key):
-            return False
-    return True
+def _rows(sessions: Iterable[TlsSession]) -> List[CertificateInfo]:
+    rows: Dict[tuple, CertificateInfo] = {}
+    for session in sessions:
+        transport = session.protocol
+        for chain, own_role in ((session.chain, "server"), (session.client_chain, "client")):
+            for place, der in enumerate(chain):
+                role = "authority" if place else own_role
+                key = (der, role, transport)
+                row = rows.get(key)
+                if row is None:
+                    if len(rows) >= MAX_CERTIFICATES:
+                        continue
+                    row = rows[key] = _row_of(der, role, transport)
+                certificate, ts = _read(der), session.chain_ts or session.first
+                for flag in _flags_of(certificate, ts) if certificate and role != "authority" else ():
+                    if flag not in row.flags:
+                        row.flags.append(flag)
+                if role == "server" and certificate and session.name and not certificate.names_host(session.name):
+                    row.flags += [flag for flag in ("other name",) if flag not in row.flags]
+                row.servers[f"{session.server}:{session.server_port}"] += 1
+                row.clients[session.client] += 1
+                if session.name and role == "server":
+                    row.names[session.name] += 1
+                row.session_count += 1
+                row.accepted_count += session.data[True] > 0
+                if ts is not None:
+                    row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+                    row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
+    order = {"server": 0, "client": 1, "authority": 2}
+    return sorted(rows.values(), key=lambda row: (order[row.role], not row.flags, -row.session_count))
 
 
 @memoize_analysis
 def analyze_certificates(
     path: Path,
     show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
+    packets: Optional[List[object]] = None,
+    meta: Optional[PcapMeta] = None,
 ) -> CertificateSummary:
-    errors: list[str] = []
-    _quiet_scapy_tls()
-    prev_verb = None
-    prev_warning = None
-    if conf is not None:
-        try:
-            prev_verb = conf.verb
-            conf.verb = 0
-        except Exception:
-            prev_verb = None
-    if scapy_error is not None:
-        try:
-            prev_warning = scapy_error.warning
-
-            def _silent_warning(msg, *args, **kwargs):
-                if "Unknown cipher suite" in str(msg):
-                    return
-                if prev_warning is not None:
-                    return prev_warning(msg, *args, **kwargs)
-
-            scapy_error.warning = _silent_warning  # type: ignore[assignment]
-        except Exception:
-            prev_warning = None
-    if x509 is None or default_backend is None:
-        errors.append(
-            "TLS certificate parsing unavailable (install scapy[tls] and cryptography)."
-        )
-        return CertificateSummary(
-            path=path,
-            total_packets=0,
-            tls_packets=0,
-            cert_count=0,
-            subjects=Counter(),
-            issuers=Counter(),
-            sas=Counter(),
-            weak_keys=[],
-            expired=[],
-            self_signed=[],
-            artifacts=[],
-            weak_signatures=[],
-            eku_mismatches=[],
-            key_usage_issues=[],
-            name_mismatches=[],
-            validity_outliers=[],
-            serial_reuse=[],
-            fingerprint_reuse=[],
-            issuer_impersonation=[],
-            revocation_gaps=[],
-            chain_gaps=[],
-            endpoint_profiles=[],
-            timeline=[],
-            errors=errors,
-        )
-
-    total_packets = 0
-    tls_packets = 0
-    subjects = Counter()
-    issuers = Counter()
-    sas = Counter()
-    artifacts: list[CertificateInfo] = []
-    weak_keys: list[dict[str, object]] = []
-    expired: list[dict[str, object]] = []
-    self_signed: list[dict[str, object]] = []
-    known_bad_certs: list[dict[str, object]] = []
-    seen_fingerprints: set[str] = set()
-    fingerprint_contexts: dict[str, set[str]] = {}
-    serial_contexts: dict[str, set[str]] = {}
-    tls_buffers: dict[tuple[str, str, int, int], bytearray] = {}
-    openvpn_tls_buffers: dict[tuple[str, str, int, int], bytearray] = {}
-    openvpn_seen_packet_ids: dict[tuple[str, str, int, int], set[int]] = {}
-    weak_signatures: list[dict[str, object]] = []
-    eku_mismatches: list[dict[str, object]] = []
-    key_usage_issues: list[dict[str, object]] = []
-    name_mismatches: list[dict[str, object]] = []
-    validity_outliers: list[dict[str, object]] = []
-    issuer_impersonation: list[dict[str, object]] = []
-    revocation_gaps: list[dict[str, object]] = []
-    chain_gaps: list[dict[str, object]] = []
-    timeline: list[dict[str, object]] = []
-    openvpn_certificates: list[dict[str, object]] = []
-    omitted_certificates = 0
-    omitted_flows = 0
-    omitted_buffer_bytes = 0
-    omitted_packet_ids = 0
-    omitted_errors = 0
-    omitted_contexts = 0
-    omitted_reuse_events = 0
-    retained_buffer_bytes = 0
-    tracked_openvpn_packet_ids = 0
-
-    def _record_error(message: str) -> None:
-        nonlocal omitted_errors
-        if len(errors) < MAX_CERTIFICATE_ERRORS:
-            errors.append(message)
-        else:
-            omitted_errors += 1
-
-    def _record_context(
-        context_map: dict[str, set[str]], key: str, context: str
-    ) -> None:
-        nonlocal omitted_contexts
-        contexts = context_map.get(key)
-        if contexts is None:
-            if len(context_map) >= MAX_CERTIFICATE_ARTIFACTS:
-                omitted_contexts += 1
-                return
-            contexts = context_map.setdefault(key, set())
-        if context in contexts or len(contexts) < MAX_CERTIFICATE_CONTEXTS:
-            contexts.add(context)
-        else:
-            omitted_contexts += 1
-
-    def _get_flow_buffer(
-        buffers: dict[tuple[str, str, int, int], bytearray],
-        flow_key: tuple[str, str, int, int],
-    ) -> Optional[bytearray]:
-        nonlocal omitted_flows
-        buffer = buffers.get(flow_key)
-        if buffer is not None:
-            return buffer
-        if len(tls_buffers) + len(openvpn_tls_buffers) >= MAX_CERTIFICATE_FLOWS:
-            omitted_flows += 1
-            return None
-        buffer = bytearray()
-        buffers[flow_key] = buffer
-        return buffer
-
-    def _append_buffer(buffer: bytearray, payload: bytes) -> None:
-        nonlocal retained_buffer_bytes, omitted_buffer_bytes
-        flow_capacity = max(0, 1_000_000 - len(buffer))
-        total_capacity = max(
-            0, MAX_CERTIFICATE_BUFFER_BYTES - retained_buffer_bytes
-        )
-        keep = min(len(payload), flow_capacity, total_capacity)
-        if keep:
-            buffer.extend(payload[:keep])
-            retained_buffer_bytes += keep
-        omitted_buffer_bytes += len(payload) - keep
-
-    def _consume_buffer(buffer: bytearray, consumed: int) -> None:
-        nonlocal retained_buffer_bytes
-        if consumed > 0:
-            del buffer[:consumed]
-            retained_buffer_bytes -= consumed
-        if len(buffer) > 1_000_000:
-            removed = len(buffer) - 1_000_000
-            del buffer[:-1_000_000]
-            retained_buffer_bytes -= removed
-
-    now_utc = datetime.now(timezone.utc)
-    # Validity is judged at the moment the certificate was presented (the
-    # packet time), not at analysis time: a certificate valid during a 2017
-    # incident is not "expired" evidence because it lapsed in 2018.
-    seen_at: list[datetime] = [now_utc]
-    suspicious_tlds = (".ru", ".cn", ".top", ".xyz", ".gq", ".tk", ".ml", ".ga")
-    brand_markers = (
-        "microsoft",
-        "google",
-        "apple",
-        "amazon",
-        "paypal",
-        "okta",
-        "github",
-        "adobe",
-    )
-
-    def _collect_cert_items(payload: object) -> list[object]:
-        if payload is None:
-            return []
-        for attr in ("certs", "certificates", "certs_data", "cert", "certificate"):
-            value = getattr(payload, attr, None)
-            if value:
-                if isinstance(value, (list, tuple)):
-                    return list(value)
-                return [value]
-        if isinstance(payload, (bytes, bytearray)):
-            return [payload]
-        return []
-
-    def _extract_der_cert(raw: bytes) -> Optional[bytes]:
-        if not raw or len(raw) < 4 or raw[0] != 0x30:
-            return None
-        length_byte = raw[1]
-        if length_byte < 0x80:
-            total_len = 2 + length_byte
-            if total_len <= len(raw):
-                return raw[:total_len]
-            return None
-        num_len_bytes = length_byte & 0x7F
-        if num_len_bytes == 0 or len(raw) < 2 + num_len_bytes:
-            return None
-        length_val = int.from_bytes(raw[2 : 2 + num_len_bytes], "big")
-        total_len = 2 + num_len_bytes + length_val
-        if total_len <= len(raw):
-            return raw[:total_len]
-        return None
-
-    def _parse_tls_from_buffer(buffer: bytearray) -> tuple[list[bytes], int]:
-        certs: list[bytes] = []
-        idx = 0
-        while idx + 5 <= len(buffer):
-            content_type = buffer[idx]
-            if content_type not in (20, 21, 22, 23):
-                idx += 1
-                continue
-            version = buffer[idx + 1 : idx + 3]
-            if not version or version[0] != 0x03:
-                idx += 1
-                continue
-            length = int.from_bytes(buffer[idx + 3 : idx + 5], "big")
-            if length <= 0:
-                idx += 1
-                continue
-            if idx + 5 + length > len(buffer):
-                break
-            record = buffer[idx + 5 : idx + 5 + length]
-            if content_type == 22:
-                hidx = 0
-                while hidx + 4 <= len(record):
-                    htype = record[hidx]
-                    hlen = int.from_bytes(record[hidx + 1 : hidx + 4], "big")
-                    if hidx + 4 + hlen > len(record):
-                        break
-                    body = record[hidx + 4 : hidx + 4 + hlen]
-                    if htype == 11 and len(body) >= 3:
-                        list_len = int.from_bytes(body[0:3], "big")
-                        pos = 3
-                        while pos + 3 <= len(body) and (pos - 3) < list_len:
-                            clen = int.from_bytes(body[pos : pos + 3], "big")
-                            pos += 3
-                            if pos + clen > len(body):
-                                break
-                            certs.append(bytes(body[pos : pos + clen]))
-                            pos += clen
-                    hidx += 4 + hlen
-            idx += 5 + length
-        return certs, idx
-
-    def _handle_cert_bytes(
-        raw_cert: bytes,
-        src_ip: str,
-        dst_ip: str,
-        *,
-        transport: str = "TLS",
-    ) -> None:
-        nonlocal omitted_certificates, omitted_reuse_events
-        if len(artifacts) >= MAX_CERTIFICATE_ARTIFACTS:
-            omitted_certificates += 1
-            return
-        # The Certificate message travels server -> client: src_ip is the
-        # service presenting the certificate, dst_ip the client that saw it.
-        der_cert = _extract_der_cert(raw_cert)
-        if der_cert is None:
-            return
-        try:
-            cert = x509.load_der_x509_certificate(der_cert, default_backend())
-        except Exception as exc:
-            exc_text = str(exc)
-            lower = exc_text.lower()
-            if "asn1" in lower and (
-                "shortdata" in lower
-                or "unexpectedtag" in lower
-                or "invalidvalue" in lower
-                or "invalidlength" in lower
-                or "utctime" in lower
-                or "extradata" in lower
-            ):
-                return
-            _record_error(exc_text)
-            return
-
-        subject, issuer = x509_names(cert)
-        serial = hex(cert.serial_number)
-        if hasattr(cert, "not_valid_before_utc"):
-            not_before = cert.not_valid_before_utc.isoformat()  # type: ignore[attr-defined]
-        else:
-            not_before = cert.not_valid_before.isoformat()
-        if hasattr(cert, "not_valid_after_utc"):
-            not_after = cert.not_valid_after_utc.isoformat()  # type: ignore[attr-defined]
-        else:
-            not_after = cert.not_valid_after.isoformat()
-        sig_algo = (
-            cert.signature_hash_algorithm.name
-            if cert.signature_hash_algorithm
-            else "unknown"
-        )
-        pubkey = cert.public_key()
-        pubkey_type = pubkey.__class__.__name__
-        pubkey_size = getattr(pubkey, "key_size", 0) or 0
-        san_list = []
-        san_ips: list[str] = []
-        try:
-            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-            san_list = san.value.get_values_for_type(x509.DNSName)
-            san_ips = [str(ip) for ip in san.value.get_values_for_type(x509.IPAddress)]
-        except Exception:
-            san_list = []
-        san_text = ", ".join(san_list) if san_list else "-"
-
-        sha1 = cert.fingerprint(hashes.SHA1()).hex() if hashes else "-"
-        sha256 = cert.fingerprint(hashes.SHA256()).hex() if hashes else "-"
-        context_key = f"{src_ip}->{dst_ip}"
-        _record_context(serial_contexts, serial, context_key)
-        _record_context(fingerprint_contexts, sha256, context_key)
-
-        # Known-malicious certificate IOC match (default C2 framework certs).
-        bad_label = _KNOWN_BAD_CERT_SHA256.get(
-            sha256.lower()
-        ) or _KNOWN_BAD_CERT_SERIALS.get(str(serial).lower())
-        if bad_label:
-            if len(known_bad_certs) < MAX_CERTIFICATE_REUSE_EVENTS:
-                known_bad_certs.append(
-                    {
-                        "label": bad_label,
-                        "sha256": sha256,
-                        "serial": serial,
-                        "subject": subject,
-                        "issuer": issuer,
-                        "src": src_ip,
-                        "dst": dst_ip,
-                        "transport": transport,
-                    }
-                )
-            else:
-                omitted_reuse_events += 1
-        if sha256 in seen_fingerprints:
-            if len(timeline) < MAX_CERTIFICATE_REUSE_EVENTS:
-                timeline.append(
-                    {
-                        "event": "cert_reuse",
-                        "subject": subject,
-                        "issuer": issuer,
-                        "sha256": sha256,
-                        "src": src_ip,
-                        "dst": dst_ip,
-                        "not_after": not_after,
-                        "transport": transport,
-                    }
-                )
-            else:
-                omitted_reuse_events += 1
-            return
-        seen_fingerprints.add(sha256)
-
-        subjects[subject] += 1
-        issuers[issuer] += 1
-        for name in san_list:
-            sas[name] += 1
-
-        if is_weak_pubkey(pubkey_type, pubkey_size):
-            weak_keys.append(
-                {"subject": subject, "size": pubkey_size, "src": src_ip, "dst": dst_ip}
-            )
-
-        lower_sig = sig_algo.lower()
-        if "md5" in lower_sig or "sha1" in lower_sig:
-            weak_signatures.append(
-                {
-                    "subject": subject,
-                    "issuer": issuer,
-                    "sig_algo": sig_algo,
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-
-        if hasattr(cert, "not_valid_after_utc") and hasattr(
-            cert, "not_valid_before_utc"
-        ):
-            not_before_dt = cert.not_valid_before_utc  # type: ignore[attr-defined]
-            not_after_dt = cert.not_valid_after_utc  # type: ignore[attr-defined]
-        else:
-            not_before_dt = cert.not_valid_before.replace(tzinfo=timezone.utc)
-            not_after_dt = cert.not_valid_after.replace(tzinfo=timezone.utc)
-
-        if not_after_dt < not_before_dt:
-            expired.append(
-                {
-                    "subject": subject,
-                    "reason": "invalid validity",
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-        if seen_at[0] > not_after_dt:
-            expired.append(
-                {"subject": subject, "reason": "expired", "src": src_ip, "dst": dst_ip}
-            )
-        if seen_at[0] < not_before_dt:
-            validity_outliers.append(
-                {
-                    "subject": subject,
-                    "reason": "not_yet_valid",
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-
-        validity_days = (not_after_dt - not_before_dt).total_seconds() / 86400.0
-        if validity_days <= 14:
-            validity_outliers.append(
-                {
-                    "subject": subject,
-                    "reason": "short_validity",
-                    "days": round(validity_days, 1),
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-        elif validity_days >= 825:
-            validity_outliers.append(
-                {
-                    "subject": subject,
-                    "reason": "long_validity",
-                    "days": round(validity_days, 1),
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-
-        # CA / intermediate certs legitimately omit the serverAuth EKU, the TLS
-        # leaf key-usage bits and SANs. Compute CA status up-front so the
-        # leaf-only sanity checks below don't fire on every chain cert.
-        is_ca_cert = False
-        try:
-            _bc_early = cert.extensions.get_extension_for_class(
-                x509.BasicConstraints
-            ).value
-            is_ca_cert = bool(getattr(_bc_early, "ca", False))
-        except Exception:
-            is_ca_cert = False
-
-        try:
-            eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-            oid_names = [getattr(oid, "_name", str(oid)) for oid in eku]
-            joined = ",".join(str(v).lower() for v in oid_names)
-            if (
-                "serverauth" not in joined
-                and "tls web server authentication" not in joined
-                and not is_ca_cert
-            ):
-                eku_mismatches.append(
-                    {
-                        "subject": subject,
-                        "reason": "missing_server_auth",
-                        "eku": ", ".join(oid_names),
-                        "src": src_ip,
-                        "dst": dst_ip,
-                    }
-                )
-        except Exception:
-            if not is_ca_cert:
-                eku_mismatches.append(
-                    {
-                        "subject": subject,
-                        "reason": "missing_eku",
-                        "src": src_ip,
-                        "dst": dst_ip,
-                    }
-                )
-
-        try:
-            ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
-            if not is_ca_cert and not bool(
-                getattr(ku, "digital_signature", False)
-                or getattr(ku, "key_encipherment", False)
-                or getattr(ku, "key_agreement", False)
-            ):
-                key_usage_issues.append(
-                    {
-                        "subject": subject,
-                        "reason": "leaf_without_tls_key_usage",
-                        "src": src_ip,
-                        "dst": dst_ip,
-                    }
-                )
-        except Exception:
-            if not is_ca_cert:
-                key_usage_issues.append(
-                    {
-                        "subject": subject,
-                        "reason": "missing_key_usage",
-                        "src": src_ip,
-                        "dst": dst_ip,
-                    }
-                )
-
-        # A CA bit on a cert that also carries server SANs is the anomaly worth
-        # flagging (an end-entity cert masquerading as a CA). A plain CA /
-        # intermediate in the chain legitimately sets ca=True, so don't flag it.
-        if is_ca_cert and san_list:
-            chain_gaps.append(
-                {
-                    "subject": subject,
-                    "reason": "leaf_marked_as_ca",
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-
-        if san_list or san_ips:
-            # Only an IP-address SAN can be checked against the wire: the
-            # DNS names are matched by the client against the SNI, which the
-            # Certificate message does not carry. The old check compared the
-            # *client* IP with the DNS SANs and so flagged every certificate.
-            if san_ips and src_ip not in san_ips:
-                name_mismatches.append(
-                    {
-                        "subject": subject,
-                        "reason": "server_ip_not_in_san",
-                        "san_ips": ", ".join(san_ips[:4]),
-                        "dst": dst_ip,
-                        "src": src_ip,
-                    }
-                )
-        elif not is_ca_cert:
-            name_mismatches.append(
-                {
-                    "subject": subject,
-                    "reason": "missing_san",
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-
-        lower_blob = f"{subject} {san_text}".lower()
-        if any(marker in lower_blob for marker in brand_markers):
-            suspicious = False
-            # A self-signed CA (root/intermediate) legitimately has subject==issuer
-            # and often carries the brand name (e.g. "Google Trust Services" root).
-            # Only a self-signed *leaf* cert is impersonation.
-            if subject == issuer and not is_ca_cert:
-                suspicious = True
-            if any(name.lower().endswith(suspicious_tlds) for name in san_list):
-                suspicious = True
-            if is_weak_pubkey(pubkey_type, pubkey_size):
-                suspicious = True
-            if suspicious:
-                issuer_impersonation.append(
-                    {
-                        "subject": subject,
-                        "issuer": issuer,
-                        "san": san_text,
-                        "src": src_ip,
-                        "dst": dst_ip,
-                    }
-                )
-
-        has_aia = False
-        has_crl = False
-        try:
-            aia = cert.extensions.get_extension_for_oid(
-                x509.ExtensionOID.AUTHORITY_INFORMATION_ACCESS
-            ).value
-            aia_items = [str(item.access_method) for item in aia]
-            has_aia = bool(aia_items)
-        except Exception:
-            has_aia = False
-        try:
-            cdp = cert.extensions.get_extension_for_oid(
-                x509.ExtensionOID.CRL_DISTRIBUTION_POINTS
-            ).value
-            has_crl = bool(cdp)
-        except Exception:
-            has_crl = False
-        if not has_aia and not has_crl:
-            revocation_gaps.append(
-                {
-                    "subject": subject,
-                    "reason": "missing_ocsp_and_crl",
-                    "src": src_ip,
-                    "dst": dst_ip,
-                }
-            )
-
-        if subject == issuer:
-            self_signed.append({"subject": subject, "src": src_ip, "dst": dst_ip})
-
-        timeline.append(
-            {
-                "event": "cert_seen",
-                "subject": subject,
-                "issuer": issuer,
-                "sha256": sha256,
-                "serial": serial,
-                "src": src_ip,
-                "dst": dst_ip,
-                "not_after": not_after,
-                "transport": transport,
-            }
-        )
-
-        if transport.startswith("OpenVPN"):
-            openvpn_certificates.append(
-                {
-                    "subject": subject,
-                    "issuer": issuer,
-                    "sha256": sha256,
-                    "src": src_ip,
-                    "dst": dst_ip,
-                    "context": "OpenVPN control-channel / VPN-server certificate",
-                }
-            )
-
-        artifacts.append(
-            CertificateInfo(
-                subject=subject,
-                issuer=issuer,
-                serial=serial,
-                not_before=not_before,
-                not_after=not_after,
-                sig_algo=sig_algo,
-                pubkey_type=pubkey_type,
-                pubkey_size=pubkey_size,
-                san=san_text,
-                sha1=sha1,
-                sha256=sha256,
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                sni=None,
-                is_ca=is_ca_cert,
-                transport=transport,
-            )
-        )
-
-    try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            packet_time = safe_float(getattr(pkt, "time", None))
-            seen_at[0] = (datetime.fromtimestamp(packet_time, timezone.utc)
-                          if packet_time is not None and packet_time > 0 else now_utc)
-            total_packets += 1
-            if type(pkt) is LitePacket:
-                # Only records that may carry a certificate (or count as TLS)
-                # are dissected; the rest is decided from their bytes.
-                if TCP is not None and _lite_no_certificate(pkt, openvpn_tls_buffers):
-                    continue
-                pkt = pkt.materialize()
-            tcp_layer = pkt.getlayer(TCP) if TCP is not None else None
-            tls_layer = pkt.getlayer(TLS) if TLS is not None else None
-            payload: bytes | None = None
-            if tcp_layer is not None:
-                raw_layer = tcp_layer.getlayer(Raw) if Raw is not None else None
-                if raw_layer is not None:
-                    payload = bytes(raw_layer)
-                else:
-                    try:
-                        payload = bytes(tcp_layer.payload)
-                    except Exception:
-                        payload = None
-            # Count a packet as TLS whether scapy dissected it (port 443) or
-            # the record header says so on any port — the raw reassembly path
-            # below is what actually yields certificates off non-443 ports.
-            tls_on_wire = payload is not None and _is_tls_record_start(payload)
-            openvpn_control_payloads = (
-                list(iter_openvpn_tcp_control_payloads(payload or b"")) if payload else []
-            )
-            openvpn_tls_on_wire = any(
-                _contains_tls_record(item.data)
-                for item in openvpn_control_payloads
-                if item.data
-            )
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            src_ip = src_ip or "0.0.0.0"
-            dst_ip = dst_ip or "0.0.0.0"
-            openvpn_flow_key = (
-                (
-                    src_ip,
-                    dst_ip,
-                    int(getattr(tcp_layer, "sport", 0)),
-                    int(getattr(tcp_layer, "dport", 0)),
-                )
-                if tcp_layer is not None
-                else None
-            )
-            openvpn_has_buffer = (
-                openvpn_flow_key is not None
-                and bool(openvpn_tls_buffers.get(openvpn_flow_key))
-            )
-            if tls_layer is not None or tls_on_wire or openvpn_tls_on_wire:
-                tls_packets += 1
-
-            cert_payloads: list[object] = []
-            if TLSCertificate is not None:
-                cert_layer = pkt.getlayer(TLSCertificate)
-                if cert_layer is not None:
-                    cert_payloads.append(cert_layer)
-            if tls_layer is not None:
-                for attr in (
-                    "msg",
-                    "msglist",
-                    "msgs",
-                    "messages",
-                    "records",
-                    "handshakes",
-                    "handshake",
-                    "hsmsg",
-                ):
-                    value = getattr(tls_layer, attr, None)
-                    if value is None:
-                        continue
-                    if isinstance(value, (list, tuple)):
-                        cert_payloads.extend(value)
-                    else:
-                        cert_payloads.append(value)
-            if (
-                not cert_payloads
-                and not tls_on_wire
-                and not openvpn_tls_on_wire
-                and not openvpn_has_buffer
-            ):
-                continue
-
-            for cert_payload in cert_payloads:
-                for cert_bytes in _collect_cert_items(cert_payload):
-                    try:
-                        if isinstance(cert_bytes, (bytes, bytearray)):
-                            raw_cert = bytes(cert_bytes)
-                        elif isinstance(cert_bytes, str):
-                            raw_cert = cert_bytes.encode("latin-1", errors="ignore")
-                        else:
-                            raw_cert = None
-                            for attr in ("der", "data", "raw", "cert", "bytes", "bin"):
-                                val = getattr(cert_bytes, attr, None)
-                                if val is None:
-                                    continue
-                                if isinstance(val, str):
-                                    raw_cert = val.encode("latin-1", errors="ignore")
-                                else:
-                                    try:
-                                        raw_cert = bytes(val)
-                                    except Exception:
-                                        raw_cert = None
-                                if raw_cert:
-                                    break
-                            if raw_cert is None:
-                                try:
-                                    raw_cert = bytes(cert_bytes)
-                                except Exception:
-                                    raw_cert = bytes(
-                                        bytearray(
-                                            (int(b) & 0xFF)
-                                            for b in cert_bytes
-                                            if isinstance(b, (int,))
-                                        )
-                                    )
-                        if not isinstance(raw_cert, (bytes, bytearray)) or not raw_cert:
-                            continue
-                        _handle_cert_bytes(bytes(raw_cert), src_ip, dst_ip)
-                    except Exception as exc:
-                        exc_text = str(exc)
-                        lower = exc_text.lower()
-                        if "asn1" in lower and "shortdata" in lower:
-                            continue
-                        _record_error(exc_text)
-                        continue
-
-            if tls_on_wire and tcp_layer is not None and payload:
-                flow_key = (
-                    src_ip,
-                    dst_ip,
-                    int(getattr(tcp_layer, "sport", 0)),
-                    int(getattr(tcp_layer, "dport", 0)),
-                )
-                buf = _get_flow_buffer(tls_buffers, flow_key)
-                if buf is not None:
-                    _append_buffer(buf, payload)
-                    certs, consumed = _parse_tls_from_buffer(buf)
-                    _consume_buffer(buf, consumed)
-                    for cert_bytes in certs:
-                        _handle_cert_bytes(cert_bytes, src_ip, dst_ip)
-
-            if (
-                (openvpn_tls_on_wire or openvpn_has_buffer)
-                and openvpn_flow_key is not None
-                and openvpn_control_payloads
-            ):
-                flow_key = openvpn_flow_key
-                buf = _get_flow_buffer(openvpn_tls_buffers, flow_key)
-                if buf is not None:
-                    seen_ids = openvpn_seen_packet_ids.setdefault(flow_key, set())
-                    for item in openvpn_control_payloads:
-                        if not item.data:
-                            continue
-                        if item.packet_id is not None:
-                            if item.packet_id in seen_ids:
-                                continue
-                            if tracked_openvpn_packet_ids < MAX_CERTIFICATE_PACKET_IDS:
-                                seen_ids.add(item.packet_id)
-                                tracked_openvpn_packet_ids += 1
-                            else:
-                                omitted_packet_ids += 1
-                        _append_buffer(buf, item.data)
-                    certs, consumed = _parse_tls_from_buffer(buf)
-                    _consume_buffer(buf, consumed)
-                    for cert_bytes in certs:
-                        _handle_cert_bytes(
-                            cert_bytes,
-                            src_ip,
-                            dst_ip,
-                            transport="OpenVPN control-channel TLS",
-                        )
-    finally:
-        if conf is not None and prev_verb is not None:
-            try:
-                conf.verb = prev_verb
-            except Exception:
-                pass
-
-    if omitted_certificates:
-        errors.append(
-            f"Certificate artifact limit reached at {MAX_CERTIFICATE_ARTIFACTS}; "
-            f"omitted {omitted_certificates} certificates."
-        )
-    if omitted_flows:
-        errors.append(
-            f"Certificate flow limit reached at {MAX_CERTIFICATE_FLOWS}; "
-            f"omitted {omitted_flows} flow buffers."
-        )
-    if omitted_buffer_bytes:
-        errors.append(
-            f"Certificate reassembly buffer limit reached at "
-            f"{MAX_CERTIFICATE_BUFFER_BYTES} bytes; omitted "
-            f"{omitted_buffer_bytes} payload bytes."
-        )
-    if omitted_packet_ids:
-        errors.append(
-            f"OpenVPN packet-ID tracking limit reached at "
-            f"{MAX_CERTIFICATE_PACKET_IDS}; omitted {omitted_packet_ids} IDs."
-        )
-    if omitted_errors:
-        errors.append(
-            f"Certificate parse error limit reached; omitted {omitted_errors} errors."
-        )
-    if omitted_contexts:
-        errors.append(
-            f"Certificate reuse-context limits reached; omitted "
-            f"{omitted_contexts} contexts."
-        )
-    if omitted_reuse_events:
-        errors.append(
-            f"Certificate reuse-event limit reached at "
-            f"{MAX_CERTIFICATE_REUSE_EVENTS}; omitted {omitted_reuse_events} events."
-        )
-        if scapy_error is not None and prev_warning is not None:
-            try:
-                scapy_error.warning = prev_warning  # type: ignore[assignment]
-            except Exception:
-                pass
-
-    serial_reuse: list[dict[str, object]] = []
-    for serial_value, contexts in serial_contexts.items():
-        if len(contexts) >= 3:
-            serial_reuse.append(
-                {
-                    "serial": serial_value,
-                    "contexts": sorted(contexts)[:10],
-                    "count": len(contexts),
-                }
-            )
-
-    fingerprint_reuse: list[dict[str, object]] = []
-    for fp, contexts in fingerprint_contexts.items():
-        if len(contexts) >= 3:
-            fingerprint_reuse.append(
-                {
-                    "sha256": fp,
-                    "contexts": sorted(contexts)[:10],
-                    "count": len(contexts),
-                }
-            )
-
-    # Profiles are per *presenting* endpoint: src_ip of the Certificate
-    # message is the service, dst_ip the client that received it.
-    endpoint_profiles_map: dict[str, dict[str, object]] = {}
-    for cert in artifacts:
-        endpoint = str(cert.src_ip)
-        profile = endpoint_profiles_map.setdefault(
-            endpoint,
-            {
-                "endpoint": endpoint,
-                "subjects": set(),
-                "issuers": set(),
-                "fingerprints": set(),
-                "not_after": [],
-                "flows": set(),
-            },
-        )
-        cast_subjects = profile.get("subjects")
-        if isinstance(cast_subjects, set):
-            cast_subjects.add(cert.subject)
-        cast_issuers = profile.get("issuers")
-        if isinstance(cast_issuers, set):
-            cast_issuers.add(cert.issuer)
-        cast_fps = profile.get("fingerprints")
-        if isinstance(cast_fps, set):
-            cast_fps.add(cert.sha256)
-        cast_dates = profile.get("not_after")
-        if isinstance(cast_dates, list):
-            cast_dates.append(cert.not_after)
-        cast_flows = profile.get("flows")
-        if isinstance(cast_flows, set):
-            cast_flows.add(f"{cert.src_ip}->{cert.dst_ip}")
-
-    endpoint_profiles: list[dict[str, object]] = []
-    for profile in endpoint_profiles_map.values():
-        endpoint_profiles.append(
-            {
-                "endpoint": profile.get("endpoint", "-"),
-                "subjects": len(profile.get("subjects", set())),
-                "issuers": len(profile.get("issuers", set())),
-                "fingerprints": len(profile.get("fingerprints", set())),
-                "flows": len(profile.get("flows", set())),
-                "latest_not_after": max(profile.get("not_after", ["-"]))
-                if profile.get("not_after")
-                else "-",
-            }
-        )
-    endpoint_profiles.sort(
-        key=lambda item: int(item.get("fingerprints", 0)), reverse=True
-    )
-
-    timeline_sorted = sorted(timeline, key=lambda item: str(item.get("not_after", "")))
-
-    return CertificateSummary(
-        path=path,
-        total_packets=total_packets,
-        tls_packets=tls_packets,
-        cert_count=len(artifacts),
-        subjects=subjects,
-        issuers=issuers,
-        sas=sas,
-        weak_keys=weak_keys,
-        expired=expired,
-        self_signed=self_signed,
-        artifacts=artifacts,
-        weak_signatures=weak_signatures,
-        eku_mismatches=eku_mismatches,
-        key_usage_issues=key_usage_issues,
-        name_mismatches=name_mismatches,
-        validity_outliers=validity_outliers,
-        serial_reuse=serial_reuse,
-        fingerprint_reuse=fingerprint_reuse,
-        issuer_impersonation=issuer_impersonation,
-        revocation_gaps=revocation_gaps,
-        chain_gaps=chain_gaps,
-        endpoint_profiles=endpoint_profiles,
-        timeline=timeline_sorted[:200],
-        known_bad_certs=known_bad_certs,
-        openvpn_certificates=openvpn_certificates,
-        errors=errors,
-    )
+    """Every certificate of a capture's TLS, DTLS and OpenVPN handshakes."""
+    reading = analyze_tls_sessions(path, show_status=show_status, packets=packets, meta=meta)
+    summary = CertificateSummary(path, reading.total_packets, reading.tls_packets, errors=list(reading.errors))
+    showed = [session for session in reading.sessions if session.chain or session.client_chain]
+    summary.sessions = len(showed)
+    summary.hidden = sum(1 for session in reading.sessions if session.answer and session.answer.version in (0x0304, 0xFEFC))
+    summary.artifacts = _rows(showed)
+    if len(summary.artifacts) >= MAX_CERTIFICATES:
+        summary.errors.append(f"Only the first {MAX_CERTIFICATES:,} certificates are listed (PCAPPER_MAX_CERTIFICATES raises the limit).")
+    for row in summary.artifacts:
+        if row.role == "server" and row.authority:
+            summary.issuers[row.authority] += 1
+    summary.detections, _told = certificate_findings(showed)
+    times = [ts for session in showed for ts in (session.chain_ts or session.first,) if ts is not None]
+    summary.first_seen, summary.last_seen = min(times, default=None), max(times, default=None)
+    return summary

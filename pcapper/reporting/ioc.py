@@ -1,40 +1,54 @@
-"""Rendered output for IOC matching: traffic that matched a supplied
-indicator list (IPs, domains, hashes), with the indicators' context."""
+"""Rendered output for --ioc: which indicators of the user's own list were seen,
+with whom, when, how and how often, and which weren't."""
 
 from __future__ import annotations
 
-from ..ioc import IocSummary
+from ..ioc import KINDS, IocSummary, Sighting
 from . import _style as st
-from ._kv import counter_line, findings_for
+from ._kv import findings_for
+
+_FLAGS = {"file hash": "--files", "TLS fingerprint": "--tls", "mail address": "--email", "link": "--webrequests", "domain": "--dns"}
+
+
+def _how(row: Sighting) -> str:
+    answer = "" if row.answered is None or row.how in ("came in", "looked up") and row.answered else "" if row.answered else ", no answer"
+    return row.how + answer
 
 
 def render_ioc_summary(summary: IocSummary) -> str:
-    rep = st.Report("IOC matches", summary.path)
-    findings = findings_for(summary, ot=False)
-    hits = len(summary.ip_hits or {}) + len(summary.domain_hits or {}) + len(summary.hash_hits or {})
-    severity, text = st.verdict(
-        findings,
-        high=("known-malicious file hash in the capture" if st.worst(findings) >= 4 else
-              "traffic matched known-bad indicators: scope the hosts involved"),
-        medium="indicator matches to review",
-        clean="no indicator matched",
-    )
+    rep = st.Report("Listed indicators", summary.path)
+    findings = findings_for(summary)
+    listed = len(summary.indicators)
+    if not listed:
+        return rep.absent("indicators to look for", summary.errors)
+    seen = summary.seen
+    severity, text = st.verdict(findings, high="hosts had to do with listed indicators", medium="traces of listed indicators",
+                                low="listed indicators only named", clean="none of the listed indicators seen")
+    kinds = {kind: sum(item.kind == kind for item in summary.indicators) for kind in KINDS}
     rep.headline(severity, text, st.join([
-        f"{st.plural(len(summary.ip_hits or {}), 'IP')}, {st.plural(len(summary.domain_hits or {}), 'domain')}, "
-        f"{st.plural(len(summary.hash_hits or {}), 'hash', 'hashes')} matched" if hits else "",
-        f"{st.count(summary.total_packets)} packets checked",
+        f"{len(seen):,} of {st.plural(listed, 'indicator')} seen", f"{st.plural(summary.total_packets, 'packet')} read",
+        st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
     ]))
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-    rep.section("Matches", st.findings_block(findings, max_groups=15))
-    rep.section("Indicators", st.kv([
-        counter_line("IP hits", summary.ip_hits, 6), counter_line("Domain hits", summary.domain_hits, 6),
-        counter_line("Hash hits", summary.hash_hits, 6), counter_line("Sources", summary.source_counts, 6),
-        counter_line("Tags", summary.tag_counts, 6), counter_line("MITRE", summary.mitre_counts, 6),
-        ("Avg confidence", f"{summary.avg_confidence:.1f}" if getattr(summary, "avg_confidence", None) is not None else ""),
-    ]))
-    meta = getattr(summary, "indicator_meta", None) or {}
-    rep.section("Indicator context", st.table(
-        ["Indicator", "Context"], [[k, str(v)] for k, v in (meta.items() if isinstance(meta, dict) else [])], max_rows=None,
+    rep.scope("the list: " + ", ".join(st.plural(count, kind, "file hashes" if kind == "file hash" else None) for kind, count in kinds.items()
+                                       if count))
+    rep.errors(summary.errors)
+    rep.findings(findings)
+    rep.section("Indicators seen", st.table(
+        ["Indicator", "Host", "How", "Seen as", "Times", "Packet", "First", "Last"],
+        [[row.indicator, row.host, _how(row), row.seen_as or "-", st.count(row.count), st.count(row.packet), st.ts(row.first_seen),
+          st.ts(row.last_seen)]
+         for row in summary.sightings],
+        align="llllrrll", noun="sighting", spare=("Seen as",),
+    ))
+    rep.section("Not seen", st.table(
+        ["Indicator", "Kind", "Source"], [[item.value, item.kind, item.source or "-"] for item in summary.indicators if item.value not in seen],
+        noun="indicator", spare=("Source",),
     ), detail=True)
+    host = st.focus_host(findings)
+    kind = next((row.kind for row in summary.sightings if row.kind in _FLAGS), "")
+    rep.chain(
+        (f"--hostdetails -ip {host}", "everything about the host behind the findings") if host else None,
+        (f"--timeline -ip {host}", "what it did before and after") if host else None,
+        (_FLAGS[kind], "the traffic with it") if kind else None,
+    )
     return rep.render()

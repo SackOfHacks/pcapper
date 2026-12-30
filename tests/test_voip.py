@@ -1,16 +1,10 @@
-"""Tests for phone-over-IP analysis.
+"""--voip: calls over IP with their outcome, the phones, the sound, and what the
+messages prove against somebody.
 
-Split between parser unit tests, which need no capture, and end-to-end
-assertions against the three committed fixtures:
-
-``voip.pcap``            a complete SIP call — register, digest auth, INVITE with
-                         SDP carrying an SRTP key, G.711 media, RFC 4733 DTMF,
-                         RTCP, BYE, and a TFTP config fetch.
-``voip_multiproto.pcap`` the same site's other call control — Skinny, MGCP,
-                         IAX2 and H.225.
-``voip_attack.pcap``     an internet-facing PBX being enumerated and
-                         brute-forced by SIPVicious.
-"""
+``voip.pcap`` holds a whole SIP call: registration, logon, INVITE with an SRTP
+key in its SDP, G.711 sound, telephone events, RTCP, BYE, and a phone that
+fetches its settings. ``voip_multiproto.pcap`` holds Skinny, MGCP, IAX2 and
+H.323. In ``voip_attack.pcap`` SIPVicious guesses extensions and a password."""
 
 from __future__ import annotations
 
@@ -18,23 +12,16 @@ import wave
 from pathlib import Path
 
 import pytest
+from ot_talk import CLIENT, DEVICE, T0, save, tcp, udp
 
-from pcapper.voip import (
-    _looks_like_sip,
-    _parse_auth,
-    _parse_headers,
-    _split_sip_messages,
-    _uri_user,
-    analyze_voip,
-    classify_destination,
-    hashcat_sip_digest,
-    merge_voip_summaries,
-    parse_sdp,
-)
+import pcapper.voip as voip
+from pcapper.headed_messages import read_message
+from pcapper.reporting import render_voip_summary
+from pcapper.voip import _SIP_RE, analyze_voip, auth_parameters, hashcat_sip_digest, parse_sdp, party
 from pcapper.voip_media import (
     ALAW_TABLE,
-    RtpState,
     ULAW_TABLE,
+    RtpState,
     decode_dtmf_event,
     decode_g711,
     is_rtcp,
@@ -51,85 +38,102 @@ from pcapper.voip_signaling import (
     parse_iax2,
     parse_mgcp,
     parse_q931,
+    parse_ras,
     parse_sccp,
     parse_tftp_request,
 )
 
+STRANGER = "45.77.1.2"  # outside
+_NUMBER = 'nonce="{}", realm="pbx"'
 
-# --- SIP parsing ------------------------------------------------------------
-class TestSipParsing:
-    def test_recognises_requests_and_responses(self) -> None:
-        assert _looks_like_sip("INVITE sip:a@b SIP/2.0\r\n\r\n")
-        assert _looks_like_sip("SIP/2.0 200 OK\r\n\r\n")
 
-    def test_rejects_non_sip(self) -> None:
-        assert not _looks_like_sip("GET / HTTP/1.1\r\n\r\n")
-        assert not _looks_like_sip("")
-        assert not _looks_like_sip("\x00\x01\x02")
+def sip(line: str, *more: str, call: str = "a", turn: str = "1 REGISTER", user: str = "1001", to: str = "", body: str = "") -> bytes:
+    """A SIP message; ``to`` is whom it is about, else ``user`` himself."""
+    head = [line, f"Call-ID: {call}", f"CSeq: {turn}", f"From: <sip:{user}@pbx.example>;tag=1", f"To: <sip:{to or user}@pbx.example>", *more,
+            f"Content-Length: {len(body)}"]
+    return "\r\n".join([*head, "", body]).encode()
 
-    def test_compact_header_forms_are_expanded(self) -> None:
-        """Real phones send these; a parser that only knows the long spellings
-        loses the Call-ID, and every dialog with it."""
-        raw = (
-            "INVITE sip:2@pbx SIP/2.0\r\n"
-            "i: abc123@phone\r\n"
-            "f: <sip:1001@pbx>;tag=x\r\n"
-            "t: <sip:2000@pbx>\r\n"
-            "m: <sip:1001@10.0.0.1>\r\n"
-            "v: SIP/2.0/UDP 10.0.0.1\r\n"
-            "c: application/sdp\r\n\r\nv=0\r\n"
-        )
-        headers, body = _parse_headers(raw)
-        assert headers["call-id"] == ["abc123@phone"]
-        assert headers["from"] == ["<sip:1001@pbx>;tag=x"]
-        assert headers["contact"] == ["<sip:1001@10.0.0.1>"]
-        assert headers["content-type"] == ["application/sdp"]
-        assert body.startswith("v=0")
 
-    def test_folded_header_is_unfolded(self) -> None:
-        raw = (
-            "INVITE sip:2@pbx SIP/2.0\r\n"
-            "Subject: a very\r\n"
-            "  long subject\r\n"
-            "Call-ID: x\r\n\r\n"
-        )
-        headers, _ = _parse_headers(raw)
-        assert headers["subject"] == ["a very long subject"]
+def ask(method: str, *more: str, number: int = 1, **about: str) -> tuple[str, bytes]:
+    return "c", sip(f"{method} sip:{about.get('to') or about.get('user', '1001')}@pbx.example SIP/2.0", *more, turn=f"{number} {method}", **about)
 
-    def test_multiple_messages_in_one_payload(self) -> None:
-        text = (
-            "SIP/2.0 100 Trying\r\nCall-ID: a\r\n\r\n"
-            "SIP/2.0 180 Ringing\r\nCall-ID: a\r\n\r\n"
-        )
-        assert len(_split_sip_messages(text)) == 2
 
-    def test_uri_user_and_host(self) -> None:
-        assert _uri_user("sip:1001@pbx.example.com") == ("1001", "pbx.example.com")
-        assert _uri_user("sips:alice@example.org;transport=tls")[0] == "alice"
-        assert _uri_user("garbage") == ("", "")
+def say(code: int, method: str, *more: str, number: int = 1, **about: str) -> tuple[str, bytes]:
+    return "d", sip(f"SIP/2.0 {code} So", *more, turn=f"{number} {method}", **about)
 
-    def test_digest_parameters(self) -> None:
-        value = (
-            'Digest username="1001", realm="asterisk", nonce="abc", '
-            'uri="sip:pbx", response="deadbeef", algorithm=MD5, qop=auth, '
-            'nc=00000001, cnonce="xyz"'
-        )
-        params = _parse_auth(value)
-        assert params["username"] == "1001"
-        assert params["qop"] == "auth"
-        assert params["nc"] == "00000001"
 
-    def test_hashcat_line_has_the_expected_field_count(self) -> None:
-        params = {
-            "username": "1001", "realm": "asterisk", "nonce": "abc",
-            "uri": "sip:pbx.example.com", "response": "deadbeef",
-            "algorithm": "MD5", "cnonce": "xyz", "nc": "00000001", "qop": "auth",
-        }
+def logon(user: str = "1001", nonce: str = "n1") -> str:
+    return f'Authorization: Digest username="{user}", {_NUMBER.format(nonce)}, uri="sip:pbx.example", response="{"0" * 32}"'
+
+
+def challenge(nonce: str = "n1") -> str:
+    return f"WWW-Authenticate: Digest {_NUMBER.format(nonce)}"
+
+
+def register(user: str = "1001", code: int = 200, *, call: str = "a", nonce: str = "n1") -> list[tuple[str, bytes]]:
+    """A registration that is asked for a logon, and what becomes of it."""
+    about = {"call": call, "user": user}
+    return [ask("REGISTER", **about), say(401, "REGISTER", challenge(nonce), **about), ask("REGISTER", logon(user, nonce), number=2, **about),
+            say(code, "REGISTER", *([challenge(nonce)] if code == 401 else []), number=2, **about)]
+
+
+def sdp(address: str, port: int, *lines: str, kinds: str = "0 101") -> str:
+    return "\r\n".join(["v=0", "o=- 1 1 IN IP4 x", "s=-", f"c=IN IP4 {address}", "t=0 0", f"m=audio {port} RTP/AVP {kinds}", *lines, ""])
+
+
+def rtp(number: int, *, kind: int = 0, stamp: int = -1, body: bytes = b"\xff" * 160, source: int = 7) -> bytes:
+    return bytes([0x80, kind]) + (number & 0xFFFF).to_bytes(2, "big") + (number * 160 if stamp < 0 else stamp).to_bytes(4,
+        "big") + source.to_bytes(4, "big") + body
+
+
+def run(folder: Path, *talks: list, **options: object) -> voip.VoipSummary:
+    return analyze_voip(save(folder, *talks), show_status=False, **options)  # type: ignore[arg-type]
+
+
+def every(seconds: float, packets: list) -> list:
+    """The same packets with another distance in time."""
+    for index, packet in enumerate(packets):
+        packet.time = T0 + index * seconds
+    return packets
+
+
+def told(summary: voip.VoipSummary) -> list[tuple]:
+    return [(item["severity"], item["summary"], item["src"], item["dst"], item.get("attack", "")) for item in summary.detections]
+
+
+# --- the parsers ----------------------------------------------------------------
+
+
+class TestSip:
+    @pytest.mark.parametrize("text, known", [
+        (b"INVITE sip:a@b SIP/2.0\r\n", True), (b"SIP/2.0 200 OK\r\n", True), (b"NOTIFY sip:a SIP/2.0\n", True), (b"GET / HTTP/1.1\r\n", False),
+        (b"INVITE sip:a@b HTTP/1.1\r\n", False), (b"SIP/2.0 2x\r\n", False), (b"", False), (b"\x00\x01", False),
+    ])
+    def test_a_message_is_known_by_its_first_line(self, text: bytes, known: bool) -> None:
+        assert bool(_SIP_RE.match(text)) is known
+
+    def test_party(self) -> None:
+        assert party("<sip:1001@pbx.example.com>;tag=x") == ("1001", "pbx.example.com")
+        assert party("sips:alice@example.org;transport=tls")[0] == "alice"
+        assert party('"Bob" <sip:bob:made-up@10.0.0.1:5070>') == ("bob", "10.0.0.1")
+        assert party("sip:[fd00::9]:5060") == ("", "[fd00::9]") and party("tel:+4930123") == ("+4930123", "") and party("garbage") == ("", "")
+
+    def test_auth_parameters(self) -> None:
+        params = auth_parameters('Digest username="1001", realm="as=te,risk", nonce=abc, qop=auth, nc=00000001')
+        assert params == {"username": "1001", "realm": "as=te,risk", "nonce": "abc", "qop": "auth", "nc": "00000001"}
+
+    def test_hashcat_line(self) -> None:
+        params = {"username": "1001", "realm": "asterisk", "nonce": "abc", "uri": "sip:pbx.example.com", "response": "deadbeef", "algorithm": "MD5",
+                  "cnonce": "xyz", "nc": "00000001", "qop": "auth"}
         line = hashcat_sip_digest(params, "REGISTER", "10.0.0.1", "10.0.0.2")
-        assert line.startswith("$sip$*")
-        # $sip$ plus the mode's 14 fields.
-        assert len(line.split("*")) == 15
-        assert line.endswith("*deadbeef")
+        assert line == "$sip$*10.0.0.2*10.0.0.1*1001*asterisk*REGISTER*sip*pbx.example.com**abc*xyz*00000001*auth*MD5*deadbeef"
+
+    def test_short_names_of_headers(self, tmp_path: Path) -> None:
+        text = b"INVITE sip:2000@pbx SIP/2.0\r\ni: abc@phone\r\nf: <sip:1001@pbx>;tag=x\r\nt: <sip:2000@pbx>\r\nCSeq: 1 INVITE\r\nc: application/sdp\r\n\r\n"
+        assert read_message(text).get("call-id", "i") == "abc@phone"
+        summary = run(tmp_path, udp(5060, [("c", text + sdp("10.0.0.5", 4000).encode())]))
+        assert [(call.call_id, call.from_user, call.to_user) for call in summary.calls] == [("abc@phone", "1001", "2000")]
+        assert [(media.address, media.port) for media in summary.media] == [("10.0.0.5", 4000)]
 
 
 class TestSdp:
@@ -164,7 +168,6 @@ class TestSdp:
         assert parse_sdp("", "c", "x") == []
 
 
-# --- media ------------------------------------------------------------------
 class TestG711:
     def test_tables_cover_every_byte(self) -> None:
         assert len(ULAW_TABLE) == 256
@@ -221,23 +224,24 @@ class TestRtp:
         assert parsed["csrc_count"] == 1
         assert len(parsed["payload"]) == 20
 
-    def test_sequence_history_is_compact_and_resets_on_wrap(self) -> None:
+    @staticmethod
+    def _count(*numbers: int) -> tuple[int, int, int]:
         state = RtpState("10.0.0.1", 40000, "10.0.0.2", 40002, 1, 0)
-        first = {
-            "sequence": 65535,
-            "timestamp": 0,
-            "payload_type": 0,
-            "payload": b"",
-            "marker": False,
-        }
-        wrapped = {**first, "sequence": 0}
-        update_rtp_state(state, first, 0.0, 12)
-        update_rtp_state(state, first, 0.02, 12)
-        update_rtp_state(state, wrapped, 0.04, 12)
-
+        for number in numbers:
+            update_rtp_state(state, {"sequence": number & 0xFFFF, "timestamp": 0, "payload_type": 0, "payload": b""}, None)
         assert len(state.seen_seqs) == 8192
-        assert state.duplicates == 1
-        assert state.cycles == 1
+        return state.lost, state.duplicates, state.restarts
+
+    def test_lost_repeated_and_late_packets(self) -> None:
+        assert self._count(*range(65_530, 65_545)) == (0, 0, 0)
+        assert self._count(65_535, 65_535, 65_536) == (0, 1, 0)
+        assert self._count(65_534, 65_536, 65_535, 65_537) == (0, 0, 0)  # one that is late across the end of the numbers
+        assert self._count(1, 2, 5, 6, 6) == (2, 1, 0)
+        assert self._count(*range(200_000)) == (0, 0, 0)  # around three times
+
+    def test_a_stream_that_counts_anew_has_lost_nothing(self) -> None:
+        assert self._count(*range(100, 110), *range(40_000, 40_010)) == (0, 0, 1)
+        assert self._count(5, 40_000, 6, 7) == (0, 0, 2)
 
 
 class TestDtmf:
@@ -298,8 +302,14 @@ class TestStun:
         assert parsed["method"] == "Binding"
         assert parsed["attributes"]["XOR-MAPPED-ADDRESS"] == "192.0.2.9:40000"
 
+    def test_an_address_of_ipv6(self) -> None:
+        cookie, transaction = b"\x21\x12\xa4\x42", bytes(range(12))
+        hidden = bytes(a ^ b for a, b in zip(bytes.fromhex("20010db8000000000000000000000007"), cookie + transaction))
+        value = b"\0\2" + (40000 ^ 0x2112).to_bytes(2, "big") + hidden
+        packet = b"\1\1\0\x18" + cookie + transaction + b"\0\x20\0\x14" + value
+        assert parse_stun(packet)["attributes"]["XOR-MAPPED-ADDRESS"] == "[2001:db8::7]:40000"
 
-# --- non-SIP signalling ------------------------------------------------------
+
 class TestSkinny:
     def _frame(self, message_id: int, body: bytes) -> bytes:
         return (
@@ -353,317 +363,388 @@ class TestMgcp:
 
 
 class TestIax2:
-    def _full(self, subclass: int, ies: bytes = b"") -> bytes:
-        return (
-            (0x8000 | 1).to_bytes(2, "big")
-            + (2).to_bytes(2, "big")
-            + (0).to_bytes(4, "big")
-            + bytes([0, 1, 0x06, subclass])
-            + ies
-        )
+    @staticmethod
+    def _full(subclass: int, *parts: tuple[int, bytes], source: int = 1, to: int = 2, kind: int = 6) -> bytes:
+        return ((0x8000 | source).to_bytes(2, "big") + to.to_bytes(2, "big") + bytes(4) + bytes([0, 1, kind, subclass])
+                + b"".join(bytes([number, len(value)]) + value for number, value in parts))
 
     def test_new_frame_carries_the_numbers(self) -> None:
-        ies = bytes([0x02, 4]) + b"1001" + bytes([0x01, 5]) + b"90210"
-        frame = parse_iax2(self._full(0x01, ies))
-        assert frame is not None
-        assert frame["name"] == "NEW"
-        assert frame["ies"]["CALLING_NUMBER"] == "1001"
-        assert frame["ies"]["CALLED_NUMBER"] == "90210"
+        frame = parse_iax2(self._full(0x01, (2, b"1001"), (1, b"90210")))
+        assert frame is not None and frame["name"] == "NEW" and frame["ies"] == {"CALLING_NUMBER": "1001", "CALLED_NUMBER": "90210"}
 
-    def test_auth_response_is_recoverable(self) -> None:
-        ies = bytes([0x11, 32]) + b"5f4dcc3b5aa765d61d8327deb882cf99"
-        frame = parse_iax2(self._full(0x09, ies))
-        assert frame is not None
-        assert frame["name"] == "AUTHREP"
-        assert frame["ies"]["MD5_RESULT"].startswith("5f4dcc3b")
+    def test_logon(self) -> None:
+        """RFC 5456 8.6: 14 the ways to log on, 15 the challenge, 16 the MD5."""
+        asks = parse_iax2(self._full(0x08, (6, b"trunk1"), (14, b"\x00\x02"), (15, b"483920175")))
+        answers = parse_iax2(self._full(0x09, (16, b"0" * 32)))
+        assert asks is not None and asks["name"] == "AUTHREQ" and asks["ies"] == {"USERNAME": "trunk1", "AUTHMETHODS": 2, "CHALLENGE": "483920175"}
+        assert answers is not None and answers["name"] == "AUTHREP" and answers["ies"] == {"MD5_RESULT": "0" * 32}
 
-    def test_mini_frame(self) -> None:
-        assert parse_iax2(b"\x00\x01\x00\x02" + b"\x00" * 8)["kind"] == "mini"
+    def test_other_frames(self) -> None:
+        mini, answer = parse_iax2(b"\x00\x01\x00\x02" + bytes(8)), parse_iax2(self._full(0x04, kind=4))
+        assert mini is not None and mini["kind"] == "mini" and answer is not None and answer["name"] == "ANSWER"
+        assert parse_iax2(self._full(0x01, kind=77)) is None and parse_iax2(b"\x80\x01") is None
+
+    def test_a_call_and_its_logon(self, tmp_path: Path) -> None:
+        full = self._full
+        summary = run(tmp_path, udp(4569, [
+            ("c", full(0x01, (2, b"1001"), (1, b"90210"), source=5, to=0)), ("d", full(0x08, (14, b"\x00\x02"), (15, b"77"), source=9, to=5)),
+            ("c", full(0x09, (16, b"0" * 32), source=5, to=9)), ("d", full(0x07, source=9, to=5)), ("d", full(0x04, source=9, to=5, kind=4)),
+            ("c", b"\x00\x05" + bytes(162))], sport=4569))
+        assert [(c.from_user, c.to_user, c.result, c.logon) for c in summary.calls] == [("1001", "90210", "answered", "accepted")]
+        assert summary.protocols == {"IAX2": 6} and [("challenge=77" in c.crackable, c.outcome) for c in summary.credentials] == [(True, "")]
 
 
 class TestH323:
-    def test_q931_setup_is_named(self) -> None:
-        payload = b"\x03\x00\x00\x1e" + b"\x08\x02\x12\x34\x05" + b"1001call" * 2
-        parsed = parse_q931(payload)
-        assert parsed is not None
-        assert parsed["message"] == "SETUP"
+    SETUP = (b"\x08\x02\x12\x34\x05" b"\x04\x03\x80\x90\xa3" b"\x28\x03Ann" b"\x6c\x06\x21\x831001" b"\x70\x0d\x80442079460000"
+             b"\x7e\x00\x0c\x05\x01\x40\x02\x00B\x00o\x00b\x00\x00")
 
-    def test_non_q931(self) -> None:
-        assert parse_q931(b"\x01\x02\x03") is None
+    @staticmethod
+    def _tpkt(message: bytes) -> bytes:
+        return b"\x03\x00" + (len(message) + 4).to_bytes(2, "big") + message
+
+    def test_the_elements_of_a_setup(self) -> None:
+        assert parse_q931(self._tpkt(self.SETUP)) == {"message": "SETUP", "calling": "1001", "called": "442079460000", "display": "Ann",
+                                                      "names": ["Bob"]}
+        assert parse_q931(b"\x01\x02\x03") is None and parse_q931(self._tpkt(b"\x08\x02\x12\x34\x99")) is None
+
+    def test_a_call(self, tmp_path: Path) -> None:
+        connect, over = b"\x08\x02\x92\x34\x07", b"\x08\x02\x12\x34\x5a"
+        summary = run(tmp_path, tcp(1720, [("c", self._tpkt(self.SETUP)), ("d", self._tpkt(connect)), ("c", self._tpkt(over))]))
+        assert [(c.protocol, c.from_user, c.to_user, c.result, c.talk_seconds)
+                for c in summary.calls] == [("H.323", "1001", "442079460000", "answered", 1.0)]
+
+    def test_registration_at_a_gatekeeper(self, tmp_path: Path) -> None:
+        asks = b"\x0e\x80\x05\x1d\x06\x00\x08\x91\x4a\x00\x04"
+        product = b"\x00\x00\x07Phone 3x\x03v1.0"
+        named = asks + b"\x01\x40\x02\x00A\x00n\x00n" + product
+        renewed = asks + b"\x01\x18\x00\x31\x00\x30\x00\x2e\x00\x30" + product  # an identifier that the gatekeeper gave it
+        assert parse_ras(named) == {"message": "registrationRequest", "names": ["Ann"], "product": "Phone 3x v1.0"}
+        assert parse_ras(b"\x16\x80") is None and parse_ras(b"\x16\x80", known=True)["message"] == "registrationReject"
+        summary = run(tmp_path, udp(1719, [("c", renewed), ("d", b"\x16\x80"), ("c", named), ("d", b"\x12\x80")]))
+        assert [(r.account, r.accepted_count, r.refused_count) for r in summary.registrations] == [("Ann", 1, 1)]
+        assert summary.protocols == {"H.323": 4}
 
 
-class TestProvisioning:
-    def test_tftp_read_request(self) -> None:
-        parsed = parse_tftp_request(b"\x00\x01SEP001122334455.cnf.xml\x00octet\x00")
-        assert parsed is not None
-        assert parsed["opcode"] == "RRQ"
-        assert parsed["filename"] == "SEP001122334455.cnf.xml"
+class TestPhoneSettings:
+    def test_tftp_request(self) -> None:
+        asked = parse_tftp_request(b"\x00\x01SEP001122334455.cnf.xml\x00octet\x00")
+        assert asked is not None and (asked["opcode"], asked["filename"]) == ("RRQ", "SEP001122334455.cnf.xml")
 
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "SEP001122334455.cnf.xml",
-            "001122334455.cfg",
-            "y000000000000.cfg",
-            "/provisioning/1001.xml",
-        ],
-    )
-    def test_known_config_shapes(self, name: str) -> None:
+    @pytest.mark.parametrize("name", ["SEP001122334455.cnf.xml", "001122334455.cfg", "y000000000000.cfg", "/prov/cfg001122334455.xml",
+                                      "snom370-1.htm"])
+    def test_known_names(self, name: str) -> None:
         assert classify_provisioning(name)
 
-    def test_unrelated_filename(self) -> None:
-        assert classify_provisioning("holiday-photo.jpg") == ""
+    @pytest.mark.parametrize("name", ["holiday-photo.jpg", "site.xml", "web.config", "boot.cfg", "1001.xml"])
+    def test_other_names(self, name: str) -> None:
+        assert classify_provisioning(name) == ""
 
 
-class TestDestinationClassification:
-    def test_premium_prefix(self) -> None:
-        assert "premium" in classify_destination("9005551234")
-
-    def test_international(self) -> None:
-        assert "international" in classify_destination("+441134960000")
-
-    @pytest.mark.parametrize("number", ["", "1001", "200", "x"])
-    def test_internal_extensions_are_not_flagged(self, number: str) -> None:
-        assert classify_destination(number) == ""
+# --- calls and registrations ------------------------------------------------------
 
 
-# --- end to end --------------------------------------------------------------
-class TestSipCallCapture:
-    def test_protocol_mix(self, pcap) -> None:
+def _call(*, answer: int = 200, over: bool = True) -> list[tuple[str, bytes]]:
+    about = {"call": "c1", "to": "1002"}
+    return [
+        ask("INVITE", **about), say(407, "INVITE", challenge().replace("WWW", "Proxy"), **about), ask("ACK", **about),
+        ask("INVITE", logon().replace("Auth", "Proxy-Auth"), number=2, **about), say(180, "INVITE", number=2, **about),
+        say(answer, "INVITE", number=2, **about),
+        ask("ACK", number=2, **about), *([ask("BYE", number=3, **about), say(200, "BYE", number=3, **about)] if over else [])]
+
+
+def test_a_call_with_its_logon_and_its_end(tmp_path: Path) -> None:
+    summary = run(tmp_path, udp(5060, _call()))
+    assert [(c.caller, c.callee, c.from_user, c.to_user, c.result, c.logon, c.talk_seconds, c.packet) for c in summary.calls] == [
+        (CLIENT, DEVICE, "1001", "1002", "answered", "accepted", 2.0, 1)]
+    assert [(c.username, c.realm, c.outcome) for c in summary.credentials] == [("1001", "pbx", "ok")] and summary.detections == []
+
+
+@pytest.mark.parametrize("code, result, accepted", [
+    (486, "busy", "accepted"), (404, "no such number", "accepted"), (403, "refused (403)", "asked for"), (503, "failed (503)", "accepted"),
+    (302, "passed on (302)", "accepted")])
+def test_how_a_call_ends(tmp_path: Path, code: int, result: str, accepted: str) -> None:
+    call = run(tmp_path, udp(5060, _call(answer=code, over=False))).calls[0]
+    assert (call.result, call.logon, call.talk_seconds) == (result, accepted, None)
+
+
+def test_a_call_that_the_capture_does_not_see_answered(tmp_path: Path) -> None:
+    assert [c.result for c in run(tmp_path, udp(5060, _call()[:1])).calls] == ["no answer captured"]
+    assert [c.result for c in run(tmp_path, udp(5060, _call()[:5])).calls] == ["rang, end not captured"]
+
+
+def test_a_logon_at_the_end_of_a_call(tmp_path: Path) -> None:
+    """All that a capture has which begins during the call; the ACK repeats
+    the INVITE's digest, which would be wrong for its own method."""
+    about = {"call": "c1", "to": "1002"}
+    summary = run(tmp_path, udp(5060, [ask("ACK", logon(), number=2, **about), ask("BYE", logon(), number=3, **about),
+                                       say(200, "BYE", number=3, **about)]))
+    assert [(c.context, c.outcome) for c in summary.credentials] == [("BYE Digest", "ok")] and summary.calls == []
+
+
+@pytest.mark.parametrize("port, first", [(5060, 9), (5070, 90)])
+def test_sip_over_tcp_in_pieces(tmp_path: Path, port: int, first: int) -> None:
+    """On another port than 5060 a segment has to begin with a whole first line."""
+    summary = run(tmp_path, tcp(port, [(side, part) for side, text in _call() for part in (text[:first], text[first:200], text[200:]) if part]))
+    assert [(c.result, c.logon) for c in summary.calls] == [("answered", "accepted")] and summary.protocols == {"SIP": 9}
+
+
+def test_registrations(tmp_path: Path) -> None:
+    program = "User-Agent: Phone 7"
+    summary = run(tmp_path, udp(5060, [*register(), *register("1002", 401, call="b"), ask("REGISTER", program, call="c", user="1003")]))
+    assert [(r.account, r.accepted_count, r.refused_count, r.unanswered_count, r.program) for r in summary.registrations] == [
+        ("1001", 1, 0, 0, ""), ("1002", 0, 1, 0, ""), ("1003", 0, 0, 1, "Phone 7")]
+    assert [c.outcome for c in summary.credentials] == ["ok", "failed"] and summary.detections == []
+
+
+def test_a_number_that_is_used_up_is_no_refused_logon(tmp_path: Path) -> None:
+    """A phone renews with the server's old number, is given another and gets
+    in: nobody guesses there."""
+    said = register()
+    for turn in range(1, 15):
+        said += [ask("REGISTER", logon(nonce=f"n{turn}"), number=2 * turn + 1), say(401, "REGISTER", challenge(f"n{turn + 1}"), number=2 * turn + 1),
+                 ask("REGISTER", logon(nonce=f"n{turn + 1}"), number=2 * turn + 2), say(200, "REGISTER", number=2 * turn + 2)]
+    summary = run(tmp_path, udp(5060, said))
+    assert summary.detections == [] and summary.registrations[0].accepted_count == 15 and summary.registrations[0].refused_count == 0
+
+
+# --- what speaks against somebody ----------------------------------------------------
+
+
+def _guesses(tries: int, users: tuple[str, ...] = ("1001",), last: int = 401) -> list[tuple[str, bytes]]:
+    said = []
+    for number in range(tries):
+        said += register(users[number % len(users)], last if number == tries - 1 else 401, call=f"g{number}", nonce=f"n{number}")
+    return said
+
+
+def test_guessed_password(tmp_path: Path) -> None:
+    summary = run(tmp_path, udp(5060, _guesses(12)))
+    assert told(summary) == [("high", "SIP password guessing", CLIENT, DEVICE, "T1110.001")]
+    assert summary.detections[0]["details"] == "12 logons refused for 1001" and summary.detections[0]["packet"] == 1
+    assert run(tmp_path, udp(5060, _guesses(9))).detections == []
+
+
+def test_guessed_password_that_was_accepted(tmp_path: Path) -> None:
+    summary = run(tmp_path, udp(5060, _guesses(12, last=200)))
+    assert told(summary) == [("critical", "SIP password guessing, one accepted", CLIENT, DEVICE, "T1110.001")]
+    assert summary.detections[0]["details"] == "11 logons refused for 1001; accepted as 1001"
+
+
+def test_a_phone_with_a_wrong_password_is_told_apart(tmp_path: Path) -> None:
+    summary = run(tmp_path, every(60.0, udp(5060, _guesses(12))))
+    assert told(summary)[0][:2] == ("warning", "SIP password guessing") and "a phone with a wrong password" in str(summary.detections[0]["details"])
+
+
+def test_sprayed_password(tmp_path: Path) -> None:
+    summary = run(tmp_path, udp(5060, _guesses(12, tuple(str(1000 + n) for n in range(6)))))
+    assert told(summary) == [("high", "SIP password spraying", CLIENT, DEVICE, "T1110.003")]
+
+
+def _searched(codes: dict[int, int], method: str = "OPTIONS", *more: str) -> list[tuple[str, bytes]]:
+    said = []
+    for number, code in codes.items():
+        said.append(ask(method, *more, call=f"s{number}", to=str(number)))
+        said += [say(code, method, call=f"s{number}", to=str(number))] if code else []
+    return said
+
+
+def test_guessed_extensions(tmp_path: Path) -> None:
+    summary = run(tmp_path, udp(5060, _searched({**{n: 404 for n in range(100, 115)}, 115: 200, 116: 401}, "REGISTER")))
+    assert told(summary) == [("high", "SIP extensions guessed", CLIENT, DEVICE, "T1087")]
+    assert summary.detections[0]["details"] == "17 extensions asked for: 100, 101, 102 +14; 15 not there or refused; found 115, 116"
+    summary = run(tmp_path, udp(5060, _searched(dict.fromkeys(range(100, 115), 403))))
+    assert told(summary) == [("warning", "SIP extensions guessed", CLIENT, DEVICE, "T1087")]
+    assert "no answer captured" in str(run(tmp_path, udp(5060, _searched(dict.fromkeys(range(100, 115), 0)))).detections[0]["details"])
+
+
+@pytest.mark.parametrize("codes", [dict.fromkeys(range(100, 109), 404), dict.fromkeys(range(100, 140), 486),
+                                   {**dict.fromkeys(range(100, 112), 404), **dict.fromkeys(range(200, 206), 200)}])
+def test_numbers_that_a_switchboard_calls(tmp_path: Path, codes: dict[int, int]) -> None:
+    """Few in vain, busy ones, or many that are there."""
+    assert run(tmp_path, udp(5060, _searched(codes, "INVITE"))).detections == []
+
+
+def test_flood_of_calls(tmp_path: Path) -> None:
+    def calls(count: int) -> list:
+        return every(0.05, udp(5060, [ask("INVITE", call=f"f{n}", to="1002") for n in range(count)]))
+
+    summary = run(tmp_path, calls(150))
+    assert told(summary) == [("high", "Flood of calls to one number", CLIENT, DEVICE, "T1499.002")]
+    assert summary.detections[0]["details"] == "150 calls to 1002, up to 150 within 10 s"
+    assert run(tmp_path, calls(90)).detections == []
+
+
+def test_scanner_by_its_own_name(tmp_path: Path) -> None:
+    program = "User-Agent: friendly-scanner"
+    summary = run(tmp_path, udp(5060, _searched({100: 200}, "OPTIONS", program)))
+    assert told(summary) == [("warning", "SIP scanner at work", CLIENT, DEVICE, "T1046")]
+    assert summary.detections[0]["details"] == "SIPVicious by its own name: 1 request (OPTIONS), 1 answered"
+    assert told(run(tmp_path, udp(5060, _searched({100: 0}, "OPTIONS", program)))) == [("low", "SIP scanner at work", CLIENT, DEVICE, "")]
+    assert told(run(tmp_path, udp(5060, _searched({100: 200}, "OPTIONS", program), client=STRANGER)))[0][4] == "T1595.002"
+
+
+def _stranger(to: str, code: int, calls: int = 1) -> list:
+    said = []
+    for number in range(calls):
+        about = {"call": f"x{number}", "to": to}
+        said += [ask("INVITE", **about), say(code, "INVITE", **about)]
+    return udp(5060, said, client=STRANGER)
+
+
+def test_calls_from_the_internet_without_a_logon(tmp_path: Path) -> None:
+    summary = run(tmp_path, _stranger("900442079460000", 200))
+    assert told(summary)[0] == ("high", "Calls from the internet without a logon", STRANGER, DEVICE, "T1496")
+    assert summary.detections[0]["details"] == "1 call to 900442079460000: answered (1), numbers abroad that cost the owner"
+    assert told(run(tmp_path, _stranger("200", 200)))[0][:2] == ("warning", "Calls from the internet without a logon")
+    refused = run(tmp_path, _stranger("900442079460000", 403, calls=4))
+    assert told(refused)[0] == ("low", "Calls from the internet without a logon, refused", STRANGER, DEVICE, "")
+
+
+def test_the_provider_calls_without_a_logon(tmp_path: Path) -> None:
+    """The server inside registers with it."""
+    provider = udp(5060, register(), client=DEVICE, device=STRANGER, sport=5060, at=T0 - 100)
+    assert run(tmp_path, provider, _stranger("4930123456", 200)).detections == []
+
+
+def test_a_server_that_answers_the_internet(tmp_path: Path) -> None:
+    assert told(run(tmp_path, udp(5060, _searched({100: 200}), client=STRANGER))) == [("low", "SIP server answers the internet", STRANGER, DEVICE,
+        "")]
+
+
+def test_phone_settings_and_keys(tmp_path: Path) -> None:
+    fetch = udp(69, [("c", b"\x00\x01SEP001122334455.cnf.xml\x00octet\x00")])
+    info = [ask("INFO", "Content-Type: application/dtmf-relay", call="k", number=n, body=f"Signal={key}\r\nDuration=160\r\n") for n,
+            key in enumerate("123#4", 1)]
+    summary = run(tmp_path, fetch, udp(5060, info, at=T0 + 50))
+    assert [(row.carrier, row.digits) for row in summary.digits] == [("SIP INFO", "123#4")]
+    assert told(summary) == [("low", "Phone settings fetched in clear", CLIENT, DEVICE, ""),
+                             ("low", "Keys pressed in a call sent in clear", CLIENT, DEVICE, "")]
+    assert run(tmp_path, udp(5060, info[:3])).detections == []  # a menu
+
+
+def test_keys_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(voip, "_MOST_DIGITS", 3)
+    info = [ask("INFO", "Content-Type: application/dtmf-relay", call="k", number=n, body="Signal=1\r\n") for n in range(9)]
+    assert [row.digits for row in run(tmp_path, udp(5060, info)).digits] == ["111"]
+
+
+# --- sound -------------------------------------------------------------------------
+
+
+def _offer(*lines: str, kinds: str) -> list:
+    body = sdp(CLIENT, 4000, *lines, kinds=kinds)
+    return udp(5060, [ask("INVITE", "Content-Type: application/sdp", call="s", to="1002", body=body)])
+
+
+def test_the_codec_is_the_one_that_was_agreed(tmp_path: Path) -> None:
+    talk = every(0.02, udp(4000, [("c", rtp(n, kind=97, stamp=n * 320)) for n in range(20)], client=DEVICE, device=CLIENT, at=T0 + 5))
+    summary = run(tmp_path, _offer("a=rtpmap:97 speex/16000", kinds="97 101"), [p for p in talk if not setattr(p, "time", p.time + 5)])
+    stream = summary.streams[0]
+    assert (stream.codec, stream.packet_count, stream.lost_count, stream.jitter_ms, stream.call_id) == ("speex/16000", 20, 0, 0.0, "s")
+
+
+def test_lost_and_repeated_packets(tmp_path: Path) -> None:
+    numbers = [*range(65530, 65536), *range(0, 6), 6, 6, 9, 10]
+    summary = run(tmp_path, udp(4000, [("c", rtp(n)) for n in numbers]))
+    assert [(s.packet_count, s.lost_count, s.codec, s.call_id)
+            for s in summary.streams] == [(16, 2, "PCMU/8000", "")] and summary.protocols == {"RTP": 16}
+
+
+def test_telephone_events_only_where_they_were_agreed(tmp_path: Path) -> None:
+    def events(kind: int) -> list:
+        return [("c", rtp(n, kind=kind, stamp=1000 * (n // 3), body=bytes([5 + n // 3, 10, 0, 160]))) for n in range(12)]
+
+    agreed = _offer("a=rtpmap:96 telephone-event/8000", kinds="0 96")
+    summary = run(tmp_path, agreed, udp(4000, events(96), client=DEVICE, device=CLIENT, at=T0 + 5))
+    assert [stream.digits for stream in summary.streams] == ["5678"] and [row.digits for row in summary.digits] == ["5678"]
+    other = run(tmp_path, _offer("a=rtpmap:96 opus/48000", kinds="0 96"), udp(4000, events(96), client=DEVICE, device=CLIENT, at=T0 + 5))
+    assert [stream.digits for stream in other.streams] == [""]
+
+
+def test_datagrams_that_only_begin_like_sound(tmp_path: Path) -> None:
+    assert run(tmp_path, udp(4000, [("c", rtp(77, stamp=n)) for n in range(30)])).protocols == {}
+    assert run(tmp_path, udp(4000, [("c", rtp(7_919 * n, stamp=n)) for n in range(30)])).protocols == {}
+
+
+def test_a_capture_that_has_each_packet_twice(tmp_path: Path) -> None:
+    summary = run(tmp_path, udp(4000, [("c", rtp(n // 2)) for n in range(40)]), output_dir=tmp_path / "calls")
+    assert [(s.packet_count, s.lost_count) for s in summary.streams] == [(40, 0)]
+    with wave.open(summary.extracted_audio[0]) as sound:
+        assert sound.getnframes() == 20 * 160
+
+
+# --- the whole ------------------------------------------------------------------------
+
+
+class TestCapture:
+    def test_a_whole_call(self, pcap) -> None:  # type: ignore[no-untyped-def]
         summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert summary.errors == []
-        assert summary.protocols["SIP"] == 11
-        assert summary.protocols["TFTP provisioning"] == 1
-        assert summary.rtp_packets == 72
-        assert summary.rtcp_packets == 1
-
-    def test_call_is_reconstructed(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        answered = [c for c in summary.calls if c.disposition.startswith("answered")]
-        assert len(answered) == 1
-        call = answered[0]
-        assert call.from_user == "1001"
-        assert call.to_user == "441134960000"
-        assert call.duration_seconds is not None
-
-    def test_registration(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert len(summary.registrations) == 1
-        reg = summary.registrations[0]
-        assert reg.successes == 1 and reg.challenges == 1
-
-    def test_digest_credential_is_recovered_with_a_hashcat_line(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert len(summary.credentials) == 1
-        cred = summary.credentials[0]
-        assert (cred.protocol, cred.username, cred.realm) == ("SIP", "1001", "asterisk")
-        assert cred.crackable.startswith("$sip$*")
-        assert len(cred.crackable.split("*")) == 15
-
-    def test_cleartext_srtp_key_is_flagged(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        keyed = [m for m in summary.media if m.cleartext_keys]
-        assert keyed
-        assert any("SRTP master key" in str(d["summary"]) for d in summary.detections)
-
-    def test_dtmf_digits_are_recovered(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert [d.digits for d in summary.dtmf] == ["4827"]
-        assert any("DTMF" in str(d["summary"]) for d in summary.detections)
-
-    def test_rtp_streams_have_no_phantom_loss(self, pcap) -> None:
-        """A contiguous stream must report zero loss; getting this wrong is how
-        a clean call ends up looking like a network fault."""
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert len(summary.rtp_streams) == 2
-        for stream in summary.rtp_streams:
-            assert stream.loss_percent == 0.0
-            assert stream.codec == "PCMU/8000"
-
-    def test_rtcp_cname(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert "1001@192.168.10.60" in summary.rtcp_cnames
-
-    def test_provisioning_fetch_is_classified(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
-        assert len(summary.provisioning) == 1
-        assert summary.provisioning[0].classification == "Cisco phone config"
-        assert any("configuration downloaded" in str(d["summary"]) for d in summary.detections)
-
-    def test_audio_extraction(self, pcap, tmp_path: Path) -> None:
-        out = tmp_path / "voip"
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False, output_dir=out)
-        assert len(summary.extracted_audio) == 2
-        for item in summary.extracted_audio:
-            with wave.open(item) as handle:
-                assert handle.getnchannels() == 1
-                assert handle.getsampwidth() == 2
-                assert handle.getframerate() == 8000
-                # 30 G.711 packets x 160 samples; the telephone-event packets
-                # must not be decoded as audio.
-                assert handle.getnframes() == 4800
-
-    def test_audio_budget_applies_across_all_streams(
-        self, pcap, tmp_path: Path, monkeypatch
-    ) -> None:
-        import pcapper.voip as voip_module
-
-        monkeypatch.setattr(voip_module, "MAX_AUDIO_BYTES", 64)
-        summary = analyze_voip(
-            pcap("voip.pcap"),
-            show_status=False,
-            output_dir=tmp_path / "voip-limited",
-        )
-
-        total_audio_bytes = 0
-        for audio_path in summary.extracted_audio:
-            with wave.open(audio_path) as handle:
-                total_audio_bytes += handle.getnframes() * handle.getsampwidth()
-        assert total_audio_bytes <= 64
-        assert any("Audio extraction capped" in note for note in summary.analysis_notes)
-
-    def test_sip_info_dtmf_streams_are_bounded(self, tmp_path: Path, monkeypatch) -> None:
-        from scapy.all import Ether, IP, Raw, UDP, wrpcap
-        import pcapper.voip as voip_module
-
-        body = b"Signal=1\r\nDuration=160\r\n"
-
-        def packet(port: int, call_id: str):
-            message = (
-                f"INFO sip:1001@pbx SIP/2.0\r\nCall-ID: {call_id}\r\n"
-                "From: <sip:1000@phone>\r\nTo: <sip:1001@pbx>\r\n"
-                "CSeq: 1 INFO\r\nContent-Type: application/dtmf-relay\r\n"
-                f"Content-Length: {len(body)}\r\n\r\n"
-            ).encode() + body
-            return (
-                Ether()
-                / IP(src="10.0.0.1", dst="10.0.0.2")
-                / UDP(sport=port, dport=5060)
-                / Raw(load=message)
-            )
-
-        capture = tmp_path / "sip_info.pcap"
-        wrpcap(str(capture), [packet(40000, "call-a"), packet(40001, "call-b")])
-        monkeypatch.setattr(voip_module, "MAX_DTMF_STREAMS", 1)
-
-        summary = analyze_voip(capture, show_status=False)
-
-        assert len(summary.dtmf) == 1
-        assert any("DTMF stream tracking capped" in note for note in summary.analysis_notes)
-
-    def test_no_audio_written_without_an_output_dir(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip.pcap"), show_status=False)
+        assert summary.errors == [] and summary.protocols == {"RTP": 72, "SIP": 11, "Phone set-up": 1, "RTCP": 1}
+        assert [(c.from_user, c.to_user, c.result, c.talk_seconds, c.digits)
+                for c in summary.calls] == [("1001", "441134960000", "answered", 1.5, "4827")]
+        assert [(r.account, r.accepted_count, r.refused_count) for r in summary.registrations] == [("1001", 1, 0)]
+        assert [(c.protocol, c.username, c.realm, c.outcome) for c in summary.credentials] == [("SIP", "1001", "asterisk", "ok")]
+        assert any(media.cleartext_keys for media in summary.media)
+        assert [(s.codec, s.lost_count) for s in summary.streams] == [("PCMU/8000", 0)] * 2
+        assert [(c.name, c.kind) for c in summary.phone_configs] == [("SEP020000000003.cnf.xml", "Cisco phone config")]
         assert summary.extracted_audio == []
 
+    def test_sound_as_wav(self, pcap, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+        summary = analyze_voip(pcap("voip.pcap"), show_status=False, output_dir=tmp_path / "calls")
+        assert len(summary.extracted_audio) == 2 and [bool(s.audio_path) for s in summary.streams] == [True, True]
+        for name in summary.extracted_audio:
+            with wave.open(name) as sound:
+                assert (sound.getnchannels(), sound.getsampwidth(), sound.getframerate()) == (1, 2, 8000)
+                assert sound.getnframes() == 4800  # 30 packets of 160 samples; the telephone events are none
+        assert summary.extracted_audio[0] in render_voip_summary(summary)
 
-class TestMultiProtocolCapture:
-    def test_every_signalling_protocol_is_seen(self, pcap) -> None:
-        """The point of the module: a Cisco/Asterisk/H.323 site carries no SIP
-        at all, and reading only SIP would report an empty capture."""
+    def test_sound_has_a_limit(self, pcap, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # type: ignore[no-untyped-def]
+        monkeypatch.setattr(voip, "MAX_AUDIO_BYTES", 64)
+        summary = analyze_voip(pcap("voip.pcap"), show_status=False, output_dir=tmp_path / "calls")
+        total = 0
+        for name in summary.extracted_audio:
+            with wave.open(name) as sound:
+                total += sound.getnframes() * sound.getsampwidth()
+        assert 0 < total <= 64 and any("PCAPPER_VOIP_MAX_AUDIO_BYTES" in text for text in summary.errors)
+
+    def test_the_other_protocols(self, pcap) -> None:  # type: ignore[no-untyped-def]
+        """A site without SIP is not an empty capture; and an IAX2 frame, which
+        begins like RTP, is none."""
         summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        assert summary.errors == []
-        assert summary.protocols["SCCP/Skinny"] == 7
-        assert summary.protocols["MGCP"] == 2
-        assert summary.protocols["IAX2"] == 3
-        assert summary.protocols["H.323 (H.225)"] == 1
-        assert "SIP" not in summary.protocols
+        assert summary.errors == [] and summary.protocols == {"Skinny": 7, "IAX2": 3, "MGCP": 2, "H.323": 1}
+        assert {(row.carrier, row.digits) for row in summary.digits} == {("Skinny", "91123"), ("MGCP", "5551212")}
+        assert [(r.protocol, r.account, r.accepted_count) for r in summary.registrations] == [("Skinny", "SEP020000000003", 1)]
+        assert [(c.protocol, c.username, "challenge=483920175" in c.crackable) for c in summary.credentials] == [("IAX2", "trunk1", True)]
+        assert [(c.protocol, c.from_user, c.to_user) for c in summary.calls] == [("IAX2", "1001", "442079460000"), ("H.323", "1001", "442079460000")]
 
-    def test_skinny_keypad_digits(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        digits = {d.protocol: d.digits for d in summary.dtmf}
-        assert digits["SCCP"] == "91123"
-
-    def test_mgcp_observed_digits(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        digits = {d.protocol: d.digits for d in summary.dtmf}
-        assert digits["MGCP"] == "5551212"
-
-    def test_skinny_device_registration(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        assert any(r.aor == "SEP020000000003" for r in summary.registrations)
-
-    def test_iax2_credential(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        creds = [c for c in summary.credentials if c.protocol == "IAX2"]
-        assert len(creds) == 1
-        assert creds[0].username == "trunk1"
-        assert "challenge=483920175" in creds[0].crackable
-
-    def test_iax2_full_frames_are_not_eaten_by_the_rtp_heuristic(self, pcap) -> None:
-        """Regression: an IAX2 full frame sets the top bit of byte 0, which is
-        exactly what an RTP version-2 header looks like. The generic media
-        detector swallowed every one of them until the port-identified
-        protocols were moved ahead of it."""
-        summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        assert summary.protocols.get("IAX2") == 3
-        assert summary.rtp_packets == 0
-
-    def test_h323_setup(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_multiproto.pcap"), show_status=False)
-        assert summary.request_counts.get("H.225 SETUP") == 1
-
-
-class TestAttackCapture:
-    def test_scanner_is_identified(self, pcap) -> None:
+    def test_an_attack(self, pcap) -> None:  # type: ignore[no-untyped-def]
         summary = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        assert any("scanning/attack tool" in str(d["summary"]) for d in summary.detections)
+        assert [item[1] for item in told(summary)] == ["SIP extensions guessed", "SIP password guessing"]
+        assert all("SIPVicious" in str(item["details"]) for item in summary.detections)
 
-    def test_enumeration_and_brute_force(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        titles = {str(d["summary"]) for d in summary.detections}
-        assert "SIP extension enumeration" in titles
-        assert "VoIP authentication brute force / password spray" in titles
-
-    def test_no_false_non_standard_port_finding(self, pcap) -> None:
-        """The scanner uses ephemeral source ports. Taking the source port as
-        the server port whenever the destination was unrecognised labelled every
-        reply as non-standard SIP."""
-        summary = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        assert not any(
-            "non-standard ports" in str(d["summary"]) for d in summary.detections
-        )
-
-    def test_deterministic_checks_are_populated(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        assert summary.deterministic_checks["voip_scanning_or_enumeration"]
-        assert summary.deterministic_checks["voip_authentication_attacks"]
-
-    def test_hypotheses(self, pcap) -> None:
-        summary = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        assert any(
-            h["hypothesis"] == "VoIP account takeover" for h in summary.threat_hypotheses
-        )
+    @pytest.mark.parametrize("name", ["dns.pcap", "modbus.pcap", "mixed.pcap", "tls.pcap"])
+    def test_captures_without_calls(self, pcap, name: str) -> None:  # type: ignore[no-untyped-def]
+        summary = analyze_voip(pcap(name), show_status=False)
+        assert (summary.errors, dict(summary.protocols), summary.calls, summary.detections) == ([], {}, [], [])
+        assert "no calls over IP" in render_voip_summary(summary)
 
 
-class TestNoVoipTraffic:
-    def test_clean_capture_yields_nothing(self, pcap) -> None:
-        summary = analyze_voip(pcap("dns.pcap"), show_status=False)
-        assert summary.errors == []
-        assert summary.protocols == {} or sum(summary.protocols.values()) == 0
-        assert summary.calls == []
-        assert summary.detections == []
-
-    def test_modbus_is_not_mistaken_for_rtp(self, pcap) -> None:
-        summary = analyze_voip(pcap("modbus.pcap"), show_status=False)
-        assert summary.rtp_packets == 0
+def test_only_one_host(tmp_path: Path) -> None:
+    talks = [udp(5060, _call()), udp(5060, [ask("REGISTER", call="z", user="1009")], client="10.0.0.6")]
+    assert [r.client for r in run(tmp_path, *talks, target_ip="10.0.0.6").registrations] == ["10.0.0.6"]
 
 
-class TestMerge:
-    def test_merges_counters_and_lists(self, pcap) -> None:
-        first = analyze_voip(pcap("voip.pcap"), show_status=False)
-        second = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        merged = merge_voip_summaries([first, second])
-        assert merged.protocols["SIP"] == first.protocols["SIP"] + second.protocols["SIP"]
-        assert len(merged.credentials) == len(first.credentials) + len(second.credentials)
-        assert merged.path.name == "ALL_PCAPS"
+def test_the_report(tmp_path: Path) -> None:
+    text = render_voip_summary(run(tmp_path, udp(5060, _call()), udp(5060, _guesses(12), at=T0 + 60, sport=40_001)))
+    assert "SIP password guessing" in text and "1 call · 1 registration" in text and "--creds" in text
+    binding = bytes([1, 1, 0, 12]) + b"\x21\x12\xa4\x42" + bytes(12) + bytes([0, 0x20, 0, 8, 0, 1, 0xBD, 0x52, 0xE1, 0x12, 0xA6, 0x4B])
+    text = render_voip_summary(run(tmp_path, udp(3478, [("d", binding)])))
+    assert "no calls" in text and "192.0.2.9" in text and "Public addresses" in text
 
-    def test_benign_context_requires_agreement(self, pcap) -> None:
-        """A "nothing seen" note only holds for the rollup if it held for every
-        capture; one capture full of scanners must not be reported as clean."""
-        first = analyze_voip(pcap("voip.pcap"), show_status=False)
-        second = analyze_voip(pcap("voip_attack.pcap"), show_status=False)
-        merged = merge_voip_summaries([first, second])
-        assert not any("scanner" in note for note in merged.benign_context)
 
-    def test_empty_merge(self) -> None:
-        assert merge_voip_summaries([]).path.name == "ALL_PCAPS"
+def test_several_captures_together(tmp_path: Path) -> None:
+    from pcapper.rollup import merge_generic_rollup_summaries
+
+    first, second = (analyze_voip(save(tmp_path, udp(5060, register()), name=f"{name}.pcap"), show_status=False) for name in "ab")
+    both = merge_generic_rollup_summaries([first, second])
+    assert both.protocols["SIP"] == 8 and [(r.account, r.accepted_count) for r in both.registrations] == [("1001", 2)]

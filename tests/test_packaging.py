@@ -144,4 +144,4 @@ class TestOneDependencyManifest:
 
     def test_runtime_dependencies_are_declared(self) -> None:
         declared = {re.split(r"[<>=;\s]", d, maxsplit=1)[0] for d in _pyproject()["project"]["dependencies"]}
-        assert {"scapy", "cryptography", "dpkt"} <= declared
+        assert {"scapy", "cryptography"} <= declared

@@ -64,50 +64,16 @@ def test_ctf_rollup_uses_the_ctf_report(tmp_path) -> None:
     assert "flag{r0llup_m3rg3d}" in text and "one.pcap" in text
 
 
-def test_rollup_details_do_not_sum_ip_octets_or_percentages() -> None:
-    from pcapper.utils import collapse_detection_details
-
-    details = [
-        "192.168.121.2 accounts for 100.0% of IP bytes.",
-        "192.168.122.2 accounts for 100.0% of IP bytes.",
-        "10.82.40.105 accounts for 100.0% of IP bytes.",
-    ]
-    merged = collapse_detection_details(details)
-    assert "394" not in merged and "300" not in merged
-    assert "192.168.121.2" in merged and "+1 additional detail variant" in merged
-    # Same host and share in every capture: identical text, nothing to sum.
-    same = collapse_detection_details(["10.0.0.1 accounts for 60.0% of IP bytes."] * 3)
-    assert same == "10.0.0.1 accounts for 60.0% of IP bytes."
-
-
-def test_rollup_details_never_add_up_free_text_numbers() -> None:
-    """Unique peers of two captures are not 4 + 6 (a peer may be in both),
-    and an account named 1001 in two captures is not account 2002: differing
-    details are listed, not summed."""
-    from pcapper.utils import collapse_detection_details
-
-    merged = collapse_detection_details([
-        "10.0.0.1 received traffic from 4 unique peers.",
-        "10.0.0.1 received traffic from 6 unique peers.",
-    ])
-    assert merged == "10.0.0.1 received traffic from 4 unique peers. | 10.0.0.1 received traffic from 6 unique peers."
-    accounts = collapse_detection_details(["1 credential(s) for 1 account(s): 1001", "13 credential(s) for 1 account(s): 1001"])
-    assert "2002" not in accounts and "14 credential" not in accounts
-    assert collapse_detection_details(["same text", "same text"]) == "same text"
-
-
 def test_self_addressed_traffic_share_is_at_most_100_percent(tmp_path) -> None:
     from pcapper.ips import analyze_ips
 
     path = _write(tmp_path, "self.pcap", [_tcp("10.0.0.5", "10.0.0.5", 40000, 2404, b"x" * 20) for _ in range(5)])
     summary = analyze_ips(path, show_status=False)
-    details = [d["details"] for d in summary.detections if d.get("summary") == "Traffic concentration on a single host"]
-    assert details == ["10.0.0.5 accounts for 100.0% of IP bytes."]
+    (endpoint,) = summary.endpoints
+    assert endpoint.bytes_sent == endpoint.bytes_recv == endpoint.bytes_total == summary.total_bytes
 
 
-def test_rollup_concentration_is_recomputed_on_merged_traffic(tmp_path) -> None:
-    """Three single-host captures: each host is 100% of its own capture, but
-    a third of the merged bytes, so the rollup must not claim concentration."""
+def test_self_addressed_bytes_count_once_after_merging(tmp_path) -> None:
     from pcapper.ips import analyze_ips, merge_ips_summaries
 
     summaries = []
@@ -115,8 +81,6 @@ def test_rollup_concentration_is_recomputed_on_merged_traffic(tmp_path) -> None:
         pkts = [_tcp(host, host, 40000, 2404, b"x" * 20) for _ in range(5)]
         summaries.append(analyze_ips(_write(tmp_path, f"{host}.pcap", pkts), show_status=False))
     merged = merge_ips_summaries(summaries)
-    assert [d for d in merged.detections if d.get("summary") == "Traffic concentration on a single host"] == []
-    # Self-addressed bytes count once in a host's total.
     for endpoint in merged.endpoints:
         assert endpoint.bytes_sent == endpoint.bytes_recv == endpoint.bytes_self
         assert endpoint.bytes_total == endpoint.bytes_sent

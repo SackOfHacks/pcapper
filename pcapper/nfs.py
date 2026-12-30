@@ -1,888 +1,626 @@
-"""NFS (ONC RPC program 100003) on TCP or UDP 2049.
+"""NFS: which client, by which machine and user name it claims, mounted what and
+did what to which file, and whether the server let it -- with what the port
+mapper and the mount service gave away before.
 
-What an investigation needs from NFS: which client, as which user, did what
-to which file, and whether the server let it. The user is the AUTH_SYS uid;
-the string beside it is the client's *machine name* (RFC 5531), its
-hostname, not an account. NFSv3 calls (RFC 1813) are decoded argument by
-argument and matched to their replies by XID. A file's name comes from the
-LOOKUP or CREATE that produced its file handle, as Wireshark's file-name
-snooping does, not from strings in the payload. READ and WRITE fold into one
-row per file with the bytes moved. NFSv4 COMPOUND calls are counted, not
-decoded.
-
-Findings key on outcomes: a setuid file left owned by root (the
-no_root_squash privilege escalation), an export that keeps client root as
-root, refused calls, and mass reads or changes. A uid 0 in a call is not one:
-Linux clients send it for every mount-time FSINFO/GETATTR, and a server
-that squashes root maps it to nobody.
-"""
+A file's name comes from the call that produced its handle, as in Wireshark,
+never from strings in a payload; reads and writes of a file are one row with the
+bytes moved. The user is a number that the client makes up (AUTH_SYS), so what a
+finding goes by is the server's answer: that root's file stayed root's, that a
+call was refused. User 0 in a call is none: Linux sends it with every mount."""
 
 from __future__ import annotations
 
-import struct
 import zlib
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Optional
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP
-    from scapy.packet import Packet, Raw
-except Exception:  # pragma: no cover
-    IP = TCP = UDP = Raw = None  # type: ignore
-
+from . import nfs_wire as wire
 from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PcapMeta, iter_packets
-from .utils import (
-    counter_inc,
-    decode_payload,
-    extract_packet_endpoints,
-    memoize_analysis,
-    safe_float,
-    set_add_cap,
-)
+from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .tcp_order import Directions, Messages, Piece
+from .utils import env_int, format_bytes_as_mb, is_outside, memoize_analysis, plural, some, tcp_ack_of, time_of, transport_of
 
-RPC_CALL = 0
-RPC_REPLY = 1
-RPC_MSG_ACCEPTED = 0
-RPC_MSG_DENIED = 1
-RPC_SUCCESS = 0
-RPC_ACCEPT_STATUS = {
-    0: "SUCCESS",
-    1: "PROG_UNAVAIL",
-    2: "PROG_MISMATCH",
-    3: "PROC_UNAVAIL",
-    4: "GARBAGE_ARGS",
-    5: "SYSTEM_ERR",
+MAX_ROWS = env_int("PCAPPER_MAX_NFS_ROWS", 50_000, minimum=100)
+_WAITING, _HANDLES = 65_536, 200_000
+_MANY, _LOOKED_FOR = 100, 5  # files that one client reads or changes; hosts asked for one RPC service
+_REFUSALS = 10
+_SILENT = "no answer captured"
+_WORDS = {
+    "READ": "read", "WRITE": "write", "CREATE": "create", "MKDIR": "create folder", "SYMLINK": "create link", "MKNOD": "create device",
+    "REMOVE": "delete", "RMDIR": "delete folder", "RENAME": "rename", "LINK": "hard link", "SETATTR": "change",
 }
-
-NFS_PROGRAM = 100003
-NFS_PORT = 2049
-
-NFS_V3_PROC = {
-    0: "NULL",
-    1: "GETATTR",
-    2: "SETATTR",
-    3: "LOOKUP",
-    4: "ACCESS",
-    5: "READLINK",
-    6: "READ",
-    7: "WRITE",
-    8: "CREATE",
-    9: "MKDIR",
-    10: "SYMLINK",
-    11: "MKNOD",
-    12: "REMOVE",
-    13: "RMDIR",
-    14: "RENAME",
-    15: "LINK",
-    16: "READDIR",
-    17: "READDIRPLUS",
-    18: "FSSTAT",
-    19: "FSINFO",
-    20: "PATHCONF",
-    21: "COMMIT",
-}
-
-NFS_V4_PROC = {
-    0: "NULL",
-    1: "COMPOUND",
-}
-
-NFS_STATUS = {
-    0: "OK",
-    1: "PERM",
-    2: "NOENT",
-    5: "IO",
-    6: "NXIO",
-    13: "ACCES",
-    17: "EXIST",
-    18: "XDEV",
-    19: "NODEV",
-    20: "NOTDIR",
-    21: "ISDIR",
-    22: "INVAL",
-    27: "FBIG",
-    28: "NOSPC",
-    30: "ROFS",
-    31: "MLINK",
-    63: "NAMETOOLONG",
-    66: "NOTEMPTY",
-    69: "DQUOT",
-    70: "STALE",
-    10001: "BADHANDLE",
-    10003: "BAD_COOKIE",
-    10004: "NOTSUPP",
-    10005: "TOOSMALL",
-    10006: "SERVERFAULT",
-}
-
-AUTH_NULL = 0
-AUTH_UNIX = 1
-
-# The operations a file timeline lists. LOOKUP, GETATTR, ACCESS, READDIR ...
-# only count (Procedures, -v): they ask, they change nothing.
-_TIMELINE_OPS = {"CREATE", "MKDIR", "SYMLINK", "MKNOD", "REMOVE", "RMDIR", "RENAME", "LINK", "SETATTR", "READ", "WRITE"}
-_NAMING_OPS = {"LOOKUP", "CREATE", "MKDIR", "SYMLINK", "MKNOD"}
-_DENIALS = {"ACCES", "PERM", "RPC_AUTH_ERROR"}
-_FH_MAX = 64  # NFS3_FHSIZE
-_NAME_MAX = 4096
-_MAX_RECORD = 1 << 24
-_MAX_PENDING = 65536
-_MAX_HANDLES = 200_000
-_MAX_FILE_OPS = 50_000
-_MAX_DISTINCT = 10_000
-# Refusals that read as someone trying files or UIDs, not one permission check.
-_DENIAL_PROBE = 10
-_BULK_FILES = 100
-
-
-@dataclass
-class NfsConversation:
-    client_ip: str
-    server_ip: str
-    packets: int = 0
-    bytes: int = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    requests: int = 0
-    responses: int = 0
-    procedures: Counter[str] = field(default_factory=Counter)
-    statuses: Counter[str] = field(default_factory=Counter)
-
-
-@dataclass
-class NfsServer:
-    ip: str
-    versions: Set[str] = field(default_factory=set)
-    packets: int = 0
-    bytes: int = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
+_MADE = frozenset({"create", "create folder", "create link", "create device"})
+_ROOT = ("0", "root")
 
 
 @dataclass
 class NfsClient:
-    ip: str
-    versions: Set[str] = field(default_factory=set)
-    uids: Set[int] = field(default_factory=set)
-    gids: Set[int] = field(default_factory=set)
-    # AUTH_SYS machine names: the client's hostname as it reports it.
-    usernames: Set[str] = field(default_factory=set)
-    packets: int = 0
-    bytes: int = 0
+    """What one client asked of one server."""
+
+    client: str
+    server: str
+    machines: Counter[str] = field(default_factory=Counter)  # its own names for itself
+    users: set[int] = field(default_factory=set)
+    groups: set[int] = field(default_factory=set)
+    versions: Counter[str] = field(default_factory=Counter)
+    call_count: int = 0
+    refused_count: int = 0
+    unanswered_count: int = 0
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
 
 
 @dataclass
-class NfsSession:
-    client_ip: str
-    server_ip: str
-    xid: int
-    start_ts: Optional[float]
-    end_ts: Optional[float]
-    procedure: Optional[str]
-    status: Optional[str]
+class NfsExport:
+    server: str
+    path: str
+    open_to: str  # hosts and networks, or everybody
+    listed_count: int = 0
+
+
+@dataclass
+class NfsMount:
+    ts: Optional[float]
+    packet: int
+    client: str
+    machine: str
+    server: str
+    path: str
+    what: str  # mount, unmount
+    outcome: str = _SILENT
 
 
 @dataclass
 class NfsFileOp:
     action: str
     name: str
-    client_ip: str
-    server_ip: str
+    client: str
+    server: str
+    user: Optional[int]
     ts: Optional[float]
-    uid: Optional[int] = None
-    target: str = ""  # RENAME/LINK: the new name; SYMLINK: what it points to
-    detail: str = ""  # SETATTR/CREATE/MKDIR: the mode, owner or size set
-    mode: Optional[int] = None  # the mode the call set
-    result: str = ""  # OK, NOENT, ACCES ...; "" when no reply was seen
-    owner_uid: Optional[int] = None  # the file's owner after the call (reply attributes)
-    bytes: int = 0  # READ/WRITE: bytes moved
-    calls: int = 1  # READ/WRITE: calls folded into this row
-    last_ts: Optional[float] = None
+    packet: int  # of the first call
+    target: str = ""  # the new name, or what a link points to
+    detail: str = ""  # the mode, owner or size that was set
+    outcome: str = _SILENT
+    owner: str = ""  # of the file, by the answer
+    mode: Optional[int] = None  # that was set
+    bytes: int = 0
+    call_count: int = 1
 
 
 @dataclass
-class NfsAnomaly:
-    severity: str
-    title: str
-    description: str
-    packet_index: int
-    src: str
-    dst: str
-    mitre: str = ""
+class RpcService:
+    """A service that a client asked a port mapper for."""
+
+    client: str
+    server: str
+    service: str
+    protocol: str
+    port: int = 0  # 0: not there, or no answer
+    asked_count: int = 0
+    answer_count: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
 @dataclass
 class NfsSummary:
     path: Path
-    total_packets: int
-    nfs_packets: int
-    versions: Counter[str]
-    procedures: Counter[str]
-    requests: Counter[str]
-    responses: Counter[str]
-    status_codes: Counter[str]
-    conversations: List[NfsConversation]
-    servers: List[NfsServer]
-    clients: List[NfsClient]
-    sessions: List[NfsSession]
-    files: List[NfsFileOp]
-    artifacts: List[str]
-    observed_users: Counter[str]
-    anomalies: List[NfsAnomaly]
-    top_clients: Counter[str]
-    top_servers: Counter[str]
-    errors: List[str]
+    total_packets: int = 0
+    message_count: int = 0
+    call_count: int = 0
+    unanswered_count: int = 0
+    versions: Counter[str] = field(default_factory=Counter)
+    procedures: Counter[str] = field(default_factory=Counter)
+    outcomes: Counter[str] = field(default_factory=Counter)
+    clients: list[NfsClient] = field(default_factory=list)
+    exports: list[NfsExport] = field(default_factory=list)
+    mounts: list[NfsMount] = field(default_factory=list)
+    files: list[NfsFileOp] = field(default_factory=list)
+    services: list[RpcService] = field(default_factory=list)
+    detections: list[dict[str, object]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+    duration_seconds: Optional[float] = None
 
 
-def _update_time(obj, ts: Optional[float]) -> None:
-    if ts is None:
-        return
-    if obj.first_seen is None or ts < obj.first_seen:
-        obj.first_seen = ts
-    if obj.last_seen is None or ts > obj.last_seen:
-        obj.last_seen = ts
+def _seen(row: Any, ts: Optional[float]) -> None:
+    if ts is not None:
+        first, last = row.first_seen, row.last_seen
+        row.first_seen, row.last_seen = ts if first is None else min(first, ts), ts if last is None else max(last, ts)
 
 
-def _get_ip_pair(pkt: Packet) -> Tuple[str, str]:
-    src_ip, dst_ip = extract_packet_endpoints(pkt)
-    return src_ip or "0.0.0.0", dst_ip or "0.0.0.0"
+@dataclass
+class _Origin:
+    packet: int
+    ts: Optional[float]
 
 
-def _rpc_records(payload: bytes) -> list[bytes]:
-    """The RPC messages in a TCP segment (RFC 5531 record marking): each
-    behind a 4-byte marker (last-fragment bit, length). A record longer than
-    the segment yields its start, which holds the header and arguments. A
-    segment continuing an earlier record has no marker; an implausible
-    length ends the walk, and the reply/program checks reject the rest."""
-    records: list[bytes] = []
-    pos = 0
-    while pos + 4 <= len(payload) and len(records) < 64:
-        length = int.from_bytes(payload[pos : pos + 4], "big") & 0x7FFFFFFF
-        if length < 8 or length > _MAX_RECORD:
-            break
-        records.append(payload[pos + 4 : pos + 4 + length])
-        pos += 4 + length
-    return records
+@dataclass
+class _Asked:
+    """A call that waits for its answer, with what it is about."""
+
+    call: wire.RpcCall
+    client: str
+    server: str
+    origin: _Origin
+    about: Any = None
+
+    @property
+    def pair(self) -> tuple[str, str]:
+        return self.client, self.server
 
 
-def _rpc_align(length: int) -> int:
-    return (length + 3) & ~3
-
-
-def _parse_auth_unix(blob: bytes) -> Tuple[Optional[str], Optional[int], Optional[int]]:
-    """(machine name, uid, gid) of an AUTH_SYS credential."""
-    if len(blob) < 8:
-        return None, None, None
-    try:
-        name_len = struct.unpack(">I", blob[4:8])[0]
-        offset = 8
-        name = None
-        if name_len > 0 and offset + name_len <= len(blob):
-            name = decode_payload(blob[offset : offset + name_len], encoding="latin-1")
-        offset = _rpc_align(offset + name_len)
-        if offset + 8 <= len(blob):
-            uid = struct.unpack(">I", blob[offset : offset + 4])[0]
-            gid = struct.unpack(">I", blob[offset + 4 : offset + 8])[0]
-            return name, uid, gid
-    except Exception:
-        pass
-    return None, None, None
-
-
-class _Xdr:
-    """XDR (RFC 4506) from a buffer: big-endian words, and opaques and
-    strings padded to four bytes. Reading past the end raises IndexError."""
-
-    __slots__ = ("buf", "pos")
-
-    def __init__(self, buf: bytes, pos: int = 0) -> None:
-        self.buf, self.pos = buf, pos
-
-    def u32(self) -> int:
-        end = self.pos + 4
-        if end > len(self.buf):
-            raise IndexError("XDR word past the end")
-        value = int.from_bytes(self.buf[self.pos : end], "big")
-        self.pos = end
-        return value
-
-    def u64(self) -> int:
-        return (self.u32() << 32) | self.u32()
-
-    def opaque(self, limit: int) -> bytes:
-        size = self.u32()
-        if size > limit:
-            raise ValueError("XDR opaque longer than its type allows")
-        end = self.pos + size
-        if end > len(self.buf):
-            raise IndexError("XDR opaque past the end")
-        data = bytes(self.buf[self.pos : end])
-        self.pos += _rpc_align(size)
-        return data
-
-    def string(self) -> str:
-        return self.opaque(_NAME_MAX).decode("utf-8", errors="replace")
-
-    def skip(self, size: int) -> None:
-        if self.pos + size > len(self.buf):
-            raise IndexError("XDR skip past the end")
-        self.pos += size
-
-
-def _sattr3(x: _Xdr) -> dict:
-    """The attributes a SETATTR, CREATE or MKDIR sets (sattr3)."""
-    out: dict = {}
-    if x.u32():
-        out["mode"] = x.u32()
-    if x.u32():
-        out["uid"] = x.u32()
-    if x.u32():
-        out["gid"] = x.u32()
-    if x.u32():
-        out["size"] = x.u64()
-    for _ in ("atime", "mtime"):
-        if x.u32() == 2:  # SET_TO_CLIENT_TIME: an nfstime3 follows
-            x.skip(8)
-    return out
-
-
-def _fattr3(x: _Xdr) -> dict:
-    ftype, mode, _nlink, uid, gid = (x.u32() for _ in range(5))
-    size = x.u64()
-    x.skip(8 + 8 + 8 + 8 + 24)  # used, rdev, fsid, fileid, atime/mtime/ctime
-    return {"type": ftype, "mode": mode, "uid": uid, "gid": gid, "size": size}
-
-
-def _post_op_attr(x: _Xdr) -> Optional[dict]:
-    return _fattr3(x) if x.u32() else None
-
-
-def _wcc_data(x: _Xdr) -> Optional[dict]:
-    """The attributes after a change (wcc_data: pre_op_attr, post_op_attr)."""
-    if x.u32():
-        x.skip(24)  # wcc_attr: size, mtime, ctime
-    return _post_op_attr(x)
-
-
-def _nfs3_args(proc: str, x: _Xdr) -> dict:
-    """The arguments of an NFSv3 call that name or change a file."""
-    args: dict = {}
-    try:
-        if proc in ("LOOKUP", "REMOVE", "RMDIR", "CREATE", "MKDIR", "SYMLINK", "MKNOD", "RENAME"):
-            args["dir"], args["name"] = x.opaque(_FH_MAX), x.string()
-            if proc == "CREATE":
-                if x.u32() in (0, 1):  # UNCHECKED/GUARDED carry sattr3, EXCLUSIVE a verifier
-                    args["sattr"] = _sattr3(x)
-            elif proc in ("MKDIR", "SYMLINK"):
-                args["sattr"] = _sattr3(x)
-                if proc == "SYMLINK":
-                    args["target"] = x.string()
-            elif proc == "RENAME":
-                args["to_dir"], args["to_name"] = x.opaque(_FH_MAX), x.string()
-        elif proc == "LINK":
-            args["fh"] = x.opaque(_FH_MAX)
-            args["to_dir"], args["to_name"] = x.opaque(_FH_MAX), x.string()
-        elif proc == "SETATTR":
-            args["fh"] = x.opaque(_FH_MAX)
-            args["sattr"] = _sattr3(x)
-        elif proc in ("READ", "WRITE"):
-            args["fh"] = x.opaque(_FH_MAX)
-            args["offset"], args["count"] = x.u64(), x.u32()
-        elif proc != "NULL":
-            args["fh"] = x.opaque(_FH_MAX)
-    except (IndexError, ValueError):
-        args["truncated"] = True
-    return args
-
-
-def _nfs3_result(proc: str, x: _Xdr) -> dict:
-    """What an NFS3_OK reply says: the new object's handle and attributes,
-    the attributes after a change, the bytes a READ or WRITE moved."""
-    result: dict = {}
-    try:
-        if proc == "LOOKUP":
-            result["obj"] = x.opaque(_FH_MAX)
-            result["attrs"] = _post_op_attr(x)
-        elif proc in ("CREATE", "MKDIR", "SYMLINK", "MKNOD"):
-            result["obj"] = x.opaque(_FH_MAX) if x.u32() else None
-            result["attrs"] = _post_op_attr(x)
-        elif proc == "SETATTR":
-            result["attrs"] = _wcc_data(x)
-        elif proc == "READ":
-            result["attrs"] = _post_op_attr(x)
-            result["count"] = x.u32()
-        elif proc == "WRITE":
-            result["attrs"] = _wcc_data(x)
-            result["count"] = x.u32()
-    except (IndexError, ValueError):
-        pass
-    return result
-
-
-def _fh_label(fh: bytes) -> str:
-    """A handle with no name seen, as Wireshark hashes it (nfs.fh.hash)."""
-    return f"fh 0x{zlib.crc32(fh):08x}"
-
-
-def _sattr_text(sattr: dict) -> str:
-    parts = []
-    if "mode" in sattr:
-        parts.append(f"mode {sattr['mode'] & 0o7777:04o}")
-    if "uid" in sattr or "gid" in sattr:
-        parts.append(f"owner {sattr.get('uid', '-')}:{sattr.get('gid', '-')}")
-    if "size" in sattr:
-        parts.append(f"size {sattr['size']}")
+def _settings(given: dict[str, Any]) -> str:
+    parts = [f"mode {given['mode'] & 0o7777:04o}"] if "mode" in given else []
+    parts += [f"owner {given.get('uid', '-')}:{given.get('gid', '-')}"] if "uid" in given or "gid" in given else []
+    parts += [f"size {format_bytes_as_mb(given['size'])}"] if "size" in given else []
     return ", ".join(parts)
 
 
-@memoize_analysis
-def analyze_nfs(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> NfsSummary:
-    if TCP is None:
-        return NfsSummary(
-            path, 0, 0, Counter(), Counter(), Counter(), Counter(), Counter(),
-            [], [], [], [], [], [], Counter(), [], Counter(), Counter(), ["Scapy not available"],
-        )
+class _Reader:
+    def __init__(self) -> None:
+        self.clients: dict[tuple[str, str], NfsClient] = {}
+        self.exports: dict[tuple[str, str], NfsExport] = {}
+        self.mounts: list[NfsMount] = []
+        self.files: list[NfsFileOp] = []
+        self.services: dict[tuple, RpcService] = {}
+        self.open: dict[tuple, _Asked] = {}
+        self.names: dict[tuple[str, bytes], str] = {}  # (server, handle) -> path
+        self.handles: dict[tuple[str, str], bytes] = {}
+        self.moving: dict[tuple, NfsFileOp] = {}  # the rows of reads and writes
+        self.refused: dict[tuple[str, str], list[tuple[str, Optional[int], _Origin]]] = defaultdict(list)
+        self.let_in: dict[tuple[str, str], tuple[str, int, Optional[int], _Origin]] = {}  # (file, user refused, user let in, call)
+        self.listings: dict[tuple[str, str, str], list] = {}  # (client, server, what) -> [times, the first]
+        self.outside: dict[tuple[str, str, str], list] = {}
+        self.versions: Counter[str] = Counter()
+        self.procedures: Counter[str] = Counter()
+        self.outcomes: Counter[str] = Counter()
+        self.messages = self.calls = self.unanswered = 0
+        self.first: Optional[float] = None
+        self.last: Optional[float] = None
+        self.full = False
 
-    total_packets = 0
-    nfs_packets = 0
-
-    versions = Counter()
-    procedures = Counter()
-    requests = Counter()
-    responses = Counter()
-    status_codes = Counter()
-
-    conversations: Dict[Tuple[str, str], NfsConversation] = {}
-    servers: Dict[str, NfsServer] = {}
-    clients: Dict[str, NfsClient] = {}
-    sessions: Dict[Tuple[str, str, int], NfsSession] = {}
-    files: List[NfsFileOp] = []
-    artifacts: Set[str] = set()
-    observed_users: Counter[str] = Counter()
-    anomalies: List[NfsAnomaly] = []
-    top_clients = Counter()
-    top_servers = Counter()
-    errors: List[str] = []
-
-    # Calls awaiting their reply: (proc, args, uid, file-op row, version).
-    pending: Dict[Tuple[str, str, int], tuple] = {}
-    # (server, handle) -> path, and back: names learned from LOOKUP/CREATE.
-    fh_names: Dict[Tuple[str, bytes], str] = {}
-    name_fhs: Dict[Tuple[str, str], bytes] = {}
-    rw_rows: Dict[tuple, NfsFileOp] = {}
-    denied: Dict[Tuple[str, str], List[str]] = defaultdict(list)
-    readonly: Counter[Tuple[str, str]] = Counter()
-    anon_calls: Counter[str] = Counter()
-    files_read: Dict[str, set] = defaultdict(set)
-    files_changed: Dict[Tuple[str, str], set] = defaultdict(set)  # (client, action)
-
-    def _get_convo(client: str, server: str) -> NfsConversation:
-        key = (client, server)
-        convo = conversations.get(key)
-        if convo is None:
-            convo = NfsConversation(client_ip=client, server_ip=server)
-            conversations[key] = convo
-        return convo
-
-    def _get_server(ip: str) -> NfsServer:
-        srv = servers.get(ip)
-        if srv is None:
-            srv = NfsServer(ip=ip)
-            servers[ip] = srv
-        return srv
-
-    def _get_client(ip: str) -> NfsClient:
-        cli = clients.get(ip)
-        if cli is None:
-            cli = NfsClient(ip=ip)
-            clients[ip] = cli
-        return cli
-
-    def _path(server: str, dir_fh: Optional[bytes], name: Optional[str]) -> str:
-        base = fh_names.get((server, dir_fh)) if dir_fh else None
-        return f"{base}/{name}" if base and name else (name or "")
-
-    def _fh_name(server: str, fh: Optional[bytes]) -> str:
-        if not fh:
-            return ""
-        return fh_names.get((server, fh)) or _fh_label(fh)
-
-    def _learn(server: str, fh: Optional[bytes], name: str) -> None:
-        if fh and name and len(fh_names) < _MAX_HANDLES:
-            fh_names[(server, fh)] = name
-            name_fhs[(server, name)] = fh
-
-    def _changed(client: str, action: str, key: object) -> None:
-        bucket = files_changed[(client, action)]
-        if len(bucket) < _MAX_DISTINCT:
-            bucket.add(key)
-
-    def _record_op(proc: str, args: dict, client: str, server: str, uid: Optional[int], ts) -> Optional[NfsFileOp]:
-        """The file-timeline row of a call (READ/WRITE fold per file)."""
-        if proc not in _TIMELINE_OPS or args.get("truncated") and not args.get("fh") and not args.get("name"):
-            return None
-        if proc in ("READ", "WRITE"):
-            fh = args.get("fh")
-            if not fh:
-                return None
-            if proc == "READ":
-                if len(files_read[client]) < _MAX_DISTINCT:
-                    files_read[client].add((server, fh))
+    def _row(self, rows: dict, key: Any, kind: type, *start: Any) -> Any:
+        row = rows.get(key)
+        if row is None:
+            row = kind(*start)
+            if len(rows) < MAX_ROWS:
+                rows[key] = row
             else:
-                _changed(client, "WRITE", (server, fh))
-            key = (client, server, uid, proc, fh)
-            row = rw_rows.get(key)
-            if row is None:
-                if len(files) >= _MAX_FILE_OPS:
-                    return None
-                row = NfsFileOp(action=proc, name=_fh_name(server, fh), client_ip=client, server_ip=server,
-                                ts=ts, uid=uid, calls=0)
-                rw_rows[key] = row
-                files.append(row)
-            row.calls += 1
-            row.last_ts = ts
-            if proc == "WRITE":
-                row.bytes += int(args.get("count") or 0)
-            return row
-        sattr = args.get("sattr") or {}
-        target, detail = "", ""
-        if proc == "SETATTR":
-            name = _fh_name(server, args.get("fh"))
-            detail = _sattr_text(sattr)
-            if not detail:
-                return None  # times only: a touch, not worth a row
-        elif proc == "LINK":
-            name = _fh_name(server, args.get("fh"))
-            target = _path(server, args.get("to_dir"), args.get("to_name"))
-        else:
-            name = _path(server, args.get("dir"), args.get("name"))
-            if proc == "RENAME":
-                target = _path(server, args.get("to_dir"), args.get("to_name"))
-            elif proc == "SYMLINK":
-                target = str(args.get("target") or "")
-            elif "mode" in sattr:
-                detail = f"mode {sattr['mode'] & 0o7777:04o}"
-        if proc in ("CREATE", "REMOVE", "RENAME", "SETATTR", "MKNOD", "SYMLINK", "LINK"):
-            _changed(client, proc, (server, name))
-        if len(files) >= _MAX_FILE_OPS:
-            return None
-        row = NfsFileOp(action=proc, name=name or "?", client_ip=client, server_ip=server, ts=ts, uid=uid,
-                        target=target, detail=detail, mode=sattr.get("mode"))
-        files.append(row)
+                self.full = True
         return row
 
-    def _call(rpc: bytes, xid: int, client: str, server: str, ts, cli: NfsClient, srv: NfsServer,
-              convo: NfsConversation) -> None:
-        if len(rpc) < 40:
-            return
-        rpcvers, prog, vers, proc = struct.unpack(">4I", rpc[8:24])
-        if prog != NFS_PROGRAM or rpcvers != 2:
-            return
-        if vers == 3:
-            proc_name = NFS_V3_PROC.get(proc, f"PROC_{proc}")
-        elif vers == 4:
-            proc_name = NFS_V4_PROC.get(proc, f"PROC_{proc}")
+    def _keep(self, rows: list, row: Any) -> Any:
+        if len(rows) < MAX_ROWS:
+            rows.append(row)
         else:
-            proc_name = f"PROC_{proc}"
-        label = f"NFSv{vers}"
-        counter_inc(versions, label)
-        set_add_cap(cli.versions, label)
-        set_add_cap(srv.versions, label)
-        counter_inc(procedures, proc_name)
-        counter_inc(requests, proc_name)
-        convo.requests += 1
-        counter_inc(convo.procedures, proc_name)
+            self.full = True
+        return row
 
-        cred_flavor, cred_len = struct.unpack(">2I", rpc[24:32])
-        cred_blob = rpc[32 : 32 + cred_len] if 32 + cred_len <= len(rpc) else b""
-        uid: Optional[int] = None
-        if cred_flavor == AUTH_UNIX:
-            machine, uid, gid = _parse_auth_unix(cred_blob)
-            if machine:
-                set_add_cap(cli.usernames, machine)
-                counter_inc(observed_users, machine)
-            if uid is not None:
-                set_add_cap(cli.uids, uid)
-            if gid is not None:
-                set_add_cap(cli.gids, gid)
-        elif cred_flavor == AUTH_NULL and proc_name != "NULL":
-            anon_calls[client] += 1
-
-        sessions[(client, server, xid)] = NfsSession(
-            client_ip=client, server_ip=server, xid=xid, start_ts=ts, end_ts=None,
-            procedure=proc_name, status=None,
-        )
-
-        args: dict = {}
-        row: Optional[NfsFileOp] = None
-        pos = 32 + _rpc_align(cred_len)
-        if vers == 3 and pos + 8 <= len(rpc):
-            verf_len = int.from_bytes(rpc[pos + 4 : pos + 8], "big")
-            args = _nfs3_args(proc_name, _Xdr(rpc, pos + 8 + _rpc_align(verf_len)))
-            row = _record_op(proc_name, args, client, server, uid, ts)
-            if row is not None:
-                for text in (row.name, row.target):
-                    if text and not text.startswith("fh 0x"):
-                        set_add_cap(artifacts, text)
-        if len(pending) < _MAX_PENDING:
-            pending[(client, server, xid)] = (proc_name, args, uid, row, vers)
-
-    def _reply(rpc: bytes, xid: int, client: str, server: str, ts, convo: NfsConversation, tcp: bool) -> None:
-        if len(rpc) < 12:
+    def message(self, data: bytes, src: str, dst: str, sport: int, dport: int, origin: _Origin) -> None:
+        said = wire.read(data)
+        if said is None:
             return
-        key = (client, server, xid)
-        call = pending.pop(key, None)
-        if call is None and tcp:
-            return  # a segment continuing an earlier record, read as a reply
-        proc = call[0] if call else None
-        reply_stat = int.from_bytes(rpc[8:12], "big")
-        status_text: Optional[str] = None
-        result: dict = {}
-        if reply_stat == RPC_MSG_ACCEPTED and len(rpc) >= 24:
-            verifier_len = int.from_bytes(rpc[16:20], "big")
-            offset = 20 + _rpc_align(verifier_len)
-            if verifier_len <= 400 and offset + 4 <= len(rpc):
-                accept_stat = int.from_bytes(rpc[offset : offset + 4], "big")
-                if accept_stat == RPC_SUCCESS:
-                    if proc == "NULL":
-                        status_text = "OK"  # NULL returns nothing
-                    elif offset + 8 <= len(rpc):
-                        nfs_status = int.from_bytes(rpc[offset + 4 : offset + 8], "big")
-                        status_text = NFS_STATUS.get(nfs_status, f"NFS_STATUS_{nfs_status}")
-                        if nfs_status == 0 and call is not None and call[4] == 3:
-                            result = _nfs3_result(str(proc), _Xdr(rpc, offset + 8))
-                    else:
-                        status_text = "NFS_STATUS_TRUNCATED"
-                else:
-                    status_text = f"RPC_ACCEPT_{RPC_ACCEPT_STATUS.get(accept_stat, f'UNKNOWN_{accept_stat}')}"
-        elif reply_stat == RPC_MSG_DENIED and len(rpc) >= 16:
-            # AUTH_ERROR: the server refused the credential itself.
-            status_text = "RPC_AUTH_ERROR" if int.from_bytes(rpc[12:16], "big") == 1 else "RPC_MISMATCH"
-        if status_text is None:
+        if isinstance(said, wire.RpcReply):
+            asked = self.open.pop((dst, dport, src, sport, said.xid), None)
+            if asked is not None:
+                self._count(origin)
+                self._answered(asked, said, origin)
             return
-        counter_inc(status_codes, status_text)
-        counter_inc(responses, proc or "REPLY")
-        convo.responses += 1
-        counter_inc(convo.statuses, status_text)
-        sess = sessions.get(key)
-        if sess:
-            sess.end_ts = ts
-            sess.status = status_text
-        if call is None:
-            if status_text in _DENIALS:
-                denied[(client, server)].append("call")
+        if said.program not in wire.PROGRAMS:
             return
+        self._count(origin)
+        self.calls += 1
+        key = (src, sport, dst, dport, said.xid)
+        if key in self.open:  # sent again
+            return
+        asked = _Asked(said, src, dst, origin)
+        try:
+            self._asked(asked)
+        except (IndexError, ValueError):
+            pass  # cut short
+        if len(self.open) >= _WAITING:
+            self._silent(self.open.pop(next(iter(self.open))))
+        self.open[key] = asked
 
-        proc_name, args, _uid, row, _vers = call
-        if row is not None:
-            if row.action in ("READ", "WRITE"):
-                if status_text != "OK" or not row.result:
-                    row.result = status_text
-                if row.action == "READ":
-                    row.bytes += int(result.get("count") or 0)
+    def _count(self, origin: _Origin) -> None:
+        self.messages += 1
+        if origin.ts is not None:
+            self.first = origin.ts if self.first is None else min(self.first, origin.ts)
+            self.last = origin.ts if self.last is None else max(self.last, origin.ts)
+
+    def _asked(self, asked: _Asked) -> None:
+        call = asked.call
+        name = call.name
+        if call.program == wire.NFS:
+            self.versions[f"NFSv{call.version}"] += 1
+            self.procedures[name] += 1
+        if call.program in (wire.NFS, wire.MOUNT):
+            client = self._row(self.clients, asked.pair, NfsClient, *asked.pair)
+            client.call_count += 1
+            client.versions[f"v{call.version}" if call.program == wire.NFS else "mount"] += 1
+            if call.machine:
+                client.machines[call.machine[:80]] += 1
+            if call.user is not None and len(client.users) < 1_000:
+                client.users.add(call.user)
+                client.groups.add(call.group or 0)
+            _seen(client, asked.origin.ts)
+        if call.sealed:
+            return
+        if call.program == wire.PORTMAP and name == "GETPORT":
+            program, version, protocol = wire.asked_service(call)
+            asked.about = self._service(asked, program, version, protocol)
+            asked.about.asked_count += 1
+        elif call.program == wire.MOUNT and name in ("MNT", "UMNT"):
+            what = "mount" if name == "MNT" else "unmount"
+            asked.about = self._keep(self.mounts, NfsMount(
+                asked.origin.ts, asked.origin.packet, asked.client, call.machine, asked.server, call.body.string(), what))
+        elif call.program == wire.NFS and call.version == 3:
+            asked.about = wire.arguments3(name, call.body)
+        elif call.program == wire.NFS and name == "COMPOUND":
+            asked.about = wire.arguments4(call.body)
+            self.procedures.update(f"v4 {operation}" for operation, _about in asked.about)
+
+    def _service(self, asked: _Asked, program: int, version: int, protocol: str) -> RpcService:
+        service = f"{wire.PROGRAMS.get(program, f'program {program}')} v{version}"
+        row = self._row(self.services, (*asked.pair, service, protocol), RpcService, *asked.pair, service, protocol)
+        _seen(row, asked.origin.ts)
+        return row
+
+    def _answered(self, asked: _Asked, said: wire.RpcReply, origin: _Origin) -> None:
+        call, name = asked.call, asked.call.name
+        about_files = call.program in (wire.NFS, wire.MOUNT)
+        if (about_files or call.program == wire.PORTMAP) and is_outside(*asked.pair) and not is_outside(asked.server, asked.client):
+            self.outside.setdefault(("NFS" if about_files else "Port mapper", *asked.pair), [0, asked.origin])[0] += 1
+        client = self.clients.get(asked.pair) if about_files else None
+        if client is not None:
+            _seen(client, origin.ts)
+        if said.refusal:
+            self._refusal(asked, client, said.refusal, name)
+            return
+        if call.sealed or name == "NULL":
+            return
+        try:
+            if call.program == wire.PORTMAP:
+                self._mapped(asked, said)
+            elif call.program == wire.MOUNT:
+                self._mounted(asked, said, client)
+            elif call.program == wire.NFS and call.version == 3:
+                self._answered3(asked, said, client)
+            elif call.program == wire.NFS and call.version == 4:
+                self._answered4(asked, said, client)
+        except (IndexError, ValueError):
+            pass  # cut short
+
+    def _refusal(self, asked: _Asked, client: Optional[NfsClient], reason: str, what: str) -> None:
+        """A call that the server did not take, or an operation that it refused."""
+        self.outcomes[reason] += 1
+        if client is not None and reason in wire.DENIED:
+            client.refused_count += 1
+            tried = self.refused[asked.pair]
+            if len(tried) < MAX_ROWS:
+                tried.append((what, asked.call.user, asked.origin))
+
+    # --- the port mapper and the mount service
+
+    def _mapped(self, asked: _Asked, said: wire.RpcReply) -> None:
+        if asked.call.name == "GETPORT" and asked.about is not None:
+            asked.about.answer_count += 1
+            asked.about.port = wire.told_port(asked.call.version, said.body) or asked.about.port
+        elif asked.call.name == "DUMP":
+            self._listed(asked, "services")
+            for program, version, protocol, port in wire.told_services(asked.call.version, said.body):
+                row = self._service(asked, program, version, protocol)
+                row.answer_count += 1
+                row.port = port
+
+    def _listed(self, asked: _Asked, what: str) -> None:
+        self.listings.setdefault((*asked.pair, what), [0, asked.origin])[0] += 1
+
+    def _mounted(self, asked: _Asked, said: wire.RpcReply, client: Optional[NfsClient]) -> None:
+        name, row = asked.call.name, asked.about
+        if name == "UMNT" and row is not None:
+            row.outcome = "done"
+        elif name == "MNT" and row is not None:
+            reason = wire.status_text(said.body.u32())
+            row.outcome = f"refused: {reason}" if reason else "done"
+            if reason:
+                self._refusal(asked, client, reason, f"mount {row.path}")
+                return
+            handle = said.body.opaque(128) if asked.call.version == 3 else said.body.data[said.body.at : said.body.at + 32]
+            self._learn(asked.server, handle, row.path)
+        elif name == "EXPORT":
+            self._listed(asked, "exports")
+            for path, groups in wire.told_exports(said.body):
+                open_to = some(groups, 8) if groups else "everybody"
+                self._row(self.exports, (asked.server, path), NfsExport, asked.server, path, open_to).listed_count += 1
+
+    # --- files
+
+    def _learn(self, server: str, handle: Optional[bytes], name: str) -> None:
+        if handle and name and len(self.names) < _HANDLES:
+            self.names[(server, handle)] = name
+            self.handles[(server, name)] = handle
+
+    def _named(self, server: str, handle: Optional[bytes]) -> str:
+        """The path of a handle; one that no call produced goes by its hash, as in Wireshark."""
+        return self.names.get((server, handle)) or f"file {zlib.crc32(handle):08x}" if handle else ""
+
+    def _below(self, server: str, handle: Optional[bytes], name: str) -> str:
+        base = self.names.get((server, handle)) if handle else None
+        return f"{base.rstrip('/')}/{name}" if base else name
+
+    def _moved(self, server: str, old: str, new: str) -> None:
+        handle = self.handles.pop((server, old), None)
+        if handle is not None:
+            self._learn(server, handle, new)
+
+    def _tell(self, asked: _Asked, operation: str, name: str, outcome: str, *, target: str = "", given: Optional[dict] = None,
+              owner: object = "", size: int = 0, handle: Optional[bytes] = None) -> Optional[NfsFileOp]:
+        action, given, user, origin = _WORDS[operation], given or {}, asked.call.user, asked.origin
+        if action in ("read", "write"):
+            key = (*asked.pair, user, action, handle or name)
+            row = self.moving.get(key)
+            if row is None:
+                row = self.moving[key] = self._keep(self.files, NfsFileOp(action, name, *asked.pair, user, origin.ts, origin.packet, call_count=0))
+            row.call_count += 1
+            row.bytes += size
+            if outcome != "done" or row.outcome == _SILENT:
+                row.outcome = outcome
+        else:
+            detail = _settings(given)
+            if action == "change" and not detail:
+                return None  # the times only
+            row = self._keep(self.files, NfsFileOp(action, name or "?", *asked.pair, user, origin.ts, origin.packet, target, detail, outcome,
+                                                   mode=given.get("mode")))
+        row.owner = str(owner).partition("@")[0] or row.owner
+        return row
+
+    def _verdict(self, asked: _Asked, client: Optional[NfsClient], status: int, what: str) -> str:
+        reason, user = wire.status_text(status), asked.call.user
+        if reason in wire.DENIED:
+            self._refusal(asked, client, reason, what)
+            return f"refused: {reason}"
+        self.outcomes[reason or "done"] += 1
+        if reason:
+            return f"failed: {reason}"
+        if user is not None and asked.pair not in self.let_in:
+            for tried, refused, _origin in reversed(self.refused.get(asked.pair, [])[-50:]):
+                if tried == what and refused not in (None, user):
+                    self.let_in[asked.pair] = (what, user, refused, asked.origin)
+                    break
+        return "done"
+
+    def _answered3(self, asked: _Asked, said: wire.RpcReply, client: Optional[NfsClient]) -> None:
+        name, about, server = asked.call.name, asked.about or {}, asked.server
+        status = said.body.u32()
+        told = {} if status else wire.result3(name, said.body)
+        file, target = self._about3(asked)
+        outcome = self._verdict(asked, client, status, file)
+        self._learn(server, told.get("handle"), file)
+        if name in _WORDS:
+            size = 0 if status else told.get("size", about.get("size", 0) if name == "WRITE" else 0)
+            self._tell(asked, name, file, outcome, target=target, given=about.get("set"), owner=told.get("is", {}).get("uid", ""), size=size,
+                       handle=about.get("at"))
+        if name == "RENAME" and not status:
+            self._moved(server, file, target)
+
+    def _about3(self, asked: _Asked) -> tuple[str, str]:
+        """(the file, its new name or what it points to) of a call of version 3"""
+        about, server = asked.about, asked.server
+        file = self._below(server, about.get("at"), about["name"]) if "name" in about else self._named(server, about.get("at"))
+        return file, self._below(server, about.get("to"), about["new"]) if "new" in about else about.get("target", "")
+
+    def _answered4(self, asked: _Asked, said: wire.RpcReply, client: Optional[NfsClient]) -> None:
+        """The operations of a call work on a current file, one after the other,
+        and on a second one that was put aside."""
+        server, results = asked.server, wire.result4(said.body)[1]
+        here, aside, handle = "", "", None
+        latest: Optional[NfsFileOp] = None
+        for (operation, about), (_name, status, told) in zip(asked.about or (), results):
+            if operation in ("PUTROOTFH", "PUTPUBFH"):
+                here, handle = "/", None
+            elif operation == "PUTFH":
+                here, handle = self._named(server, about.get("at")), about.get("at")
+            elif operation == "SAVEFH":
+                aside = here
+            elif operation == "RESTOREFH":
+                here, handle = aside, None
+            elif operation == "GETFH":
+                handle = told.get("handle")
+                self._learn(server, handle, here)
+            elif operation == "GETATTR":
+                if latest is not None:
+                    latest.owner = str(told.get("is", {}).get("uid", latest.owner)).partition("@")[0]
+            elif operation in ("LOOKUP", "OPEN", "CREATE", "REMOVE", "RENAME", "LINK", "SETATTR", "READ", "WRITE"):
+                below = here.rstrip("/")
+                file = f"{aside.rstrip('/')}/{about['name']}" if operation == "RENAME" else f"{below}/{about['name']}" if "name" in about else here
+                file, target = (aside if operation == "LINK" else file), f"{below}/{about['new']}" if "new" in about else about.get("target", "")
+                outcome = self._verdict(asked, client, status, file)
+                word = operation
+                if operation == "CREATE":
+                    word = {2: "MKDIR", 5: "SYMLINK"}.get(about.get("kind", 0), "MKNOD")
+                elif operation == "OPEN":
+                    word = "CREATE" if about.get("creates") else "" if not status else "WRITE" if about.get("access", 1) & 2 else "READ"
+                if word in _WORDS:
+                    latest = self._tell(asked, word, file, outcome, target=target, given=about.get("set"), size=told.get("size", 0),
+                                        handle=handle if operation in ("READ", "WRITE") else None)
+                if operation == "RENAME" and not status:
+                    self._moved(server, file, target)
+                if operation in ("LOOKUP", "OPEN", "CREATE") and not status:
+                    here, handle = file, None
+
+    # --- the end
+
+    def _silent(self, asked: _Asked) -> None:
+        self.unanswered += 1
+        client = self.clients.get(asked.pair) if asked.call.program in (wire.NFS, wire.MOUNT) else None
+        if client is not None:
+            client.unanswered_count += 1
+        name, about = asked.call.name, asked.about
+        if asked.call.program == wire.NFS and asked.call.version == 3 and about and name in _WORDS:
+            file, target = self._about3(asked)
+            self._tell(asked, name, file, _SILENT, target=target, given=about.get("set"), size=about.get("size", 0) if name == "WRITE" else 0,
+                       handle=about.get("at"))
+
+    def finish(self) -> list[dict[str, object]]:
+        for asked in list(self.open.values()):
+            self._silent(asked)
+        self.files.sort(key=lambda row: (row.ts or 0, row.packet))
+        return [*self._planted(), *self._denied(), *self._many(), *self._given_away(), *self._looked_for()]
+
+    def _planted(self) -> Iterable[dict[str, object]]:
+        """A file that runs as root for everybody: copied to the export by root
+        and marked so. It works where the server keeps root's files root's."""
+        planted: dict[tuple[str, str], list[NfsFileOp]] = defaultdict(list)
+        trusting: dict[tuple[str, str], list[NfsFileOp]] = defaultdict(list)
+        for row in self.files:
+            if row.outcome != "done":
+                continue
+            if (row.mode or 0) & 0o6000 and (row.owner in _ROOT or not row.owner and row.user == 0):
+                planted[(row.client, row.server)].append(row)
+            elif row.action in _MADE and row.user == 0 and row.owner in _ROOT:
+                trusting[(row.client, row.server)].append(row)
+        for pair, rows in planted.items():
+            proven = any(row.owner for row in rows)
+            names = some([f"{row.name} ({(row.mode or 0) & 0o7777:04o})" for row in rows], 3)
+            said = "which the server keeps as root's: whoever runs it is root" if proven else "by root of the client; no answer says whose it is"
+            yield _finding("high" if proven else "warning", "Setuid root file planted over NFS", f"{names}, {said}", *pair, rows[0], "T1548.001")
+        for pair, rows in trusting.items():
+            if pair not in planted:
+                yield _finding("low", "NFS export trusts root of its clients",
+                               f"{plural(len(rows), 'file')} made by root of {pair[0]} stayed root's, {rows[0].name} for one: "
+                               "root of any client is root there", *pair, rows[0])
+
+    def _denied(self) -> Iterable[dict[str, object]]:
+        for pair, tried in self.refused.items():
+            names = list(dict.fromkeys(what for what, _user, _origin in tried))
+            many = len(names) >= _REFUSALS
+            yield _finding("warning" if many else "low", "Many files refused over NFS" if many else "Access refused over NFS",
+                           f"{pair[1]} refused {plural(len(tried), 'call')}: {some(names, 3)}", *pair, tried[0][2], "T1083" if many else "")
+        for pair, (what, user, refused, origin) in self.let_in.items():
+            text = f"{what}: refused to user {refused}, then given to user {user} of the same client, which makes up its users itself"
+            yield _finding("warning", "Refused NFS file given to another user", text, *pair, origin)
+
+    def _many(self) -> Iterable[dict[str, object]]:
+        done: dict[tuple[str, str], dict[str, list[NfsFileOp]]] = defaultdict(lambda: defaultdict(list))
+        for row in self.files:
+            if row.outcome == "done":
+                done[(row.client, row.server)][row.action].append(row)
+        for pair, rows in done.items():
+            read, written, renamed, deleted = (rows.get(action, []) for action in ("read", "write", "rename", "delete"))
+            text = f"{len(written):,} written, {len(renamed):,} renamed, {len(deleted):,} deleted"
+            if len(renamed) >= _MANY // 2 or len(written) >= _MANY and len(deleted) >= _MANY // 2:
+                yield _finding("high", "Many files rewritten over NFS", f"{text}, as when files are encrypted", *pair, (renamed or written)[0],
+                               "T1486")
+            elif len(written) + len(renamed) + len(deleted) >= _MANY:
+                yield _finding("warning", "Many files changed over NFS", text, *pair, (written + renamed + deleted)[0])
+            if len(read) >= _MANY:
+                size = format_bytes_as_mb(sum(row.bytes for row in read))
+                yield _finding("warning", "Many files read over NFS", f"{plural(len(read), 'file')}, {size}", *pair, read[0], "T1039")
+
+    def _given_away(self) -> Iterable[dict[str, object]]:
+        for (client, server, what), (count, origin) in self.listings.items():
+            if what == "exports":
+                times = f" {count:,} times" if count > 1 else ""
+                yield _finding("low", "NFS exports listed", f"{server} named its exports{times}", client, server, origin, "T1135")
             else:
-                row.result = status_text
-            attrs = result.get("attrs")
-            if attrs:
-                row.owner_uid = attrs.get("uid")
-        if status_text == "OK":
-            if proc_name in _NAMING_OPS and result.get("obj"):
-                _learn(server, result["obj"], _path(server, args.get("dir"), args.get("name")))
-            elif proc_name == "RENAME":
-                old = _path(server, args.get("dir"), args.get("name"))
-                new = _path(server, args.get("to_dir"), args.get("to_name"))
-                handle = name_fhs.pop((server, old), None)
-                if handle is not None:
-                    _learn(server, handle, new)
-        elif status_text in _DENIALS:
-            what = row.name if row is not None else (
-                _path(server, args.get("dir"), args.get("name")) or _fh_name(server, args.get("fh")))
-            entries = denied[(client, server)]
-            if len(entries) < 1000:
-                entries.append(f"{proc_name} {what}".strip())
-        elif status_text == "ROFS":
-            readonly[(client, server)] += 1
+                yield _finding("low", "RPC services of a host listed", f"the port mapper of {server} named all its services", client, server, origin)
+        for server in dict.fromkeys(row.server for row in self.exports.values()):
+            paths = [row.path for row in self.exports.values() if row.server == server and row.open_to == "everybody"]
+            if paths:
+                yield _finding("low", "NFS export open to every host", f"{some(paths, 3)}, by the server's own list", "", server, _Origin(0, None))
+        for (program, client, server), (count, origin) in self.outside.items():
+            yield _finding("warning", f"{program} answers the internet", f"{server} answered {plural(count, 'call')} of {client}", client, server,
+                           origin)
+
+    def _looked_for(self) -> Iterable[dict[str, object]]:
+        wanted: dict[tuple[str, str], list[RpcService]] = defaultdict(list)
+        for service in self.services.values():
+            if service.asked_count:
+                wanted[(service.client, service.service)].append(service)
+        for (client, name), rows in wanted.items():
+            hosts, having = {row.server for row in rows}, {row.server for row in rows if row.port}
+            if len(hosts) < _LOOKED_FOR:
+                continue
+            first = min((row.first_seen for row in rows if row.first_seen is not None), default=None)
+            text = f"{name} asked of {plural(len(hosts), 'port mapper')}, " + (f"{len(having):,} have it" if having else "none is seen to have it")
+            yield {**_finding("warning", "RPC service looked for on many hosts", text, client, "", _Origin(0, first), "T1046"),
+                   "top_destinations": [(row.server, row.asked_count) for row in sorted(rows, key=lambda row: not row.port)[:10]]}
+
+
+def _finding(severity: str, title: str, details: str, src: str, dst: str, origin: Any, attack: str = "") -> dict[str, object]:
+    out: dict[str, object] = {"severity": severity, "summary": title, "details": details, "src": src, "dst": dst, "ts": origin.ts}
+    if origin.packet:
+        out["packet"] = origin.packet
+    if attack:
+        out["attack"] = attack
+    return out
+
+
+@memoize_analysis
+def analyze_nfs(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> NfsSummary:
+    """The calls of ONC RPC that have to do with NFS, on any port."""
+    read = _Reader()
+    streams = Directions(lambda: Messages(wire.record_size))
+    known: set[tuple[bool, int, int]] = set()  # the ports of what carried a call, both ways
+    total = 0
+    errors: list[str] = []
+
+    def told(pieces: Iterable[Piece]) -> None:
+        for piece in pieces:
+            if piece.whole and piece.data:
+                read.message(wire.record_body(piece.data), *piece.key, piece.origin)
 
     try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            total_packets += 1
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            total += 1
             if type(pkt) is LitePacket:
-                # Only NFS-port traffic is looked at; the ports come from the
-                # record's only TCP/UDP header, the rest is never dissected.
-                l4 = pkt.lite_l4()
+                l4 = pkt.lite_ports()
                 if l4 is None:
                     continue
-                if l4 is not UNSUPPORTED and l4[1] != NFS_PORT and l4[2] != NFS_PORT:
+                at = 4 if l4 is not UNSUPPORTED and l4[0] else 0  # behind the mark of a record
+                if l4 is not UNSUPPORTED and (bool(l4[0]), l4[1], l4[2]) not in known and not wire.is_call(pkt.original, l4[7] + at):
                     continue
-                pkt = pkt.materialize()
-            if TCP in pkt or UDP in pkt:
-                tcp = TCP in pkt
-                layer = pkt[TCP] if tcp else pkt[UDP]
-                sport = getattr(layer, "sport", None)
-                dport = getattr(layer, "dport", None)
-                if sport != NFS_PORT and dport != NFS_PORT:
+            found = transport_of(pkt)
+            if found is None:
+                continue
+            is_tcp, src, dst, sport, dport, seq, flags, data, lost = found
+            is_tcp = bool(is_tcp)
+            if (is_tcp, sport, dport) not in known:
+                if not wire.is_call(data, 4 if is_tcp else 0):
                     continue
-                payload = b""
-                if Raw in pkt:
-                    payload = bytes(pkt[Raw])
-                else:
-                    try:
-                        payload = bytes(layer.payload)
-                    except Exception:
-                        payload = b""
-                if not payload:
-                    continue
-
-                nfs_packets += 1
-                ts = safe_float(getattr(pkt, "time", None))
-                src, dst = _get_ip_pair(pkt)
-                is_request = dport == NFS_PORT
-                client = src if is_request else dst
-                server = dst if is_request else src
-                length = len(payload)
-
-                counter_inc(top_clients, client)
-                counter_inc(top_servers, server)
-
-                cli = _get_client(client)
-                srv = _get_server(server)
-                cli.packets += 1
-                cli.bytes += length
-                srv.packets += 1
-                srv.bytes += length
-                _update_time(cli, ts)
-                _update_time(srv, ts)
-
-                convo = _get_convo(client, server)
-                convo.packets += 1
-                convo.bytes += length
-                _update_time(convo, ts)
-
-                for rpc in (_rpc_records(payload) if tcp else [payload]):
-                    if len(rpc) < 8:
-                        continue
-                    xid, msg_type = struct.unpack(">2I", rpc[:8])
-                    if msg_type == RPC_CALL:
-                        _call(rpc, xid, client, server, ts, cli, srv, convo)
-                    elif msg_type == RPC_REPLY:
-                        _reply(rpc, xid, client, server, ts, convo, tcp)
-    except Exception as e:
-        errors.append(str(e))
-
-    # A setuid or setgid file the server left owned by root: the
-    # no_root_squash escalation (copy a shell to the export as root, chmod
-    # +s, run it on any host that mounts it). Without the reply's attributes
-    # only the caller's uid 0 says so: MEDIUM.
-    planted: Dict[Tuple[str, str], List[NfsFileOp]] = defaultdict(list)
-    for op in files:
-        if (op.action in ("SETATTR", "CREATE", "MKDIR") and op.result == "OK" and op.mode is not None
-                and op.mode & 0o6000 and (op.owner_uid == 0 or (op.owner_uid is None and op.uid == 0))):
-            planted[(op.client_ip, op.server_ip)].append(op)
-    for (client, server), ops in planted.items():
-        confirmed = any(op.owner_uid == 0 for op in ops)
-        names = ", ".join(f"{op.name} ({op.mode & 0o7777:04o})" for op in ops[:3]) + (  # type: ignore[operator]
-            f" +{len(ops) - 3}" if len(ops) > 3 else "")
-        anomalies.append(NfsAnomaly(
-            "HIGH" if confirmed else "MEDIUM",
-            "Setuid root file planted over NFS" if confirmed else "Setuid bit set over NFS by a root client",
-            names + ("; the server kept root as owner (no_root_squash)" if confirmed
-                     else "; the reply did not say who owns it"),
-            total_packets, client, server, mitre="T1548.001",
-        ))
-
-    # Root on the client stays root on the export: a file created as uid 0
-    # came back owned by uid 0 (a squashing server makes it nobody's).
-    honored = sorted({(op.client_ip, op.server_ip) for op in files
-                      if op.action in ("CREATE", "MKDIR", "SYMLINK", "MKNOD") and op.uid == 0
-                      and op.owner_uid == 0 and op.result == "OK"} - set(planted))
-    for client, server in honored:
-        anomalies.append(NfsAnomaly(
-            "LOW", "NFS export honors client root (no_root_squash)",
-            f"{client} created files as uid 0 and they stayed root's: root on any client is root on {server}'s export.",
-            total_packets, client, server,
-        ))
-
-    for (client, server), entries in denied.items():
-        probing = len(entries) >= _DENIAL_PROBE
-        top = Counter(entries).most_common(3)
-        anomalies.append(NfsAnomaly(
-            "MEDIUM" if probing else "INFO", "NFS Access Denied",
-            f"{server} refused {len(entries)} call(s) from {client}"
-            + (" (trying files or UIDs?)" if probing else "") + ": "
-            + ", ".join(text + (f" ×{n}" if n > 1 else "") for text, n in top),
-            total_packets, client, server, mitre="T1083" if probing else "",
-        ))
-    for (client, server), n in readonly.items():
-        anomalies.append(NfsAnomaly(
-            "INFO", "NFS Read-only", f"{server} refused {n} write(s) from {client}: the export is read-only.",
-            total_packets, client, server,
-        ))
-    for client, n in anon_calls.items():
-        anomalies.append(NfsAnomaly(
-            "INFO", "Anonymous (AUTH_NULL) NFS calls", f"{n} call(s) from {client} carried no credentials.",
-            total_packets, client, "",
-        ))
-
-    # Mass reads are a harvest, a backup or a build; mass renames, or writes
-    # with removals, are how ransomware leaves a share.
-    for client, handles in files_read.items():
-        if len(handles) >= _BULK_FILES:
-            anomalies.append(NfsAnomaly(
-                "MEDIUM", "NFS Bulk File Access",
-                f"{client} read {len(handles)} distinct files: data harvesting, a backup or a build?",
-                total_packets, client, "", mitre="T1039",
-            ))
-    by_client: Dict[str, Counter] = defaultdict(Counter)
-    for (client, action), keys in files_changed.items():
-        by_client[client][action] = len(keys)
-    for client, counts in by_client.items():
-        renamed, written, removed = counts.get("RENAME", 0), counts.get("WRITE", 0), counts.get("REMOVE", 0)
-        changed = sum(counts.values())
-        if renamed >= _BULK_FILES // 2 or (written >= _BULK_FILES and removed >= _BULK_FILES // 2):
-            anomalies.append(NfsAnomaly(
-                "HIGH", "NFS Bulk File Modification",
-                f"{client} wrote {written}, renamed {renamed} and removed {removed} distinct files: "
-                "the encrypt-and-rename or copy-and-delete pattern of ransomware.",
-                total_packets, client, "", mitre="T1486",
-            ))
-        elif changed >= _BULK_FILES:
-            anomalies.append(NfsAnomaly(
-                "MEDIUM", "NFS Bulk File Modification",
-                f"{client} changed {changed} distinct files ({', '.join(f'{a} {n}' for a, n in counts.most_common())}): "
-                "a build, a sync or tampering?",
-                total_packets, client, "",
-            ))
-
+                known |= {(is_tcp, sport, dport), (is_tcp, dport, sport)}
+            origin = _Origin(frame_number(pkt, total), time_of(pkt))
+            if not is_tcp:
+                read.message(data, src, dst, sport, dport, origin)
+                continue
+            key = (src, dst, sport, dport)
+            if flags & 0x02:
+                told(streams.renews(key, seq) or [])
+                continue
+            ack = tcp_ack_of(pkt) if streams.waiting else None
+            if ack is not None:
+                told(streams.acknowledged((dst, src, dport, sport), ack))
+            if data:
+                told(streams.feed(key, seq, data, lost, origin))
+            if flags & 0x05:
+                told(streams.restart(key))
+        told(streams.finish())
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        errors.append(f"{type(exc).__name__}: {exc}")
+    detections = read.finish()
+    if read.full:
+        errors.append(f"More than {MAX_ROWS:,} files, mounts or services: only the first are listed (PCAPPER_MAX_NFS_ROWS).")
     return NfsSummary(
-        path=path,
-        total_packets=total_packets,
-        nfs_packets=nfs_packets,
-        versions=versions,
-        procedures=procedures,
-        requests=requests,
-        responses=responses,
-        status_codes=status_codes,
-        conversations=list(conversations.values()),
-        servers=list(servers.values()),
-        clients=list(clients.values()),
-        sessions=list(sessions.values()),
-        files=files,
-        artifacts=sorted(artifacts),
-        observed_users=observed_users,
-        anomalies=anomalies,
-        top_clients=top_clients,
-        top_servers=top_servers,
-        errors=errors,
+        path=path, total_packets=total, message_count=read.messages, call_count=read.calls, unanswered_count=read.unanswered, versions=read.versions,
+        procedures=read.procedures, outcomes=read.outcomes, exports=list(read.exports.values()), mounts=read.mounts, files=read.files,
+        clients=sorted(read.clients.values(), key=lambda row: (-row.call_count, row.client, row.server)), services=list(read.services.values()),
+        detections=detections, errors=errors, first_seen=read.first, last_seen=read.last,
+        duration_seconds=read.last - read.first if read.first is not None and read.last is not None else None,
     )

@@ -98,7 +98,7 @@ class TestDetection:
         assert detections[0].clean == detections[0].total == len(MAPNA_S7)
         s7 = analyze_s7(capture, show_status=False)
         assert s7.protocol_packets == len(MAPNA_S7)
-        assert any("SetupCommunication" in str(cmd) for cmd in s7.commands)
+        assert "Setup communication" in s7.commands
 
     def test_ratio_rule_rejects_a_few_lucky_frames(self, tmp_path) -> None:
         capture = tmp_path / "mixed.pcap"

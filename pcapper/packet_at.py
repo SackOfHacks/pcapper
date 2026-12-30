@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .lite import LitePacket
 from .pcap_cache import PcapMeta, iter_packets
 from .utils import memoize_analysis
 
@@ -25,10 +26,13 @@ def analyze_packet_at(
     if index <= 0:
         return None
     if packets is not None:
-        return packets[index - 1] if index <= len(packets) else None
-    for position, pkt in enumerate(
-        iter_packets(path, packets=packets, meta=meta, show_status=show_status), start=1
-    ):
+        return whole(packets[index - 1]) if index <= len(packets) else None
+    for position, pkt in enumerate(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True), start=1):
         if position == index:
-            return pkt
+            return whole(pkt)
     return None
+
+
+def whole(pkt: object) -> object:
+    """The packet as scapy dissects it."""
+    return pkt.materialize() if type(pkt) is LitePacket else pkt

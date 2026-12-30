@@ -12,7 +12,6 @@ import io
 import os
 import shutil
 import sys
-from array import array
 from pathlib import Path
 
 import pytest
@@ -21,7 +20,7 @@ pytest.importorskip("scapy")
 
 from scapy.all import IP, TCP, Ether, Raw, wrpcap  # noqa: E402
 
-from pcapper import cli, pcap_cache, port_heuristics, port_overrides, sharedpass, timeline, utils  # noqa: E402
+from pcapper import cli, pcap_cache, port_heuristics, port_overrides, sharedpass, utils  # noqa: E402
 from pcapper.analyzer import analyze_pcap  # noqa: E402
 from pcapper.rawcap import LiteStream  # noqa: E402
 
@@ -192,9 +191,9 @@ def test_disk_run_reads_the_capture_once(
 def test_single_step_with_nested_analyses_is_kept_in_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--domain alone starts DNS, TLS, HTTP and the file analysis too, and the
-    domain analysis reads scapy packets: the capture is loaded once and every
-    one reads it from memory, not from disk each."""
+    """--domain alone starts DNS, TLS, HTTP and the file analysis too: the
+    capture is loaded once and every one reads it from memory, not from disk
+    each."""
     path = _mixed(tmp_path)
     opened: list[int] = []
     real_init = LiteStream.__init__
@@ -204,17 +203,16 @@ def test_single_step_with_nested_analyses_is_kept_in_memory(
         real_init(self, *args, **kwargs)
 
     loads: list[int] = []
-    real_load = pcap_cache.load_packets
+    real_load = pcap_cache.load_records
 
     def _counting_load(*args, **kwargs):  # type: ignore[no-untyped-def]
         loads.append(1)
         return real_load(*args, **kwargs)
 
     monkeypatch.setattr(LiteStream, "__init__", _counting_init)
-    monkeypatch.setattr(pcap_cache, "load_packets", _counting_load)
+    monkeypatch.setattr(pcap_cache, "load_records", _counting_load)
     _run(path, ["--domain"], monkeypatch)
-    assert loads == [1]
-    assert opened == []
+    assert loads == [1] and opened == [1]  # by the load itself
 
 
 def test_lite_only_plan_streams_instead_of_loading(
@@ -222,8 +220,8 @@ def test_lite_only_plan_streams_instead_of_loading(
 ) -> None:
     """--http and --creds start only analyses that read lite records (HTTP,
     files, NFS, AIM, telnet). Streamed (PCAPPER_LITE_STREAM=1), one shared
-    read from disk dissects just the packets they ask for instead of loading
-    every packet with scapy; a small capture is loaded as before."""
+    read from disk serves them all; a small capture is loaded, and each reads
+    it from memory."""
     path = _mixed(tmp_path)
     opened: list[int] = []
     real_init = LiteStream.__init__
@@ -233,14 +231,14 @@ def test_lite_only_plan_streams_instead_of_loading(
         real_init(self, *args, **kwargs)
 
     loads: list[int] = []
-    real_load = pcap_cache.load_packets
+    real_load = pcap_cache.load_records
 
     def _counting_load(*args, **kwargs):  # type: ignore[no-untyped-def]
         loads.append(1)
         return real_load(*args, **kwargs)
 
     monkeypatch.setattr(LiteStream, "__init__", _counting_init)
-    monkeypatch.setattr(pcap_cache, "load_packets", _counting_load)
+    monkeypatch.setattr(pcap_cache, "load_records", _counting_load)
     for flags in (["--http"], ["--creds"]):
         opened.clear()
         loads.clear()
@@ -250,17 +248,18 @@ def test_lite_only_plan_streams_instead_of_loading(
         monkeypatch.delenv("PCAPPER_LITE_STREAM")
         opened.clear()
         _run(path, flags, monkeypatch)  # small: loaded, no look at its head
-        assert loads == [1], flags
-        assert opened == [], flags
+        assert loads == [1] and opened == [1], flags  # by the load itself
 
 
 def test_lite_only_plans_stream_scans_and_load_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Above the size floor the head decides: a capture of payload-less
-    segments (a scan) is streamed, one whose packets carry data is loaded."""
+    """With worker processes the head decides above the size floor: a capture
+    of payload-less segments (a scan) is streamed, one whose packets carry
+    data is loaded. In a single process the size alone does."""
     from scapy.all import UDP
 
+    monkeypatch.setattr(sharedpass, "parallel_available", lambda: True)
     scan = tmp_path / "scan.pcap"
     wrpcap(str(scan), [Ether() / IP(src="10.0.0.1", dst=f"10.0.{i // 250}.{i % 250 + 1}") / TCP(sport=40000, dport=i, flags="S") for i in range(1, 2000)])
     data = tmp_path / "data.pcap"
@@ -278,6 +277,12 @@ def test_lite_only_plans_stream_scans_and_load_payloads(
     monkeypatch.setattr(cli, "_LITE_STREAM_MIN_BYTES", 1024)
     cli._LITE_STREAM_DECISIONS.clear()
     assert cli._streams_lite_plan(scan, True) is False
+    monkeypatch.delenv("PCAPPER_LITE_STREAM")
+    monkeypatch.setattr(sharedpass, "parallel_available", lambda: False)
+    for floor, streamed in ((1024, True), (1 << 40, False)):
+        monkeypatch.setattr(cli, "_LITE_STREAM_ALONE_BYTES", floor)
+        cli._LITE_STREAM_DECISIONS.clear()
+        assert cli._streams_lite_plan(data, True) is streamed
     cli._LITE_STREAM_DECISIONS.clear()
 
 
@@ -402,31 +407,6 @@ def test_overview_hashes_without_a_read_of_their_own(tmp_path: Path, monkeypatch
             assert reads == [], (env, flags)
             if not flags:
                 assert sha256 in out
-
-
-def test_timeline_artifact_times_past_the_kept_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Past _TIMELINE_TIMES_MAX records the timeline looks the file artifacts'
-    times up in a scan of the record times: the same report."""
-    path = _mixed(tmp_path)
-    flags = ["--timeline", "-ip", "192.168.10.50"]
-    kept = _run(path, flags, monkeypatch)
-    monkeypatch.setattr(timeline, "_TIMELINE_TIMES_MAX", 2)
-    scanned = _run(path, flags, monkeypatch)
-    assert scanned == kept
-    assert "update.exe" in kept
-
-
-def test_artifact_times_lookup(tmp_path: Path) -> None:
-    path = tmp_path / "five.pcap"
-    packets = [Ether() / IP() / TCP() for _ in range(5)]
-    for index, pkt in enumerate(packets):
-        pkt.time = 1_700_000_000 + index + 0.25
-    wrpcap(str(path), packets)
-    times = array("d", [1_700_000_000.25, 1_700_000_001.25])  # the first two kept
-    found = timeline._artifact_times(path, {0, 1, 2, 4, 9}, times, set(), 5, packets=None, meta=None)
-    assert found == {1: 1_700_000_000.25, 2: 1_700_000_001.25, 4: 1_700_000_003.25}
-    assert list(found) == [1, 2, 4]
-    assert timeline._artifact_times(path, {1, 2}, times, {2}, 2, packets=None, meta=None) == {1: 1_700_000_000.25}
 
 
 def test_estimate_skips_sampling_when_the_size_decides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -777,7 +757,7 @@ def test_pcapng_metadata_costs_no_read_of_its_own(
 def _fake_tshark(tmp_path: Path) -> Path:
     """A stand-in tshark: reads the capture it is given (``-r``) to its end,
     logs what it did, the path and the bytes it got to $FAKE_TSHARK_LOG; lists
-    two TLS streams, or prints a follow block per ``-z`` tap (last first, as
+    two TLS connections, or prints what each ``-z`` tap follows (last first, as
     tshark does)."""
     return _script_tool(tmp_path / "fake-tshark", (
         "import hashlib, os, sys\n"
@@ -791,12 +771,13 @@ def _fake_tshark(tmp_path: Path) -> Path:
         "with open(os.environ['FAKE_TSHARK_LOG'], 'a') as log:\n"
         "    log.write(f\"{'follow' if taps else 'list'} {source} {total} {digest.hexdigest()} {len(taps)}\\n\")\n"
         "if not taps:\n"
-        "    print('0\\t10.0.0.1\\t40000\\t10.0.0.2\\t443\\t\\t')\n"
-        "    print('3\\t10.0.0.3\\t40001\\t10.0.0.4\\t443\\t\\t')\n"
-        "rule = '=' * 67\n"
+        "    for number, client, port, server in (('0', '10.0.0.1', '40000', '10.0.0.2'), ('3', '10.0.0.3', '40001', '10.0.0.4')):\n"
+        "        print('\\t'.join(['7', '1700000000.5', number, client, port, server, '443', '', '', '1', number * 64, 'one.example', '', '', '', number]))\n"
         "for tap in reversed(taps):\n"
-        "    proto, _fmt, stream = tap.split(',')[1:4]\n"
-        "    print(f'\\n{rule}\\nFollow: {proto},ascii\\nFilter: tcp.stream eq {stream}\\nNode 0: a\\nNode 1: b\\npayload {stream}\\n{rule}')\n"
+        "    number = tap.split(',')[3]\n"
+        "    print(f'peers:\\n  - peer: 0\\n    host: 10.0.0.{int(number) + 1 + (number == \"0\")}\\n    port: 443')\n"
+        "    print(f'  - peer: 1\\n    host: 10.0.0.{int(number) or 1}\\n    port: {40001 if int(number) else 40000}\\npackets:')\n"
+        "    print(f'  - packet: 8\\n    peer: 1\\n    index: 0\\n    timestamp: 1700000000.6\\n    data: !!binary |\\n      cGF5bG9hZA==')\n"
     ))
 
 
@@ -813,7 +794,7 @@ def test_decrypt_lists_streams_from_a_copy_of_the_run_s_read(
     path = _mixed(tmp_path)
     data = path.read_bytes()
     keys = tmp_path / "keys.log"
-    keys.write_text("")
+    keys.write_text(f"CLIENT_RANDOM {'0' * 64} 00\nCLIENT_RANDOM {'3' * 64} 00\n")
     log = tmp_path / "tshark.log"
     out_dir = tmp_path / "decrypted"
     env = {"PCAPPER_TSHARK_BIN": str(_fake_tshark(tmp_path)), "FAKE_TSHARK_LOG": str(log)}
@@ -845,7 +826,7 @@ def test_suricata_report_does_not_depend_on_event_order(tmp_path: Path) -> None:
     import json
     import random
 
-    from pcapper.threats import _parse_suricata_eve_alerts
+    from pcapper.suricata import EveReader
 
     events = []
     for second in range(40):
@@ -865,12 +846,12 @@ def test_suricata_report_does_not_depend_on_event_order(tmp_path: Path) -> None:
             random.Random(seed).shuffle(shuffled)
         eve = tmp_path / f"eve-{seed}.json"
         eve.write_text("".join(json.dumps(event) + "\n" for event in shuffled))
-        results.append(_parse_suricata_eve_alerts(eve))
+        reader = EveReader()
+        reader.read(eve)
+        results.append(reader.findings())
     assert all(result == results[0] for result in results[1:])
-    detections, _errors, stats = results[0]
-    sig_a = next(d for d in detections if d.get("summary") == "IDS alert: SIG A")
-    assert sig_a["evidence"][0] == "src=10.0.0.1 dst=192.168.1.1 proto=TCP action=allowed"  # the earliest
-    assert [name for name, _count in stats["dns_queries"]] == ["name0.example", "name1.example", "name2.example", "name3.example"]
+    assert [row["summary"] for row in results[0]] == ["SIG A", "SIG B"]
+    assert results[0][0]["ts"] == 1704067200.0  # the earliest
 
 
 def _split_capture(tmp_path: Path, parts: int = 3) -> tuple[Path, list[Path]]:
@@ -1103,7 +1084,7 @@ def test_without_fifos_tshark_lists_from_its_standard_input(
     path = _mixed(tmp_path)
     data = path.read_bytes()
     keys = tmp_path / "keys.log"
-    keys.write_text("")
+    keys.write_text(f"CLIENT_RANDOM {'0' * 64} 00\nCLIENT_RANDOM {'3' * 64} 00\n")
     log = tmp_path / "tshark.log"
     out_dir = tmp_path / "decrypted"
     env = {"PCAPPER_TSHARK_BIN": str(_fake_tshark(tmp_path)), "FAKE_TSHARK_LOG": str(log)}

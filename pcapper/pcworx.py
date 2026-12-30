@@ -1,127 +1,88 @@
+"""PC WORX, how Phoenix Contact's controllers are read and switched: TCP 1962
+(ILC and AXC, the layout of Redpoint's pcworx-info) and, for the CPU of the
+ILC 15x and 17x, calls to ADE Remoting on TCP 41100 (Metasploit's
+phoenix_command). More of it is not public, nor how an answer says no."""
+
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, Optional
 
-from .industrial_helpers import (
-    append_public_exposure_anomaly,
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-)
+from .industrial_helpers import IndustrialAnalysis, analyze_port_protocol
+from .ot_acts import STARTED, STOPPED, Exchanges, Identities, Lookers, Talk
 from .utils import memoize_analysis
 
-PCWORX_PORT = 1962
-# ILC 15x/17x take CPU START/STOP here, over ADE Remoting (Metasploit
-# phoenix_command); ILC 39x use ProConOS on 20547 (--prconos).
-PCWORX_CPU_PORT = 41100
-# (service, command) of an ADE Remoting call, as phoenix_command sends them.
-_ADE_CALLS = {(1, 6): "Start CPU (cold)", (1, 7): "Stop CPU", (3, 3): "Read"}
-
-# PCWorx (Phoenix Contact ILC/AXC PLCs) message types. byte0 = 0x01 request /
-# 0x81 response; byte1 = function. Derived from the Redpoint pcworx-info probe
-# and validated against 4SICS PCWorx traffic.
-PCWORX_FUNCTIONS = {
-    0x01: "Connect/Init",
-    0x05: "Setup Communication",
-    0x06: "Read PLC Info (type/firmware)",
-}
+PCWORX_PORT, ADE_PORT = 1962, 41100
+_LONGEST = 1 << 16
+_FUNCTIONS = {0x01: ("Open session", "setup"), 0x05: ("Set up communication", "setup"), 0x06: ("Read controller information", "read")}
+_CALLS = {(1, 6): ("Start CPU (cold)", "control", STARTED), (1, 7): ("Stop CPU", "control", STOPPED),
+          (3, 3): ("Read", "read", None)}  # by service and command
+_INFORMATION = ((30, "type"), (152, "model"), (66, "firmware"), (79, "of"))  # where the texts stand in the answer
 
 
-def _parse_ade(payload: bytes) -> list[str]:
-    """An ADE Remoting frame on TCP 41100: 01 00, kind (00 00 service bind,
-    02 00 call), 00 00, payload length, service and command (little-endian),
-    four zero bytes, then the payload."""
-    if len(payload) < 16 or payload[0:2] != b"\x01\x00":
-        return []
-    kind = int.from_bytes(payload[2:4], "little")
-    if kind == 0 and b"Ade.Remoting" in payload:
-        return ["ADE: Service Bind"]
-    if kind != 2 or payload[4:6] != b"\x00\x00" or payload[12:16] != b"\x00\x00\x00\x00":
-        return []
-    if 16 + int.from_bytes(payload[6:8], "little") > len(payload) + 1500:
-        return []
-    service = int.from_bytes(payload[8:10], "little")
-    command = int.from_bytes(payload[10:12], "little")
-    return [f"ADE: {_ADE_CALLS.get((service, command), f'Service {service} Command {command}')}"]
+def _text(data: bytes, at: int) -> str:
+    word = data[at:].split(b"\0", 1)[0][:64]
+    return word.decode("ascii").strip() if word and all(0x20 <= byte < 0x7F for byte in word) else ""
 
 
-def _parse_commands(payload: bytes) -> list[str]:
-    ade = _parse_ade(payload)
-    if ade:
-        return ade
-    if len(payload) < 4 or payload[0] not in (0x01, 0x81):
-        return []
-    message_length = int.from_bytes(payload[2:4], "big")
-    if message_length < 4 or message_length > len(payload):
-        return []
-    direction = "Request" if payload[0] == 0x01 else "Response"
-    func = PCWORX_FUNCTIONS.get(payload[1], f"Function 0x{payload[1]:02x}")
-    return [f"{direction}: {func}"]
+class _Reader(Exchanges):
+    shared = frozenset({PCWORX_PORT, ADE_PORT})
+    by_port = True
+    protocol = "PCWorx"
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.acts.word = "answered"
+        self.known = Identities()
+        self.looked = Lookers()
 
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    # START/STOP of the CPU (ILC 15x/17x, TCP 41100): what phoenix_command
-    # does. Kept for the request direction in analyze_pcworx.
-    for command in commands:
-        if command in ("ADE: Start CPU (cold)", "ADE: Stop CPU"):
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="PCWorx CPU Start/Stop",
-                    description=(
-                        f"{command[5:]} sent to the PLC over ADE Remoting (TCP 41100): changes "
-                        "whether the controller runs. Confirm an authorized engineering station "
-                        "and change window."
-                    ),
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                    attack="T0858 Change Operating Mode",
-                    evidence=[command],
-                )
-            )
-    # Reading the PLC type / firmware is the device-fingerprinting step that
-    # precedes targeted OT attacks (the Redpoint pcworx-info probe). Flag it as
-    # remote system information discovery.
-    if any("Read PLC Info" in c and "Request" in c for c in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="MEDIUM",
-                title="PCWorx PLC Information Disclosure",
-                description=(
-                    "PCWorx Read-PLC-Info request (type/firmware enumeration) — "
-                    "device fingerprinting that precedes targeted OT attacks. "
-                    "Confirm it originates from an authorized engineering station."
-                ),
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-                attack="T0888 Remote System Information Discovery",
-                evidence=[c for c in commands if c],
-            )
-        )
-    return anomalies
+    def size(self, data: bytes) -> Optional[int]:
+        if data[:1] not in (b"\1", b"\x81"):
+            return 0
+        if data[0] == 1 and data[1:2] in (b"", b"\0"):  # ADE Remoting
+            if len(data) < 16:
+                return None if data[2:6] in (b"", b"\0", b"\2", b"\0\0", b"\2\0", b"\0\0\0", b"\2\0\0", b"\0\0\0\0", b"\2\0\0\0") else 0
+            return 16 + int.from_bytes(data[6:8], "little") if data[2:6] in (b"\0\0\0\0", b"\2\0\0\0") else 0
+        if len(data) < 6:
+            return None
+        size = int.from_bytes(data[2:4], "big")
+        return size if 6 <= size <= _LONGEST else 0
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        ade = raw[:2] == b"\1\0"
+        if not asks:
+            waiting = next((number for number in self.open_numbers(talk) if number[0] == ("ade" if ade else raw[1])), None)
+            request = self.answered(talk, waiting) if waiting is not None else None
+            if not ade and raw[1] == 0x06:
+                facts = [_text(raw, at) for at, _what in _INFORMATION]
+                self.known.learn(talk.server, "controller", ", ".join(filter(None, (*facts[:2], " of ".join(filter(None, facts[2:]))))), talk.client,
+                                 origin)
+            return [f"{request.name} (answer)" if request is not None else "Answer"]
+        if ade:
+            if raw[2] == 0:
+                name, kind, act = "Bind service", "setup", None
+            else:
+                call = int.from_bytes(raw[8:10], "little"), int.from_bytes(raw[10:12], "little")
+                name, kind, act = _CALLS.get(call, (f"Call {call[0]}/{call[1]}", "other", None))
+            self.looked.busy.add(talk.client)
+            self.asked(talk, ("ade", origin[0], len(self.open_numbers(talk))), name, kind, origin, act)
+            return [name]
+        name, kind = _FUNCTIONS.get(raw[1], (f"Function 0x{raw[1]:02X}", "other"))
+        if raw[1] in _FUNCTIONS:
+            self.looked.ask(talk, origin)
+        else:
+            self.looked.busy.add(talk.client)
+        self.asked(talk, (raw[1], raw[4:6]), name, kind, origin)
+        return [name]
+
+    def tell(self) -> None:
+        super().tell()
+        self.known.tell(self)
+        self.looked.tell(self.acts, "PCWorx controllers identified")
 
 
 @memoize_analysis
 def analyze_pcworx(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    analysis = analyze_port_protocol(
-        port_key="pcworx",
-        path=path,
-        protocol_name="PCWorx",
-        tcp_ports={PCWORX_PORT, PCWORX_CPU_PORT},
-        command_parser=_parse_commands,
-        anomaly_detector=_detect_anomalies,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    # A reply could echo a call's service and command: a start/stop counts
-    # when it went to the PLC (the server side of the session).
-    servers = set(analysis.server_ips)
-    analysis.anomalies = [a for a in analysis.anomalies
-                          if a.title != "PCWorx CPU Start/Stop" or a.dst in servers]
-    append_public_exposure_anomaly(analysis, "PCWorx")
-    return analysis
+    return analyze_port_protocol(port_key="pcworx", path=path, protocol_name="PCWorx", tcp_ports={PCWORX_PORT, ADE_PORT}, reader=_Reader(),
+                                 show_status=show_status)

@@ -8,14 +8,15 @@ CLI modes differ only in which side of the pair the query filters on.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
-from .hostname import analyze_hostname
+from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import iter_packets
-from .utils import extract_packet_endpoints, memoize_analysis
+from .utils import arp_ends, extract_packet_endpoints, memoize_analysis, plural
 
 try:
     from scapy.layers.l2 import ARP, Ether  # type: ignore
@@ -28,6 +29,7 @@ try:
 except Exception:  # pragma: no cover
     scapy_conf = None  # type: ignore
 
+_FRAMES_INSIDE = frozenset({4789, 6081, 8472})  # UDP ports of VXLAN and Geneve
 _MAC_HEX_RE = re.compile(r"^[0-9a-fA-F]{12}$")
 
 
@@ -103,6 +105,10 @@ def mac_manufacturer(mac_value: str | None) -> str:
         return "-"
 
 
+def _may_hold_a_frame(l4: Optional[tuple]) -> bool:
+    return l4 is not None and not l4[0] and not _FRAMES_INSIDE.isdisjoint(l4[1:3])
+
+
 def _ip_mac_pass(
     path: Path,
     *,
@@ -121,22 +127,32 @@ def _ip_mac_pass(
     skipped = 0
     first_error: str | None = None
 
-    def add(ip_value: object, mac_value: object, method: str) -> None:
+    plain: Counter[tuple[bytes, Optional[str], Optional[str]]] = Counter()  # (MACs of receiver and sender, source, destination) of Ethernet
+
+    def add(ip_value: object, mac_value: object, method: str, times: int = 1) -> None:
         ip_text = str(ip_value or "").strip()
         mac = _canonical_mac(str(mac_value or ""))
         if not ip_text or not _is_usable_mac(mac) or not keep(ip_text, mac):
             return
         key = (ip_text, mac, method)
-        counts[key] = counts.get(key, 0) + 1
+        counts[key] = counts.get(key, 0) + times
 
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status):
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
         total_packets += 1
         try:
+            if type(pkt) is LitePacket:
+                ether, l3, l4 = pkt.headers()
+                if UNSUPPORTED not in (ether, l3, l4) and (l3 is None or l3[0] != 1) and not _may_hold_a_frame(l4):
+                    if l3 is not None and pkt.linktype == 1:
+                        plain[(pkt.original[:12], *pkt.lite_endpoints())] += 1
+                    continue
+                pkt = pkt.materialize()  # ARP, also in a tunnel, and what only scapy can tell
             getlayer = pkt.getlayer  # type: ignore[attr-defined]
             arp = getlayer(ARP) if ARP is not None else None
             if arp is not None:
-                add(getattr(arp, "psrc", ""), getattr(arp, "hwsrc", ""), "ARP sender")
-                add(getattr(arp, "pdst", ""), getattr(arp, "hwdst", ""), "ARP target")
+                sender_ip, sender_mac, target_ip, target_mac = arp_ends(arp)
+                add(sender_ip, sender_mac, "ARP sender")
+                add(target_ip, target_mac, "ARP target")
             eth = getlayer(Ether) if Ether is not None else None
             if eth is not None:
                 src_ip, dst_ip = extract_packet_endpoints(pkt, include_arp=False)
@@ -146,11 +162,14 @@ def _ip_mac_pass(
             skipped += 1
             if first_error is None:
                 first_error = f"{type(exc).__name__}: {exc}"
+    for (macs, src_ip, dst_ip), times in plain.items():
+        add(src_ip, macs[6:].hex(":"), "Ethernet src", times)
+        add(dst_ip, macs[:6].hex(":"), "Ethernet dst", times)
 
     errors: list[str] = []
     if skipped:
         errors.append(
-            f"{skipped} packet(s) skipped during IP/MAC association "
+            f"{plural(skipped, 'packet')} skipped during IP/MAC association "
             f"(first error: {first_error}); counts are lower bounds."
         )
     return total_packets, counts, errors
@@ -188,7 +207,7 @@ def analyze_mac_lookup(
         packets=packets,
         meta=meta,
     )
-    associations = _associations(counts, key=lambda a: (-a.count, a.ip, a.mac))
+    associations = _associations(counts, key=lambda a: (-a.count, a.ip, a.mac, a.discovery_method))
     return MacLookupSummary(path, query, total, len(associations), associations, errors)
 
 
@@ -213,24 +232,14 @@ def analyze_ip_lookup(
         packets=packets,
         meta=meta,
     )
-    associations = _associations(counts, key=lambda a: (-a.count, a.mac, a.ip))
+    associations = _associations(counts, key=lambda a: (-a.count, a.mac, a.ip, a.discovery_method))
 
     ip_hostnames: dict[str, list[str]] = {}
     try:
-        hostname_summary = analyze_hostname(path, target_ip=None, show_status=False)
-        hostname_counts: dict[str, dict[str, int]] = {}
-        for finding in list(getattr(hostname_summary, "findings", []) or []):
-            ip_value = str(getattr(finding, "mapped_ip", "") or "").strip()
-            host_value = str(getattr(finding, "hostname", "") or "").strip()
-            if not ip_value or not host_value:
-                continue
-            per_ip = hostname_counts.setdefault(ip_value, {})
-            per_ip[host_value] = per_ip.get(host_value, 0) + int(
-                getattr(finding, "count", 1) or 1
-            )
-        for ip_value, counters in hostname_counts.items():
-            ordered = sorted(counters.items(), key=lambda item: (-item[1], item[0]))
-            ip_hostnames[ip_value] = [name for name, _count in ordered[:3]]
+        from .hostname import analyze_hostname, names_by_address  # which reads DHCP, which names makers of cards
+
+        known = names_by_address(analyze_hostname(path, target_ip=None, show_status=False).findings)
+        ip_hostnames = {address: names[:3] for address, names in known.items()}
     except Exception as exc:  # noqa: BLE001
         errors = [*errors, f"hostname enrichment unavailable: {type(exc).__name__}: {exc}"]
     return IpLookupSummary(
@@ -333,7 +342,8 @@ def l2_inventory(associations: list[IpMacAssociation]) -> L2Inventory:
     conflicts = {ip: sorted(macs) for ip, macs in macs_of.items() if len(macs) > 1}
     claimed_by: dict[str, list[str]] = {}
     for ip, mac in claims:
-        if ":" not in ip:
+        # A host without a lease gives itself a 169.254 address: no claim to another's.
+        if ":" not in ip and not ip.startswith("169.254."):
             claimed_by.setdefault(mac, []).append(ip)
     multi = {mac: sorted(ips) for mac, ips in claimed_by.items() if len(ips) > 1}
     return L2Inventory(hosts, gateways, conflicts, multi)

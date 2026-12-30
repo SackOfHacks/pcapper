@@ -49,12 +49,11 @@ HOST = "192.168.10.50"  # a host of tests/data/mixed.pcap, which build puts in X
 # Steps whose rollup differs from the capture on purpose, per check.
 KNOWN = {
     # base: SHA "multiple", capture count; carve: files written per capture;
-    # health: no rates across the gaps between captures; the rest name the
-    # capture a row came from.
-    "identity": {"base", "carve", "certificates", "ctf", "dnsqueries", "health", "malware", "obfuscation", "search"},
+    # the rest name the capture a row came from.
+    "identity": {"base", "carve", "certificates", "ctf", "dnsqueries", "malware", "search"},
     # Rows located by a packet number (or a per-capture flow id) keep their
     # capture, so a capture and its copy hold two of each.
-    "self": {"carve", "dnsqueries", "http", "malware", "obfuscation", "search"},
+    "self": {"carve", "dnsqueries", "exfil", "http", "malware", "obfuscation", "search"},
     "order": set(),
     "seed": set(),
 }
@@ -62,6 +61,7 @@ KNOWN = {
 COSMETIC = [
     (re.compile(r"all captures \(\d+\)|all captures|ALL_PCAPS_\d+|ALL_PCAPS"), "<CAP>"),
     (re.compile(r"in these captures"), "in this capture"),
+    (re.compile(r"pcapper (?:-summarize )?<captures?>"), "pcapper <CAP>"),
     (re.compile(r"across \d+ captures?"), "across <N> capture"),
     (re.compile(r"^(\s*)(?:Path:\s+\S*<CAP>|Captures:\s+\d+)$"), r"\1<CAPTURES>"),
 ]

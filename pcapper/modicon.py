@@ -1,228 +1,202 @@
+"""Schneider's Modicon controllers over UMAS, the protocol of Unity Pro and
+EcoStruxure Control Expert: what the engineering station asked for, what the
+controller answered, and what changed.
+
+UMAS travels in function 90 of Modbus/TCP, on connections that may carry plain
+Modbus too (:mod:`pcapper.modbus`). Schneider doesn't publish it: names and
+layouts are those that Kaspersky's ICS CERT, the authors of plc4x and
+lirasenlared.blogspot.com worked out, and where they give no layout only the
+request itself is told.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Iterable, Optional
 
-from .industrial_helpers import (
-    append_public_exposure_anomaly,
-    IndustrialAnalysis,
-    IndustrialAnomaly,
-    analyze_port_protocol,
-)
-from .utils import memoize_analysis
+from .industrial_helpers import IndustrialAnalysis, analyze_port_protocol
+from .modbus_wire import EXCEPTIONS, UMAS, Span, frame_size
+from .ot_acts import STARTED, STOPPED, Act, Exchanges, Identities, Talk, Tally
+from .utils import memoize_analysis, plural, text_of
 
 MODICON_PORT = 502
 
-FUNC_NAMES = {
-    1: "Read Coils",
-    2: "Read Discrete Inputs",
-    3: "Read Holding Registers",
-    4: "Read Input Registers",
-    5: "Write Single Coil",
-    6: "Write Single Register",
-    15: "Write Multiple Coils",
-    16: "Write Multiple Registers",
-    90: "UMAS (Schneider Unity)",  # 0x5A — Schneider engineering protocol
-    91: "UMAS (Schneider Unity)",  # 0x5B
-}
-
-WRITE_FUNCTIONS = {5, 6, 15, 16}
-UMAS_FUNC = 0x5A
-
-# Schneider UMAS sub-function codes (Modbus FC 0x5A) — the Unity Pro / EcoStruxure
-# Control Expert engineering protocol abused by PIPEDREAM/INCONTROLLER. Framing:
-# [MBAP 7][FC 0x5A][session 1][umas-func 1]; a response carries 0xFE/0xFD in the
-# umas-func position, so requests are distinguished cleanly.
 UMAS_FUNCTIONS = {
-    0x01: "INIT_COMM", 0x02: "READ_ID", 0x03: "READ_PROJECT_INFO",
-    0x04: "READ_PLC_INFO", 0x06: "READ_CARD_INFO", 0x0A: "REPEAT",
-    0x10: "TAKE_PLC_RESERVATION", 0x11: "RELEASE_PLC_RESERVATION", 0x12: "KEEP_ALIVE",
-    0x20: "READ_MEMORY_BLOCK", 0x21: "WRITE_MEMORY_BLOCK",
-    0x22: "READ_VARIABLES", 0x23: "WRITE_VARIABLES",
-    0x24: "READ_COILS_REGISTERS", 0x25: "WRITE_COILS_REGISTERS", 0x26: "DATA_DICTIONARY",
-    # Schneider's "upload" copies a project INTO the PLC, its "download"
-    # copies it OUT -- the reverse of ATT&CK's Program Download / Upload.
-    0x30: "INITIALIZE_UPLOAD", 0x31: "UPLOAD_BLOCK", 0x32: "END_STRATEGY_UPLOAD",
-    0x33: "INITIALIZE_DOWNLOAD", 0x34: "DOWNLOAD_BLOCK", 0x35: "END_STRATEGY_DOWNLOAD",
-    0x39: "READ_ETH_MASTER_DATA", 0x40: "START_PLC", 0x41: "STOP_PLC",
-    0x50: "MONITOR_PLC", 0x58: "CHECK_PLC", 0x70: "READ_IO_OBJECT",
-    0x71: "WRITE_IO_OBJECT", 0x73: "GET_STATUS_MODULE",
+    0x01: "Open session", 0x02: "Read PLC identity", 0x03: "Read project information", 0x04: "Read PLC status",
+    0x06: "Read memory card information", 0x0A: "Echo", 0x10: "Take reservation", 0x11: "Release reservation", 0x12: "Keep reservation",
+    0x20: "Read memory block", 0x21: "Write memory block", 0x22: "Read variables", 0x23: "Write variables",
+    0x24: "Read coils or registers", 0x25: "Write coils or registers", 0x26: "Read data dictionary",
+    0x30: "Begin download", 0x31: "Download block", 0x32: "End download", 0x33: "Begin upload", 0x34: "Upload block", 0x35: "End upload",
+    0x36: "Memory card program", 0x39: "Read Ethernet master data", 0x40: "Start PLC", 0x41: "Stop PLC", 0x50: "Monitor variables",
+    0x58: "Diagnostic buffer", 0x70: "Read I/O object", 0x71: "Write I/O object", 0x73: "Read module status",
 }
-# Sub-functions that change PLC state or memory (write / program / control).
-_UMAS_CONTROL = {0x40: "Start PLC", 0x41: "Stop PLC"}
-_UMAS_WRITE = {
-    0x21: "Write Memory Block (program download)",
-    0x23: "Write Variables",
-    0x25: "Write Coils/Registers",
-    0x30: "Initialize Strategy Upload (program download to the PLC)",
-    0x31: "Upload Strategy Block (program download to the PLC)",
-    0x32: "End Strategy Upload (program download to the PLC)",
-    0x71: "Write I/O Object",
+_SESSION = frozenset({0x01, 0x0A, 0x10, 0x11, 0x12})
+_CONTROL = frozenset({0x30, 0x31, 0x32, 0x40, 0x41})
+_WRITES = frozenset({0x21, 0x23, 0x25, 0x71})
+_DONE, _FAILED = 0xFE, 0xFD  # in the place of the function, in answers
+
+_WRITTEN = Act("MEDIUM", "Values written over UMAS", "Values written", "T0836")
+_RESERVED = Act("", "", "Controller reserved")
+_ACTS = {
+    0x10: _RESERVED, 0x11: Act("", "", "Reservation released"), 0x23: _WRITTEN, 0x25: _WRITTEN, 0x40: STARTED, 0x41: STOPPED,
+    0x21: Act("MEDIUM", "Memory written over UMAS", "Memory written", "T0836"),
+    0x71: Act("HIGH", "Inputs or outputs written over UMAS", "I/O written", "T0835"),
 }
-_UMAS_PROGRAM_TO_PLC = {0x21, 0x30, 0x31, 0x32}
-# Reading the PLC program out (ATT&CK ICS T0845 Program Upload).
-_UMAS_PROGRAM_FROM_PLC = {
-    0x33: "Initialize Strategy Download (program read from the PLC)",
-    0x34: "Download Strategy Block (program read from the PLC)",
-    0x35: "End Strategy Download (program read from the PLC)",
+# The program in the controller and the copy on its memory card (0x36, first byte).
+_CARD: dict[int, tuple[str, str, Optional[Act]]] = {
+    1: ("Copy program to card", "control", Act("MEDIUM", "Program copied to card over UMAS", "Program copied to card", "T0889")),
+    2: ("Restore program from card", "control", Act("HIGH", "Program restored from card over UMAS", "Program restored from card", "T0889")),
+    3: ("Compare program with card", "read", None),
+    4: ("Delete program on card", "control", Act("HIGH", "Program on card deleted over UMAS", "Program on card deleted", "T0809")),
 }
-_UMAS_RESERVATION = {0x10: "Take PLC Reservation (claim exclusive control)"}
+_DIAGNOSTICS: dict[int, tuple[str, str, Optional[Act]]] = {  # 0x58, first byte
+    1: ("Open diagnostic buffer", "setup", None), 2: ("Close diagnostic buffer", "setup", None),
+    3: ("Acknowledge diagnostic error", "control", Act("", "", "Diagnostic error acknowledged")), 7: ("Read diagnostic buffer", "read", None),
+}
+_BLOCKS = {0x2A: "system bits", 0x2B: "system words"}
+_KINDS = {2: "coil", 3: "holding register"}  # of 0x24 and 0x25
+_HELD_BY_OTHER = b"\x81\x80\x80\x51"  # the answer when another station holds the reservation
 
 
-def _modicon_frame(payload: bytes) -> tuple[int, bytes] | None:
-    if len(payload) < 8:
-        return None
-    proto_id = int.from_bytes(payload[2:4], "big")
-    length = int.from_bytes(payload[4:6], "big")
-    if proto_id != 0 or not 2 <= length <= 254 or length + 6 > len(payload):
-        return None
-    return payload[7], payload[: length + 6]
+def _word(data: bytes, at: int, size: int = 2) -> int:
+    return int.from_bytes(data[at:at + size], "little")
 
 
-def _umas_signature(payload: bytes) -> bool:
-    """A UMAS frame: Modbus/TCP with function 0x5A carrying a known UMAS
-    sub-function or a UMAS response code."""
-    frame = _modicon_frame(payload)
-    if frame is None or frame[0] != UMAS_FUNC or len(frame[1]) < 10:
-        return False
-    return frame[1][9] in UMAS_FUNCTIONS or frame[1][9] in (0xFE, 0xFD)
+def _refusal(data: bytes) -> str:
+    if data.startswith(_HELD_BY_OTHER):
+        return "reserved by another station"
+    return f"error 0x{data[:4].hex().upper()}" if data else "no reason given"
 
 
-def _parse_commands(payload: bytes) -> list[str]:
-    frame = _modicon_frame(payload)
-    if frame is None:
-        return []
-    func, modbus_frame = frame
-    if func == UMAS_FUNC:
-        if len(modbus_frame) < 10:
-            return []
-        umas_fn = modbus_frame[9]
-        if umas_fn in (0xFE, 0xFD):  # response, not a request command
-            return ["UMAS Response"]
-        name = UMAS_FUNCTIONS.get(umas_fn, f"0x{umas_fn:02x}")
-        return [f"UMAS {name} (0x{umas_fn:02x})"]
-    return [FUNC_NAMES.get(func, f"Func {func}")]
+def _request(code: int, data: bytes) -> tuple[str, str, Optional[Act], str]:
+    """What a request is called, its kind as in :class:`.ot_acts.OtOperation`,
+    what it does to the controller, and the place and value it is about."""
+    if code in (0x36, 0x58) and data[:1] and data[0] in (_CARD if code == 0x36 else _DIAGNOSTICS):
+        return (*(_CARD if code == 0x36 else _DIAGNOSTICS)[data[0]], "")
+    if code == 0x50 and len(data) <= 10:  # too short to name a variable: asks for those named before
+        return "Read monitored variables", "read", None, ""
+    kind = ("other" if code not in UMAS_FUNCTIONS or code in (0x36, 0x50) else "setup" if code in _SESSION else "control" if code in _CONTROL
+            else "write" if code in _WRITES else "read")
+    detail = ""
+    if code == 0x10 and len(data) > 5:
+        detail = f'by "{text_of(data[5:5 + data[4]]).strip()}"'
+    elif code == 0x25 and len(data) > 9 and data[2] in _KINDS:
+        values = data[9:]
+        step = 2 if data[2] == 3 else 1
+        shown = [f"0x{values[at:at + step].hex().upper()}" for at in range(0, min(len(values), 6 * step), step)]
+        detail = f"{Span(_KINDS[data[2]], _word(data, 3, 4), _word(data, 7))}: {' '.join(shown)}{' …' if len(values) > 6 * step else ''}"
+    elif code == 0x23 and len(data) >= 10:
+        block = _word(data, 6)
+        detail = f"{_BLOCKS.get(block, f'block 0x{block:02X}')} offset {_word(data, 8)}" + (f" and {data[4] - 1} more" if data[4] > 1 else "")
+    elif code in (0x21, 0x71) and data:
+        detail = plural(len(data), "byte")
+    return UMAS_FUNCTIONS.get(code, f"Function 0x{code:02X}"), kind, _ACTS.get(code), detail
 
 
-def _detect_anomalies(
-    payload: bytes, src_ip: str, dst_ip: str, ts: float, commands: list[str]
-) -> list[IndustrialAnomaly]:
-    anomalies: list[IndustrialAnomaly] = []
-    if any(cmd.startswith("Write") for cmd in commands):
-        anomalies.append(
-            IndustrialAnomaly(
-                severity="HIGH",
-                title="Modicon Write Operation",
-                description="Modicon write function observed.",
-                src=src_ip,
-                dst=dst_ip,
-                ts=ts,
-            )
-        )
-    # Decode the UMAS sub-function directly so the dangerous engineering
-    # operations (PLC start/stop, memory/variable writes, program download,
-    # control reservation) are flagged — these are the PIPEDREAM/INCONTROLLER
-    # Schneider abuse primitives.
-    frame = _modicon_frame(payload)
-    if frame is not None and frame[0] == UMAS_FUNC and len(frame[1]) >= 10:
-        umas_fn = frame[1][9]
-        if umas_fn in _UMAS_CONTROL:
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="Modicon UMAS CPU Control",
-                    description=(
-                        f"Schneider UMAS {_UMAS_CONTROL[umas_fn]} command "
-                        f"(0x{umas_fn:02x}) — changes PLC operating mode "
-                        "(ATT&CK ICS T0858)."
-                    ),
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                    attack="T0858 Change Operating Mode",
-                    evidence=[
-                        f"UMAS function 0x{umas_fn:02x} ({_UMAS_CONTROL[umas_fn]})",
-                        f"{src_ip} -> {dst_ip}",
-                    ],
-                )
-            )
-        elif umas_fn in _UMAS_WRITE:
-            is_program_download = umas_fn in _UMAS_PROGRAM_TO_PLC
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="Modicon UMAS Write/Program",
-                    description=(
-                        f"Schneider UMAS {_UMAS_WRITE[umas_fn]} (0x{umas_fn:02x}) "
-                        "— writes PLC memory or changes process data."
-                    ),
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                    attack=(
-                        "T0843 Program Download"
-                        if is_program_download
-                        else "T0836 Modify Parameter"
-                    ),
-                    evidence=[
-                        f"UMAS function 0x{umas_fn:02x} ({_UMAS_WRITE[umas_fn]})",
-                        f"{src_ip} -> {dst_ip}",
-                    ],
-                )
-            )
-        elif umas_fn in _UMAS_PROGRAM_FROM_PLC:
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="HIGH",
-                    title="Modicon UMAS Program Upload",
-                    description=(
-                        f"Schneider UMAS {_UMAS_PROGRAM_FROM_PLC[umas_fn]} (0x{umas_fn:02x}) "
-                        "-- the controller logic is being copied off the PLC: routine from the "
-                        "engineering workstation, reconnaissance from anywhere else."
-                    ),
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                    attack="T0845 Program Upload",
-                    evidence=[
-                        f"UMAS function 0x{umas_fn:02x} ({_UMAS_PROGRAM_FROM_PLC[umas_fn]})",
-                        f"{src_ip} -> {dst_ip}",
-                    ],
-                )
-            )
-        elif umas_fn in _UMAS_RESERVATION:
-            anomalies.append(
-                IndustrialAnomaly(
-                    severity="MEDIUM",
-                    title="Modicon UMAS Reservation",
-                    description=(
-                        f"Schneider UMAS {_UMAS_RESERVATION[umas_fn]} (0x{umas_fn:02x}) "
-                        "— a controller is being claimed for exclusive engineering "
-                        "access, typically preceding writes/program changes."
-                    ),
-                    src=src_ip,
-                    dst=dst_ip,
-                    ts=ts,
-                )
-            )
-    return anomalies
+class _Transfer:
+    """The program on its way into a controller or out of it: many requests,
+    one act."""
+
+    def __init__(self, talk: Talk, out: bool) -> None:
+        self.talk, self.out = talk, out
+        self.tally = Tally()
+        self.blocks: dict[int, int] = {}  # sizes by number; the first one is asked for twice
+        self.ended = False
+
+
+class _Devices(Identities):
+    order = ("model", "firmware", "project")
+
+
+class _Reader(Exchanges):
+    size = staticmethod(frame_size)
+    protocol, unknown = "UMAS", frozenset({EXCEPTIONS[1]})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.known = _Devices()
+        self.projects: dict[str, str] = {}
+        self.transfers: list[_Transfer] = []
+        self.running: dict[tuple[Talk, bool], _Transfer] = {}
+
+    def ours(self, data: bytes) -> bool:
+        """A session key and a function stand behind the Modbus header.
+        Without them function 90 is only a probe of the functions of Modbus."""
+        return len(data) > 9 and data[7] == UMAS and data[9] > 0 and bool(frame_size(data))
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        if raw[7] == UMAS | 0x80 and not asks:  # Modbus itself refuses
+            reason = raw[8] if len(raw) > 8 else 0
+            request = self.answered(talk, raw[:2], EXCEPTIONS.get(reason, f"exception {reason}"))
+            return [f"{request.name} (answer)"] if request is not None else []
+        if not self.ours(raw):
+            return []  # plain Modbus
+        number, code, data = raw[:2], raw[9], raw[10:]
+        if asks:
+            name, kind, act, detail = _request(code, data)
+            self.asked(talk, number, name, kind, origin, act, detail, (code, data[:1], self._transfer(talk, code, data)))
+            return [name]
+        request = self.answered(talk, number, "" if code == _DONE else _refusal(data))
+        if request is None:
+            return ["Answer"]
+        if code == _DONE:
+            self._learn(talk, request.about, data, origin)
+        return [f"{request.name} (answer)"]
+
+    def _transfer(self, talk: Talk, code: int, data: bytes) -> Optional[_Transfer]:
+        if not 0x30 <= code <= 0x35:
+            return None
+        out = code >= 0x33
+        transfer = self.running.get((talk, out))
+        if transfer is None or code in (0x30, 0x33):
+            transfer = self.running[talk, out] = _Transfer(talk, out)
+            self.transfers.append(transfer)
+        if code == 0x31 and len(data) >= 6:
+            transfer.blocks[_word(data, 2)] = _word(data, 4)
+        elif code == 0x34 and len(data) >= 4:
+            transfer.blocks.setdefault(_word(data, 2), 0)
+        return transfer
+
+    def _settle(self, talk: Talk, request: Any, refusal: Optional[str]) -> None:
+        super()._settle(talk, request, refusal)
+        code, _first, transfer = request.about
+        if transfer is not None:
+            transfer.tally.add(request.origin, refusal)
+            transfer.ended = transfer.ended or code in (0x32, 0x35) and not refusal
+
+    def _learn(self, talk: Talk, about: tuple[int, bytes, Optional[_Transfer]], data: bytes, origin: Any) -> None:
+        """What an answer says about the controller or the program in it."""
+        code, first, transfer = about
+        if code == 0x02 and len(data) > 22:
+            name = text_of(data[23:23 + data[22]]).strip("\0 ")
+            self.known.learn(talk.server, "model", name if name.isprintable() else "", talk.client, origin)
+            self.known.learn(talk.server, "firmware", f"firmware {data[9]:x}.{data[8]:02x}", talk.client, origin)
+        elif code == 0x03 and first == b"\0" and len(data) > 38:
+            name = text_of(data[39:39 + data[38]]).strip("\0 ")
+            if name.isprintable():
+                self.projects[talk.server] = name
+                self.known.learn(talk.server, "project", f'project "{name}"' if name else "", talk.client, origin)
+        elif code == 0x34 and transfer is not None and len(data) >= 4 and transfer.blocks:
+            transfer.blocks[next(reversed(transfer.blocks))] = _word(data, 2)
+
+    def tell(self) -> None:
+        super().tell()
+        for transfer in self.transfers:
+            tally = transfer.tally
+            detail = ""
+            if transfer.blocks:
+                name = self.projects.get(transfer.talk.server, "")
+                detail = (f'"{name}", ' if name else "") + f"{plural(len(transfer.blocks), 'block')}, {plural(sum(transfer.blocks.values()), 'byte')}"
+                detail += "" if transfer.ended else ", not complete"
+            severity, title, action, attack = (("MEDIUM", "Program uploaded over UMAS", "", "T0845") if transfer.out
+                                               else ("HIGH", "Program downloaded over UMAS", "Program downloaded", "T0843"))
+            self.acts.tell(*transfer.talk.pair, tally, severity, title, action, detail, attack,
+                           outcome="accepted" if tally.accepted and not tally.refused else "")
+        self.known.tell(self)
 
 
 @memoize_analysis
 def analyze_modicon(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    analysis = analyze_port_protocol(
-        port_key="modicon",
-        path=path,
-        protocol_name="Modicon",
-        tcp_ports={MODICON_PORT},
-        # Only Schneider's UMAS engineering protocol (Modbus function 0x5A):
-        # plain Modbus on 502 belongs to --modbus, and counting it here
-        # labelled every Modbus device a Modicon and doubled its write alerts.
-        signature_matcher=_umas_signature,
-        signature_required=True,
-        command_parser=_parse_commands,
-        anomaly_detector=_detect_anomalies,
-        enable_enrichment=True,
-        show_status=show_status,
-    )
-    append_public_exposure_anomaly(analysis, "Modicon")
-    return analysis
+    return analyze_port_protocol(
+        port_key="modicon", path=path, protocol_name="Modicon UMAS", tcp_ports={MODICON_PORT}, within="Modbus", reader=_Reader(),
+        show_status=show_status)

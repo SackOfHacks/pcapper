@@ -23,13 +23,14 @@ from pathlib import Path
 import pytest
 
 import pcapper.reporting as reporting
+from pcapper.reporting import _common
 
 PACKAGE_DIR = Path(reporting.__file__).parent
 MAX_MODULE_LINES = 2000
 
 # The four flags that are rebound at runtime. Everything else at module level in
 # _common is a constant.
-MUTABLE_FLAGS = ("_VERBOSE_OUTPUT", "_QUIET_MODE", "_OUI_ANNOTATE", "_OT_FULL_OUTPUT")
+MUTABLE_FLAGS = ("_VERBOSE_OUTPUT", "_QUIET_MODE")
 
 
 def _module_paths() -> list[Path]:
@@ -79,11 +80,6 @@ class TestPublicSurface:
             "render_overview_summary",
             "set_verbose_output",
             "set_quiet_mode",
-            "is_quiet_mode",
-            "set_oui_annotation",
-            "is_oui_annotation_enabled",
-            "SECTION_BAR",
-            "SUBSECTION_BAR",
         ],
     )
     def test_name_is_still_exported(self, name: str) -> None:
@@ -141,19 +137,14 @@ class TestMutableStateIsNotCopied:
         try:
             reporting.set_verbose_output(True)
             assert _common._verbose_output() is True
-            assert _common._limit_value(3) == _common._FULL_OUTPUT_LIMIT
             reporting.set_verbose_output(False)
             assert _common._verbose_output() is False
-            assert _common._limit_value(3) == 3
         finally:
             reporting.set_verbose_output(False)
 
-    def test_quiet_and_oui_toggles_round_trip(self) -> None:
+    def test_quiet_mode_round_trips(self) -> None:
         try:
             reporting.set_quiet_mode(True)
-            assert reporting.is_quiet_mode() is True
-            reporting.set_oui_annotation(True)
-            assert reporting.is_oui_annotation_enabled() is True
+            assert _common._quiet_mode() is True
         finally:
             reporting.set_quiet_mode(False)
-            reporting.set_oui_annotation(False)

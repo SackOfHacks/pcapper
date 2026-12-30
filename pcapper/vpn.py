@@ -1,857 +1,729 @@
+"""Which tunnels a capture shows: of what kind, between whom, whether they came
+up, and how much went through them.
+
+A tunnel is known by its own bytes -- an IP protocol number, or a message
+whose type, sizes and numbers fit together -- and never by a port alone: QUIC
+on 443 is no OpenVPN, and WireGuard has no port of its own. One pair of hosts
+with one kind of tunnel is one row, whatever carries it (IKE on UDP 500 and
+4500 and the ESP behind it are one IPsec tunnel).
+"""
+
 from __future__ import annotations
 
+import re
+import socket
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
+from .certificates import certificate_names
 from .lite import UNSUPPORTED, LitePacket
+from . import dns_wire
+from .openvpn import client_reset, server_reset
 from .pcap_cache import PcapMeta, iter_packets
-from .openvpn import OPENVPN_OPCODES, openvpn_tcp_control_opcodes, openvpn_udp_control_opcodes
-from .utils import x509_names
-from .utils import extract_packet_endpoints, memoize_analysis, safe_float
+from .tls_wire import TlsSession, analyze_tls_sessions
+from .utils import env_int, format_bytes_as_mb as size_of, is_private_ip, is_public_ip, limit_note, memoize_analysis, plural, time_of
 
 try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
+    from scapy.layers.inet import IP  # type: ignore
     from scapy.layers.inet6 import IPv6  # type: ignore
 except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
+    IP = IPv6 = None  # type: ignore
 
-try:
-    from scapy.layers.tls.handshake import (  # type: ignore
-        TLSCertificate,
-        TLSClientHello,
-        TLSServerHello,
-    )
-except Exception:  # pragma: no cover
-    TLSCertificate = None  # type: ignore
-    TLSClientHello = None  # type: ignore
-    TLSServerHello = None  # type: ignore
+MAX_TUNNELS = env_int("PCAPPER_MAX_VPN_TUNNELS", 20_000, minimum=1)
+_MOST_NOTES = 64  # that a tunnel keeps, and algorithms that its server chose
+_DEEPEST = 4  # tunnels within tunnels
 
-try:
-    from cryptography import x509  # type: ignore
-    from cryptography.hazmat.backends import default_backend  # type: ignore
-    from cryptography.hazmat.primitives import hashes  # type: ignore
-except Exception:  # pragma: no cover
-    x509 = None  # type: ignore
-    default_backend = None  # type: ignore
-    hashes = None  # type: ignore
-
-
-VPN_PORTS = {
-    500: "IKE",
-    4500: "IPsec NAT-T",
-    1194: "OpenVPN",
-    4433: "OpenVPN",
-    51820: "WireGuard",
-    1701: "L2TP",
-    1723: "PPTP",
-    443: "SSTP/HTTPS VPN",
-    5555: "SoftEther VPN",
+_ENCRYPTED = frozenset({"WireGuard", "OpenVPN", "IPsec", "Tailscale", "SSTP", "SSL VPN"})
+_INSIDE = {
+    0x0800: "IPv4", 0x86DD: "IPv6", 0x6558: "Ethernet", 0x8847: "MPLS", 0x8848: "MPLS", 0x880B: "PPP", 0x2001: "NHRP", 0x0000: "keepalive",
 }
+_MIRRORS = frozenset({0x88BE, 0x22EB})  # ERSPAN: a switch copies traffic to a collector
+_PPP = {0x0021: "IPv4", 0x0057: "IPv6", 0x00FD: "encrypted or compressed PPP"}
+_TAILSCALE = b"TS\xf0\x9f\x92\xac"  # disco.go: Magic
+_PPTP_COOKIE = b"\x1a\x2b\x3c\x4d"
+_WIFI_CALLING = re.compile(r"^(?:[a-z0-9-]+\.)?epdg\.epc\.mnc\d+\.mcc\d+\.pub\.3gppnetwork\.org$")
 
-VPN_IP_PROTOCOLS = {
-    47: "GRE",
-    50: "IPsec ESP",
-    51: "IPsec AH",
-}
-
-IKEV1_EXCHANGE_TYPES = {
-    2: "IKEv1 Main Mode",
-    4: "IKEv1 Aggressive Mode",
-    5: "IKEv1 Informational",
-    32: "IKEv1 Quick Mode",
-}
-
-IKEV2_EXCHANGE_TYPES = {
-    34: "IKEv2 IKE_SA_INIT",
-    35: "IKEv2 IKE_AUTH",
-    36: "IKEv2 CREATE_CHILD_SA",
-    37: "IKEv2 INFORMATIONAL",
-    38: "IKEv2 IKE_SESSION_RESUME",
-}
-
-WIREGUARD_MESSAGE_TYPES = {
-    1: "WireGuard Handshake Initiation",
-    2: "WireGuard Handshake Response",
-    3: "WireGuard Cookie Reply",
-    4: "WireGuard Transport",
-}
-
-WEAK_CERT_SIGS = {"md5", "sha1"}
+# What IKE calls its choices, and those RFC 8247 rules out (MUST NOT, SHOULD NOT).
+_CIPHERS_V1 = {1: "DES", 2: "IDEA", 3: "Blowfish", 4: "RC5", 5: "3DES", 6: "CAST", 7: "AES", 8: "Camellia"}
+_HASHES_V1 = {1: "MD5", 2: "SHA-1", 3: "Tiger", 4: "SHA-256", 5: "SHA-384", 6: "SHA-512"}
+_CIPHERS_V2 = {1: "DES", 2: "DES", 3: "3DES", 4: "RC5", 5: "IDEA", 6: "CAST", 7: "Blowfish", 11: "no encryption", 12: "AES-CBC", 13: "AES-CTR",
+               14: "AES-CCM", 15: "AES-CCM", 16: "AES-CCM", 18: "AES-GCM", 19: "AES-GCM", 20: "AES-GCM", 28: "ChaCha20-Poly1305"}
+_HASHES_V2 = {1: "MD5", 2: "SHA-1", 5: "AES-XCBC", 12: "SHA-256", 13: "SHA-384", 14: "SHA-512"}
+_RULED_OUT = frozenset({"DES", "MD5", "no encryption", "group 1", "group 2", "group 5"})
+_REFUSALS = {1: "unsupported critical payload", 5: "invalid major version", 7: "invalid syntax", 14: "no proposal chosen",
+             18: "invalid ID information", 24: "authentication failed"}
 
 
-@dataclass(frozen=True)
+@dataclass
+class Tunnel:
+    """One tunnel. The client opened it; where nothing tells, it sent first."""
+
+    kind: str
+    client: str
+    server: str
+    server_port: int = 0
+    inside: str = ""  # the kind of the tunnel around this one
+    name: str = ""  # what the server was looked up as
+    packets: int = 0
+    client_packets: int = 0
+    server_packets: int = 0
+    client_bytes: int = 0
+    server_bytes: int = 0
+    client_data_packets: int = 0
+    server_data_packets: int = 0
+    over: Counter[str] = field(default_factory=Counter)
+    carries: Counter[str] = field(default_factory=Counter)  # what can be read inside
+    refusals: Counter[str] = field(default_factory=Counter)
+    notes: List[str] = field(default_factory=list)
+    choices: List[str] = field(default_factory=list)  # algorithms the server chose
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+    @property
+    def encrypted(self) -> bool:
+        return self.kind in _ENCRYPTED and "AH, signed only" not in self.notes
+
+    @property
+    def state(self) -> str:
+        if self.client_data_packets or self.server_data_packets:
+            return "up" if self.client_packets and self.server_packets else "one way only"
+        if self.refusals:
+            return "refused"
+        return "handshake only" if self.server_packets else "no answer"
+
+    def note(self, text: str) -> None:
+        if text and text not in self.notes and len(self.notes) < _MOST_NOTES:
+            self.notes.append(text)
+
+
+@dataclass
 class VpnSummary:
     path: Path
-    total_packets: int
-    vpn_packets: int
-    service_counts: Counter[str]
-    protocol_counts: Counter[str]
-    client_counts: Counter[str]
-    server_counts: Counter[str]
-    artifact_correlations: Counter[str]
-    server_port_counts: Counter[int]
-    handshake_counts: Counter[str]
-    certificate_subjects: Counter[str]
-    certificate_issuers: Counter[str]
-    certificate_sans: Counter[str]
-    certificate_count: int
-    self_signed_cert_count: int
-    weak_cert_count: int
-    threat_counts: Counter[str]
-    anomaly_counts: Counter[str]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
+    total_packets: int = 0
+    vpn_packets: int = 0
+    tunnels: List[Tunnel] = field(default_factory=list)
+    service_counts: Counter[str] = field(default_factory=Counter)  # packets by kind of tunnel
+    detections: List[Dict[str, object]] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _packet_ip_proto(pkt: object) -> Optional[int]:
-    try:
-        if IP is not None:
-            layer = pkt.getlayer(IP)  # type: ignore[attr-defined]
-            if layer is not None:
-                return int(getattr(layer, "proto"))
-    except Exception:
-        pass
-    try:
-        if IPv6 is not None:
-            layer = pkt.getlayer(IPv6)  # type: ignore[attr-defined]
-            if layer is None:
-                return None
-            value = int(getattr(layer, "nh"))
-            nested = getattr(layer, "payload", None)
-            while nested is not None and type(nested).__name__.startswith("IPv6ExtHdr"):
-                value = int(getattr(nested, "nh", value))
-                nested = getattr(nested, "payload", None)
-            return value
-    except Exception:
-        pass
-    return None
+# ---- reading the bytes ------------------------------------------------------
 
 
-def _vpn_port_match(sport: int, dport: int) -> bool:
-    """A VPN port on the source side only identifies the service when the
-    destination is an ephemeral port; a flow from ephemeral 1194 to 443 is
-    not OpenVPN."""
-    return dport in VPN_PORTS or (sport in VPN_PORTS and dport >= 1024)
+def _outermost(pkt: object) -> bytes:
+    """A packet from its first IP header on, empty without one."""
+    if type(pkt) is LitePacket:
+        l3 = pkt.headers()[1]
+        if l3 is None:
+            return b""
+        if l3 is not UNSUPPORTED:
+            return pkt.original[l3[1] - (12 if l3[0] == 4 else 8) :] if l3[0] in (4, 6) else b""
+        pkt = pkt.materialize()
+    layer = pkt
+    while layer:
+        if type(layer) in (IP, IPv6):
+            return bytes(getattr(layer, "original", None) or bytes(layer))  # type: ignore[call-overload]
+        layer = getattr(layer, "payload", None)  # type: ignore[assignment]
+    return b""
 
 
-def _looks_like_sstp(payload: bytes) -> bool:
-    lowered = payload.lower()
-    return b"sstp_duplex_post" in lowered or b"/sra_" in lowered
-
-
-def _infer_client_server(
-    src_ip: str,
-    dst_ip: str,
-    sport: Optional[int],
-    dport: Optional[int],
-) -> tuple[str, str, Optional[int]]:
-    src_is_known = bool(sport is not None and sport in VPN_PORTS)
-    dst_is_known = bool(dport is not None and dport in VPN_PORTS)
-
-    if src_is_known and not dst_is_known:
-        return dst_ip, src_ip, sport
-    if dst_is_known and not src_is_known:
-        return src_ip, dst_ip, dport
-
-    if dport is not None and dport in VPN_PORTS:
-        return src_ip, dst_ip, dport
-    if sport is not None and sport in VPN_PORTS:
-        return dst_ip, src_ip, sport
-
-    if dport is not None:
-        return src_ip, dst_ip, dport
-    if sport is not None:
-        return dst_ip, src_ip, sport
-    return src_ip, dst_ip, None
-
-
-def _lite_not_vpn(record: LitePacket) -> bool:
-    """True when the loop of :func:`analyze_vpn` records nothing for
-    ``record`` (whose endpoints it already has), read from its bytes: the IP
-    protocol is not a tunnel one, and there is no TCP/UDP layer or its ports
-    and payload match no VPN. A payload scapy dissects further is left to
-    scapy."""
-    l3 = record.headers()[1]
-    l4 = record.lite_l4()
-    if l3 is UNSUPPORTED or l4 is UNSUPPORTED:
-        return False
-    # _packet_ip_proto: the first IPv4 layer's protocol (IPv4 header at
-    # offset-12, protocol 9 bytes in). An IPv6 record parsed here has no IPv4
-    # layer and a next header of TCP, UDP, ICMPv6 or none.
-    if l3 is not None and l3[0] == 4 and record.original[l3[1] - 3] in VPN_IP_PROTOCOLS:
-        return False
-    if l4 is None:
-        return True  # neither TCP nor UDP
-    if l4[5] < 0:
-        return False
-    sport, dport = l4[1], l4[2]
-    # bytes(transport.payload): the payload and any padding behind it
-    payload = record.original[l4[7] :]
-    if l4[0]:
-        opcodes = openvpn_tcp_control_opcodes(payload)
-        port_match = _vpn_port_match(sport, dport)
-        if port_match and 443 in {sport, dport} and not (opcodes or _looks_like_sstp(payload)):
-            return True
-        return not (port_match or opcodes)
-    opcodes = (
-        openvpn_udp_control_opcodes(payload)
-        if sport in {1194, 4433, 443} or dport in {1194, 4433, 443}
-        else []
-    )
-    udp_port_match = _vpn_port_match(sport, dport)
-    if 443 in {sport, dport} and not opcodes:
-        udp_port_match = False
-    return not (udp_port_match or opcodes)
-
-
-def _record_artifact_correlation(
-    correlations: Counter[str], artifact: str, client_ip: str, server_ip: str
-) -> None:
-    artifact_name = str(artifact).strip()
-    if not artifact_name or not client_ip or not server_ip:
-        return
-    correlations[f"{artifact_name} | {client_ip} -> {server_ip}"] += 1
-
-
-def _extract_layer_payload(layer: object) -> bytes:
-    try:
-        return bytes(getattr(layer, "payload", b""))
-    except Exception:
-        return b""
-
-
-def _parse_ike_exchange(payload: bytes, server_port: int) -> Optional[str]:
-    if not payload:
-        return None
-    offset = 0
-    if server_port == 4500:
-        # UDP/4500 IKE messages have a 4-byte non-ESP marker of zeros.
-        if len(payload) >= 4 and payload[:4] == b"\x00\x00\x00\x00":
-            offset = 4
-        else:
+def _ip(data: bytes) -> Optional[Tuple[bytes, int, bytes, int, bool]]:
+    """(both addresses, protocol, what follows, its size on the wire, whether it is a later fragment)."""
+    version = data[0] >> 4 if data else 0
+    if version == 4 and len(data) >= 20:
+        header, total = 4 * (data[0] & 15), int.from_bytes(data[2:4], "big") or len(data)
+        if header < 20 or total < header:
             return None
-    if len(payload) < offset + 28:
-        return None
-
-    version = payload[offset + 17]
-    exchange_type = payload[offset + 18]
-    major = (version >> 4) & 0x0F
-
-    if major >= 2:
-        return IKEV2_EXCHANGE_TYPES.get(exchange_type, "IKEv2 Other")
-    if major == 1:
-        return IKEV1_EXCHANGE_TYPES.get(exchange_type, "IKEv1 Other")
-    return "IKE Unknown"
-
-
-def _parse_wireguard_message(payload: bytes) -> Optional[str]:
-    if len(payload) < 4:
-        return None
-    message_type = payload[0]
-    if payload[1:4] != b"\x00\x00\x00":
-        return None
-    return WIREGUARD_MESSAGE_TYPES.get(message_type)
-
-
-def _collect_cert_items(payload: object) -> list[object]:
-    if payload is None:
-        return []
-    for attr in ("certs", "certificates", "certs_data", "cert", "certificate"):
-        value = getattr(payload, attr, None)
-        if value:
-            if isinstance(value, (list, tuple)):
-                return list(value)
-            return [value]
-    if isinstance(payload, (bytes, bytearray)):
-        return [payload]
-    return []
-
-
-def _extract_der_cert(raw: bytes) -> Optional[bytes]:
-    if not raw or len(raw) < 4 or raw[0] != 0x30:
-        return None
-    length_byte = raw[1]
-    if length_byte < 0x80:
-        total_len = 2 + length_byte
-        if total_len <= len(raw):
-            return raw[:total_len]
-        return None
-
-    num_len_bytes = length_byte & 0x7F
-    if num_len_bytes == 0 or len(raw) < 2 + num_len_bytes:
-        return None
-    length_val = int.from_bytes(raw[2 : 2 + num_len_bytes], "big")
-    total_len = 2 + num_len_bytes + length_val
-    if total_len <= len(raw):
-        return raw[:total_len]
+        return data[12:20], data[9], data[header:total], total - header, bool(int.from_bytes(data[6:8], "big") & 0x1FFF)
+    if version == 6 and len(data) >= 40:
+        protocol, at, later = data[6], 40, False
+        end = 40 + int.from_bytes(data[4:6], "big") if data[4:6] != b"\0\0" else len(data)
+        while protocol in (0, 43, 44, 60) and len(data) >= at + 8:
+            later = later or protocol == 44 and int.from_bytes(data[at + 2 : at + 4], "big") > 7
+            protocol, at = data[at], at + (8 if protocol == 44 else 8 * (data[at + 1] + 1))
+        return data[8:40], protocol, data[at:end], max(0, end - at), later
     return None
 
 
-def _coerce_cert_bytes(item: object) -> Optional[bytes]:
-    if isinstance(item, (bytes, bytearray)):
-        return bytes(item)
-    for attr in ("cert", "cert_data", "data", "raw", "der"):
-        value = getattr(item, attr, None)
-        if isinstance(value, (bytes, bytearray)):
-            return bytes(value)
-    try:
-        raw = bytes(item)
-        return raw if raw else None
-    except Exception:
-        return None
+def _text(address: bytes) -> str:
+    return socket.inet_ntop(socket.AF_INET if len(address) == 4 else socket.AF_INET6, address)
 
 
-def _extract_tls_certificates(pkt: object) -> list[dict[str, object]]:
-    if TLSCertificate is None or x509 is None or default_backend is None:
+def _ike_payloads(kind: int, data: bytes) -> Iterator[Tuple[int, bytes]]:
+    while kind and len(data) >= 4:
+        size = int.from_bytes(data[2:4], "big")
+        if not 4 <= size <= len(data):
+            return
+        yield kind, data[4:size]
+        kind, data = data[0], data[size:]
+
+
+def _choices_v1(body: bytes) -> List[str]:
+    """The algorithms of an answer's one transform (RFC 2409, appendix A)."""
+    proposal = body[8:]  # after the domain of interpretation and the situation
+    if len(proposal) < 8:
         return []
-    try:
-        if not pkt.haslayer(TLSCertificate):  # type: ignore[truthy-bool]
-            return []
-        cert_layer = pkt[TLSCertificate]  # type: ignore[index]
-    except Exception:
+    transform = proposal[8 + proposal[6] :]
+    found, at = [], 8
+    while at + 4 <= min(len(transform), int.from_bytes(transform[2:4], "big")):
+        kind, value = int.from_bytes(transform[at : at + 2], "big"), int.from_bytes(transform[at + 2 : at + 4], "big")
+        at += 4 if kind & 0x8000 else 4 + value
+        name = {1: _CIPHERS_V1.get(value), 2: _HASHES_V1.get(value), 4: f"group {value}"}.get(kind & 0x7FFF)
+        found += [name] if name and kind & 0x8000 else []
+    return found
+
+
+def _choices_v2(body: bytes) -> List[str]:
+    """The algorithms of an answer's one proposal (RFC 7296, 3.3)."""
+    if len(body) < 8:
         return []
+    found, at = [], 8 + body[6]
+    for _transform in range(body[7]):
+        if at + 8 > len(body):
+            break
+        kind, value, size = body[at + 4], int.from_bytes(body[at + 6 : at + 8], "big"), int.from_bytes(body[at + 2 : at + 4], "big")
+        name = {1: _CIPHERS_V2.get(value), 3: _HASHES_V2.get(value), 4: f"group {value}" if value else None}.get(kind)
+        found += [name] if name else []
+        at += max(size, 8)
+    return found
 
-    extracted: list[dict[str, object]] = []
-    for item in _collect_cert_items(cert_layer):
-        raw = _coerce_cert_bytes(item)
-        if not raw:
+
+def _ppp(data: bytes) -> Tuple[int, bytes]:
+    if data[:2] == b"\xff\x03":
+        data = data[2:]
+    if data[:1] and data[0] & 1:  # the short form
+        return data[0], data[1:]
+    return int.from_bytes(data[:2], "big"), data[2:]
+
+
+class _WireGuard:
+    """Two ends that may speak WireGuard: proven by an answer to a handshake,
+    or by data messages that count up for one receiver."""
+
+    __slots__ = ("row", "asked", "seen", "proven")
+
+    def __init__(self, row: Tunnel) -> None:
+        self.row = row
+        self.asked: Dict[bytes, None] = {}  # the numbers that opened handshakes
+        self.seen: Dict[str, Tuple[bytes, int, int]] = {}  # sender: (receiver number, counter, messages in order)
+        self.proven = False
+
+    def take(self, sender: str, data: bytes) -> None:
+        if data[0] == 1:
+            self.asked[data[4:8]] = None
+        elif data[0] == 2:
+            self.proven = self.proven or data[8:12] in self.asked
+        elif data[0] == 4 and not self.proven:
+            number, counter = data[4:8], int.from_bytes(data[8:16], "little")
+            known, last, run = self.seen.get(sender, (number, -1, 0))
+            run = run + 1 if number == known and last < counter < last + 1000 or not run else 1
+            self.seen[sender] = (number, counter, run)
+            self.proven = run >= 4
+
+
+def _wireguard_kind(data: bytes, size: int) -> int:
+    """The type of a WireGuard message, 0 for anything else."""
+    if data[1:4] != b"\0\0\0" or not 1 <= data[0] <= 4:
+        return 0
+    return data[0] if size == {1: 148, 2: 92, 3: 64}.get(data[0], size) and size >= 32 else 0
+
+
+# ---- the tunnels --------------------------------------------------------------
+
+
+class _Tunnels:
+    def __init__(self) -> None:
+        self.rows: Dict[tuple, Tunnel] = {}
+        self._maybe: Dict[Tuple[str, int, str, int], Tunnel] = {}  # flows that only a TLS handshake can prove to be OpenVPN
+        self.names: Dict[str, str] = {}
+        self._openers: set[int] = set()  # the rows whose first message was seen
+        self.left_out = 0
+        self._wireguard: Dict[tuple, _WireGuard] = {}
+        self._openvpn: Dict[Tuple[str, int, str, int], bytes] = {}  # flow: the client's session number
+        self._tailscale: Dict[tuple, None] = {}
+
+    def feed(self, data: bytes, ts: Optional[float], inside: str = "", depth: int = 0) -> None:
+        """A packet, from an IP header on."""
+        packet = _ip(data)
+        if packet is None:
+            return
+        ends, protocol, body, size, later = packet
+        if protocol == 17:
+            if not later and len(body) > 8:
+                self._udp(ends, body, ts, inside, depth)
+        elif protocol == 6:
+            if not later and len(body) >= 20:
+                self._tcp(ends, body, size, ts, inside)
+        elif protocol == 47:
+            self._gre(ends, body if not later else b"", size, ts, inside, depth, "GRE")
+        elif protocol == 50:
+            self._count("IPsec", ends, "ESP", size, ts, inside)
+        elif protocol == 51:
+            row = self._count("IPsec", ends, "AH", size, ts, inside)
+            if row and body and body[0] != 50:
+                row.note("AH, signed only")
+                row.carries["readable"] += 1
+        elif protocol in (4, 41):
+            kind = f"IPv{4 if protocol == 4 else 6} in IPv{data[0] >> 4}"
+            self._carry(self._count(kind, ends, f"IP protocol {protocol}", size, ts, inside), body if not later else b"", kind, ts, depth)
+        elif protocol == 97 and body:
+            row = self._count("Ethernet in IP", ends, "IP protocol 97", size, ts, inside)
+            self._ethernet(row, body[2:] if not later else b"", "Ethernet in IP", ts, depth)
+
+    def _count(self, kind: str, ends: bytes, over: str, size: int, ts: Optional[float], inside: str, *, data: bool = True,
+               port: int = 0) -> Optional[Tunnel]:
+        """The row of a tunnel, with this packet counted. ``data`` tells content from the tunnel's own talk."""
+        half = len(ends) // 2
+        source, target = _text(ends[:half]), _text(ends[half:])
+        key = (kind, inside, min(source, target), max(source, target), port)
+        row = self.rows.get(key)
+        if row is None:
+            if len(self.rows) >= MAX_TUNNELS:
+                self.left_out += 1
+                return None
+            row = self.rows[key] = Tunnel(kind, source, target, port, inside, first_seen=ts, last_seen=ts)
+        self._add(row, source, over, size, ts, data)
+        return row
+
+    @staticmethod
+    def _add(row: Tunnel, source: str, over: str, size: int, ts: Optional[float], data: bool) -> None:
+        row.packets += 1
+        row.over[over] += 1
+        if source == row.client:
+            row.client_packets += 1
+            row.client_bytes += size
+            row.client_data_packets += data
+        else:
+            row.server_packets += 1
+            row.server_bytes += size
+            row.server_data_packets += data
+        if ts is not None:
+            row.first_seen = ts if row.first_seen is None else min(row.first_seen, ts)
+            row.last_seen = ts if row.last_seen is None else max(row.last_seen, ts)
+
+    def _opened(self, row: Tunnel, client: str) -> None:
+        """This host opened the tunnel, whoever sent first."""
+        self._openers.add(id(row))
+        if row.client != client:
+            row.client, row.server = row.server, row.client
+            row.client_packets, row.server_packets = row.server_packets, row.client_packets
+            row.client_bytes, row.server_bytes = row.server_bytes, row.client_bytes
+            row.client_data_packets, row.server_data_packets = row.server_data_packets, row.client_data_packets
+
+    # -- what an unencrypted tunnel holds --
+
+    def _carry(self, row: Optional[Tunnel], data: bytes, kind: str, ts: Optional[float], depth: int) -> None:
+        """An IP packet inside a tunnel."""
+        version = data[0] >> 4 if data else 0
+        if row is not None and version in (4, 6):
+            row.carries[f"IPv{version}"] += 1
+        if version in (4, 6) and depth < _DEEPEST:
+            self.feed(data, ts, kind, depth + 1)
+
+    def _ethernet(self, row: Optional[Tunnel], data: bytes, kind: str, ts: Optional[float], depth: int) -> None:
+        """An Ethernet frame inside a tunnel."""
+        if row is not None and data:
+            row.carries["Ethernet"] += 1
+        at = 12
+        while data[at : at + 2] in (b"\x81\x00", b"\x88\xa8"):
+            at += 4
+        if data[at : at + 2] in (b"\x08\x00", b"\x86\xdd") and depth < _DEEPEST:
+            self.feed(data[at + 2 :], ts, kind, depth + 1)
+
+    def _gre(self, ends: bytes, body: bytes, size: int, ts: Optional[float], inside: str, depth: int, over: str) -> None:
+        if len(body) < 4:
+            self._count("GRE", ends, over, size, ts, inside)
+            return
+        flags, protocol = int.from_bytes(body[:2], "big"), int.from_bytes(body[2:4], "big")
+        at = 4 + 4 * (bool(flags & 0xC000) + bool(flags & 0x2000) + bool(flags & 0x1000) + bool(flags & 0x0080 and flags & 7 == 1))
+        if flags & 7 == 1 and protocol == 0x880B:  # the data of PPTP (RFC 2637)
+            protocol, content = _ppp(body[at:])
+            row = self._count("PPTP", ends, over, size, ts, inside, data=protocol in _PPP)
+            if row is not None and protocol in _PPP:
+                if protocol == 0x00FD:
+                    row.carries[_PPP[protocol]] += 1
+                else:
+                    self._carry(row, content, "PPTP", ts, depth)
+            return
+        if protocol in _MIRRORS:
+            self._count("ERSPAN", ends, over, size, ts, inside)
+            return
+        row = self._count("GRE", ends, over, size, ts, inside)
+        if protocol in (0x0800, 0x86DD):
+            self._carry(row, body[at:], "GRE", ts, depth)
+        elif protocol == 0x6558:
+            self._ethernet(row, body[at:], "GRE", ts, depth)
+        elif row is not None:
+            row.carries[_INSIDE.get(protocol, f"type 0x{protocol:04x}")] += 1
+
+    # -- tunnels over UDP --
+
+    def _udp(self, ends: bytes, body: bytes, ts: Optional[float], inside: str, depth: int) -> None:
+        sport, dport, length = (int.from_bytes(body[at : at + 2], "big") for at in (0, 2, 4))
+        size = max(length, 8) - 8 if length else len(body) - 8
+        data = body[8 : 8 + size]
+        if not data:
+            return
+        ports = {sport, dport}
+        half = len(ends) // 2
+        if sport == 53 and data[2:3] >= b"\x80":
+            message = dns_wire.read(data)
+            for named in dns_wire.named_addresses(message) if message else ():
+                if named.asked:
+                    self.names.setdefault(named.address, named.name)
+            return
+        if ports & {500, 4500}:
+            self._ipsec(ends, data, size, 4500 if 4500 in ports else 500, ts, inside)
+            return
+        if data[:6] == _TAILSCALE and size >= 62:  # its peers look for a way to each other
+            flow = (min(ends[:half], ends[half:]), max(ends[:half], ends[half:]), min(ports), max(ports))
+            self._tailscale[flow] = None
+            self._count("Tailscale", ends, f"UDP/{dport}", size, ts, inside, data=False)
+            return
+        if _wireguard_kind(data, size):
+            self._wire(ends, sport, dport, data, size, ts, inside)
+            return
+        if data[0] >> 3 in _OPENVPN_CODES and self._vpn(ends, sport, dport, data, size, "UDP", ts, inside):
+            return
+        kind = _OVERLAYS.get(dport) or _OVERLAYS.get(sport)
+        if kind:
+            getattr(self, kind)(ends, data, size, dport if dport in _OVERLAYS else sport, ts, inside, depth)
+        elif data[0] >> 4 == 6 and size == 40 + int.from_bytes(data[4:6], "big") and b"\x20\x01\0\0" in (data[8:12], data[24:28]):
+            self._teredo(ends, data, size, dport, ts, inside, depth)
+
+    def _ipsec(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str) -> None:
+        over = f"UDP/{port}"
+        if port == 4500:
+            if data == b"\xff" or len(data) < 4:
+                return  # keeps a NAT entry alive
+            if data[:4] != b"\0\0\0\0":
+                if size >= 16 and data[0] >> 3 not in _OPENVPN_CODES or size % 4 == 0:
+                    self._count("IPsec", ends, over, size, ts, inside)
+                return
+            data, size = data[4:], size - 4
+        if len(data) < 28 or data[17] not in (0x10, 0x20) or int.from_bytes(data[24:28], "big") != size:
+            return
+        row = self._count("IPsec", ends, over, size, ts, inside, data=False)
+        if row is None:
+            return
+        old, exchange, sender = data[17] == 0x10, data[18], _text(ends[: len(ends) // 2])
+        first = data[8:16] == bytes(8)
+        if first:
+            self._opened(row, sender)
+        row.note("IKEv1" if old else "IKEv2")
+        if exchange not in ((2, 4, 5) if old else (34,)) or old and data[19] & 1:
+            return  # encrypted, or nothing of interest
+        payloads = list(_ike_payloads(data[16], data[28:]))
+        for kind, content in payloads:
+            if first or sender == row.client:
+                break
+            if kind == (1 if old else 33):
+                for choice in _choices_v1(content) if old else _choices_v2(content):
+                    if choice not in row.choices and len(row.choices) < _MOST_NOTES:
+                        row.choices.append(choice)
+            elif kind == 8 and old and exchange == 4:
+                row.note("Aggressive Mode")
+            elif kind == (11 if old else 41) and len(content) >= 4:
+                code = int.from_bytes(content[6:8] if old else content[2:4], "big")
+                if code in _REFUSALS:
+                    row.refusals[_REFUSALS[code]] += 1
+
+    def _wire(self, ends: bytes, sport: int, dport: int, data: bytes, size: int, ts: Optional[float], inside: str) -> None:
+        half = len(ends) // 2
+        flow = (min(ends[:half], ends[half:]), max(ends[:half], ends[half:]), min(sport, dport), max(sport, dport))
+        kind = "Tailscale" if flow in self._tailscale else "WireGuard"
+        known = self._wireguard.get(flow)
+        port = known.row.server_port if known else dport if dport == 51820 or sport != 51820 else sport
+        row = self._count(kind, ends, f"UDP/{port}", size, ts, inside, data=data[0] == 4 and size > 32, port=port if kind == "WireGuard" else 0)
+        if row is None:
+            return
+        sender = _text(ends[:half])
+        if known is None:
+            known = self._wireguard[flow] = _WireGuard(row)
+            if sport == 51820 and dport != 51820:
+                self._opened(row, _text(ends[half:]))
+            elif data[0] == 1:
+                self._opened(row, sender)
+        known.take(sender, data)
+
+    def _vpn(self, ends: bytes, sport: int, dport: int, frame: bytes, size: int, over: str, ts: Optional[float], inside: str) -> bool:
+        """An OpenVPN message, if it is one: of a connection that began with
+        both sides' resets. Whether a TLS handshake proves another one is only
+        known at the end: until then its messages are counted aside."""
+        half = len(ends) // 2
+        source, target = _text(ends[:half]), _text(ends[half:])
+        out, back = (source, sport, target, dport), (target, dport, source, sport)
+        forward = out in self._openvpn
+        if (forward or back not in self._openvpn) and client_reset(frame, size):
+            self._openvpn[out] = frame[1:9]  # also when it starts over
+            forward = True
+        elif not forward and back not in self._openvpn:
+            talk = self._maybe.get(out) or self._maybe.get(back)
+            if talk is None:
+                if len(self._maybe) >= MAX_TUNNELS:
+                    return False
+                talk = self._maybe[out] = Tunnel("OpenVPN", source, target, dport, inside, first_seen=ts, last_seen=ts)
+            self._add(talk, source, f"{over}/{dport}", size, ts, frame[0] >> 3 in (6, 9))
+            return False
+        if not forward and frame[0] >> 3 in (2, 8) and not server_reset(frame, size, self._openvpn[back]):
+            return False
+        port = dport if forward else sport
+        row = self._count("OpenVPN", ends, f"{over}/{port}", size, ts, inside, data=frame[0] >> 3 in (6, 9), port=port)
+        if row is not None:
+            self._opened(row, source if forward else target)
+        return True
+
+    def _l2tp(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
+        flags, at = int.from_bytes(data[:2], "big"), 2
+        if flags & 0x000F != 2:
+            return
+        if flags & 0x4000:
+            if int.from_bytes(data[2:4], "big") != size:
+                return
+            at += 2
+        elif flags & 0x8000:
+            return  # a control message always tells its length
+        at += 4 + 4 * bool(flags & 0x0800)
+        if flags & 0x0200:
+            at += 2 + int.from_bytes(data[at : at + 2], "big")
+        control = bool(flags & 0x8000)
+        protocol, content = (0, b"") if control else _ppp(data[at:])
+        row = self._count("L2TP", ends, f"UDP/{port}", size, ts, inside, data=protocol in _PPP, port=port)
+        if row is None:
+            return
+        if protocol in (0x0021, 0x0057):
+            self._carry(row, content, "L2TP", ts, depth)
+        elif protocol in _PPP:
+            row.carries[_PPP[protocol]] += 1
+        while control and at + 6 <= len(data):  # attributes (RFC 2661, 4.1)
+            length, kind = int.from_bytes(data[at : at + 2], "big") & 0x3FF, int.from_bytes(data[at + 4 : at + 6], "big")
+            value = data[at + 6 : at + length]
+            if kind == 0 and value == b"\0\x01":
+                self._opened(row, _text(ends[: len(ends) // 2]))
+            elif kind == 7 and value.isascii() and value:
+                row.note(f"host name {value.decode('ascii')}")
+            at += max(length, 6)
+
+    def _teredo(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
+        """IPv6 through an IPv4 network's NAT (RFC 4380), after its two indicators."""
+        if data[:2] == b"\0\x01" and len(data) > 13:
+            data = data[4 + data[2] + data[3] + 9 :]
+        if data[:2] == b"\0\0":
+            data = data[8:]
+        if data[:1] and data[0] >> 4 == 6:
+            self._carry(self._count("Teredo", ends, f"UDP/{port}", size, ts, inside), data, "Teredo", ts, depth)
+
+    def _vxlan(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
+        if data[0] & 0x08 and data[7:8] == b"\0" and (not data[0] & 0x04 or data[3:4] == b"\x03"):  # 0x04: the next protocol is told
+            row = self._count("VXLAN", ends, f"UDP/{port}", size, ts, inside)
+            if row is not None:
+                row.note(f"network {int.from_bytes(data[4:7], 'big')}")
+            self._ethernet(row, data[8:], "VXLAN", ts, depth)
+
+    def _geneve(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
+        at, protocol = 8 + 4 * (data[0] & 0x3F), int.from_bytes(data[2:4], "big")
+        if data[0] >> 6 or protocol not in _INSIDE or at > size:
+            return
+        row = self._count("Geneve", ends, f"UDP/{port}", size, ts, inside)
+        if protocol == 0x6558:
+            self._ethernet(row, data[at:], "Geneve", ts, depth)
+        elif protocol in (0x0800, 0x86DD):
+            self._carry(row, data[at:], "Geneve", ts, depth)
+
+    def _gtp(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
+        """The user plane of a mobile network (3GPP TS 29.281)."""
+        if data[0] >> 4 != 3 or int.from_bytes(data[2:4], "big") != size - 8:
+            return
+        at = 12 if data[0] & 7 else 8
+        following = data[11:12] if data[0] & 4 else b"\0"
+        while following not in (b"\0", b"") and data[at : at + 1] not in (b"\0", b""):
+            step = 4 * data[at]
+            following, at = data[at + step - 1 : at + step], at + step
+        row = self._count("GTP-U", ends, f"UDP/{port}", size, ts, inside, data=data[1] == 255)
+        if data[1] == 255:
+            self._carry(row, data[at:], "GTP-U", ts, depth)
+
+    def _gre_udp(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
+        self._gre(ends, data, size, ts, inside, depth, f"UDP/{port}")
+
+    # -- tunnels over TCP --
+
+    def _tcp(self, ends: bytes, body: bytes, size: int, ts: Optional[float], inside: str) -> None:
+        header = 4 * (body[12] >> 4)
+        data = body[header:]
+        if not data or header < 20:
+            return
+        sport, dport, size = int.from_bytes(body[:2], "big"), int.from_bytes(body[2:4], "big"), size - header
+        if data[4:8] == _PPTP_COOKIE and data[2:4] == b"\0\x01":
+            row = self._count("PPTP", ends, "TCP/1723" if 1723 in (sport, dport) else f"TCP/{dport}", size, ts, inside, data=False)
+            if row is not None and data[8:10] == b"\0\x01":  # Start-Control-Connection-Request
+                self._opened(row, _text(ends[: len(ends) // 2]))
+                name = data[28:92].split(b"\0", 1)[0]
+                if name.isascii() and name.strip():
+                    row.note(f"host name {name.decode('ascii').strip()}")
+            return
+        if data[:17] == b"SSTP_DUPLEX_POST ":
+            row = self._count("SSTP", ends, f"TCP/{dport}", size, ts, inside, port=dport)
+            if row is not None:
+                row.note("its HTTPS was taken off before this point")
+            return
+        if len(data) > 2 and (data[2] >> 3 in _OPENVPN_CODES or self._openvpn):
+            length = int.from_bytes(data[:2], "big")
+            half = len(ends) // 2
+            flow = (_text(ends[:half]), sport, _text(ends[half:]), dport) if self._openvpn or self._maybe else None
+            if length == size - 2 or flow is not None and any(
+                    end in flows for end in (flow, (flow[2], dport, flow[0], sport)) for flows in (self._openvpn, self._maybe)):
+                self._vpn(ends, sport, dport, data[2:], length if length <= size - 2 else size - 2, "TCP", ts, inside)
+
+    # -- the result --
+
+    def finish(self, sessions: List[TlsSession]) -> List[Tunnel]:
+        unproven = {id(talk.row) for talk in self._wireguard.values()} - {
+            id(talk.row) for talk in self._wireguard.values()
+            if talk.proven or talk.row.kind == "Tailscale" or talk.asked and talk.row.server_port == 51820}
+        rows = [row for row in self.rows.values() if id(row) not in unproven]
+        # Tailscale knocks at every address a peer might have.
+        rows = [row for row in rows if row.kind != "Tailscale" or row.server_packets]
+        over_tcp = {(s.client, s.server, s.server_port) for s in sessions if s.protocol == "TLS" and s.established}
+        for session in sessions:
+            if session.protocol == "OpenVPN":
+                self._prove_openvpn(rows, session)
+                self._name_openvpn(rows, session)
+            elif session.protocol == "DTLS" and (session.client, session.server, session.server_port) in over_tcp:
+                rows.append(_ssl_vpn(session))
+        for row in rows:
+            if id(row) not in self._openers and is_public_ip(row.client) and is_private_ip(row.server):
+                self._opened(row, row.server)  # nothing tells who opened it: the end inside the network is the client
+            row.name = self.names.get(row.server, "")
+            if _WIFI_CALLING.match(row.name):
+                row.note("the phone company's gateway for calls over Wi-Fi")
+        return sorted(rows, key=lambda row: (bool(row.inside), -(row.client_bytes + row.server_bytes), row.client, row.server))
+
+    def _prove_openvpn(self, rows: List[Tunnel], session: TlsSession) -> None:
+        """What was counted aside belongs to the tunnel this handshake opened."""
+        flow = (session.client, session.client_port, session.server, session.server_port)
+        part = self._maybe.pop(flow, None) or self._maybe.pop((*flow[2:], *flow[:2]), None)
+        if part is None:
+            return
+        if part.client != session.client:
+            self._opened(part, session.client)
+        part.over = Counter({f"{next(iter(part.over)).partition('/')[0]}/{session.server_port}": part.packets})
+        part.server_port = session.server_port
+        whole = next((row for row in rows if (row.kind, row.client, row.server, row.server_port, row.inside) == (
+            "OpenVPN", session.client, session.server, session.server_port, part.inside)), None)
+        if whole is None:
+            self._openers.add(id(part))
+            rows.append(part)
+            return
+        for name in ("packets", "client_packets", "server_packets", "client_bytes", "server_bytes", "client_data_packets", "server_data_packets"):
+            setattr(whole, name, getattr(whole, name) + getattr(part, name))
+        whole.over.update(part.over)
+        whole.first_seen = min((ts for ts in (whole.first_seen, part.first_seen) if ts is not None), default=None)
+        whole.last_seen = max((ts for ts in (whole.last_seen, part.last_seen) if ts is not None), default=None)
+
+    @staticmethod
+    def _name_openvpn(rows: List[Tunnel], session: TlsSession) -> None:
+        for row in rows:
+            if (row.kind, row.client, row.server, row.server_port) == ("OpenVPN", session.client, session.server, session.server_port):
+                for who, chain in (("server", session.chain), ("client", session.client_chain)):
+                    if chain:
+                        row.note(f"{who} certificate {certificate_names(chain[0])[0]}")
+
+
+def _ssl_vpn(session: TlsSession) -> Tunnel:
+    """DTLS beside a TLS session with the same server on the same port."""
+    return Tunnel(
+        "SSL VPN", session.client, session.server, session.server_port, packets=session.packets, client_packets=int(session.sent > 0),
+        server_packets=int(session.received > 0), client_bytes=session.sent, server_bytes=session.received,
+        client_data_packets=int(session.established), server_data_packets=int(session.established),
+        over=Counter({f"UDP/{session.server_port}": session.packets}), notes=[f"{session.version or 'DTLS'} beside HTTPS on the same port"],
+        first_seen=session.first, last_seen=session.last,
+    )
+
+
+_OPENVPN_CODES = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+_OVERLAYS = {1701: "_l2tp", 3544: "_teredo", 4754: "_gre_udp", 4789: "_vxlan", 8472: "_vxlan", 6081: "_geneve", 2152: "_gtp"}
+
+
+# ---- what to look at ------------------------------------------------------------
+
+
+def _findings(rows: List[Tunnel]) -> List[Dict[str, object]]:
+    found: List[Dict[str, object]] = []
+
+    def add(severity: str, summary: str, row: Tunnel, details: str, attack: str = "") -> None:
+        found.append({"severity": severity, "summary": summary, "details": details, "src": row.client, "dst": row.server,
+                      "ts": row.first_seen, "attack": attack})
+
+    for row in rows:
+        moved = f"{size_of(row.client_bytes)} sent, {size_of(row.server_bytes)} received"
+        over = " and ".join(over for over, _n in row.over.most_common(2))
+        named = f" ({row.name})" if row.name else ""
+        if row.kind == "PPTP" and (row.server_packets or row.server_data_packets):
+            add("warning", "PPTP tunnel", row, f"its usual logon, MS-CHAPv2, can be cracked by whoever records it, and the encryption with it; {moved}")
+        elif row.kind == "ERSPAN" or row.inside:
             continue
-        der_cert = _extract_der_cert(raw) or raw
-        try:
-            cert = x509.load_der_x509_certificate(der_cert, default_backend())
-        except Exception:
-            continue
+        elif not row.encrypted:
+            if row.carries and (is_public_ip(row.client) or is_public_ip(row.server)) and not (
+                    row.kind in ("Teredo", "IPv6 in IPv4") or row.kind == "GTP-U"):
+                add("warning", "Tunnel without encryption over the internet", row,
+                    f"{row.kind} with {_list(row.carries)} inside: anybody on the way can read it; {moved}")
+            elif row.kind in ("Teredo", "IPv6 in IPv4") and is_private_ip(row.client) and is_public_ip(row.server) and row.state == "up":
+                add("low", "IPv6 tunnel past the IPv4 firewall", row, f"{row.kind} over {over}{named}; {moved}")
+        elif is_private_ip(row.client) and is_public_ip(row.server) and not _WIFI_CALLING.match(row.name):
+            if row.state == "up":
+                add("warning", "VPN tunnel to a public host", row,
+                    f"{row.kind} over {over}{named}: {moved}, none of it can be checked here", "T1572")
+            else:
+                add("low", "VPN tunnel to a public host tried", row, f"{row.kind} over {over}{named}: {row.state}")
+        if "Aggressive Mode" in row.notes:
+            add("warning", "IKE Aggressive Mode with a shared key", row,
+                "the server answers with a hash of the pre-shared key in clear text: it can be guessed offline")
+        ruled_out = [choice for choice in row.choices if choice in _RULED_OUT]
+        if "IKEv1" in row.notes and row.server_packets or ruled_out:
+            add("low", "Outdated VPN key exchange", row, ", ".join([note for note in row.notes if note.startswith("IKEv")] + ruled_out)
+                + (" chosen by the server" if ruled_out else "") + ("; IKEv1 is historic since RFC 9395" if "IKEv1" in row.notes else ""))
+    return found
 
-        subject, issuer = x509_names(cert)
-        san_values: list[str] = []
-        try:
-            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-            san_values = [str(name).strip() for name in san.value.get_values_for_type(x509.DNSName)]
-        except Exception:
-            san_values = []
 
-        sig_name = ""
-        try:
-            sig_algo = cert.signature_hash_algorithm
-            if sig_algo is not None:
-                sig_name = str(getattr(sig_algo, "name", "")).lower()
-        except Exception:
-            sig_name = ""
-
-        key_size = 0
-        try:
-            key_size = int(getattr(cert.public_key(), "key_size", 0) or 0)
-        except Exception:
-            key_size = 0
-
-        fingerprint = str(cert.serial_number)
-        if hashes is not None:
-            try:
-                fingerprint = cert.fingerprint(hashes.SHA256()).hex()
-            except Exception:
-                pass
-
-        extracted.append(
-            {
-                "subject": subject,
-                "issuer": issuer,
-                "sans": san_values,
-                "self_signed": bool(subject and subject == issuer),
-                "weak": bool((sig_name in WEAK_CERT_SIGS) or (0 < key_size < 2048)),
-                "fingerprint": fingerprint,
-            }
-        )
-    return extracted
+def _list(counter: Counter[str]) -> str:
+    return " and ".join(name for name, _n in counter.most_common(2))
 
 
 @memoize_analysis
 def analyze_vpn(
     path: Path,
     show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
+    packets: Optional[List[object]] = None,
+    meta: Optional[PcapMeta] = None,
 ) -> VpnSummary:
-    total_packets = 0
-    vpn_packets = 0
-    service_counts: Counter[str] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    artifact_correlations: Counter[str] = Counter()
-    server_port_counts: Counter[int] = Counter()
-    handshake_counts: Counter[str] = Counter()
-    certificate_subjects: Counter[str] = Counter()
-    certificate_issuers: Counter[str] = Counter()
-    certificate_sans: Counter[str] = Counter()
-    certificate_count = 0
-    self_signed_cert_count = 0
-    weak_cert_count = 0
-    threat_counts: Counter[str] = Counter()
-    anomaly_counts: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    seen_cert_fingerprints: set[str] = set()
-
-    def _mark_window(ts: Optional[float]) -> None:
-        # The report window spans VPN traffic, not every packet in scope.
-        nonlocal first_seen, last_seen
-        if ts is None:
-            return
-        if first_seen is None or ts < first_seen:
-            first_seen = ts
-        if last_seen is None or ts > last_seen:
-            last_seen = ts
-
-    try:
-        for pkt in iter_packets(
-            path, packets=packets, meta=meta, show_status=show_status, lite=True
-        ):
-            total_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
-
-            src_ip, dst_ip = extract_packet_endpoints(pkt)
-            if not src_ip or not dst_ip:
-                continue
-            if type(pkt) is LitePacket:
-                if TCP is not None and UDP is not None and _lite_not_vpn(pkt):
-                    continue
-                pkt = pkt.materialize()
-
-            ip_proto = _packet_ip_proto(pkt)
-            if ip_proto in VPN_IP_PROTOCOLS:
-                service = VPN_IP_PROTOCOLS[ip_proto]
-                vpn_packets += 1
-                _mark_window(ts)
-                service_counts[service] += 1
-                protocol_counts[service] += 1
-                client_ip, server_ip, _server_port = _infer_client_server(
-                    src_ip, dst_ip, None, None
-                )
-                client_counts[client_ip] += 1
-                server_counts[server_ip] += 1
-                _record_artifact_correlation(
-                    artifact_correlations, service, client_ip, server_ip
-                )
-                continue
-
-            if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                tcp = pkt[TCP]  # type: ignore[index]
-                sport = int(getattr(tcp, "sport", 0) or 0)
-                dport = int(getattr(tcp, "dport", 0) or 0)
-                payload = _extract_layer_payload(tcp)
-                openvpn_opcodes = openvpn_tcp_control_opcodes(payload)
-                port_match = _vpn_port_match(sport, dport)
-                sstp_marker = _looks_like_sstp(payload)
-                if port_match and 443 in {sport, dport} and not (
-                    openvpn_opcodes or sstp_marker
-                ):
-                    continue
-                if port_match or openvpn_opcodes:
-                    vpn_packets += 1
-                    _mark_window(ts)
-                    client_ip, server_ip, server_port = _infer_client_server(
-                        src_ip, dst_ip, sport, dport
-                    )
-                    service = (
-                        "OpenVPN"
-                        if openvpn_opcodes
-                        else "SSTP/HTTPS VPN"
-                        if server_port == 443 and sstp_marker
-                        else VPN_PORTS.get(dport) or VPN_PORTS.get(sport) or "VPN"
-                    )
-                    service_counts[service] += 1
-                    protocol_counts["TCP"] += 1
-                    client_counts[client_ip] += 1
-                    server_counts[server_ip] += 1
-                    _record_artifact_correlation(
-                        artifact_correlations, service, client_ip, server_ip
-                    )
-                    if server_port:
-                        server_port_counts[server_port] += 1
-
-                    cert_infos = _extract_tls_certificates(pkt)
-                    for opcode in openvpn_opcodes:
-                        opcode_name = OPENVPN_OPCODES[opcode]
-                        handshake_counts[opcode_name] += 1
-                        _record_artifact_correlation(
-                            artifact_correlations, opcode_name, client_ip, server_ip
-                        )
-                    if server_port == 1723:
-                        try:
-                            flags = int(getattr(tcp, "flags", 0) or 0)
-                        except Exception:
-                            flags = 0
-                        if (flags & 0x02) and not (flags & 0x10):
-                            handshake_counts["PPTP TCP SYN"] += 1
-                            _record_artifact_correlation(
-                                artifact_correlations,
-                                "PPTP TCP SYN",
-                                client_ip,
-                                server_ip,
-                            )
-                    if server_port == 443:
-                        if (
-                            TLSClientHello is not None
-                            and pkt.haslayer(TLSClientHello)  # type: ignore[truthy-bool]
-                        ):
-                            handshake_counts["TLS ClientHello"] += 1
-                            _record_artifact_correlation(
-                                artifact_correlations,
-                                "TLS ClientHello",
-                                client_ip,
-                                server_ip,
-                            )
-                        if (
-                            TLSServerHello is not None
-                            and pkt.haslayer(TLSServerHello)  # type: ignore[truthy-bool]
-                        ):
-                            handshake_counts["TLS ServerHello"] += 1
-                            _record_artifact_correlation(
-                                artifact_correlations,
-                                "TLS ServerHello",
-                                client_ip,
-                                server_ip,
-                            )
-                        for cert_info in cert_infos:
-                            fingerprint = str(cert_info.get("fingerprint", ""))
-                            if fingerprint and fingerprint in seen_cert_fingerprints:
-                                continue
-                            if fingerprint:
-                                seen_cert_fingerprints.add(fingerprint)
-                            certificate_count += 1
-                            _record_artifact_correlation(
-                                artifact_correlations,
-                                "TLS Certificate",
-                                client_ip,
-                                server_ip,
-                            )
-
-                            subject = str(cert_info.get("subject", "")).strip()
-                            issuer = str(cert_info.get("issuer", "")).strip()
-                            if subject:
-                                certificate_subjects[subject] += 1
-                            if issuer:
-                                certificate_issuers[issuer] += 1
-
-                            for san in cert_info.get("sans", []) or []:
-                                san_text = str(san).strip()
-                                if san_text:
-                                    certificate_sans[san_text] += 1
-
-                            if bool(cert_info.get("self_signed", False)):
-                                self_signed_cert_count += 1
-                                _record_artifact_correlation(
-                                    artifact_correlations,
-                                    "Self-Signed VPN Certificate",
-                                    client_ip,
-                                    server_ip,
-                                )
-                            if bool(cert_info.get("weak", False)):
-                                weak_cert_count += 1
-                                _record_artifact_correlation(
-                                    artifact_correlations,
-                                    "Weak VPN Certificate",
-                                    client_ip,
-                                    server_ip,
-                                )
-
-            if UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                udp = pkt[UDP]  # type: ignore[index]
-                sport = int(getattr(udp, "sport", 0) or 0)
-                dport = int(getattr(udp, "dport", 0) or 0)
-                payload = _extract_layer_payload(udp)
-                openvpn_opcodes = (
-                    openvpn_udp_control_opcodes(payload)
-                    if sport in {1194, 4433, 443} or dport in {1194, 4433, 443}
-                    else []
-                )
-                udp_port_match = _vpn_port_match(sport, dport)
-                if 443 in {sport, dport} and not openvpn_opcodes:
-                    udp_port_match = False
-                if udp_port_match or openvpn_opcodes:
-                    vpn_packets += 1
-                    _mark_window(ts)
-                    service = (
-                        "OpenVPN"
-                        if openvpn_opcodes
-                        else VPN_PORTS.get(dport) or VPN_PORTS.get(sport) or "VPN"
-                    )
-                    service_counts[service] += 1
-                    protocol_counts["UDP"] += 1
-                    client_ip, server_ip, server_port = _infer_client_server(
-                        src_ip, dst_ip, sport, dport
-                    )
-                    client_counts[client_ip] += 1
-                    server_counts[server_ip] += 1
-                    _record_artifact_correlation(
-                        artifact_correlations, service, client_ip, server_ip
-                    )
-                    if server_port:
-                        server_port_counts[server_port] += 1
-
-                    if server_port in {500, 4500}:
-                        exchange = _parse_ike_exchange(payload, server_port)
-                        if exchange:
-                            handshake_counts[exchange] += 1
-                            _record_artifact_correlation(
-                                artifact_correlations, exchange, client_ip, server_ip
-                            )
-                        elif server_port == 4500 and payload:
-                            # UDP/4500 packets without non-ESP marker are often ESP-in-UDP.
-                            protocol_counts["UDP-ESP"] += 1
-                            _record_artifact_correlation(
-                                artifact_correlations, "UDP-ESP", client_ip, server_ip
-                            )
-                    if server_port == 51820:
-                        wg_message = _parse_wireguard_message(payload)
-                        if wg_message:
-                            handshake_counts[wg_message] += 1
-                            _record_artifact_correlation(
-                                artifact_correlations,
-                                wg_message,
-                                client_ip,
-                                server_ip,
-                            )
-                    for opcode in openvpn_opcodes:
-                        opcode_name = OPENVPN_OPCODES[opcode]
-                        handshake_counts[opcode_name] += 1
-                        _record_artifact_correlation(
-                            artifact_correlations, opcode_name, client_ip, server_ip
-                        )
-                    if server_port == 1701 and payload and (payload[0] & 0x80):
-                        handshake_counts["L2TP Control"] += 1
-                        _record_artifact_correlation(
-                            artifact_correlations,
-                            "L2TP Control",
-                            client_ip,
-                            server_ip,
-                        )
-
-    except Exception as exc:
-        # Don't let one malformed IKE/ESP/cert packet abort the whole VPN
-        # analysis — record it and return what we have (other analyzers do this).
-        errors.append(f"{type(exc).__name__}: {exc}")
-
-    if int(service_counts.get("PPTP", 0)) > 0:
-        threat_counts["Legacy PPTP tunnel observed"] += int(service_counts["PPTP"])
-
-    if int(service_counts.get("OpenVPN", 0)) > 0 and int(server_port_counts.get(443, 0)) > 0:
-        anomaly_counts[
-            "OpenVPN-over-443 can trigger raw-TCP signature false positives"
-        ] += int(server_port_counts.get(443, 0))
-
-    if int(service_counts.get("L2TP", 0)) > 0:
-        has_ipsec_companion = any(
-            service_counts.get(key, 0) > 0
-            for key in ("IKE", "IPsec NAT-T", "IPsec ESP", "IPsec AH")
-        )
-        if not has_ipsec_companion:
-            anomaly_counts["L2TP observed without IPsec companion"] += int(
-                service_counts["L2TP"]
-            )
-
-    ike_init = int(handshake_counts.get("IKEv2 IKE_SA_INIT", 0))
-    ike_auth = int(handshake_counts.get("IKEv2 IKE_AUTH", 0))
-    if ike_init >= 10 and (ike_auth * 3) < ike_init:
-        threat_counts["High IKE init/auth mismatch"] += ike_init - ike_auth
-
-    wg_init = int(handshake_counts.get("WireGuard Handshake Initiation", 0))
-    wg_resp = int(handshake_counts.get("WireGuard Handshake Response", 0))
-    if wg_init >= 10 and (wg_resp * 3) < wg_init:
-        anomaly_counts["WireGuard initiation/response imbalance"] += wg_init - wg_resp
-
-    https_vpn = int(service_counts.get("SSTP/HTTPS VPN", 0))
-    tls_hello_count = int(handshake_counts.get("TLS ClientHello", 0)) + int(
-        handshake_counts.get("TLS ServerHello", 0)
-    )
-    if https_vpn >= 10 and tls_hello_count == 0:
-        anomaly_counts["Port 443 VPN labeling without TLS hello"] += https_vpn
-
-    if weak_cert_count > 0:
-        threat_counts["Weak VPN certificate cryptography"] += weak_cert_count
-    if self_signed_cert_count > 0:
-        anomaly_counts["Self-signed VPN certificates"] += self_signed_cert_count
-
-    if len(client_counts) >= 25 and len(server_counts) <= 2:
-        anomaly_counts["Many clients targeting few VPN gateways"] += len(client_counts)
-
-    if vpn_packets:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "VPN/Tunnel indicators observed",
-                "details": (
-                    f"{vpn_packets} packets mapped to VPN/Tunnel protocols/ports "
-                    f"across {len(service_counts)} service types."
-                ),
-            }
-        )
-
-    for label, count in threat_counts.most_common(5):
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": label,
-                "details": f"{count} related indicator(s) observed.",
-            }
-        )
-
-    for label, count in anomaly_counts.most_common(5):
-        detections.append(
-            {
-                "severity": "low",
-                "summary": label,
-                "details": f"{count} anomalous event(s) observed.",
-            }
-        )
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return VpnSummary(
-        path=path,
-        total_packets=total_packets,
-        vpn_packets=vpn_packets,
-        service_counts=service_counts,
-        protocol_counts=protocol_counts,
-        client_counts=client_counts,
-        server_counts=server_counts,
-        artifact_correlations=artifact_correlations,
-        server_port_counts=server_port_counts,
-        handshake_counts=handshake_counts,
-        certificate_subjects=certificate_subjects,
-        certificate_issuers=certificate_issuers,
-        certificate_sans=certificate_sans,
-        certificate_count=certificate_count,
-        self_signed_cert_count=self_signed_cert_count,
-        weak_cert_count=weak_cert_count,
-        threat_counts=threat_counts,
-        anomaly_counts=anomaly_counts,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
-
-
-def merge_vpn_summaries(summaries: list[VpnSummary]) -> VpnSummary:
-    if not summaries:
-        return VpnSummary(
-            path=Path("ALL_PCAPS"),
-            total_packets=0,
-            vpn_packets=0,
-            service_counts=Counter(),
-            protocol_counts=Counter(),
-            client_counts=Counter(),
-            server_counts=Counter(),
-            artifact_correlations=Counter(),
-            server_port_counts=Counter(),
-            handshake_counts=Counter(),
-            certificate_subjects=Counter(),
-            certificate_issuers=Counter(),
-            certificate_sans=Counter(),
-            certificate_count=0,
-            self_signed_cert_count=0,
-            weak_cert_count=0,
-            threat_counts=Counter(),
-            anomaly_counts=Counter(),
-            detections=[],
-            errors=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    total_packets = sum(item.total_packets for item in summaries)
-    vpn_packets = sum(item.vpn_packets for item in summaries)
-    service_counts: Counter[str] = Counter()
-    protocol_counts: Counter[str] = Counter()
-    client_counts: Counter[str] = Counter()
-    server_counts: Counter[str] = Counter()
-    artifact_correlations: Counter[str] = Counter()
-    server_port_counts: Counter[int] = Counter()
-    handshake_counts: Counter[str] = Counter()
-    certificate_subjects: Counter[str] = Counter()
-    certificate_issuers: Counter[str] = Counter()
-    certificate_sans: Counter[str] = Counter()
-    certificate_count = 0
-    self_signed_cert_count = 0
-    weak_cert_count = 0
-    threat_counts: Counter[str] = Counter()
-    anomaly_counts: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    for item in summaries:
-        service_counts.update(item.service_counts)
-        protocol_counts.update(item.protocol_counts)
-        client_counts.update(item.client_counts)
-        server_counts.update(item.server_counts)
-        artifact_correlations.update(item.artifact_correlations)
-        server_port_counts.update(item.server_port_counts)
-        handshake_counts.update(item.handshake_counts)
-        certificate_subjects.update(item.certificate_subjects)
-        certificate_issuers.update(item.certificate_issuers)
-        certificate_sans.update(item.certificate_sans)
-        certificate_count += int(item.certificate_count)
-        self_signed_cert_count += int(item.self_signed_cert_count)
-        weak_cert_count += int(item.weak_cert_count)
-        threat_counts.update(item.threat_counts)
-        anomaly_counts.update(item.anomaly_counts)
-        detections.extend(item.detections)
-        errors.extend(item.errors)
-        if item.first_seen is not None:
-            first_seen = (
-                item.first_seen
-                if first_seen is None
-                else min(first_seen, item.first_seen)
-            )
-        if item.last_seen is not None:
-            last_seen = item.last_seen if last_seen is None else max(last_seen, item.last_seen)
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-
-    return VpnSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        vpn_packets=vpn_packets,
-        service_counts=service_counts,
-        protocol_counts=protocol_counts,
-        client_counts=client_counts,
-        server_counts=server_counts,
-        artifact_correlations=artifact_correlations,
-        server_port_counts=server_port_counts,
-        handshake_counts=handshake_counts,
-        certificate_subjects=certificate_subjects,
-        certificate_issuers=certificate_issuers,
-        certificate_sans=certificate_sans,
-        certificate_count=certificate_count,
-        self_signed_cert_count=self_signed_cert_count,
-        weak_cert_count=weak_cert_count,
-        threat_counts=threat_counts,
-        anomaly_counts=anomaly_counts,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+    tunnels = _Tunnels()
+    summary = VpnSummary(path)
+    skipped, first_error = 0, ""
+    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+        summary.total_packets += 1
+        try:
+            data = _outermost(pkt)
+            if data:
+                tunnels.feed(data, time_of(pkt))
+        except Exception as exc:  # noqa: BLE001 — one malformed packet must not end the pass
+            skipped += 1
+            first_error = first_error or f"{type(exc).__name__}: {exc}"
+    summary.tunnels = tunnels.finish(analyze_tls_sessions(path, show_status=False, packets=packets, meta=meta).sessions)
+    for row in summary.tunnels:
+        summary.service_counts[row.kind] += row.packets
+        if not row.inside:
+            summary.vpn_packets += row.packets
+    summary.first_seen = min((row.first_seen for row in summary.tunnels if row.first_seen is not None), default=None)
+    summary.last_seen = max((row.last_seen for row in summary.tunnels if row.last_seen is not None), default=None)
+    summary.detections = _findings(summary.tunnels)
+    if skipped:
+        summary.errors.append(f"{plural(skipped, 'packet')} skipped after a parse error (first: {first_error}); counts are lower bounds.")
+    if tunnels.left_out:
+        summary.errors.append(limit_note(MAX_TUNNELS, "tunnels", "PCAPPER_MAX_VPN_TUNNELS",
+                                         f"{plural(tunnels.left_out, 'packet')} of later ones not counted"))
+    return summary

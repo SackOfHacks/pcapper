@@ -220,24 +220,6 @@ def filter_partial_absences(lists: list[list]) -> list[list]:
     return out
 
 
-def drop_partial_absences(lists: list[list]) -> list:
-    """:func:`filter_partial_absences`, concatenated."""
-    return [item for lst in filter_partial_absences(lists) for item in lst]
-
-
-def common_claims(lists: list[list]) -> list:
-    """Items every list states (benign context: true of the merge only when
-    true of each capture), in the first list's order."""
-    if not lists:
-        return []
-    rest = [set(map(repr, lst or [])) for lst in lists[1:]]
-    out = []
-    for item in lists[0] or []:
-        if all(repr(item) in other for other in rest) and item not in out:
-            out.append(item)
-    return out
-
-
 _NEGATIVE_PREFIXES = ("no ", "none ", "nothing ", "not ", "zero ")
 _NEGATIVE_PHRASES = (" not observed", " not detected", " not seen", "no evidence")
 
@@ -327,8 +309,7 @@ def _is_bucket(item: object) -> bool:
 def merge_bucket_lists(lists: list[list]) -> list:
     """Histograms of several captures as one, per bucket label: counts
     summed, averages count-weighted, min/max over non-empty buckets,
-    percentages recomputed, rates as total count over total observed time,
-    the busiest burst kept. Bucket order is the first histogram's."""
+    percentages recomputed. Bucket order is the first histogram's."""
     order: list = []
     groups: dict = {}
     for lst in lists:
@@ -354,51 +335,11 @@ def merge_bucket_lists(lists: list[list]) -> list:
             fields["max"] = max((b.max for b in live), default=getattr(template, "max", 0))
         if hasattr(template, "pct"):
             fields["pct"] = (count / total * 100.0) if total else 0.0
-        if hasattr(template, "rate"):
-            observed = sum(int(b.count) / float(b.rate) for b in live if float(getattr(b, "rate", 0) or 0) > 0)
-            fields["rate"] = (sum(int(b.count) for b in live if float(getattr(b, "rate", 0) or 0) > 0) / observed) if observed else 0.0
-        if hasattr(template, "burst_rate"):
-            busiest = max(items, key=lambda b: float(getattr(b, "burst_rate", 0) or 0))
-            fields["burst_rate"] = getattr(busiest, "burst_rate", 0.0)
-            if hasattr(template, "burst_start"):
-                fields["burst_start"] = getattr(busiest, "burst_start", None)
         try:
             merged.append(dataclasses.replace(template, **fields))
         except Exception:  # noqa: BLE001 - an unexpected bucket shape keeps its first form
             merged.append(template)
     return merged
-
-
-def earliest_per_key(maps: Iterable[dict]) -> dict:
-    """First-seen maps (key -> timestamp) of several captures: each key's
-    earliest time. ``dict.update`` kept whichever capture came last."""
-    out: dict = {}
-    for mapping in maps:
-        for key, value in (mapping or {}).items():
-            if value is None:
-                continue
-            out[key] = value if key not in out or out[key] is None else min(out[key], value)
-    return out
-
-
-def sum_per_key(maps: Iterable[dict]) -> dict:
-    """Count maps (key -> number) of several captures, summed per key."""
-    out: dict = {}
-    for mapping in maps:
-        for key, value in (mapping or {}).items():
-            out[key] = out.get(key, 0) + value
-    return out
-
-
-def merge_stats_by_key(maps: Iterable[dict]) -> dict:
-    """Per-key sample statistics (server -> {min, p50, p95, max}) of several
-    captures: a key seen in one capture keeps its statistics exactly; one
-    seen in several gets :func:`merge_sample_stats`."""
-    grouped: dict = {}
-    for mapping in maps:
-        for key, stats in (mapping or {}).items():
-            grouped.setdefault(key, []).append(stats)
-    return {key: (dict(items[0]) if len(items) == 1 else merge_sample_stats(items)) for key, items in grouped.items()}
 
 
 # --- records: the rows of a list field ----------------------------------------------
@@ -430,8 +371,8 @@ def merge_stats_by_key(maps: Iterable[dict]) -> dict:
 _ROW_SUM_NAMES = frozenset({
     "packets", "bytes", "count", "requests", "replies", "responses", "offers", "acks", "naks",
     "syn", "syn_ack", "rst", "fin", "ack", "hits", "frames", "attempts", "failures", "successes",
-    "reads", "writes", "exceptions", "retransmissions", "events", "messages", "queries", "answers",
-    "duplicates", "out_of_order", "drops", "dropped", "lost", "retries",
+    "reads", "writes", "exceptions", "events", "messages", "queries", "answers",
+    "duplicates", "out_of_order", "drops", "dropped", "lost", "retries", "foreign", "changing",
 })
 _ROW_SUM_SUFFIXES = ("_packets", "_bytes", "_hits", "_frames", "_requests", "_responses")
 # Stems of ``<stem>_count`` fields that count distinct things.
@@ -730,7 +671,7 @@ def _reverse_pair(text: object) -> object:
     """"internal->public" read the other way round."""
     if isinstance(text, str) and "->" in text:
         left, _, right = text.partition("->")
-        return f"{right}->{left}"
+        return f"{right}->{left}" if " -> " not in text else f"{right.strip()} -> {left.strip()}"
     return text
 
 

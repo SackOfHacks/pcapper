@@ -1,748 +1,291 @@
+"""Quality of service (``--qos``): which traffic is marked to go first, by whom,
+and whether the marks survive the way. A mark is a request; that a network
+changed one is proven where the same packet is seen before and behind a router,
+or where an ICMP error quotes it as it arrived."""
+
 from __future__ import annotations
 
-import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter, OrderedDict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
+from .frame_heads import carried, head_of, ip_ends, mac_ends, traffic_class
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import memoize_analysis, safe_float
+from .rollup import merge_window, rollup_path
+from .services import ethertype_name, ip_protocol_name
+from .sizes import TO_CLIENT, service_of
+from .tcp_quality import spans
+from .utils import env_int, memoize_analysis, packet_wirelen, plural, time_of
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.layers.l2 import Dot1Q  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = None  # type: ignore
-    TCP = None  # type: ignore
-    UDP = None  # type: ignore
-    IPv6 = None  # type: ignore
-    Dot1Q = None  # type: ignore
-    Raw = None  # type: ignore
-
-try:
-    from scapy.layers.dot11 import Dot11, Dot11QoS  # type: ignore
-except Exception:  # pragma: no cover
-    Dot11 = None  # type: ignore
-    Dot11QoS = None  # type: ignore
-
-
-SECRET_PATTERN = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|bearer|private[_-]?key)\b"
-)
-SECRET_KV_PATTERN = re.compile(
-    r"(?i)\b(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|bearer)\b\s*[:=]\s*([^\s&;\"']{2,220})"
-)
-
-DSCP_NAMES = {
-    0: "CS0",
-    8: "CS1",
-    10: "AF11",
-    12: "AF12",
-    14: "AF13",
-    16: "CS2",
-    18: "AF21",
-    20: "AF22",
-    22: "AF23",
-    24: "CS3",
-    26: "AF31",
-    28: "AF32",
-    30: "AF33",
-    32: "CS4",
-    34: "AF41",
-    36: "AF42",
-    38: "AF43",
-    40: "CS5",
-    46: "EF",
-    48: "CS6",
-    56: "CS7",
+# RFC 4594's service classes (EF: RFC 3246, voice admit: RFC 5865, lower effort:
+# RFC 8622), and the bits of the older type of service (RFC 1349).
+DSCP = {
+    0: ("CS0", "no preference"), 1: ("LE", "after everything else"), 8: ("CS1", "background"), 10: ("AF11", "bulk data"), 12: ("AF12", "bulk data"),
+    14: ("AF13", "bulk data"), 16: ("CS2", "operation and maintenance"), 18: ("AF21", "transactions"), 20: ("AF22", "transactions"),
+    22: ("AF23", "transactions"), 24: ("CS3", "broadcast video"), 26: ("AF31", "streaming"), 28: ("AF32", "streaming"), 30: ("AF33", "streaming"),
+    32: ("CS4", "interactive video"), 34: ("AF41", "video conferences"), 36: ("AF42", "video conferences"), 38: ("AF43", "video conferences"),
+    40: ("CS5", "signalling"), 44: ("VA", "admitted voice"), 46: ("EF", "voice"), 48: ("CS6", "routing"), 56: ("CS7", "network control"),
+    2: ("TOS throughput", "bulk data"), 4: ("TOS low delay", "typing"), 6: ("TOS low delay, throughput", "-"),
 }
+# IEEE 802.1Q, and what Wi-Fi makes of the same numbers.
+_VLAN = {0: "best effort", 1: "background", 2: "excellent effort", 3: "critical applications", 4: "video", 5: "voice", 6: "internetwork control",
+         7: "network control"}
+_WIFI = {0: "best effort", 1: "background", 2: "background", 3: "best effort", 4: "video", 5: "video", 6: "voice", 7: "voice"}
+NONE = "none"
 
-ECN_NAMES = {
-    0: "Not-ECT",
-    1: "ECT(1)",
-    2: "ECT(0)",
-    3: "CE",
-}
-
-HIGH_PRIORITY_DSCP = {46, 48, 56}
-NETWORK_CONTROL_PORTS = {22, 53, 67, 68, 123, 161, 162, 179, 500, 4500}
+_SEEN = 60_000  # packets remembered to recognise them again
+_COPY_AFTER = 0.5  # seconds
+_QUOTED_AFTER = 5.0
+_ERRORS = frozenset({3, 4, 5, 11, 12})  # ICMP messages that quote a packet
 
 
-@dataclass(frozen=True)
+@dataclass
+class QosMark:
+    kind: str  # DSCP, VLAN priority, Wi-Fi priority
+    value: int
+    name: str
+    meant_for: str
+    packets: int = 0
+    bytes: int = 0
+    senders: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass
+class QosTalk:
+    """One service between two hosts, with the marks that each side set."""
+
+    client: str
+    server: str
+    service: str
+    client_marks: Counter[str] = field(default_factory=Counter)
+    server_marks: Counter[str] = field(default_factory=Counter)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+    @property
+    def is_marked(self) -> bool:
+        return any(name != NONE for marks in (self.client_marks, self.server_marks) for name in marks)
+
+
+@dataclass
+class QosChange:
+    """A mark that was another one further on."""
+
+    sender: str
+    receiver: str
+    sent: str
+    arrived: str
+    where: str  # who tells
+    packets: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+@dataclass
 class QosSummary:
     path: Path
-    total_packets: int
-    total_ip_packets: int
-    qos_packets: int
-    ip_qos_packets: int
-    wireless_qos_packets: int
-    wireless_qos_open_packets: int
-    wireless_qos_protected_packets: int
-    high_priority_packets: int
-    dscp_counts: Counter[str]
-    ecn_counts: Counter[str]
-    vlan_pcp_counts: Counter[int]
-    wmm_tid_counts: Counter[int]
-    wlan_tid_direction_counts: Counter[str]
-    src_counts: Counter[str]
-    dst_counts: Counter[str]
-    wlan_src_counts: Counter[str]
-    wlan_dst_counts: Counter[str]
-    service_counts: Counter[str]
-    flow_rows: list[dict[str, object]]
-    wlan_flow_rows: list[dict[str, object]]
-    plaintext_hits: list[dict[str, object]]
-    detections: list[dict[str, object]]
-    deterministic_checks: dict[str, list[str]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
+    total_packets: int = 0
+    ip_packets: int = 0
+    marked_packets: int = 0  # by any of the three
+    marks: list[QosMark] = field(default_factory=list)
+    talks: list[QosTalk] = field(default_factory=list)  # those with a mark
+    changes: list[QosChange] = field(default_factory=list)
+    # Explicit congestion notification: packets whose sender understands it,
+    # and those that a router on the way marked for a full queue.
+    able_packets: int = 0
+    congested_packets: int = 0
+    congested: Counter[str] = field(default_factory=Counter)
+    errors: list[str] = field(default_factory=list)
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
 
 
-def _dscp_label(value: int) -> str:
-    name = DSCP_NAMES.get(value, f"DSCP{value}")
-    return f"{name}({value})"
+def mark_name(value: int) -> str:
+    return NONE if not value else DSCP[value][0] if value in DSCP else f"DSCP {value}"
 
 
-def _parse_l3(pkt) -> tuple[Optional[str], Optional[str], Optional[int]]:
-    if IP is not None and pkt.haslayer(IP):  # type: ignore[truthy-bool]
-        ip = pkt[IP]  # type: ignore[index]
-        tos = int(getattr(ip, "tos", 0) or 0)
-        return str(ip.src), str(ip.dst), tos
-    if IPv6 is not None and pkt.haslayer(IPv6):  # type: ignore[truthy-bool]
-        ip6 = pkt[IPv6]  # type: ignore[index]
-        tc = int(getattr(ip6, "tc", 0) or 0)
-        return str(ip6.src), str(ip6.dst), tc
-    return None, None, None
+class _Reader:
+    def __init__(self, only: Optional[str]) -> None:
+        self.only = only
+        self.most = env_int("PCAPPER_MAX_QOS_TALKS", 100_000, minimum=100)
+        self.full = False
+        self.marks: dict[tuple[str, int], QosMark] = {}
+        self.talks: dict[tuple[str, str, str], QosTalk] = {}
+        self.changes: dict[tuple[str, str, str, str, str], QosChange] = {}
+        self.opened: set[tuple[str, int]] = set()
+        self.seen: OrderedDict[bytes, tuple[int, int, float, bytes]] = OrderedDict()
+        self.ip = self.marked = 0
+        self.able: Counter[str] = Counter()  # flow -> packets whose sender understands congestion marks
+        self.congested: Counter[str] = Counter()
 
+    def packet(self, pkt: object, size: int, ts: Optional[float]) -> None:
+        data, head = head_of(pkt)
+        src, dst = ip_ends(data, head) if head.version else ("", "")
+        if self.only and self.only not in (src, dst):
+            return
+        sender, receiver = (src, dst) if src else mac_ends(data, head)
+        kind = traffic_class(data, head) if head.version else 0
+        for name, value, table in (("VLAN priority", head.vlan_priority, _VLAN), ("Wi-Fi priority", head.wifi_priority, _WIFI)):
+            if value > 0:
+                self._mark(name, value, str(value), table[value], sender, size)
+        if kind >> 2:
+            name, purpose = DSCP.get(kind >> 2, (f"DSCP {kind >> 2}", "no standard use"))
+            self._mark("DSCP", kind >> 2, name, purpose, sender, size)
+        self.marked += kind >> 2 > 0 or head.vlan_priority > 0 or head.wifi_priority > 0
+        link = f"VLAN {head.vlan_priority}" if head.vlan_priority > 0 else f"Wi-Fi {head.wifi_priority}" if head.wifi_priority > 0 else ""
+        if not head.version:
+            if link and sender:
+                self._said(sender, receiver, ethertype_name(head.ethertype) if head.ethertype >= 0 else "encrypted Wi-Fi", True, link, ts)
+            return
+        self.ip += 1
+        if kind & 3:
+            flow = f"{src} -> {dst}"
+            marked = self.congested if kind & 3 == 3 else self.able
+            if flow in marked or len(marked) < self.most:
+                marked[flow] += 1
+            else:
+                self.full = True
+        proto, at = carried(data, head)
+        service, by_server = ip_protocol_name(proto), False
+        if proto in (6, 17) and 0 <= at <= len(data) - (14 if proto == 6 else 4):
+            sport, dport = data[at] << 8 | data[at + 1], data[at + 2] << 8 | data[at + 3]
+            if proto == 6 and data[at + 13] & 0x02 and len(self.opened) < self.most:
+                self.opened.add((src, sport) if data[at + 13] & 0x10 else (dst, dport))
+            service, way = service_of(proto == 6, src, dst, sport, dport, self.opened)
+            by_server = way == TO_CLIENT
+        name = mark_name(kind >> 2)
+        self._said(dst if by_server else src, src if by_server else dst, service, not by_server, f"{name}, {link}" if link else name, ts)
+        if ts is not None and head.version == 4:
+            self._travelled(data, head.at, at, proto, kind, src, dst, ts)
 
-def _packet_payload_text(pkt) -> str:
-    """UTF-8 text of the first 8 KB of a packet's L4 payload (Raw, TCP or UDP)."""
-    payload = b""
-    if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-        try:
-            payload = bytes(pkt[Raw].load)  # type: ignore[index]
-        except Exception:
-            payload = b""
-    if not payload:
-        try:
-            if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                payload = bytes(getattr(pkt[TCP], "payload", b"") or b"")  # type: ignore[index]
-            elif UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                payload = bytes(getattr(pkt[UDP], "payload", b"") or b"")  # type: ignore[index]
-        except Exception:
-            payload = b""
-    if not payload:
-        return ""
-    return payload[:8192].decode("utf-8", errors="ignore")
+    def _mark(self, kind: str, value: int, name: str, purpose: str, sender: str, size: int) -> None:
+        row = self.marks.get((kind, value))
+        if row is None:
+            row = self.marks[(kind, value)] = QosMark(kind, value, name, purpose)
+        row.packets += 1
+        row.bytes += size
+        if sender in row.senders or len(row.senders) < self.most:
+            row.senders[sender] += 1
+        else:
+            self.full = True
+
+    def _said(self, client: str, server: str, service: str, by_client: bool, mark: str, ts: Optional[float]) -> None:
+        row = self.talks.get((client, server, service))
+        if row is None:
+            row = self.talks.get((server, client, service))
+            if row is not None and by_client and service != "other TCP":
+                by_client = False  # a protocol without client and server: whoever spoke first
+        if row is None:
+            if len(self.talks) >= self.most:
+                self.full = True
+                return
+            row = self.talks[(client, server, service)] = QosTalk(client, server, service)
+        (row.client_marks if by_client else row.server_marks)[mark] += 1
+        if ts is not None:
+            spans(row, ts)
+
+    def _travelled(self, data: bytes, at: int, behind: int, proto: int, kind: int, src: str, dst: str, ts: float) -> None:
+        """Whether this packet was here before with another mark, or is quoted
+        with another one than it was sent with."""
+        mark, number = kind >> 2, data[at + 4:at + 6]
+        if proto == 1 and 0 <= behind <= len(data) - 28 and data[behind] in _ERRORS:
+            quoted = data[behind + 8:]
+            if quoted[0] >> 4 == 4:
+                old = self.seen.get(quoted[2:8] + quoted[9:10] + quoted[12:20])
+                if old is not None and 0 <= ts - old[2] <= _QUOTED_AFTER and old[0] != quoted[1] >> 2:
+                    ends = tuple(".".join(str(byte) for byte in quoted[i:i + 4]) for i in (12, 16))
+                    self._changed(ends[0], ends[1], old[0], quoted[1] >> 2, f"quoted by {src}", ts)
+        if number == b"\0\0":
+            return  # its sender doesn't number them
+        key, ttl, link = data[at + 2:at + 8] + data[at + 9:at + 10] + data[at + 12:at + 20], data[at + 8], data[6:12] if at >= 14 else b""
+        old = self.seen.get(key)
+        if old is not None and 0 <= ts - old[2] <= _COPY_AFTER:
+            if old[0] != mark and ttl != old[1]:
+                before, after = (old[0], mark) if ttl < old[1] else (mark, old[0])
+                self._changed(src, dst, before, after, f"seen on both sides of a router, TTL {max(ttl, old[1])} and {min(ttl, old[1])}", ts)
+            return
+        self.seen[key] = (mark, ttl, ts, link)
+        self.seen.move_to_end(key)
+        if len(self.seen) > _SEEN:
+            self.seen.popitem(last=False)
+
+    def _changed(self, sender: str, receiver: str, sent: int, arrived: int, where: str, ts: float) -> None:
+        key = (sender, receiver, mark_name(sent), mark_name(arrived), where)
+        row = self.changes.get(key)
+        if row is None:
+            if len(self.changes) >= self.most:
+                self.full = True
+                return
+            row = self.changes[key] = QosChange(*key)
+        row.packets += 1
+        spans(row, ts)
 
 
 @memoize_analysis
 def analyze_qos(
     path: Path,
     show_status: bool = True,
+    filter_ip: Optional[str] = None,
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
-    filter_ip: str | None = None,
 ) -> QosSummary:
-    if IP is None and IPv6 is None:
-        return QosSummary(
-            path=path,
-            total_packets=0,
-            total_ip_packets=0,
-            qos_packets=0,
-            ip_qos_packets=0,
-            wireless_qos_packets=0,
-            wireless_qos_open_packets=0,
-            wireless_qos_protected_packets=0,
-            high_priority_packets=0,
-            dscp_counts=Counter(),
-            ecn_counts=Counter(),
-            vlan_pcp_counts=Counter(),
-            wmm_tid_counts=Counter(),
-            wlan_tid_direction_counts=Counter(),
-            src_counts=Counter(),
-            dst_counts=Counter(),
-            wlan_src_counts=Counter(),
-            wlan_dst_counts=Counter(),
-            service_counts=Counter(),
-            flow_rows=[],
-            wlan_flow_rows=[],
-            plaintext_hits=[],
-            detections=[],
-            deterministic_checks={},
-            errors=[
-                "Scapy IP layers unavailable; QoS analysis requires IP/IPv6 decoding."
-            ],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-
-    total_packets = 0
-    total_ip_packets = 0
-    qos_packets = 0
-    ip_qos_packets = 0
-    wireless_qos_packets = 0
-    wireless_qos_open_packets = 0
-    wireless_qos_protected_packets = 0
-    high_priority_packets = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    errors: list[str] = []
-
-    dscp_counts: Counter[str] = Counter()
-    ecn_counts: Counter[str] = Counter()
-    vlan_pcp_counts: Counter[int] = Counter()
-    wmm_tid_counts: Counter[int] = Counter()
-    wlan_tid_direction_counts: Counter[str] = Counter()
-    src_counts: Counter[str] = Counter()
-    dst_counts: Counter[str] = Counter()
-    wlan_src_counts: Counter[str] = Counter()
-    wlan_dst_counts: Counter[str] = Counter()
-    service_counts: Counter[str] = Counter()
-    plaintext_hits: list[dict[str, object]] = []
-    flow_state: dict[tuple[str, str, str, int, int], dict[str, object]] = defaultdict(
-        lambda: {"packets": 0, "bytes": 0, "dscp": set(), "pcp": set(), "tid": set()}
-    )
-    wlan_flow_state: dict[tuple[str, str], dict[str, object]] = defaultdict(
-        lambda: {"packets": 0, "open": 0, "protected": 0, "tid": Counter()}
-    )
-    src_dscp_sets: dict[str, set[int]] = defaultdict(set)
-    detection_seen: set[tuple[object, ...]] = set()
-
-    checks: dict[str, list[str]] = {
-        "qos_marking_presence": [],
-        "high_priority_usage": [],
-        "flow_marking_inconsistency": [],
-        "dscp_sprawl_or_tunneling": [],
-        "ecn_congestion_signal": [],
-        "plaintext_or_secret_exposure": [],
-        "possible_misconfiguration": [],
-        "wireless_qos_presence": [],
-        "wireless_qos_encryption_posture": [],
-    }
-    detections: list[dict[str, object]] = []
-
+    summary = QosSummary(path=path)
+    read = _Reader(filter_ip)
+    skipped = 0
     try:
-        for pkt_num, pkt in enumerate(iter_packets(path, packets=packets, meta=meta, show_status=show_status), start=1):
-            total_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
+        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
+            summary.total_packets += 1
+            ts = time_of(pkt)
             if ts is not None:
-                if first_seen is None or ts < first_seen:
-                    first_seen = ts
-                if last_seen is None or ts > last_seen:
-                    last_seen = ts
+                spans(summary, ts)
+            try:
+                read.packet(pkt, packet_wirelen(pkt), ts)
+            except (IndexError, ValueError):  # cut short, or damaged
+                skipped += 1
+    except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
+        summary.errors.append(f"{type(exc).__name__}: {exc}")
+    if skipped:
+        summary.errors.append(f"{plural(skipped, 'damaged packet')} left out.")
+    if read.full:
+        summary.errors.append(f"More than {read.most:,} talks or senders: only the first are listed (PCAPPER_MAX_QOS_TALKS).")
+    summary.ip_packets, summary.marked_packets = read.ip, read.marked
+    # A sender that sets both bits itself, as old software did, isn't told of a queue.
+    summary.congested = Counter({flow: count for flow, count in read.congested.items() if read.able[flow] >= count})
+    summary.congested_packets = sum(summary.congested.values())
+    summary.able_packets = sum(read.able.values()) + summary.congested_packets
+    summary.marks, summary.changes = list(read.marks.values()), list(read.changes.values())
+    summary.talks = [talk for talk in read.talks.values() if talk.is_marked]
+    _order(summary)
+    return summary
 
-            wmm_tid_from_wireless: Optional[int] = None
-            if Dot11QoS is not None and pkt.haslayer(Dot11QoS):  # type: ignore[truthy-bool]
-                wireless_qos_packets += 1
-                qos_packets += 1
-                tid = 0
-                try:
-                    tid = int(getattr(pkt[Dot11QoS], "TID", 0) or 0) & 0x0F  # type: ignore[index]
-                except Exception:
-                    tid = 0
-                wmm_tid_from_wireless = tid
-                wmm_tid_counts[tid] += 1
 
-                src_mac = "-"
-                dst_mac = "-"
-                protected = False
-                if Dot11 is not None and pkt.haslayer(Dot11):  # type: ignore[truthy-bool]
-                    dot11 = pkt[Dot11]  # type: ignore[index]
-                    src_mac = str(getattr(dot11, "addr2", "") or "-")
-                    dst_mac = str(getattr(dot11, "addr1", "") or "-")
-                    try:
-                        fc = int(getattr(dot11, "FCfield", 0) or 0)
-                        protected = bool(fc & 0x40)
-                    except Exception:
-                        protected = False
-                wlan_src_counts[src_mac] += 1
-                wlan_dst_counts[dst_mac] += 1
-                if protected:
-                    wireless_qos_protected_packets += 1
-                else:
-                    wireless_qos_open_packets += 1
-                if tid >= 6:
-                    high_priority_packets += 1
-                    checks["high_priority_usage"].append(
-                        f"packet={pkt_num} {src_mac}->{dst_mac} wireless TID={tid} ({'protected' if protected else 'open'})"
-                    )
-                wlan_tid_direction_counts[f"TID{tid} {src_mac}->{dst_mac}"] += 1
-                wstate = wlan_flow_state[(src_mac, dst_mac)]
-                wstate["packets"] = int(wstate.get("packets", 0) or 0) + 1
-                if protected:
-                    wstate["protected"] = int(wstate.get("protected", 0) or 0) + 1
-                else:
-                    wstate["open"] = int(wstate.get("open", 0) or 0) + 1
-                tid_ctr = wstate.get("tid", Counter())
-                if isinstance(tid_ctr, Counter):
-                    tid_ctr[tid] += 1
-
-            src_ip, dst_ip, tos_tc = _parse_l3(pkt)
-            if src_ip is None or dst_ip is None or tos_tc is None:
-                continue
-            total_ip_packets += 1
-
-            if filter_ip and filter_ip != src_ip and filter_ip != dst_ip:
-                continue
-
-            dscp = int((tos_tc >> 2) & 0x3F)
-            ecn = int(tos_tc & 0x03)
-
-            pcp = 0
-            if Dot1Q is not None and pkt.haslayer(Dot1Q):  # type: ignore[truthy-bool]
-                try:
-                    pcp = int(getattr(pkt[Dot1Q], "prio", 0) or 0)  # type: ignore[index]
-                except Exception:
-                    pcp = 0
-
-            wmm_tid: Optional[int] = wmm_tid_from_wireless
-
-            qos_marked = dscp > 0 or pcp > 0 or wmm_tid is not None
-            if not qos_marked:
-                continue
-
-            qos_packets += 1
-            ip_qos_packets += 1
-            dscp_counts[_dscp_label(dscp)] += 1
-            ecn_counts[ECN_NAMES.get(ecn, f"ECN{ecn}")] += 1
-            if pcp > 0:
-                vlan_pcp_counts[pcp] += 1
-
-            src_counts[src_ip] += 1
-            dst_counts[dst_ip] += 1
-            src_dscp_sets[src_ip].add(dscp)
-
-            proto = "IP"
-            sport = 0
-            dport = 0
-            payload_len = 0
-            if TCP is not None and pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                tcp = pkt[TCP]  # type: ignore[index]
-                proto = "TCP"
-                sport = int(getattr(tcp, "sport", 0) or 0)
-                dport = int(getattr(tcp, "dport", 0) or 0)
-                try:
-                    payload_len = len(bytes(getattr(tcp, "payload", b"") or b""))
-                except Exception:
-                    payload_len = 0
-            elif UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                udp = pkt[UDP]  # type: ignore[index]
-                proto = "UDP"
-                sport = int(getattr(udp, "sport", 0) or 0)
-                dport = int(getattr(udp, "dport", 0) or 0)
-                try:
-                    payload_len = len(bytes(getattr(udp, "payload", b"") or b""))
-                except Exception:
-                    payload_len = 0
-            service_counts[f"{proto}/{dport}"] += 1
-
-            if (
-                dscp in HIGH_PRIORITY_DSCP
-                or pcp >= 5
-                or (wmm_tid is not None and wmm_tid >= 5)
-            ):
-                high_priority_packets += 1
-                checks["high_priority_usage"].append(
-                    f"packet={pkt_num} {src_ip}->{dst_ip} dscp={_dscp_label(dscp)} pcp={pcp} tid={wmm_tid if wmm_tid is not None else '-'}"
-                )
-
-            if ecn == 3:
-                checks["ecn_congestion_signal"].append(
-                    f"packet={pkt_num} {src_ip}->{dst_ip} CE-marked with dscp={_dscp_label(dscp)}"
-                )
-
-            flow_key = (src_ip, dst_ip, proto, sport, dport)
-            state = flow_state[flow_key]
-            state["packets"] = int(state.get("packets", 0) or 0) + 1
-            state["bytes"] = int(state.get("bytes", 0) or 0) + int(max(0, payload_len))
-            dscp_set = state.get("dscp", set())
-            if isinstance(dscp_set, set):
-                dscp_set.add(dscp)
-            pcp_set = state.get("pcp", set())
-            if isinstance(pcp_set, set):
-                pcp_set.add(pcp)
-            tid_set = state.get("tid", set())
-            if isinstance(tid_set, set) and wmm_tid is not None:
-                tid_set.add(wmm_tid)
-
-            text = _packet_payload_text(pkt)
-            if text and SECRET_PATTERN.search(text):
-                secret_value = "-"
-                kv_match = SECRET_KV_PATTERN.search(text)
-                if kv_match:
-                    secret_value = str(kv_match.group(1) or "-")[:220]
-                hit_key = (pkt_num, src_ip, dst_ip, secret_value)
-                if hit_key not in detection_seen:
-                    detection_seen.add(hit_key)
-                    plaintext_hits.append(
-                        {
-                            "packet": pkt_num,
-                            "src": src_ip,
-                            "dst": dst_ip,
-                            "protocol": proto,
-                            "dscp": _dscp_label(dscp),
-                            "indicator": "Credential/secret keyword",
-                            "value": secret_value,
-                        }
-                    )
-                    checks["plaintext_or_secret_exposure"].append(
-                        f"packet={pkt_num} {src_ip}->{dst_ip} secret keyword in payload (dscp={_dscp_label(dscp)})"
-                    )
-
-    except Exception as exc:
-        errors.append(str(exc))
-
-    if qos_packets > 0:
-        checks["qos_marking_presence"].append(
-            f"qos_packets_total={qos_packets} (ip={ip_qos_packets}, wireless={wireless_qos_packets})"
-        )
-    if ip_qos_packets == 0 and total_ip_packets > 0:
-        checks["possible_misconfiguration"].append(
-            "No DSCP/PCP/WMM QoS markings found on IP traffic."
-        )
-    if wireless_qos_packets > 0:
-        checks["wireless_qos_presence"].append(
-            f"802.11 QoS frames observed: {wireless_qos_packets} (open={wireless_qos_open_packets}, protected={wireless_qos_protected_packets})"
-        )
-        if wireless_qos_protected_packets > wireless_qos_open_packets:
-            checks["wireless_qos_encryption_posture"].append(
-                "Wireless QoS traffic is predominantly protected/encrypted (content visibility may be limited)."
-            )
-        elif wireless_qos_open_packets > 0:
-            checks["wireless_qos_encryption_posture"].append(
-                "Wireless QoS includes open/plaintext frames; inspect payload for sensitive data."
-            )
-
-    for src, dscps in src_dscp_sets.items():
-        if len(dscps) >= 6:
-            checks["dscp_sprawl_or_tunneling"].append(
-                f"{src} used {len(dscps)} distinct DSCP values ({', '.join(sorted(_dscp_label(v) for v in dscps)[:8])})"
-            )
-
-    for (src, dst, proto, sport, dport), state in flow_state.items():
-        dset = state.get("dscp", set())
-        if (
-            isinstance(dset, set)
-            and len(dset) >= 2
-            and int(state.get("packets", 0) or 0) >= 4
-        ):
-            checks["flow_marking_inconsistency"].append(
-                f"{src}:{sport}->{dst}:{dport}/{proto} DSCP changed across flow ({', '.join(sorted(_dscp_label(v) for v in dset)[:6])})"
-            )
-
-    high_on_non_control = 0
-    for (src, dst, proto, sport, dport), state in flow_state.items():
-        dset = state.get("dscp", set())
-        if not isinstance(dset, set):
-            continue
-        if (
-            any(v in HIGH_PRIORITY_DSCP for v in dset)
-            and dport not in NETWORK_CONTROL_PORTS
-        ):
-            high_on_non_control += int(state.get("packets", 0) or 0)
-            checks["possible_misconfiguration"].append(
-                f"{src}:{sport}->{dst}:{dport}/{proto} high-priority DSCP on non-control service"
-            )
-    if high_on_non_control and ip_qos_packets:
-        checks["possible_misconfiguration"].append(
-            f"high-priority packets on non-control services: {high_on_non_control}/{ip_qos_packets}"
-        )
-
-    flow_rows: list[dict[str, object]] = []
-    for (src, dst, proto, sport, dport), state in flow_state.items():
-        dset = state.get("dscp", set())
-        pset = state.get("pcp", set())
-        tset = state.get("tid", set())
-        flow_rows.append(
-            {
-                "src": src,
-                "dst": dst,
-                "proto": proto,
-                "sport": sport,
-                "dport": dport,
-                "packets": int(state.get("packets", 0) or 0),
-                "bytes": int(state.get("bytes", 0) or 0),
-                "dscp": ", ".join(sorted(_dscp_label(v) for v in dset))
-                if isinstance(dset, set) and dset
-                else "-",
-                "pcp": ", ".join(str(v) for v in sorted(pset))
-                if isinstance(pset, set) and pset
-                else "-",
-                "tid": ", ".join(str(v) for v in sorted(tset))
-                if isinstance(tset, set) and tset
-                else "-",
-            }
-        )
-    flow_rows.sort(key=lambda item: int(item.get("packets", 0) or 0), reverse=True)
-
-    wlan_flow_rows: list[dict[str, object]] = []
-    for (src, dst), state in wlan_flow_state.items():
-        tid_ctr = state.get("tid", Counter())
-        tid_text = "-"
-        if isinstance(tid_ctr, Counter) and tid_ctr:
-            tid_text = ", ".join(
-                f"{tid}({count})" for tid, count in tid_ctr.most_common(6)
-            )
-        wlan_flow_rows.append(
-            {
-                "src": src,
-                "dst": dst,
-                "packets": int(state.get("packets", 0) or 0),
-                "open": int(state.get("open", 0) or 0),
-                "protected": int(state.get("protected", 0) or 0),
-                "tid": tid_text,
-            }
-        )
-    wlan_flow_rows.sort(key=lambda item: int(item.get("packets", 0) or 0), reverse=True)
-
-    for key, values in list(checks.items()):
-        checks[key] = list(dict.fromkeys(values))
-
-    if checks["dscp_sprawl_or_tunneling"]:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "DSCP sprawl / potential QoS signaling abuse detected",
-                "details": "; ".join(checks["dscp_sprawl_or_tunneling"][:6]),
-            }
-        )
-    if checks["flow_marking_inconsistency"]:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "QoS marking inconsistency across directional flows",
-                "details": "; ".join(checks["flow_marking_inconsistency"][:6]),
-            }
-        )
-    if checks["plaintext_or_secret_exposure"]:
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "Plaintext secret exposure discovered in QoS-marked traffic",
-                "details": "; ".join(checks["plaintext_or_secret_exposure"][:6]),
-            }
-        )
-    if checks["possible_misconfiguration"]:
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Potential QoS policy misconfiguration observed",
-                "details": "; ".join(checks["possible_misconfiguration"][:6]),
-            }
-        )
-    if checks["ecn_congestion_signal"]:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "ECN congestion-experienced packets observed",
-                "details": "; ".join(checks["ecn_congestion_signal"][:6]),
-            }
-        )
-    if checks["wireless_qos_presence"]:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "Wireless 802.11 QoS (WMM) traffic observed",
-                "details": "; ".join(checks["wireless_qos_presence"][:6]),
-            }
-        )
-    if checks["wireless_qos_encryption_posture"]:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "Wireless QoS encryption posture assessed",
-                "details": "; ".join(checks["wireless_qos_encryption_posture"][:6]),
-            }
-        )
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return QosSummary(
-        path=path,
-        total_packets=total_packets,
-        total_ip_packets=total_ip_packets,
-        qos_packets=qos_packets,
-        ip_qos_packets=ip_qos_packets,
-        wireless_qos_packets=wireless_qos_packets,
-        wireless_qos_open_packets=wireless_qos_open_packets,
-        wireless_qos_protected_packets=wireless_qos_protected_packets,
-        high_priority_packets=high_priority_packets,
-        dscp_counts=dscp_counts,
-        ecn_counts=ecn_counts,
-        vlan_pcp_counts=vlan_pcp_counts,
-        wmm_tid_counts=wmm_tid_counts,
-        wlan_tid_direction_counts=wlan_tid_direction_counts,
-        src_counts=src_counts,
-        dst_counts=dst_counts,
-        wlan_src_counts=wlan_src_counts,
-        wlan_dst_counts=wlan_dst_counts,
-        service_counts=service_counts,
-        flow_rows=flow_rows,
-        wlan_flow_rows=wlan_flow_rows,
-        plaintext_hits=plaintext_hits,
-        detections=detections,
-        deterministic_checks=checks,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+def _order(summary: QosSummary) -> None:
+    summary.marks.sort(key=lambda row: (-row.packets, row.kind, row.value))
+    summary.talks.sort(key=lambda row: (-sum(row.client_marks.values()) - sum(row.server_marks.values()), row.client, row.server, row.service))
+    summary.changes.sort(key=lambda row: (-row.packets, row.sender, row.receiver, row.where))
 
 
 def merge_qos_summaries(summaries: Iterable[QosSummary]) -> QosSummary:
-    items = list(summaries)
-    if not items:
-        return QosSummary(
-            path=Path("ALL_PCAPS"),
-            total_packets=0,
-            total_ip_packets=0,
-            qos_packets=0,
-            ip_qos_packets=0,
-            wireless_qos_packets=0,
-            wireless_qos_open_packets=0,
-            wireless_qos_protected_packets=0,
-            high_priority_packets=0,
-            dscp_counts=Counter(),
-            ecn_counts=Counter(),
-            vlan_pcp_counts=Counter(),
-            wmm_tid_counts=Counter(),
-            wlan_tid_direction_counts=Counter(),
-            src_counts=Counter(),
-            dst_counts=Counter(),
-            wlan_src_counts=Counter(),
-            wlan_dst_counts=Counter(),
-            service_counts=Counter(),
-            flow_rows=[],
-            wlan_flow_rows=[],
-            plaintext_hits=[],
-            detections=[],
-            deterministic_checks={},
-            errors=[],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    dscp_counts: Counter[str] = Counter()
-    ecn_counts: Counter[str] = Counter()
-    vlan_pcp_counts: Counter[int] = Counter()
-    wmm_tid_counts: Counter[int] = Counter()
-    wlan_tid_direction_counts: Counter[str] = Counter()
-    src_counts: Counter[str] = Counter()
-    dst_counts: Counter[str] = Counter()
-    wlan_src_counts: Counter[str] = Counter()
-    wlan_dst_counts: Counter[str] = Counter()
-    service_counts: Counter[str] = Counter()
-    flow_rows: list[dict[str, object]] = []
-    wlan_flow_rows: list[dict[str, object]] = []
-    plaintext_hits: list[dict[str, object]] = []
-    detections: list[dict[str, object]] = []
-    checks: dict[str, list[str]] = defaultdict(list)
-    errors: list[str] = []
-
-    total_packets = 0
-    total_ip_packets = 0
-    qos_packets = 0
-    ip_qos_packets = 0
-    wireless_qos_packets = 0
-    wireless_qos_open_packets = 0
-    wireless_qos_protected_packets = 0
-    high_priority_packets = 0
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-
-    for item in items:
-        total_packets += int(item.total_packets)
-        total_ip_packets += int(item.total_ip_packets)
-        qos_packets += int(item.qos_packets)
-        ip_qos_packets += int(getattr(item, "ip_qos_packets", 0) or 0)
-        wireless_qos_packets += int(getattr(item, "wireless_qos_packets", 0) or 0)
-        wireless_qos_open_packets += int(
-            getattr(item, "wireless_qos_open_packets", 0) or 0
-        )
-        wireless_qos_protected_packets += int(
-            getattr(item, "wireless_qos_protected_packets", 0) or 0
-        )
-        high_priority_packets += int(item.high_priority_packets)
-        dscp_counts.update(item.dscp_counts)
-        ecn_counts.update(item.ecn_counts)
-        vlan_pcp_counts.update(item.vlan_pcp_counts)
-        wmm_tid_counts.update(item.wmm_tid_counts)
-        wlan_tid_direction_counts.update(
-            getattr(item, "wlan_tid_direction_counts", Counter())
-        )
-        src_counts.update(item.src_counts)
-        dst_counts.update(item.dst_counts)
-        wlan_src_counts.update(getattr(item, "wlan_src_counts", Counter()))
-        wlan_dst_counts.update(getattr(item, "wlan_dst_counts", Counter()))
-        service_counts.update(item.service_counts)
-        errors.extend(item.errors)
-        for key, values in (item.deterministic_checks or {}).items():
-            for value in values or []:
-                checks[str(key)].append(str(value))
-        if item.first_seen is not None:
-            first_seen = (
-                item.first_seen
-                if first_seen is None
-                else min(first_seen, item.first_seen)
-            )
-        if item.last_seen is not None:
-            last_seen = (
-                item.last_seen if last_seen is None else max(last_seen, item.last_seen)
-            )
-
-    # A row several captures share is listed once, its counts added; a claim
-    # of absence stands only when every capture makes it.
     from .rollup import merge_records
 
-    flow_rows = merge_records([list(item.flow_rows or []) for item in items])
-    wlan_flow_rows = merge_records([list(getattr(item, "wlan_flow_rows", []) or []) for item in items])
-    plaintext_hits = merge_records([list(item.plaintext_hits or []) for item in items])
-    detections = merge_records([list(item.detections or []) for item in items])
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return QosSummary(
-        path=Path("ALL_PCAPS"),
-        total_packets=total_packets,
-        total_ip_packets=total_ip_packets,
-        qos_packets=qos_packets,
-        ip_qos_packets=ip_qos_packets,
-        wireless_qos_packets=wireless_qos_packets,
-        wireless_qos_open_packets=wireless_qos_open_packets,
-        wireless_qos_protected_packets=wireless_qos_protected_packets,
-        high_priority_packets=high_priority_packets,
-        dscp_counts=dscp_counts,
-        ecn_counts=ecn_counts,
-        vlan_pcp_counts=vlan_pcp_counts,
-        wmm_tid_counts=wmm_tid_counts,
-        wlan_tid_direction_counts=wlan_tid_direction_counts,
-        src_counts=src_counts,
-        dst_counts=dst_counts,
-        wlan_src_counts=wlan_src_counts,
-        wlan_dst_counts=wlan_dst_counts,
-        service_counts=service_counts,
-        flow_rows=flow_rows,
-        wlan_flow_rows=wlan_flow_rows,
-        plaintext_hits=plaintext_hits,
-        detections=detections,
-        deterministic_checks={k: list(dict.fromkeys(v)) for k, v in checks.items()},
-        errors=list(dict.fromkeys(e for e in errors if e)),
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+    items = list(summaries)
+    merged = QosSummary(path=rollup_path(len(items)))
+    for name in ("total_packets", "ip_packets", "marked_packets", "able_packets", "congested_packets"):
+        setattr(merged, name, sum(getattr(item, name) for item in items))
+    marks: dict[tuple[str, int], QosMark] = {}
+    for item in items:
+        merged.congested.update(item.congested)
+        for row in item.marks:
+            have = marks.setdefault((row.kind, row.value), QosMark(row.kind, row.value, row.name, row.meant_for))
+            have.packets += row.packets
+            have.bytes += row.bytes
+            have.senders.update(row.senders)
+    merged.marks = list(marks.values())
+    merged.talks = merge_records([item.talks for item in items])
+    merged.changes = merge_records([item.changes for item in items])
+    merged.errors = list(dict.fromkeys(error for item in items for error in item.errors))
+    merge_window(merged, items)
+    _order(merged)
+    return merged

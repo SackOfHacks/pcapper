@@ -1,128 +1,59 @@
-"""Rendered output for --strings: cleartext strings carved from payloads,
-led by the suspicious ones (credentials, commands, stagers, OT writes) and
-the URLs, emails and domains they contain."""
+"""Rendered output for --strings: who talks in clear text and what about, then
+the paths, links, addresses and names in it, the rarest first."""
 
 from __future__ import annotations
 
-import re
-
-from ..strings import StringsSummary
+from ..payloads import sealed_text, service_flow
+from ..strings import HOST, LINK, MAIL, PATH, TEXT, FoundString, StringsSummary, TextFlow
 from . import _style as st
-from ._common import _render_deterministic_checks
+from .protocols import shown_by
+
+_KINDS = ((PATH, "Paths and files", "Path", "path"), (LINK, "Links", "Link", "link"), (MAIL, "Mail addresses", "Address", "mail address"),
+          (HOST, "Host names", "Name", "host name"), (TEXT, "All text", "Text", "string"))
+_SAMPLE_WIDTH = 112
 
 
-def _checks(summary: StringsSummary, key: str) -> list[str]:
-    dc = summary.deterministic_checks or {}
-    return [str(v) for v in (dc.get(key, []) or []) if str(v).strip()]
+def _text_table(rows: list[FoundString], head: str, noun: str) -> list[str]:
+    return st.table(
+        [head, "Times", "Packet", "Flow", "First"],
+        [[row.value, st.count(row.count), st.count(row.packet) if row.packet else "-",
+          service_flow(row.ends, row.from_server) + (f" +{len(row.pairs) - 1}" if len(row.pairs) > 1 else ""), st.ts(row.first_seen)]
+          for row in rows],
+        align="lrrll", noun=noun, spare=("Packet",), keep=("Flow",),
+    )
 
 
-# A URL a certificate names (revocation lists, OCSP responders, issuer
-# certificates, policy statements): --certificates' to show.
-_PKI_URL_RE = re.compile(r"(?i)//(?:crl\d*|ocsp|cacerts?|aia|pki)\.|/pki(?:ops)?/|/cps$|\.(?:crl|crt|cer|p7c)$|/repository")
-
-
-def _values(items: list, label_text: str, total: int | None = None) -> list[str]:
-    """A ranked value/count table: the top 10 and the bottom 10."""
-    return st.ranked([label_text, "Count"], [[i.value, st.count(i.count)] for i in items], align="lr",
-                     widths=(100,), noun=label_text if label_text.isupper() else label_text.lower(), total=total)
+def _place(row: TextFlow) -> str:
+    return (f"{row.server}:{row.port}" if row.port else row.server) + ("/udp" if row.protocol == "UDP" else "")
 
 
 def render_strings_summary(summary: StringsSummary) -> str:
     rep = st.Report("Strings", summary.path)
-    creds = _checks(summary, "cleartext_credentials")
-    lolbin = _checks(summary, "command_execution_or_lolbin")
-    exfil = _checks(summary, "download_stager_or_exfil")
-    otwrite = _checks(summary, "ot_ics_control_write_ops")
-    ctf = _checks(summary, "ctf_flag_or_challenge_markers")
-    reasons = [text for hits, text in (
-        (creds, f"cleartext credentials in {len(creds)} string(s)"),
-        (lolbin, f"command/LOLBin execution strings ({len(lolbin)})"),
-        (exfil, f"download-stager / exfil strings ({len(exfil)})"),
-        (otwrite, f"OT/ICS control-write operation markers ({len(otwrite)})"),
-        (ctf, f"CTF flag / challenge markers ({len(ctf)})"),
-    ) if hits]
-    if creds or lolbin or exfil:
-        severity, text = "high", "malicious or sensitive strings present"
-    elif otwrite:
-        severity, text = "medium", "OT/ICS control-write strings present"
-    elif ctf:
-        severity, text = "medium", "CTF flag markers in strings"
-    elif summary.suspicious_strings:
-        severity, text = "medium", "suspicious strings present"
-    else:
-        severity, text = None, "no high-risk strings"
-    rep.headline(severity, text, st.join([f"{st.count(summary.strings_found)} strings",
-                                          f"{st.count(summary.unique_strings)} unique"]))
-    for reason in reasons:
-        rep.scope(reason)
-    if summary.errors:
-        rep.section("Errors", [f"  {st.bad('!')} {e}" for e in summary.errors])
-
-    def _pairs(pairs: list) -> str:
-        return ", ".join(f"{ip} ({n})" for ip, n in pairs) or "-"
-
-    def _flow(d: dict) -> str:
-        src = (d.get("top_sources") or [("-", 0)])[0][0]
-        dst = (d.get("top_destinations") or [("-", 0)])[0][0]
-        return f"{src} -> {dst}"
-
-    if summary.suspicious_details:
-        rows = [[d.get("value", "-"), st.count(d.get("count", 0)), ", ".join(d.get("reasons", [])) or "-", _flow(d)]
-                for d in summary.suspicious_details]
-    else:
-        rows = [[i.value, st.count(i.count), "-", "-"] for i in summary.suspicious_strings]
-    rep.section("Suspicious strings", st.table(["String", "Count", "Reason", "Top flow"], rows,
-                                               align="lrll", widths=(52, None, 22, 33), noun="string"))
-    # The table says each suspicious string once; the anomaly list said it again.
-    rep.section("Anomalies", st.bullets([str(a) for a in (summary.anomalies or [])
-                                         if not str(a).startswith(("Suspicious string:", "Suspicious string indicators"))],
-                                        max_items=None))
-    totals = getattr(summary, "ranking_totals", None) or {}
-    tls_urls = set(getattr(summary, "tls_urls", None) or [])
-    pki = [i for i in summary.urls if i.value in tls_urls or _PKI_URL_RE.search(str(i.value))]
-    urls = [i for i in summary.urls if not (i.value in tls_urls or _PKI_URL_RE.search(str(i.value)))]
-    rep.section("URLs", _values(urls, "URL", None) + ([st.dim(f"  + {st.plural(len(pki), 'certificate URL')} "
-                                                               "(CRL, OCSP, CA): -v lists them")] if pki and not st.verbose() else []))
-    rep.section("Certificate URLs", _values(pki, "URL", None), detail=True)
-    rep.section("Emails", _values(summary.emails, "Email", totals.get("emails")))
-    rep.section("Domains", _values(summary.domains, "Domain", totals.get("domains")), detail=True)
-    rep.section("OT/ICS markers", st.bullets([str(i) for i in (summary.ot_findings or [])], max_items=15, noun="marker"))
-    rep.section("CTF markers", st.bullets([str(i) for i in (summary.ctf_indicators or [])], max_items=15, noun="marker"))
-    # The analyzer keeps the 20 most and the 20 least common strings: the
-    # top and the bottom of one ranking (bottom_strings is rarest first).
-    top_values = {i.value for i in summary.top_strings or []}
-    bottom = [i for i in reversed(getattr(summary, "bottom_strings", None) or []) if i.value not in top_values]
-    rep.section("Strings", st.ranked(
-        ["String", "Count"], [[i.value, st.count(i.count)] for i in [*(summary.top_strings or []), *bottom]],
-        align="lr", widths=(100,), noun="string", total=summary.unique_strings or None,
-        tail=len(bottom) if st.verbose() else st.TOP_ROWS,
-    ), detail=True)
-    hosts: list[str] = []
-    for role, mapping in (("client", summary.client_strings), ("server", summary.server_strings)):
-        for ip, items in (mapping or {}).items():
-            hosts.append(f"  {st.strong(f'{role} {ip}')}")
-            hosts += _values(items, "String", None)
-    rep.section("Strings by host", hosts, detail=True)
-    hyp = [f"[{h.get('confidence', '?')}] {h.get('hypothesis', '-')} (evidence={h.get('evidence', '')})"
-           for h in (summary.threat_hypotheses or [])]
-    rep.section("Threat hypotheses", st.bullets(hyp, max_items=None), detail=True)
-    if st.analysis_sections():
-        legacy: list[str] = []
-        _render_deterministic_checks(legacy, summary, "Deterministic String Security Checks", [
-            ("cleartext_credentials", "Cleartext Credentials"),
-            ("command_execution_or_lolbin", "Command Execution / LOLBin"),
-            ("download_stager_or_exfil", "Download Stager / Exfil"),
-            ("ot_ics_control_write_ops", "OT/ICS Control-Write Operations"),
-            ("ot_ics_protocol_markers", "OT/ICS Protocol Markers"),
-            ("ctf_flag_or_challenge_markers", "CTF Flag / Challenge Markers"),
-        ])
-        rep.section("Deterministic checks", legacy[2:])
-    reasons_seen = " ".join(", ".join(d.get("reasons", [])) for d in (summary.suspicious_details or [])).lower()
-    top_src = next(((d.get("top_sources") or [("", 0)])[0][0] for d in (summary.suspicious_details or [])), "")
+    sealed = sealed_text(summary.sealed)
+    if not summary.strings:
+        return rep.absent("readable text" + (f" outside of {sealed}" if sealed else ""), summary.errors)
+    counts = {kind: len(summary.of(kind)) for kind, *_rest in _KINDS}
+    talks = st.plural(len(summary.flows), "conversation") if summary.flows else "no conversation"
+    rep.headline(False, f"{talks} in clear text, {st.plural(counts[TEXT], 'different string')}", st.join([
+        st.plural(summary.payload_packets, "packet") + " with data", st.ts_range(summary.first_seen, summary.last_seen) if summary.first_seen else "",
+    ]))
+    rep.scope(st.join([", ".join(st.plural(counts[kind], noun) for kind, _title, _head, noun in _KINDS[:-1] if counts[kind]),
+                       f"{sealed} passed over" if sealed else ""]))
+    rep.errors(summary.errors)
+    # First those that no other report reads.
+    flows = sorted(summary.flows, key=lambda row: bool(shown_by(row.service)))
+    rep.section("Conversations in clear text", st.table(
+        ["Client", "Server", "Service", "Strings", "Text", "Readable", "First", "Shown by"],
+        [[row.client, _place(row), row.service or "-", st.count(row.string_count), st.size(row.text_bytes),
+          st.share(min(row.text_bytes, row.payload_bytes), row.payload_bytes) if row.payload_bytes else "-", st.ts(row.first_seen),
+          shown_by(row.service) or "-"] for row in flows],
+        align="lllrrrll", noun="conversation", beneath=["\n".join(st.cut(text, _SAMPLE_WIDTH) for text in row.samples) for row in flows],
+    ))
+    for kind, title, head, noun in _KINDS:
+        rep.section(title, _text_table(summary.of(kind), head, noun), detail=kind == TEXT)
     rep.chain(
-        ("--creds", "the credentials, with whether they worked") if creds or "credential" in reasons_seen else None,
-        ("--secrets", "the encoded values, decoded") if "token" in reasons_seen or "key" in reasons_seen else None,
-        (f"--hostdetails -ip {top_src}", "the host sending the suspicious strings") if top_src and top_src != "-" else None,
-        ("--webrequests", "the HTTP requests behind the URLs") if urls else None,
+        ("--search TEXT", "the packets that hold a text, and what stands around it"),
+        ("--creds", "the logons among it, with their outcome"),
+        ("--webrequests", "the requests behind the links") if counts[LINK] else None,
     )
     return rep.render()

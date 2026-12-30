@@ -1,379 +1,155 @@
+"""IEEE C37.118 synchrophasors: which PMUs measure the grid, who receives
+them, and whether somebody else turned a stream off.
+
+A frame opens with AA and its type, says how long it is, and ends in a
+checksum (CRC-CCITT). The commands go to the PMU (port 4712), the data to the
+data concentrator, the PDC (over the same connection, or port 4713 on UDP).
+"""
+
 from __future__ import annotations
 
+import binascii
 from collections import Counter
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, Optional
 
-from .lite import UNSUPPORTED, LitePacket
-from .pcap_cache import PassStats, PcapMeta, iter_packets
-from .utils import extract_packet_endpoints, safe_float, memoize_analysis
+from .industrial_helpers import IndustrialAnalysis, IndustrialArtifact, analyze_port_protocol
+from .ot_acts import OtReader, Talk, Tally
+from .pcap_cache import PcapMeta
+from .utils import memoize_analysis, plural, some
 
-try:
-    from scapy.layers.inet import IP, TCP, UDP  # type: ignore
-    from scapy.layers.inet6 import IPv6  # type: ignore
-    from scapy.packet import Raw  # type: ignore
-except Exception:  # pragma: no cover
-    IP = TCP = UDP = IPv6 = Raw = None  # type: ignore
-
-# IEEE C37.118 synchrophasor (PMU/PDC) — power-transmission grid monitoring and
-# protection. Standard ports are TCP/UDP 4712 (some deployments add 4713). The
-# frame begins with sync byte 0xAA; the second byte carries the frame type in
-# bits 6-4 and the protocol version in bits 3-0.
 SYNCHROPHASOR_PORTS = {4712, 4713}
 SYNC_BYTE = 0xAA
-
+COMMAND = 4
 C37118_FRAME_TYPES = {
-    0: "Data",
-    1: "Header",
-    2: "Config-1",
-    3: "Config-2",
-    4: "Command",
-    5: "Config-3",
+    0: "Data frame", 1: "Header frame", 2: "Configuration frame 1", 3: "Configuration frame 2", COMMAND: "Command frame",
+    5: "Configuration frame 3",
 }
-
-# Command-frame CMD field (offset 14, 2 bytes). Turning OFF data transmission
-# blinds grid operators/PDCs; reconfiguration commands change PMU behaviour.
+TURN_OFF, TURN_ON = 1, 2
 C37118_COMMANDS = {
-    1: "Turn OFF data transmission",
-    2: "Turn ON data transmission",
-    3: "Send HDR frame",
-    4: "Send CFG-1 frame",
-    5: "Send CFG-2 frame",
-    6: "Send CFG-3 frame",
-    8: "Extended frame",
+    TURN_OFF: "Turn data off", TURN_ON: "Turn data on", 3: "Send header", 4: "Send configuration 1", 5: "Send configuration 2",
+    6: "Send configuration 3", 8: "Extended frame",
 }
-# CMD values that disrupt monitoring (data off) or reconfigure the PMU.
-_C37118_DISRUPTIVE_CMDS = {1}
+_HEAD = 14  # sync, size, ID code, second, fraction
 
 
-@dataclass(frozen=True)
-class SynchrophasorSummary:
-    path: Path
-    total_packets: int
-    synchrophasor_packets: int
-    frame_types: Counter[str]
-    id_codes: Counter[int]
-    commands: Counter[str]
-    src_ips: Counter[str]
-    dst_ips: Counter[str]
-    detections: list[dict[str, object]]
-    errors: list[str]
-    first_seen: Optional[float]
-    last_seen: Optional[float]
-    duration_seconds: Optional[float]
-
-
-def _looks_like_c37118(payload: bytes) -> Optional[int]:
-    """Return the frame type if the payload is a plausible C37.118 frame, else None."""
-    if len(payload) < 14:
+def frame_size(data: bytes) -> Optional[int]:
+    """How long the frame is that the bytes open with (see
+    :class:`.tcp_order.Messages`)."""
+    if data[0] != SYNC_BYTE:
+        return 0
+    if len(data) < 4:
         return None
-    if payload[0] != SYNC_BYTE:
-        return None
-    frame_byte = payload[1]
-    if frame_byte & 0x80:  # top bit is reserved/0 in C37.118
-        return None
-    frame_type = (frame_byte >> 4) & 0x07
-    if frame_type not in C37118_FRAME_TYPES:
-        return None
-    framesize = int.from_bytes(payload[2:4], "big")
-    # Framesize must be at least the fixed header+CRC and not absurd; allow the
-    # captured payload to be >= the declared size (TCP may coalesce frames).
-    if framesize < 16 or framesize > len(payload):
-        return None
-    return frame_type
+    size = int.from_bytes(data[2:4], "big")
+    return size if data[1] & 0x80 == 0 and data[1] >> 4 in C37118_FRAME_TYPES and size >= _HEAD + 2 else 0
 
 
-def _synchrophasor_prefilter(record: LitePacket) -> bool:
-    """Only a packet with a C37.118 port on its transport can yield frames;
-    the rest count toward the capture totals alone."""
-    l4 = record.lite_l4()
-    if l4 is UNSUPPORTED:
-        return True
-    return l4 is not None and (l4[1] in SYNCHROPHASOR_PORTS or l4[2] in SYNCHROPHASOR_PORTS)
-
-
-def _iter_c37118_frames(payload: bytes) -> list[tuple[int, bytes]]:
-    frames: list[tuple[int, bytes]] = []
-    offset = 0
-    while offset + 14 <= len(payload):
-        frame_type = _looks_like_c37118(payload[offset:])
-        if frame_type is None:
+def _configuration(frame: bytes) -> list[str]:
+    """The PMUs of a configuration frame 1 or 2 and what they measure."""
+    found = []
+    at, blocks = _HEAD + 6, int.from_bytes(frame[_HEAD + 4:_HEAD + 6], "big")
+    rate = int.from_bytes(frame[-4:-2], "big", signed=True)
+    for _number in range(min(blocks, 256)):
+        if at + 26 > len(frame) - 4:
             break
-        frame_size = int.from_bytes(payload[offset + 2 : offset + 4], "big")
-        frames.append((frame_type, payload[offset : offset + frame_size]))
-        offset += frame_size
-    return frames
+        phasors, analogs, digitals = (int.from_bytes(frame[at + 20 + n:at + 22 + n], "big") for n in (0, 2, 4))
+        end = at + 26 + 16 * (phasors + analogs + 16 * digitals) + 4 * (phasors + analogs + digitals) + 4
+        if end > len(frame) - 4:
+            break
+        hertz = 50 if frame[end - 3] & 1 else 60
+        name = "".join(chr(byte) for byte in frame[at:at + 16] if 32 <= byte < 127).strip()
+        found.append(f"PMU {name or 'without a name'}, ID {int.from_bytes(frame[at + 16:at + 18], 'big')}, {plural(phasors, 'phasor')}, "
+                     f"{hertz} Hz grid, " + (f"{rate} frames a second" if rate > 0 else f"one frame every {-rate} s"))
+        at = end
+    return found
+
+
+class _Reader(OtReader):
+    size = staticmethod(frame_size)
+    home = frozenset(SYNCHROPHASOR_PORTS)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pmus: dict[str, tuple[str, str, float]] = {}  # described by themselves: PMU, PDC, time
+        # By ID code: who receives the stream, and when it was last turned on.
+        self.receivers: dict[int, set[str]] = {}
+        self.turned_on: dict[int, float] = {}
+        # Each time it was turned off: talk, ID code, origin, when data came again.
+        self.stops: list[list[Any]] = []
+        self.unknown: dict[tuple[str, str], tuple[Tally, Counter[str]]] = {}
+        self.broken = 0
+
+    def role(self, payload: bytes) -> Optional[bool]:
+        return payload[1] >> 4 == COMMAND if len(payload) >= 4 and frame_size(payload) else None
+
+    def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        kind, code, ts = raw[1] >> 4, int.from_bytes(raw[4:6], "big"), origin[1] or 0.0
+        if binascii.crc_hqx(raw[:-2], 0xFFFF) != int.from_bytes(raw[-2:], "big"):
+            self.broken += 1
+        if kind != COMMAND:
+            if kind in (2, 3):
+                for text in _configuration(raw):
+                    self.pmus.setdefault(text, (talk.server, talk.client, ts))
+            if kind == 0:
+                self._receiver(code, talk.client)
+                for stop in self.stops:
+                    if stop[1] == code and stop[3] is None and ts > (stop[2][1] or 0.0):
+                        stop[3] = ts
+            return [C37118_FRAME_TYPES[kind]]
+        order = int.from_bytes(raw[_HEAD:_HEAD + 2], "big")
+        name = C37118_COMMANDS.get(order)
+        if name is None:
+            name = f"User-defined command {order}" if 0x100 <= order < 0x1000 else f"Reserved command {order}"
+            tally, names = self.unknown.setdefault(talk.pair, (Tally(), Counter()))
+            tally.add(origin, None)
+            names[f"{name}, ID {code}"] += 1
+        if order == TURN_OFF and len(self.stops) < 1000:
+            self.stops.append([talk, code, origin, None])
+        elif order == TURN_ON:
+            self.turned_on[code] = ts
+        if order in (TURN_ON, 3, 4, 5, 6):
+            self._receiver(code, talk.client)
+        # A PMU answers with frames, not with a code: no command is refused.
+        self.operation(name, "control" if order in (TURN_OFF, TURN_ON) else "read", talk, "", origin)
+        return [name]
+
+    def _receiver(self, code: int, address: str) -> None:
+        hosts = self.receivers.setdefault(code, set())
+        if len(hosts) < 64:
+            hosts.add(address)
+
+    def tell(self) -> None:
+        """A PDC turns its own stream off before it asks for the configuration
+        and when it closes down. Somebody else who does so takes the
+        operators' view of the grid."""
+        dark: dict[tuple[str, str, bool], tuple[Tally, Counter[str], list[float]]] = {}
+        for talk, code, origin, resumed in self.stops:
+            if talk.client in self.receivers.get(code, ()):
+                continue
+            back = resumed or (self.turned_on.get(code, 0.0) if self.turned_on.get(code, 0.0) > (origin[1] or 0.0) else None)
+            tally, pmus, gaps = dark.setdefault((*talk.pair, back is None), (Tally(), Counter(), []))
+            tally.add(origin, "")
+            pmus[f"PMU {code}"] += 1
+            gaps.append((back or 0.0) - (origin[1] or 0.0))
+        for (client, server, for_good), (tally, pmus, gaps) in dark.items():
+            detail = f"{some(pmus)}, by a host that does not receive the stream; " + (
+                "no data came after it" if for_good else f"data came again after {max(gaps):.1f} s")
+            self.acts.tell(client, server, tally, "HIGH" if for_good else "MEDIUM", "PMU data turned off by another host", "Data turned off", detail,
+                           "T0815", outcome="data stopped" if for_good else "data stopped for a while")
+        for pair, (tally, names) in self.unknown.items():
+            self.acts.note(*pair, tally, "LOW", "PMU commands outside the standard", some(names))
+
+    def finish(self, analysis: IndustrialAnalysis) -> None:
+        super().finish(analysis)
+        analysis.artifacts += [IndustrialArtifact("device", text, *where) for text, where in self.pmus.items()]
+        if self.broken:
+            analysis.errors.append(f"{plural(self.broken, 'frame')} with a wrong checksum.")
 
 
 @memoize_analysis
 def analyze_synchrophasor(
-    path: Path,
-    show_status: bool = True,
-    packets: list[object] | None = None,
-    meta: PcapMeta | None = None,
-) -> SynchrophasorSummary:
-
-    total_packets = 0
-    synchrophasor_packets = 0
-    frame_types: Counter[str] = Counter()
-    id_codes: Counter[int] = Counter()
-    commands: Counter[str] = Counter()
-    src_ips: Counter[str] = Counter()
-    dst_ips: Counter[str] = Counter()
-    detections: list[dict[str, object]] = []
-    errors: list[str] = []
-    first_seen: Optional[float] = None
-    last_seen: Optional[float] = None
-    command_sources: dict[str, Counter[str]] = {}
-
-    if TCP is None:
-        return SynchrophasorSummary(
-            path=path,
-            total_packets=0,
-            synchrophasor_packets=0,
-            frame_types=frame_types,
-            id_codes=id_codes,
-            commands=commands,
-            src_ips=src_ips,
-            dst_ips=dst_ips,
-            detections=detections,
-            errors=["Scapy TCP/UDP unavailable"],
-            first_seen=None,
-            last_seen=None,
-            duration_seconds=None,
-        )
-
-    # Read from disk, only packets on a C37.118 port are handed over (the
-    # totals come from the pass), as lite records parsed from their bytes.
-    # Each Turn OFF (ts, PDC, PMU address, ID code) and when the PMU's data
-    # resumed after it, if it did; Turn ON times per ID code.
-    off_events: list[dict[str, object]] = []
-    pending_off: dict[int, dict[str, object]] = {}
-    on_times: dict[int, float] = {}
-    # Who owns each PMU stream: where its data frames go, and who sent it
-    # Turn ON or configuration requests.
-    owners: dict[int, set[str]] = {}
-    stats = PassStats()
-    try:
-        for pkt in iter_packets(
-            path,
-            packets=packets,
-            meta=meta,
-            show_status=show_status,
-            lite=True,
-            prefilter=_synchrophasor_prefilter,
-            stats=stats,
-        ):
-            total_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
-
-            lite = pkt.lite_l4() if type(pkt) is LitePacket else UNSUPPORTED
-            if lite is None:
-                continue  # no TCP/UDP layer anywhere
-            if lite is not UNSUPPORTED and lite[5] >= 0:  # type: ignore[index]
-                # The packet's only transport, its payload a Raw layer: that
-                # is the first Raw layer, its load these bytes.
-                sport, dport = lite[1], lite[2]  # type: ignore[index]
-                on_port = bool({sport, dport} & SYNCHROPHASOR_PORTS)
-                payload = pkt.original[lite[5] : lite[6]]  # type: ignore[index]
-                if not payload:
-                    continue
-                frames = _iter_c37118_frames(payload) if on_port else []
-                if not frames:
-                    continue
-                src_ip, dst_ip = extract_packet_endpoints(pkt, include_arp=False)
-                src_ip = src_ip or ""
-                dst_ip = dst_ip or ""
-            else:
-                if type(pkt) is LitePacket:
-                    pkt = pkt.materialize()
-                l4 = None
-                if pkt.haslayer(TCP):  # type: ignore[truthy-bool]
-                    l4 = pkt[TCP]  # type: ignore[index]
-                elif UDP is not None and pkt.haslayer(UDP):  # type: ignore[truthy-bool]
-                    l4 = pkt[UDP]  # type: ignore[index]
-                if l4 is None:
-                    continue
-                sport = int(getattr(l4, "sport", 0) or 0)
-                dport = int(getattr(l4, "dport", 0) or 0)
-                on_port = bool({sport, dport} & SYNCHROPHASOR_PORTS)
-
-                payload = b""
-                if Raw is not None and pkt.haslayer(Raw):  # type: ignore[truthy-bool]
-                    try:
-                        payload = bytes(pkt[Raw].load)  # type: ignore[index]
-                    except Exception:
-                        payload = b""
-                if not payload:
-                    continue
-
-                # Require either the standard port or a strong signature to avoid
-                # matching unrelated traffic that happens to start with 0xAA.
-                frames = _iter_c37118_frames(payload) if on_port else []
-                if not frames:
-                    continue
-
-                src_ip = ""
-                dst_ip = ""
-                if IP is not None and pkt.haslayer(IP):  # type: ignore[truthy-bool]
-                    src_ip = str(pkt[IP].src)  # type: ignore[index]
-                    dst_ip = str(pkt[IP].dst)  # type: ignore[index]
-                elif IPv6 is not None and pkt.haslayer(IPv6):  # type: ignore[truthy-bool]
-                    src_ip = str(pkt[IPv6].src)  # type: ignore[index]
-                    dst_ip = str(pkt[IPv6].dst)  # type: ignore[index]
-            if src_ip:
-                src_ips[src_ip] += 1
-            if dst_ip:
-                dst_ips[dst_ip] += 1
-
-            for frame_type, frame in frames:
-                synchrophasor_packets += 1
-                # The report window spans this protocol's traffic, not every packet.
-                if ts is not None:
-                    if first_seen is None or ts < first_seen:
-                        first_seen = ts
-                    if last_seen is None or ts > last_seen:
-                        last_seen = ts
-                frame_types[C37118_FRAME_TYPES[frame_type]] += 1
-                idcode = int.from_bytes(frame[4:6], "big")
-                id_codes[idcode] += 1
-                if frame_type == 0:  # data: the stream an OFF stops
-                    receivers = owners.setdefault(idcode, set())
-                    if dst_ip and len(receivers) < 64:
-                        receivers.add(dst_ip)
-                    waiting = pending_off.get(idcode)
-                    if waiting is not None and ts is not None and ts > float(waiting["ts"]):  # type: ignore[arg-type]
-                        waiting["resumed"] = ts
-                        pending_off.pop(idcode, None)
-
-                # A command frame needs its command field and trailing CRC.
-                if frame_type == 4 and len(frame) >= 18:
-                    cmd_val = int.from_bytes(frame[14:16], "big")
-                    cmd_name = C37118_COMMANDS.get(cmd_val, f"CMD 0x{cmd_val:04x}")
-                    commands[cmd_name] += 1
-                    command_sources.setdefault(src_ip or "?", Counter())[cmd_name] += 1
-                    if cmd_val == 1 and ts is not None and len(off_events) < 1000:
-                        event = {"ts": ts, "src": src_ip or "?", "dst": dst_ip or "?", "idcode": idcode, "resumed": None}
-                        off_events.append(event)
-                        pending_off[idcode] = event
-                    elif cmd_val == 2 and ts is not None:
-                        on_times[idcode] = ts
-                    if cmd_val in (2, 3, 4, 5, 6) and src_ip:
-                        owners.setdefault(idcode, set()).add(src_ip)
-    except Exception as exc:
-        errors.append(str(exc))
-    if stats.active:
-        total_packets = stats.packets
-
-    # Turn OFF stops the PMU stream PDCs and operators rely on: a denial of
-    # view if it stays off. A PDC's start-up handshake (OFF, CFG-2, ON) turns
-    # it straight back on, so the grade follows what the stream did after.
-    # The stream's own PDC turns it off at start-up and teardown; anyone else
-    # turning it off is the attack.
-    foreign = [e for e in off_events if str(e["src"]) not in owners.get(int(e["idcode"]), set())]  # type: ignore[call-overload]
-    stopped = [e for e in foreign if e["resumed"] is None and not (
-        on_times.get(int(e["idcode"])) and float(on_times[int(e["idcode"])]) > float(e["ts"]))]  # type: ignore[arg-type]
-    restored = [e for e in foreign if e not in stopped]
-    if stopped:
-        first = stopped[0]
-        detections.append(
-            {
-                "severity": "high",
-                "summary": "Synchrophasor data-transmission disabled (denial of view)",
-                "details": (
-                    f"{first['src']}, which does not receive the stream, turned off PMU {first['idcode']} "
-                    f"({first['dst']})" + (f" and {len(stopped) - 1} more" if len(stopped) > 1 else "")
-                    + ": no data followed to the end of the capture. PDCs and operators lose that "
-                    "PMU's view of the grid (T0815 Denial of View; Industroyer technique)."
-                ),
-                "source": "Synchrophasor",
-                "src": first["src"],
-                "dst": first["dst"],
-                "mitre": "T0815",
-            }
-        )
-    if restored:
-        first = restored[0]
-        back = first["resumed"] or on_times.get(int(first["idcode"]))  # type: ignore[arg-type]
-        gap = float(back) - float(first["ts"]) if back else 0.0  # type: ignore[arg-type]
-        detections.append(
-            {
-                "severity": "warning",
-                "summary": "Synchrophasor data transmission turned off by another host, then back on",
-                "details": (
-                    f"{first['src']}, which does not receive the stream, turned off PMU {first['idcode']} "
-                    f"({first['dst']}); it was back {gap:.1f}s later"
-                    + (f" ({len(restored)} such stop(s))" if len(restored) > 1 else "")
-                    + ": a blind spot while it lasted."
-                ),
-                "source": "Synchrophasor",
-                "src": first["src"],
-                "dst": first["dst"],
-            }
-        )
-    # Requests for configuration and Turn ON are what every PDC sends: context.
-    # A command outside the standard set is worth a look.
-    unusual = {name: n for name, n in commands.items() if name not in C37118_COMMANDS.values()}
-    if commands:
-        detections.append(
-            {
-                "severity": "warning" if unusual else "info",
-                "summary": "Synchrophasor command frames observed",
-                "details": (
-                    "C37.118 command frames to PMU(s): "
-                    + ", ".join(
-                        f"{name} (x{count})" for name, count in commands.most_common(6)
-                    )
-                    + ". Confirm these originate from an authorized PDC/control host "
-                    "(ATT&CK ICS T0855 Unauthorized Command Message)."
-                ),
-                "source": "Synchrophasor",
-            }
-        )
-
-    from .industrial_helpers import public_exposure
-
-    exposure = public_exposure("Synchrophasor (C37.118)", set(src_ips) | set(dst_ips))
-    if exposure is not None:
-        detections.append(
-            {
-                "severity": "high" if exposure[0] == "HIGH" else "warning",
-                "summary": exposure[1],
-                "details": exposure[2],
-                "source": "Synchrophasor",
-            }
-        )
-    if synchrophasor_packets and not commands:
-        detections.append(
-            {
-                "severity": "info",
-                "summary": "IEEE C37.118 synchrophasor traffic observed",
-                "details": (
-                    f"{synchrophasor_packets} C37.118 frames across "
-                    f"{len(id_codes)} PMU/PDC ID code(s)."
-                ),
-                "source": "Synchrophasor",
-            }
-        )
-
-    duration = (
-        (last_seen - first_seen)
-        if first_seen is not None and last_seen is not None
-        else None
-    )
-    return SynchrophasorSummary(
-        path=path,
-        total_packets=total_packets,
-        synchrophasor_packets=synchrophasor_packets,
-        frame_types=frame_types,
-        id_codes=id_codes,
-        commands=commands,
-        src_ips=src_ips,
-        dst_ips=dst_ips,
-        detections=detections,
-        errors=errors,
-        first_seen=first_seen,
-        last_seen=last_seen,
-        duration_seconds=duration,
-    )
+    path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None
+) -> IndustrialAnalysis:
+    return analyze_port_protocol(
+        port_key="synchrophasor", path=path, protocol_name="C37.118", tcp_ports=SYNCHROPHASOR_PORTS, udp_ports=SYNCHROPHASOR_PORTS,
+        reader=_Reader(), show_status=show_status, packets=packets, meta=meta)
