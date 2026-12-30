@@ -80,3 +80,21 @@ def test_an_address_of_its_own_making_is_no_claim(tmp_path: Path) -> None:
     wrpcap(str(path), said(A, "169.254.7.7", "10.0.0.5") + said(B, "10.0.0.1", "10.0.0.9"))
     inventory = l2_inventory(analyze_mac_lookup(path, None, show_status=False).associations)
     assert inventory.multi_claims == {B: ["10.0.0.1", "10.0.0.9"]}
+
+
+def test_fragments_show_what_they_are_and_the_datagram_that_they_make(tmp_path: Path) -> None:
+    """--packet shows the bytes of that packet; findings name the one that
+    completes a datagram, so what it completes is shown with it."""
+    from pcapper.packet_at import analyze_packet_at
+
+    whole = bytes(TCP(sport=50000, dport=80, flags="PA", seq=5, ack=9) / Raw(b"GET /made-up HTTP/1.1\r\n" + b"x" * 60))
+    pieces = [_frame(frag=at // 8, flags="MF" if at + 48 < len(whole) else 0, proto=6) / Raw(whole[at:at + 48]) for at in range(0, len(whole), 48)]
+    path = tmp_path / "pieces.pcap"
+    for number, piece in enumerate(pieces):
+        piece.time = 1_700_000_000 + number
+    wrpcap(str(path), pieces)
+    first, *_middle, last = (render_packet(analyze_packet_at(path, number), number, path.name) for number in range(1, len(pieces) + 1))
+    assert "part of a datagram that another packet completes" in first and "first fragment" in first and "50000 -> 80" in first
+    assert "82 bytes" in first and "Datagram" not in first and "GET /made-up HTTP/1.1" not in last.split("Bytes of the datagram")[0]
+    assert "completes a datagram that came in fragments" in last and "fragment from byte 96" in last
+    assert "Datagram" in last and "50000 -> 80 · PSH, ACK" in last and "10.0.0.5:50000 -> 192.0.2.7:80" in last

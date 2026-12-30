@@ -56,10 +56,12 @@ from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, u32
 from .tcp_order import FlowTable
 from .tftp_transfers import TftpReader
 from .utils import (
+    REQUEST_TARGET,
     UNSEEN,
     env_int,
     fan_out,
     is_public_ip,
+    is_public_name,
     memoize_analysis,
     plural,
     restrict_dir_permissions,
@@ -109,6 +111,7 @@ class FileArtifact:
     ts: Optional[float] = None  # of its first packet
     attached: bool = False  # the server labelled it as something to save, and no page asked for it as a part of itself
     fetched_by: str = ""  # the program that asked for it, where its name says something
+    proxied: bool = False  # the other side is a proxy, asked for a site of the internet
     runs: str = ""  # what it holds that can run: a macro, or a program in an archive by its name
     flaw: str = ""  # why a program doesn't run as it is
     code: List[Tuple[str, str]] = field(default_factory=list)  # what the lines of a script do, and how each begins
@@ -492,7 +495,7 @@ def _is_quic(payload: bytes) -> bool:
 
 # --- which protocol a connection speaks -------------------------------------------
 
-_HTTP_REQUEST_RE = re.compile(rb"[A-Z]{3,16} [^\s]{1,16384} HTTP/1\.[01]\r?\n")
+_HTTP_REQUEST_RE = re.compile(rf"[A-Z_]{{3,16}} {REQUEST_TARGET} HTTP/1\.[01]\r?\n".encode())
 _SMTP_RE = re.compile(rb"(?i)(?:EHLO|HELO|LHLO)[ \t\r]|MAIL FROM:")
 _IMAP_RE = re.compile(rb"(?i)\* (?:OK|PREAUTH|BYE)[ \r]|[A-Za-z0-9.]{1,12} (?:CAPABILITY|LOGIN|ID|AUTHENTICATE|SELECT|STARTTLS)[ \r]")
 _PROTOCOL_OF_PORT = {
@@ -624,7 +627,7 @@ def _decode_chunked(body: bytes, start: int = 0) -> tuple[bytes, int, bool]:
     terminator = body.find(b"0\r\n\r\n", max(start, min(idx, len(body))))
     return bytes(out), len(body) if terminator == -1 else terminator + 5, False
 
-_HTTP_MESSAGE_RE = re.compile(rb"[A-Z]{3,16} [^\s]{1,16384} HTTP/1\.[01]\r?\n|HTTP/1\.[01] \d{3}")
+_HTTP_MESSAGE_RE = re.compile(rf"[A-Z_]{{3,16}} {REQUEST_TARGET} HTTP/1\.[01]\r?\n|HTTP/1\.[01] \d{{3}}".encode())
 _LONGEST_HEADER = 1 << 17
 
 
@@ -791,6 +794,15 @@ def _extract_request_filename(
         return None
 
 
+def is_for_a_proxy(target: str) -> bool:
+    """Whether a request asks for a site of the internet by its whole address,
+    as only a proxy is asked."""
+    try:
+        return target[:7].lower() == "http://" and is_public_name(urlsplit(target).hostname or "")
+    except ValueError:
+        return False
+
+
 def _http_requests(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """What the requests of one direction ask for, in order: every one, named
     or not, so that responses pair with them."""
@@ -808,6 +820,7 @@ def _http_requests(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "hostname": (host[1:].split("]", 1)[0] if host.startswith("[") else host.split(":", 1)[0]) or None,
             "method": message["method"],
             "client": message["headers"].get("user-agent", ""),
+            "proxied": is_for_a_proxy(target),
             # A page's own parts are asked for with its address, and as what they are, not as another page.
             "is_part": "referer" in message["headers"] and "text/html" not in message["headers"].get("accept", ""),
         })
@@ -860,6 +873,21 @@ def _page_traffic(file_type: str, content: bytes, content_type: str) -> bool:
     return file_type in _PAGE_TYPES and len(content) < _LARGE_BODY_BYTES and not _SAVED_LABEL_RE.search(content_type)
 
 
+def _in_step(asked: List[int], answered: List[int]) -> List[int]:
+    """The number of the request that each answer is for, by the packets of
+    both. They come in the same order. Where there are more answers the capture
+    lacks requests: an answer from before the next one that it has is for one
+    of those, -1."""
+    if len(answered) <= len(asked):
+        return list(range(len(answered)))
+    out, at = [], 0
+    for packet in answered:
+        fits = at < len(asked) and asked[at] <= packet
+        out.append(at if fits else -1)
+        at += fits
+    return out
+
+
 def _http_files(wire: _Wire, flow: Flow) -> List[FileArtifact]:
     """The files that a connection's HTTP requests and responses carried; a
     capture may lack one of its sides."""
@@ -871,13 +899,14 @@ def _http_files(wire: _Wire, flow: Flow) -> List[FileArtifact]:
     requests = _http_requests(sent)
     received = [m for m in _parse_http_stream(answering.data, [r["method"] for r in requests], answering, wire.room) if not m["is_request"]]
     final = [m for m in received if m["status_code"] >= 200]
+    asked_at, answered_at = [asking.packet_at(m["start"]) for m in sent], [answering.packet_at(m["start"]) for m in final]
+    pairs = _in_step(asked_at, answered_at)
+    status = {number: message["status_code"] for number, message in zip(pairs, final)}
     files = []
     for number, (message, request) in enumerate(zip(sent, requests)):
-        status = final[number]["status_code"] if number < len(final) else None
-        files += _http_uploads(message, request, asking.packet_at(message["start"]), status, flow)
-    for number, message in enumerate(final):
-        request = requests[number] if number < len(requests) else {}
-        files += _http_downloads(message, request, answering.packet_at(message["start"]), _back(flow))
+        files += _http_uploads(message, request, asked_at[number], status.get(number), flow)
+    for number, message, packet in zip(pairs, final, answered_at):
+        files += _http_downloads(message, requests[number] if number >= 0 else {}, packet, _back(flow))
     if received and received[-1]["status_code"] == 101:
         files += _http2_files(wire, flow, len(asking.data) if not sent else sent[-1]["end"], received[-1]["end"])
     return files
@@ -946,7 +975,7 @@ def _http_file(
     return FileArtifact(
         protocol=protocol, src_ip=flow[0], dst_ip=flow[1], src_port=flow[2], dst_port=flow[3], filename=name,
         size_bytes=len(content), packet_index=packet, note=note, file_type=detect_file_type_bytes(content),
-        payload=content, hostname=request.get("hostname"), content_type=content_type, to_server=to_server,
+        payload=content, hostname=request.get("hostname"), content_type=content_type, to_server=to_server, proxied=bool(request.get("proxied")),
         fetched_by="" if to_server else AS_SHARE if opens_shares(request.get("client", "")) else client_of(request.get("client", "")) or "",
     )
 
@@ -1003,7 +1032,7 @@ def _reassemble_http_ranges(artifacts: List[FileArtifact]) -> List[FileArtifact]
             packet_index=min(artifacts[index].packet_index for _start, _end, index in ranges),
             note=f"HTTP 206 ranges reassembled ({plural(len(ranges), 'range')}, {plural(total, 'byte')})",
             file_type=detect_file_type_bytes(content), payload=content, hostname=first.hostname,
-            content_type=first.content_type, to_server=first.to_server,
+            content_type=first.content_type, to_server=first.to_server, proxied=first.proxied,
             fetched_by=first.fetched_by, attached=first.attached,
         )
     return [kept for index, item in enumerate(artifacts) if (kept := joined.get(index, item)) is not None]
@@ -1580,12 +1609,19 @@ _OT_PROTOCOLS = frozenset(("DNP3", "MMS", "S7", "CIP", "BACnet"))
 
 def from_the_internet(item: FileArtifact) -> bool:
     """Whether a public host sent the file: into a private network, or as the
-    server that was asked for it."""
+    server that was asked for it. A proxy that fetched it, or a service where
+    anybody puts files, stands for the internet whatever its address."""
+    if item.to_server is False and (item.proxied or anybodys_site(item.hostname or "")) and not is_public_ip(str(item.src_ip or "")):
+        return True
     if not is_public_ip(str(item.src_ip or "")):
         return False
     if not is_public_ip(str(item.dst_ip or "")):
         return True
     return not item.to_server if item.to_server is not None else (item.src_port or 0) < (item.dst_port or 0)
+
+
+def to_the_internet(item: FileArtifact) -> bool:
+    return is_public_ip(item.dst_ip) or bool(item.to_server and item.proxied)
 
 
 def judge_program(item: FileArtifact) -> Tuple[str, str]:
@@ -1616,7 +1652,7 @@ def _file_text(item: FileArtifact, remark: str) -> str:
     """A file as a finding names it: what it is and how it went."""
     service = anybodys_site(item.hostname or "")
     about = [remark, item.protocol, (item.hostname or "") + (f", a free name of {service}" if service else ""),
-             f"fetched by {item.fetched_by}" if item.fetched_by else "", "part of it" if is_partial_artifact(item) else ""]
+             f"fetched by {item.fetched_by}" if item.fetched_by else "", "through a proxy" if item.proxied else "", "part of it" if is_partial_artifact(item) else ""]
     return f"{item.filename} ({', '.join(part for part in about if part)})"
 
 
@@ -1648,7 +1684,7 @@ def _program_problem(item: FileArtifact) -> Tuple[str, str, str, str]:
         return severity, _FROM_SHARE, "T1105" if from_the_internet(item) else "T1570", kind
     if from_the_internet(item):
         return severity, _RECEIVED, "T1105", kind
-    if is_public_ip(item.dst_ip):
+    if to_the_internet(item):
         return severity, _SENT, "", kind
     return severity, _STAGED if _staged(item) else _MOVED, "T1570", kind
 
@@ -1677,7 +1713,7 @@ def _file_problems(artifacts: List[FileArtifact]) -> Iterator[Tuple[FileArtifact
         armed = program or ext in _SCRIPTS or kind in _ARCHIVES | SCRIPT_FILE_TYPES | {"BINARY", "UNKNOWN", ""}
         malware = _known_malware_name(item.filename) if armed else None
         if malware and not (program and judge_program(item)[1]):
-            yield item, ("high", _LIKE_MALWARE, "T1105" if from_the_internet(item) else "" if is_public_ip(item.dst_ip) else "T1570", malware)
+            yield item, ("high", _LIKE_MALWARE, "T1105" if from_the_internet(item) else "" if to_the_internet(item) else "T1570", malware)
         elif program:
             yield item, _program_problem(item)
         elif store := _credential_store(item):
@@ -1706,7 +1742,7 @@ def _file_problems(artifacts: List[FileArtifact]) -> Iterator[Tuple[FileArtifact
         elif _staged(item):
             yield item, ("warning", _STAGED_SCRIPT, "T1570", kind)
         elif item.protocol not in _OT_PROTOCOLS and (what := _engineering_file(item, ext)):
-            leaves = is_public_ip(item.dst_ip) and not is_public_ip(item.src_ip)
+            leaves = to_the_internet(item) and not is_public_ip(item.src_ip)
             yield item, ("high" if leaves else "warning", "PLC project or firmware file transferred", "T0882" if leaves else "",
                          what)
 
@@ -1752,7 +1788,7 @@ def _engineering_file(item: FileArtifact, ext: str) -> str:
         return ""
     # On the Internet the short extensions stand for other things too.
     if (ext in _IMAGE_EXTENSIONS or ext in _FIRMWARE_EXTENSIONS) and _FIRMWARE_NAME_RE.search(item.filename) or (
-            ext in _FIRMWARE_EXTENSIONS and not is_public_ip(item.src_ip)):
+            ext in _FIRMWARE_EXTENSIONS and not is_public_ip(item.src_ip) and not item.proxied):
         return "firmware image"
     return _ENGINEERING_FILES.get(ext, "")
 
@@ -1828,6 +1864,7 @@ def _judge(found: _Findings, artifacts: List[FileArtifact]) -> List[Dict[str, An
             **({"ts": first[key].ts} if first[key].ts is not None else {}),
             **({"attack": attack} if attack else {}),
             **({"evidence": proofs[:_MOST_EVIDENCE]} if proofs else {}),
+            **({"proxy": dst if first[key].to_server else src} if first[key].proxied else {}),  # which only passed it on
             **({"from": told} if told else {}),  # --threats and --malware have it from there
         })
     if found.vpn_certificates:

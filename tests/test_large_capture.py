@@ -140,7 +140,10 @@ def _assert_lite_matches(packets_path: Path) -> int:
             lite_ep = record.lite_endpoints(include_arp)
             if lite_ep is not UNSUPPORTED:
                 got = (lite_ep[0] or None, lite_ep[1] or None)
-                assert got == _extract_packet_endpoints(pkt, include_arp=include_arp), where
+                assert got == _extract_packet_endpoints(pkt, include_arp=include_arp, outermost=True), where
+            for outermost in (True, False):  # the ends of a tunnel, and the hosts whose ports are read
+                assert utils.extract_packet_endpoints(record, include_arp=include_arp, outermost=outermost) == _extract_packet_endpoints(
+                    pkt, include_arp=include_arp, outermost=outermost), where
         for ethertype in ETHERTYPES:
             lite_eth = record.lite_ether(ethertype)
             if lite_eth is UNSUPPORTED:
@@ -252,7 +255,7 @@ def test_prefilter_stats_report_every_record(tmp_path: Path) -> None:
     reference = _scapy_reference(path)
     assert kept == []
     assert stats.active and stats.packets == len(reference)
-    assert stats.bytes == sum(len(p.original) for p in reference)
+    assert stats.bytes == sum(utils.packet_length(p) for p in reference) == path.stat().st_size - 24 - 16 * len(reference)
     times = [p.time for p in reference]
     assert stats.earliest.time == min(times) and stats.latest.time == max(times)
 

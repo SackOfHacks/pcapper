@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ot_talk import CLIENT, DEVICE, OTHER, T0, asked, done, save, tcp, told
+from ot_talk import CLIENT, DEVICE, OTHER, T0, asked, done, save, tcp, told, udp
 from pcapper.modbus import analyze_modbus, median_interval
 from pcapper.reporting import render_modbus_summary
 
@@ -313,3 +313,61 @@ def test_a_device_that_answers_twice_did_it_once(tmp_path: Path) -> None:
     summary = analyze_modbus(save(tmp_path, packets), show_status=False)
     row, = summary.writes
     assert (row.write_count, row.refused_count, summary.lone_count) == (1, 1, 2)
+
+
+@pytest.mark.parametrize("request_, answer, text", [
+    (write(0, 50), write(0, 51), "asked for register 0: 50, answered register 0: 51"),
+    (write(0, 50), write(1, 50), "asked for register 0: 50, answered register 1: 50"),
+    (words(WRITE_REGISTERS, 1, 2) + b"\4" + bytes(4), words(WRITE_REGISTERS, 1, 3), "asked for registers 1-2, answered registers 1-3"),
+    (words(WRITE_COIL, 3, 0xFF00), words(WRITE_COIL, 3, 0), "asked for coil 3: on, answered coil 3: off"),
+])
+def test_an_answer_that_confirms_another_write(tmp_path: Path, request_: bytes, answer: bytes, text: str) -> None:
+    analysis = analyze_modbus(save(tmp_path, talk((request_, answer))), show_status=False)
+    row, = [one for one in analysis.anomalies if one.title == "Modbus answers confirm another write"]
+    assert row.severity == "LOW" and text in row.description and not row.attack
+    assert sum(one.accepted_count for one in analysis.writes) == 1  # the device took it, whatever it says of it
+
+
+def test_an_answer_that_repeats_the_write_is_nothing_to_tell(tmp_path: Path) -> None:
+    analysis = analyze_modbus(save(tmp_path, talk((write(0, 50), write(0, 50)), (words(WRITE_REGISTERS, 1, 2) + b"\4" + bytes(4), words(WRITE_REGISTERS, 1, 2)))),
+                              show_status=False)
+    assert [row.title for row in analysis.anomalies] == ["Registers written over Modbus"]
+
+
+def test_a_refusal_without_its_reason(tmp_path: Path) -> None:
+    analysis = analyze_modbus(save(tmp_path, talk((write(0, 50), bytes([0x86])))), show_status=False)
+    row, = analysis.writes
+    assert (row.refused_count, dict(row.refusals)) == (1, {"no reason given": 1})
+
+
+def test_a_client_that_sends_a_refusal_wrote_nothing(tmp_path: Path) -> None:
+    analysis = analyze_modbus(save(tmp_path, talk((bytes([0x86, 1]), None), (write(0, 50), write(0, 50)))), show_status=False)
+    assert [(row.write_count, dict(row.places)) for row in analysis.writes] == [(1, {"holding register 0": 1})]
+    assert [row.title for row in analysis.anomalies if row.severity == "LOW"] == ["Malformed Modbus messages"]
+
+
+@pytest.mark.parametrize("size", [0, 1])
+def test_a_length_that_leaves_no_room_for_a_function(tmp_path: Path, size: int) -> None:
+    strange = struct.pack(">HHHB", 2, 0, size, 1)
+    analysis = analyze_modbus(save(tmp_path, tcp(502, [("c", adu(1, words(READ, 0, 1))), ("d", adu(1, readout(0))), ("c", strange)])), show_status=False)
+    assert [row.title for row in analysis.anomalies] == ["Malformed Modbus messages"]
+
+
+def test_a_request_longer_than_the_protocol_allows(tmp_path: Path) -> None:
+    fits, too_long = words(READ, 0, 1) + bytes(248), words(READ, 0, 1) + bytes(249)
+    assert not analyze_modbus(save(tmp_path, talk((fits, readout(0)))), show_status=False).anomalies
+    row, = analyze_modbus(save(tmp_path, talk((too_long, readout(0))), name="long.pcap"), show_status=False).anomalies
+    assert (row.severity, row.title) == ("LOW", "Oversized Modbus requests") and "253 bytes" in row.description
+
+
+def test_the_same_in_datagrams(tmp_path: Path) -> None:
+    said = [("c", adu(1, words(READ, 0, 2))), ("d", adu(1, readout(5, 6))), ("c", adu(2, write(7, 90))), ("d", adu(2, write(7, 90)))]
+    analysis = analyze_modbus(save(tmp_path, udp(502, said)), show_status=False)
+    assert (analysis.modbus_packets, len(analysis.errors)) == (4, 0)
+    assert done(analysis) == [("Registers written", "register 7: 90, unit 1", "accepted")]
+    assert asked(analysis)["Read Holding Registers"][1:] == (1, 0, 0)
+
+
+def test_datagrams_of_somebody_else(tmp_path: Path) -> None:
+    analysis = analyze_modbus(save(tmp_path, udp(27015, [("c", b"\xff\xff\xff\xffTSource Engine Query\0")] * 3, sport=502)), show_status=False)
+    assert not analysis.anomalies and not analysis.modbus_packets

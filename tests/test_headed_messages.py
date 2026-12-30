@@ -4,6 +4,7 @@ read them from connections."""
 from __future__ import annotations
 
 import re
+import time
 
 from pcapper.headed_messages import HeadedMessages, read_message
 from pcapper.tcp_order import Directions, Lines
@@ -33,6 +34,22 @@ def test_messages_are_put_together_from_segments() -> None:
         assert [(m.first_line.split()[0], m.body, m.whole) for m in found] == [("POST", b"first", True), ("POST", b"", True),
             ("HTTP/1.1", b"abcde", True)]
     assert found[0].origin == 0
+
+
+def test_the_end_of_a_head_may_be_cut_anywhere() -> None:
+    for end in (b"\r\n\r\n", b"\n\n", b"\r\n\n", b"\n\r\n"):
+        whole = b"POST /a HTTP/1.1\r\nContent-Length: 4" + end + b"body"
+        for cut in range(1, len(whole) - 1):
+            for again in range(cut + 1, min(cut + 6, len(whole))):
+                found = _read((0, whole[:cut]), (cut, whole[cut:again]), (again, whole[again:]))
+                assert [(m.first_line, m.get("content-length"), m.body, m.whole) for m in found] == [("POST /a HTTP/1.1", "4", b"body", True)]
+
+
+def test_a_head_that_never_ends_is_read_in_time() -> None:
+    """One byte a packet; it was searched from its beginning with each."""
+    begin = time.perf_counter()
+    assert _read((0, _HEAD), *((len(_HEAD) + at, b"a") for at in range(60_000))) == []
+    assert time.perf_counter() - begin < 4
 
 
 def test_the_order_of_the_packets_does_not_matter() -> None:

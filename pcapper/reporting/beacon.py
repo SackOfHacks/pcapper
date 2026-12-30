@@ -13,12 +13,12 @@ _BASIS = {"connection": "new connection", "request": "same connection", "datagra
 
 def _flow(beacon: Beacon) -> str:
     port = f":{beacon.port}" if beacon.port and beacon.proto != "DNS" else ""
-    return st.flow(beacon.client, f"{beacon.server}{port}{', …' if len(beacon.servers) > 1 else ''}")
+    return st.flow(beacon.client, f"{beacon.through or beacon.server + port}{', …' if len(beacon.servers) > 1 else ''}")
 
 
 def _name(beacon: Beacon) -> str:
     more = st.dim(f" +{len(beacon.names) - 1}") if len(beacon.names) > 1 else ""
-    return beacon.names[0] + more if beacon.names else "-"
+    return beacon.names[0] + more if beacon.names else beacon.site or "-"
 
 
 def _pace(beacon: Beacon) -> list[object]:

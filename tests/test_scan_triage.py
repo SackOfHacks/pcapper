@@ -69,6 +69,17 @@ def test_a_host_that_tries_the_internet_at_random(tmp_path) -> None:
     assert summary.detections[0]["attack"] == "T1046" and "a spam bot" in summary.detections[0]["details"]
 
 
+def test_peers_that_were_known_before(tmp_path) -> None:
+    """Half of them are there on a port of the program's own: other peers named them. A bot that tries
+    web servers finds some, too."""
+    def tried(port: int, there: int, name: str):
+        return _read(tmp_path, *[_tried(SCANNER, f"93.{n}.{n * 3 % 250}.7", port, "SA" if n % 10 < there else "") for n in range(1, 41)], name=name)
+
+    assert _told(tried(7075, 5, "peers.pcap")) == [("low", "Peer-to-peer program looks for peers", SCANNER)]
+    assert _told(tried(33816, 1, "bot.pcap")) == _told(tried(80, 5, "web.pcap")) == [("high", "Many public addresses tried in vain", SCANNER)]
+    assert _told(tried(6653, 0, "router.pcap")) == [("low", "Many public addresses tried in vain", SCANNER)]
+
+
 def test_a_master_that_polls_its_controllers_scans_nobody(tmp_path) -> None:
     talks = []
     for n in range(1, 30):

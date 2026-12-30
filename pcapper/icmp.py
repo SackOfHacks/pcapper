@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from .implants import SEQUENCE, Shell, knock_finding, knocks
-from .lite import UNSUPPORTED, LitePacket
+from .lite import UNSUPPORTED, LitePacket, is_piece
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .textscan import SuffixedRun
 from .services import ip_protocol_name
@@ -190,7 +190,10 @@ def _lite_not_icmp(record: LitePacket) -> bool:
 
 
 def icmp_message(pkt: object) -> Optional[Message]:
-    """The ICMP message of a packet, inside a tunnel too, or None."""
+    """The ICMP message of a packet, inside a tunnel too, or None: a fragment
+    whose datagram another packet stands for has none of its own."""
+    if is_piece(pkt):
+        return None
     if type(pkt) is LitePacket:
         if _lite_not_icmp(pkt):
             return None

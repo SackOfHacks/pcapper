@@ -544,6 +544,8 @@ def analyze_timeline(
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=False, lite=True):
         src, dst = extract_packet_endpoints(pkt)
         if host not in (src, dst):
+            src, dst = extract_packet_endpoints(pkt, outermost=True)  # one end of a tunnel
+        if host not in (src, dst):
             continue
         total += 1
         total_bytes += packet_length(pkt)

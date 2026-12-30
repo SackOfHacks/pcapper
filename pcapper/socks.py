@@ -490,6 +490,9 @@ def analyze_socks(
     summary.last_seen = max((row.last_seen for row in read.connections if row.last_seen is not None), default=None)
     summary.worms = list(read.worms.values())
     told = {(worm.agent, worm.server) for worm in summary.worms}
+    dialled = {(worm.agent, worm.server, worm.port) for worm in summary.worms}
+    for row in read.connections:  # EarthWorm's own words show who called whom, where the capture lacks the handshake
+        row.dialled_out = row.dialled_out or (row.server, row.client, row.client_port) in dialled
     summary.detections = [*_worm_findings(summary.worms, read.connections), *_findings(
         [row for row in read.connections if not row.dialled_out or (row.server, row.client) not in told])]
     return summary

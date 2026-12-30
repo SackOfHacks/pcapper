@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import iter_packets
-from .utils import arp_ends, extract_packet_endpoints, memoize_analysis, plural
+from .utils import arp_ends, extract_packet_endpoints, innermost, memoize_analysis, plural
 
 try:
     from scapy.layers.l2 import ARP, Ether  # type: ignore
@@ -155,9 +155,13 @@ def _ip_mac_pass(
                 add(target_ip, target_mac, "ARP target")
             eth = getlayer(Ether) if Ether is not None else None
             if eth is not None:
-                src_ip, dst_ip = extract_packet_endpoints(pkt, include_arp=False)
+                src_ip, dst_ip = extract_packet_endpoints(pkt, include_arp=False, outermost=True)
                 add(src_ip or "", getattr(eth, "src", ""), "Ethernet src")
                 add(dst_ip or "", getattr(eth, "dst", ""), "Ethernet dst")
+                inside = innermost(pkt)
+                if inside.ether is not None and inside.ether is not eth and type(inside.net) is not ARP:  # a frame in a tunnel
+                    add(inside.net.src, inside.ether.src, "Ethernet src")
+                    add(inside.net.dst, inside.ether.dst, "Ethernet dst")
         except Exception as exc:  # noqa: BLE001 — one bad packet must not end the pass
             skipped += 1
             if first_error is None:

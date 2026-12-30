@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable, Optional
 
-from .utils import extract_packet_endpoints, is_public_ip, memoize_analysis, plural
+from .utils import extract_packet_endpoints, innermost, is_public_ip, memoize_analysis, plural
 
 
 def _ts(value: object) -> Optional[float]:
@@ -206,7 +206,7 @@ def analyze_host_os_signals(
         if type(pkt) is LitePacket:
             l3 = pkt.headers()[1]
             l4 = pkt.lite_l4()
-            if l3 is not None and l3 is not UNSUPPORTED:
+            if l3 is not None and l3 is not UNSUPPORTED and not pkt.may_be_tunnel():
                 kind, off = l3[0], l3[1]
                 data = pkt.original
                 hops = data[off - 4] if kind == 4 else data[off - 1]
@@ -217,13 +217,11 @@ def analyze_host_os_signals(
                 if not is_syn:
                     continue
             pkt = pkt.materialize()
-        ip4 = pkt.getlayer(IP)
-        ip6 = pkt.getlayer(IPv6) if ip4 is None else None
-        hops = int(ip4.ttl) if ip4 is not None else (int(ip6.hlim) if ip6 is not None else 0)
+        _ether, net, tcp = innermost(pkt)
+        hops = int(net.ttl) if type(net) is IP else int(net.hlim) if type(net) is IPv6 else 0
         if not is_syn and hops:
             ttl_counts[hops] += 1
-        tcp = pkt.getlayer(TCP)
-        if tcp is None or not (int(tcp.flags) & 0x02) or sum(syn_hints.values()) >= 24:
+        if type(tcp) is not TCP or not (int(tcp.flags) & 0x02) or sum(syn_hints.values()) >= 24:
             continue
         mss = wscale = None
         sack = ts = False

@@ -56,7 +56,7 @@ def _advice(findings: list) -> str:
 
 
 def _flow(login: Login) -> str:
-    return f"{login.client} -> {login.server}" + (f":{login.port}" if login.port else "")
+    return f"{login.client} -> {login.server}" + (f":{login.port}" if login.port else "") + (f" for {login.site}" if login.site else "")
 
 
 def render_creds_summary(summary: CredentialSummary) -> str:

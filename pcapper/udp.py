@@ -19,6 +19,7 @@ from .utils import (
     extract_packet_endpoints,
     format_bytes_as_mb,
     format_duration,
+    innermost,
     is_public_ip,
     limit_note,
     memoize_analysis,
@@ -180,13 +181,13 @@ def analyze_udp(
         if type(pkt) is LitePacket:
             l4 = pkt.lite_l4()
             if l4 is None or (l4 is not UNSUPPORTED and l4[0]):
-                continue  # no UDP layer anywhere: getlayer(UDP) is None
+                continue  # no UDP layer anywhere
             fields = _lite_udp_fields(pkt, l4)
             if fields is None:
                 pkt = pkt.materialize()
         if fields is None:
-            udp_layer = pkt.getlayer(UDP)
-            if udp_layer is None:
+            udp_layer = innermost(pkt).transport
+            if type(udp_layer) is not UDP:
                 continue
         try:
             ts = time_of(pkt)

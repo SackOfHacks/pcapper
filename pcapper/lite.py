@@ -35,10 +35,12 @@ from decimal import Decimal
 from importlib import import_module
 from typing import Any, Optional
 
+from .link_types import TAKEN_KEY, Taken
+
 try:  # pragma: no cover - exercised whenever scapy is installed
     from scapy.config import conf
     from scapy.layers.inet import ICMP, IP, TCP, UDP
-    from scapy.layers.inet6 import IPv6
+    from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
     from scapy.layers.l2 import ARP, LLC, SNAP, CookedLinux, Dot1AD, Dot1Q, Ether, Loopback, LoopbackOpenBSD
     from scapy.fields import ByteField, MACField
     from scapy.packet import Packet, Raw, bind_layers
@@ -52,7 +54,7 @@ try:  # pragma: no cover - exercised whenever scapy is installed
 except Exception:  # pragma: no cover - scapy missing
     _SCAPY = False
     conf = None  # type: ignore[assignment]
-    Packet = Raw = IP = IPv6 = TCP = UDP = ICMP = ARP = Ether = SNAP = None  # type: ignore[assignment, misc]
+    Packet = Raw = IP = IPv6 = IPv6ExtHdrFragment = TCP = UDP = ICMP = ARP = Ether = SNAP = None  # type: ignore[assignment, misc]
     Dot1Q = Dot1AD = CookedLinux = CookedLinuxV2 = None  # type: ignore[assignment, misc]
     Loopback = LoopbackOpenBSD = None  # type: ignore[assignment, misc]
     EDecimal = Decimal  # type: ignore[assignment, misc]
@@ -108,6 +110,8 @@ _MATERIALIZE_LOCK = threading.Lock()
 # its layer lookups. A packet built here is shared by every analysis of a
 # shared pass and never modified, as one held in memory is.
 LAYER_MEMO_KEY: Optional[str] = None
+FRAME_KEY = "_pcapper_frame"  # under which a scapy packet that holds a whole datagram keeps its own frame
+PIECE_KEY = "_pcapper_piece"  # and one whose datagram another packet holds
 NUMBER_KEY = "_pcapper_number"  # under which a scapy packet keeps its number in the capture
 
 
@@ -136,12 +140,15 @@ def bytes_of(pkt: object) -> bytes:
     return bytes(pkt)  # type: ignore[call-overload]
 
 
-def frame_bytes(pkt: object) -> tuple[bytes, int]:
-    """A record's own bytes and its link type, of a lite or a scapy packet."""
+def frame_bytes(pkt: object, whole: bool = False) -> tuple[bytes, int]:
+    """A record's own bytes and its link type, of a lite or a scapy packet.
+    ``whole``: with the last fragment of a datagram, all of the datagram."""
     if type(pkt) is LitePacket:
-        return pkt.original, pkt.linktype
+        return (pkt.original if whole else pkt.frame), pkt.linktype
     try:
-        data = bytes_of(pkt)
+        data = None if whole else (getattr(pkt, "__dict__", None) or {}).get(FRAME_KEY)
+        if data is None:
+            data = bytes_of(pkt)
     except Exception:  # noqa: BLE001 -- a packet that scapy cannot build has none
         return b"", -1
     return data, _LINKTYPES.get(type(pkt).__name__, 1)
@@ -173,6 +180,9 @@ class LitePacket:
         "number",
         "transport",
         "_seconds",
+        "_frame",
+        "piece",
+        "taken",
     )
 
     def __init__(
@@ -187,6 +197,7 @@ class LitePacket:
         direction: Optional[int] = None,
         process_information: Optional[dict] = None,
         sniffed_on: Optional[str] = None,
+        taken: Optional[Taken] = None,
     ) -> None:
         self.original = data
         self.wirelen = wirelen
@@ -205,6 +216,28 @@ class LitePacket:
         self.number: Optional[int] = None  # in the capture, where a filter left others out
         self.transport: object = UNSUPPORTED  # what utils.transport_of() found; two dozen analyses ask
         self._seconds: Optional[float] = None
+        self._frame: Optional[bytes] = None
+        self.piece = False  # a fragment whose datagram another record stands for (ip_fragments)
+        self.taken = taken  # where the file has the frame in another form (link_types)
+
+    @property
+    def frame(self) -> bytes:
+        """The frame as it was captured. ``original`` differs for the last
+        fragment of a datagram, which holds all of it."""
+        return self.original if self._frame is None else self._frame
+
+    def hold(self, whole: bytes) -> "LitePacket":
+        """From now on this record stands for a whole datagram: the frame with
+        all of it instead of its last fragment."""
+        self._frame, self.original = self.frame, whole
+        self.forget_derived()
+        return self
+
+    def become_piece(self) -> "LitePacket":
+        """From now on another record stands for this one's datagram."""
+        self.piece = True
+        self.forget_derived()
+        return self
 
     # -- timestamp ---------------------------------------------------------
     @property
@@ -303,6 +336,8 @@ class LitePacket:
                 hdr = _parse(self.original, self._linktype)
             except Exception:  # noqa: BLE001 - any surprise means "ask scapy"
                 hdr = _ALL_UNSUPPORTED
+            if self.piece and hdr[2] is not UNSUPPORTED:
+                hdr = (hdr[0], hdr[1], None)  # ports and data are told once, with the whole datagram
             self._hdr = hdr
         return hdr
 
@@ -396,6 +431,24 @@ class LitePacket:
             self._ep = endpoints
         return endpoints
 
+    def may_be_tunnel(self) -> bool:
+        """Whether the IP header read is perhaps that of a tunnel, whose content
+        only scapy can tell."""
+        _ether, l3, l4 = self.headers()
+        return l4 is UNSUPPORTED and type(l3) is tuple and (l3[0] != 4 or self.original[l3[1] - 3] not in (1, 6))  # ICMP, TCP
+
+    def frame_inside(self) -> Optional[bytes]:
+        """The Ethernet frame that a tunnel carries (:mod:`.tunnels`), None
+        without one."""
+        if not self.may_be_tunnel():
+            return None
+        store = self.cache()
+        if "_frame_inside" not in store:
+            from .tunnels import frame_in
+
+            store["_frame_inside"] = frame_in(self.original, self._linktype)
+        return store["_frame_inside"]
+
     def lite_ether(self, ethertype: int):  # type: ignore[no-untyped-def]
         """``_match_ethertype`` answer: ``(src, dst, payload)`` / ``None`` / UNSUPPORTED."""
         hdr = self.headers()
@@ -411,7 +464,12 @@ class LitePacket:
         if final_type is UNSUPPORTED:
             return UNSUPPORTED
         if final_type != ethertype:
-            return None
+            inside = self.frame_inside()
+            if inside is None:
+                return None
+            from .tunnels import payload_of_type
+
+            return payload_of_type(inside, ethertype)
         if payload_offset < 0:
             return UNSUPPORTED
         data = self.original
@@ -442,9 +500,33 @@ class LitePacket:
         return store
 
 
+def is_piece(pkt: object) -> bool:
+    """Whether it is a fragment of a datagram that another packet stands for."""
+    return pkt.piece if type(pkt) is LitePacket else PIECE_KEY in (getattr(pkt, "__dict__", None) or ())
+
+
+def without_transport(pkt: object) -> object:
+    """A scapy packet of a fragment, its content left as bytes: scapy reads a
+    first fragment as if it were the message."""
+    layer = pkt
+    while layer:
+        if type(layer) is IPv6ExtHdrFragment or type(layer) is IP and (layer.frag or int(layer.flags) & 1):  # type: ignore[attr-defined]
+            content = layer.payload  # type: ignore[attr-defined]
+            if type(content) is not Raw:
+                data = bytes(getattr(content, "original", b"") or b"")
+                layer.remove_payload()  # type: ignore[attr-defined]
+                layer.add_payload(Raw(data))  # type: ignore[attr-defined]
+            break
+        layer = getattr(layer, "payload", None)
+    pkt.__dict__[PIECE_KEY] = True
+    return pkt
+
+
 def _build_scapy(lite: LitePacket) -> object:
     data = lite.original
     cls = conf.l2types.num2layer.get(lite._linktype)
+    if lite.headers() is TOO_DEEP:  # nor does scapy get to take it apart
+        cls = _shallow if cls is Ether else conf.raw_layer
     try:
         if cls is None:
             raise KeyError(lite._linktype)
@@ -457,8 +539,14 @@ def _build_scapy(lite: LitePacket) -> object:
         pkt = conf.raw_layer(data)
     pkt.time = lite.time
     pkt.wirelen = lite.wirelen
+    if lite._frame is not None:
+        pkt.__dict__[FRAME_KEY] = lite._frame
+    if lite.piece:
+        without_transport(pkt)
     if lite.number is not None:
         pkt.__dict__[NUMBER_KEY] = lite.number
+    if lite.taken is not None:
+        pkt.__dict__[TAKEN_KEY] = lite.taken
     if lite._pcapng:
         pkt.comments = lite.comments
         pkt.direction = lite.direction
@@ -467,6 +555,11 @@ def _build_scapy(lite: LitePacket) -> object:
         if lite.sniffed_on is not None:
             pkt.sniffed_on = lite.sniffed_on
     return pkt
+
+
+def _shallow(data: bytes) -> object:
+    """An Ethernet frame whose content stays bytes."""
+    return Ether(data[:14]) / Raw(data[14:])
 
 
 def _mac(data: bytes, offset: int) -> str:
@@ -502,10 +595,11 @@ _DYNAMIC_HOOKS = (
 
 # Wrappers that scapy opens only with these modules loaded: the labels of a
 # provider's network, traffic that a switch mirrors to a sensor, and overlay
-# networks. (Not GTP: its port is one that a client may have been given.)
-for _wrapper in ("mpls", "erspan", "geneve"):
+# networks. Those that scapy doesn't know, or only by a port that a client may
+# have been given, come from .tunnel_layers.
+for _wrapper in ("scapy.contrib.mpls", "scapy.contrib.erspan", "scapy.contrib.geneve", "scapy.contrib.etherip", "pcapper.tunnel_layers"):
     try:
-        import_module(f"scapy.contrib.{_wrapper}")
+        import_module(_wrapper)
     except Exception:  # noqa: BLE001 - an older scapy
         pass
 
@@ -904,6 +998,19 @@ def _parse_ipv4(data: bytes, off: int, n: int) -> tuple:
     return (l3, UNSUPPORTED)
 
 
+_EXTENSIONS = frozenset({0, 43, 44, 51, 60})
+
+
+def _behind_extensions(data: bytes, number: int, at: int, end: int) -> tuple[int, int]:
+    """(protocol, where it starts) behind IPv6's extension headers; that of a
+    fragment stays, unless the packet is whole."""
+    while number in _EXTENSIONS and at + 8 <= end:
+        if number == 44 and (data[at + 2] or data[at + 3] & 0xF9):
+            break
+        number, at = data[at], at + 8 + (0 if number == 44 else (4 if number == 51 else 8) * data[at + 1])
+    return number, at
+
+
 def _parse_ipv6(data: bytes, off: int, n: int) -> tuple:
     if n < off + 40 or data[off] >> 4 != 6 or not _IPV6_DIRECT:
         return _L3L4_UNSUPPORTED
@@ -913,6 +1020,10 @@ def _parse_ipv6(data: bytes, off: int, n: int) -> tuple:
         return _L3L4_UNSUPPORTED
     start = off + 40
     end = start + plen if start + plen < n else n
+    if nh in _EXTENSIONS:  # however many there are: 8 bytes at least are done with each
+        transport, at = _behind_extensions(data, nh, start, end)
+        if transport == 6 or transport == 17:
+            nh, start = transport, at
     # extract_packet_endpoints looks for an IPv4 layer first: the IPv6
     # endpoints stand only when nothing below can be an IPv4 header.
     if nh == 6:

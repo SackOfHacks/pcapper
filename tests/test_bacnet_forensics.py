@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from ot_talk import (
-    CLIENT, DEVICE, OTHER, asked, bac, bac_ask, bac_id, bac_item, bac_link, bac_refuse, bac_say, bac_tell, done, real, save, told, udp,
+    CLIENT, DEVICE, OTHER, asked, bac, bac_ask, bac_id, bac_item, bac_link, bac_refuse, bac_say, bac_tell, done, real, recorded, save, told, udp,
 )
 from pcapper.bacnet import analyze_bacnet
 from pcapper.bacnet_names import vendor_name
@@ -365,3 +365,33 @@ def test_a_client_is_no_device_of_another(tmp_path) -> None:
     found = analyze_bacnet(path, show_status=False)
     assert sorted(told(found)) == [("MEDIUM", "Values written over BACnet", CLIENT, DEVICE), ("MEDIUM", "Values written over BACnet", OTHER, DEVICE)]
     assert (set(found.client_ips), set(found.server_ips)) == ({CLIENT, OTHER}, {DEVICE})
+
+
+# -- BACnet without IP -----------------------------------------------------------
+
+
+def _bare(said: tuple[str, bytes]) -> bytes:
+    """The message without the link layer of BACnet/IP."""
+    return said[1][4:]
+
+
+def _serial(unit: bytes, to: int, by: int, kind: int = 5) -> bytes:
+    return b"\x55\xff" + bytes((kind, to, by)) + len(unit).to_bytes(2, "big") + b"\0" + unit + b"\0\0"
+
+
+def _llc(unit: bytes, head: bytes = b"\x82\x82\x03") -> bytes:
+    data = head + unit
+    return bytes.fromhex("020000000009020000000005") + len(data).to_bytes(2, "big") + data.ljust(46, b"\0")
+
+
+@pytest.mark.parametrize("linktype, wrap, ends", [
+    (1, _llc, ("02:00:00:00:00:05", "02:00:00:00:00:09")), (165, lambda unit: _serial(unit, 9, 5), ("MS/TP 5", "MS/TP 9")),
+    (129, lambda unit: b"\5\x09\0\0\xcd\x82\x82\x03" + unit, ("ARCNET 5", "ARCNET 9")),
+    (7, lambda unit: b"\5\x09\xcd\x82\x82\x03" + unit, ("ARCNET 5", "ARCNET 9")),
+    (1, lambda unit: _llc(b"\0" + _serial(unit, 9, 5), b"\xaa\xaa\x03\0\x10\x90\0\1"), ("MS/TP 5", "MS/TP 9")),
+])
+def test_a_command_on_another_wire(tmp_path, linktype, wrap, ends) -> None:
+    ask = wrap(_bare(bac_ask(WRITE, bac_id(4, 1, 0) + bac_item(b"\x91\x01"))))
+    analysis = analyze_bacnet(recorded(tmp_path / "a.pcap", linktype, ask, b"\x55\xff\0\5\x09\0\0\0", b"any other frame"), show_status=False)
+    assert analysis.protocol_packets == 1 and told(analysis) == [("MEDIUM", "Values written over BACnet", *ends)]
+    assert done(analysis) == [("Values written", "binary-output 1: active", "no answer captured")]

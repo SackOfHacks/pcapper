@@ -267,3 +267,22 @@ def test_no_mail(tmp_path) -> None:
 def test_packets_held_in_memory_give_the_same_summary(tmp_path) -> None:
     path = save(tmp_path, tcp(25, _smtp(_mail(("a.pif", PROGRAM)))), tcp(110, _pop3(("c", "RETR 1"), ("d", f"+OK\r\n{_mail()}.")), sport=41000))
     assert analyze_email(path, show_status=False, packets=list(iter_packets(path, show_status=False))) == analyze_email(path, show_status=False)
+
+
+def test_a_session_that_began_before_the_capture(tmp_path) -> None:
+    text = _mail().encode()
+    said = [("d", b"* 2 EXISTS\r\n* 1 RECENT\r\n"), ("c", b"12 noop\r\n"), ("d", b"12 OK NOOP completed.\r\n"), ("c", b"13 UID fetch 12 (UID BODY.PEEK[])\r\n"),
+            ("d", b"* 2 FETCH (UID 12 BODY[] {%d}\r\n%s)\r\n13 OK done\r\n" % (len(text), text))]
+    for begin in range(4):
+        summary = analyze_email(save(tmp_path, tcp(143, said[begin:], opened=False), name=f"{begin}.pcap"), show_status=False)
+        assert [(mail.protocol, mail.client, mail.subject, mail.fetched) for mail in summary.messages] == [("IMAP", CLIENT, "Lunch", True)], begin
+
+
+def test_mail_through_a_web_proxy(tmp_path) -> None:
+    asked = [("c", b"CONNECT mx.example.net:25 HTTP/1.0\r\n\r\n"), ("d", b"HTTP/1.0 200 Connection established\r\n\r\n")]
+    summary = analyze_email(save(tmp_path, tcp(8080, asked + _smtp(_mail()))), show_status=False)
+    assert [(mail.client, mail.server, mail.port, mail.subject) for mail in summary.messages] == [(CLIENT, DEVICE, 8080, "Lunch")]
+    refused = [asked[0], ("d", b"HTTP/1.0 403 Forbidden\r\n\r\n220 is no greeting of a mail server")]
+    assert not analyze_email(save(tmp_path, tcp(8080, refused), name="refused.pcap"), show_status=False).messages
+    page = [("c", b"GET / HTTP/1.1\r\n\r\n"), ("d", b"HTTP/1.1 200 OK\r\n\r\n"), *_smtp(_mail())]  # a page about mail
+    assert not analyze_email(save(tmp_path, tcp(8080, page), name="page.pcap"), show_status=False).connections

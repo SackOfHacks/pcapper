@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from .certificates import certificate_names
-from .lite import UNSUPPORTED, LitePacket
+from .lite import UNSUPPORTED, LitePacket, bytes_of, frame_bytes
 from . import dns_wire
 from .openvpn import client_reset, server_reset
 from .pcap_cache import PcapMeta, iter_packets
 from .tls_wire import TlsSession, analyze_tls_sessions
+from .tunnel_layers import frame_behind_session
+from .tunnels import L2TP_3
 from .utils import env_int, format_bytes_as_mb as size_of, is_private_ip, is_public_ip, limit_note, memoize_analysis, plural, time_of
 
 try:
@@ -115,18 +117,21 @@ class VpnSummary:
 
 
 def _outermost(pkt: object) -> bytes:
-    """A packet from its first IP header on, empty without one."""
+    """A packet from its first IP header on as it crossed the wire, a fragment
+    as the fragment that it is; empty without one."""
     if type(pkt) is LitePacket:
         l3 = pkt.headers()[1]
         if l3 is None:
             return b""
         if l3 is not UNSUPPORTED:
-            return pkt.original[l3[1] - (12 if l3[0] == 4 else 8) :] if l3[0] in (4, 6) else b""
+            return pkt.frame[l3[1] - (12 if l3[0] == 4 else 8) :] if l3[0] in (4, 6) else b""
         pkt = pkt.materialize()
     layer = pkt
     while layer:
         if type(layer) in (IP, IPv6):
-            return bytes(getattr(layer, "original", None) or bytes(layer))  # type: ignore[call-overload]
+            data = bytes(getattr(layer, "original", None) or bytes(layer))  # type: ignore[call-overload]
+            own, held = frame_bytes(pkt)[0], bytes_of(pkt)
+            return data if own == held else own[len(held) - len(data) :]
         layer = getattr(layer, "payload", None)  # type: ignore[assignment]
     return b""
 
@@ -270,6 +275,9 @@ class _Tunnels:
         elif protocol in (4, 41):
             kind = f"IPv{4 if protocol == 4 else 6} in IPv{data[0] >> 4}"
             self._carry(self._count(kind, ends, f"IP protocol {protocol}", size, ts, inside), body if not later else b"", kind, ts, depth)
+        elif protocol == L2TP_3 and len(body) >= 4:
+            control = body[:4] == bytes(4)
+            self._l2tp3(ends, body[4:] if control else body, size - 4 * control, "IP protocol 115", ts, inside, depth, control)
         elif protocol == 97 and body:
             row = self._count("Ethernet in IP", ends, "IP protocol 97", size, ts, inside)
             self._ethernet(row, body[2:] if not later else b"", "Ethernet in IP", ts, depth)
@@ -350,7 +358,12 @@ class _Tunnels:
                     self._carry(row, content, "PPTP", ts, depth)
             return
         if protocol in _MIRRORS:
-            self._count("ERSPAN", ends, over, size, ts, inside)
+            row = self._count("ERSPAN", ends, over, size, ts, inside)
+            if protocol == 0x88BE:
+                at += 8 if flags & 0x1000 else 0  # its first kind has no header of its own
+            else:
+                at += 20 if body[at + 11 : at + 12] and body[at + 11] & 1 else 12
+            self._ethernet(row, body[at:], "ERSPAN", ts, depth)
             return
         row = self._count("GRE", ends, over, size, ts, inside)
         if protocol in (0x0800, 0x86DD):
@@ -479,6 +492,10 @@ class _Tunnels:
 
     def _l2tp(self, ends: bytes, data: bytes, size: int, port: int, ts: Optional[float], inside: str, depth: int) -> None:
         flags, at = int.from_bytes(data[:2], "big"), 2
+        if flags & 0x000F == 3 and (flags & 0x8000 or data[:4] == b"\0\3\0\0"):
+            control = bool(flags & 0x8000)
+            self._l2tp3(ends, data if control else data[4:], size - 4 * (not control), f"UDP/{port}", ts, inside, depth, control)
+            return
         if flags & 0x000F != 2:
             return
         if flags & 0x4000:
@@ -499,7 +516,25 @@ class _Tunnels:
             self._carry(row, content, "L2TP", ts, depth)
         elif protocol in _PPP:
             row.carries[_PPP[protocol]] += 1
-        while control and at + 6 <= len(data):  # attributes (RFC 2661, 4.1)
+        if control:
+            self._l2tp_attributes(row, ends, data, at)
+
+    def _l2tp3(self, ends: bytes, data: bytes, size: int, over: str, ts: Optional[float], inside: str, depth: int, control: bool) -> None:
+        """Version 3 (RFC 3931): a wire for whole frames. ``data`` from the header of a message or the number of a session on."""
+        if control and (len(data) < 12 or data[:2] != b"\xc8\x03" or int.from_bytes(data[2:4], "big") != size):
+            return
+        row = self._count("L2TPv3", ends, over, size, ts, inside, data=not control)
+        if row is None:
+            return
+        if control:
+            self._l2tp_attributes(row, ends, data, 12)
+            return
+        begin = frame_behind_session(data, 0)
+        if begin >= 0:
+            self._ethernet(row, data[begin:], "L2TPv3", ts, depth)
+
+    def _l2tp_attributes(self, row: Tunnel, ends: bytes, data: bytes, at: int) -> None:
+        while at + 6 <= len(data):  # RFC 2661, 4.1
             length, kind = int.from_bytes(data[at : at + 2], "big") & 0x3FF, int.from_bytes(data[at + 4 : at + 6], "big")
             value = data[at + 6 : at + length]
             if kind == 0 and value == b"\0\x01":
@@ -659,16 +694,18 @@ def _findings(rows: List[Tunnel]) -> List[Dict[str, object]]:
         found.append({"severity": severity, "summary": summary, "details": details, "src": row.client, "dst": row.server,
                       "ts": row.first_seen, "attack": attack})
 
+    # Anybody who can read a tunnel can read those inside it: that is told once.
+    read = {row.kind for row in rows if not row.inside and not row.encrypted and row.kind != "ERSPAN" and (is_public_ip(row.client) or is_public_ip(row.server))}
     for row in rows:
         moved = f"{size_of(row.client_bytes)} sent, {size_of(row.server_bytes)} received"
         over = " and ".join(over for over, _n in row.over.most_common(2))
         named = f" ({row.name})" if row.name else ""
         if row.kind == "PPTP" and (row.server_packets or row.server_data_packets):
             add("warning", "PPTP tunnel", row, f"its usual logon, MS-CHAPv2, can be cracked by whoever records it, and the encryption with it; {moved}")
-        elif row.kind == "ERSPAN" or row.inside:
-            continue
+        elif row.kind == "ERSPAN":
+            continue  # a switch sends its traffic to whoever records it
         elif not row.encrypted:
-            if row.carries and (is_public_ip(row.client) or is_public_ip(row.server)) and not (
+            if row.carries and row.inside not in read and (is_public_ip(row.client) or is_public_ip(row.server)) and not (
                     row.kind in ("Teredo", "IPv6 in IPv4") or row.kind == "GTP-U"):
                 add("warning", "Tunnel without encryption over the internet", row,
                     f"{row.kind} with {_list(row.carries)} inside: anybody on the way can read it; {moved}")

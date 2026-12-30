@@ -8,8 +8,10 @@ import struct
 import pytest
 from ot_talk import CLIENT, DEVICE, asked, ber, dlms, dlms_ask, dlms_say, done, save, tcp, told, udp
 
+from pcapper.bsap import ccitt_checksum
 from pcapper.creds import analyze_creds
-from pcapper.dlms import analyze_dlms, credentials, parse_dlms
+from pcapper.dlms import analyze_dlms, credentials, parse_dlms, read_hdlc
+from pcapper.port_heuristics import detect_nonstandard_ports
 from pcapper.threats import analyze_threats
 
 PORT = 4059
@@ -84,3 +86,62 @@ def test_what_is_no_dlms(tmp_path) -> None:
     assert parse_dlms(b"\0\1\0\x10\0\1\0\1\xff") is None and parse_dlms(b"\0\1\0\x10\0\1\0\5\xc0") is None
     other = _read(tmp_path, ("c", b"GET / HTTP/1.1\r\n\r\n"), ("d", b"HTTP/1.1 200 OK\r\n\r\n"))
     assert not other.protocol_packets and not other.anomalies
+
+
+# ---- the serial framing, as gateways pass it on --------------------------------
+
+
+def _hdlc(control: int, content: bytes = b"", *, answer: bool = False, more: bool = False) -> bytes:
+    """A frame of IEC 62056-46 between client 16 and logical device 1 at station 17."""
+    meter, client = b"\2\x23", b"\x21"
+    body = (client + meter if answer else meter + client) + bytes((control,))
+    size = 2 + len(body) + 2 + (len(content) + 2 if content else 0)
+    head = bytes((0xA0 | (8 if more else 0) | size >> 8, size & 0xFF)) + body
+    head += (ccitt_checksum(head) ^ 0xFFFF).to_bytes(2, "little")
+    if content:
+        head += content
+        head += (ccitt_checksum(head) ^ 0xFFFF).to_bytes(2, "little")
+    return b"\x7e" + head + b"\x7e"
+
+
+def _in_frame(said: tuple[str, bytes], control: int = 0x10) -> tuple[str, bytes]:
+    side, data = said
+    return side, _hdlc(control, (b"\xe6\xe6\0" if side == "c" else b"\xe6\xe7\0") + data[8:], answer=side == "d")
+
+
+LINKED = [("c", _hdlc(0x93)), ("d", _hdlc(0x73, answer=True))]
+
+
+def test_a_meter_behind_a_gateway(tmp_path) -> None:
+    said = [*LINKED, _in_frame(_open("made-up")), _in_frame(("d", dlms(ACCEPTED, answer=True))), _in_frame(dlms_ask(0xC1, 8, CLOCK, 3, b"\0\x10\0\x3c")),
+            _in_frame(dlms_say(0xC5, b"\0")), _in_frame(dlms_ask(0xC0, 1, NAME, 2)), _in_frame(dlms_say(0xC4, b"\0\x09\x08GRX36606")), ("c", _hdlc(0x53)),
+            ("d", _hdlc(0x73, answer=True))]
+    analysis = _read(tmp_path, *said)
+    assert asked(analysis) == {"Connect (HDLC)": ("setup", 1, 0, 0), "Associate with a password": ("setup", 1, 0, 0), "Set": ("write", 1, 0, 0),
+                               "Get": ("read", 1, 0, 0), "Disconnect (HDLC)": ("setup", 1, 0, 0)}
+    assert done(analysis) == [("Attributes written", f"clock {CLOCK} time zone: 60", "accepted")] and not analysis.errors
+    assert ("device", "GRX36606") in [(item.kind, item.detail) for item in analysis.artifacts]
+    hits = analyze_creds(save(tmp_path, tcp(PORT, said)), show_status=False).hits
+    assert [(hit.kind, hit.secret) for hit in hits] == [("DLMS LLS Password", "made-up")]
+
+
+def test_a_message_in_several_frames(tmp_path) -> None:
+    side, whole = dlms_ask(0xC1, 1, "0.0.96.1.0.255", 2, b"\0\x09\x05hello")
+    parts = b"\xe6\xe6\0" + whole[8:]
+    analysis = _read(tmp_path, (side, _hdlc(0x10, parts[:12], more=True)), (side, _hdlc(0x12, parts[12:])), _in_frame(dlms_say(0xC5, b"\0"), 0x30))
+    assert done(analysis) == [("Attributes written", 'data 0.0.96.1.0.255 value: "hello"', "accepted")]
+
+
+def test_a_frame_whose_checksum_is_wrong(tmp_path) -> None:
+    good = _in_frame(dlms_ask(0xC1, 1, "0.0.96.1.0.255", 2, b"\0\x11\5"))[1]
+    bad = good[:-3] + bytes((good[-3] ^ 1,)) + good[-2:]
+    assert read_hdlc(good) is not None and read_hdlc(bad) is None and not _read(tmp_path, ("c", bad)).actions
+    for size in range(len(good)):
+        assert read_hdlc(good[:size]) is None
+
+
+def test_a_gateway_on_a_port_of_its_own(tmp_path) -> None:
+    said = [*LINKED, *[part for number in range(1, 8) for part in (_in_frame(dlms_ask(0xC0, 3, ENERGY, 2, number=number)),
+                                                                  _in_frame(dlms_say(0xC4, b"\0\6\0\0\1\0", number=number)))]]
+    (found,) = [one for one in detect_nonstandard_ports(save(tmp_path, tcp(4060, said))) if one.step == "dlms"]
+    assert (found.port, found.label) == (4060, "DLMS/COSEM")

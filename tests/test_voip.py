@@ -748,3 +748,10 @@ def test_several_captures_together(tmp_path: Path) -> None:
     first, second = (analyze_voip(save(tmp_path, udp(5060, register()), name=f"{name}.pcap"), show_status=False) for name in "ab")
     both = merge_generic_rollup_summaries([first, second])
     assert both.protocols["SIP"] == 8 and [(r.account, r.accepted_count) for r in both.registrations] == [("1001", 2)]
+
+
+def test_megaco_in_its_binary_form(tmp_path: Path) -> None:
+    message = b"\x30\x0a\x80\1\1\xa1\5\x30\3\2\1\7"
+    summary = run(tmp_path, udp(2945, [("c", message), ("d", message), ("c", message[:-2]), ("c", b"0 is no message")]))
+    assert dict(summary.protocols) == {"MEGACO/H.248": 2} and set(row.address for row in summary.hosts) == {CLIENT, DEVICE}
+    assert summary.errors == ["2 MEGACO messages in binary form (ASN.1): counted, their content not read."]

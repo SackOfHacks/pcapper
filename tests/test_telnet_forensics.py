@@ -4,11 +4,15 @@ the service."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from ot_talk import CLIENT, DEVICE, OTHER, save, tcp
 from scapy.all import rdpcap
 
 from pcapper import telnet
+from pcapper.creds import analyze_creds
+from pcapper.r_services import RemoteShell
 from pcapper.reporting import render_telnet_summary
 from pcapper.telnet import analyze_telnet, negotiates
 from pcapper.utils import to_serializable
@@ -198,3 +202,77 @@ def test_several_captures_as_one(tmp_path) -> None:
     assert sorted((row.server, row.session_count, row.command_count) for row in merged.logons) == [(OTHER, 1, 1), (DEVICE, 2, 2)]
     assert all(row.max_seconds < 20 for row in merged.logons)  # not the time between the captures
     assert len(merged.commands) == 3 and "all captures (3)" in render_telnet_summary(merged)
+
+
+# ---- rexec, rlogin and rsh ----------------------------------------------------
+
+
+def _sh(*fields: str, answer: bytes = b"\0", port: int = 514, sport: int = 1022, **how) -> list:
+    said = [("c", b"".join(field.encode() + b"\0" for field in fields)), ("d", answer)]
+    return tcp(port, said, sport=sport, **how)
+
+
+def test_a_command_over_rsh(tmp_path) -> None:
+    summary = _read(tmp_path, _sh("1021", "ann", "root", "ls /etc", answer=b"\0passwd\n"))
+    assert [(row.account, row.logon, row.server_port, row.command_count) for row in summary.logons] == [("root", "accepted", 514, 1)]
+    assert [(row.account, row.command) for row in summary.commands] == [("root", "ls /etc")] and not summary.logins
+    assert _titles(summary) == [("high", "Commands run over rsh without a password", CLIENT, DEVICE, "T1021"), ("low", "Session without encryption", CLIENT, DEVICE, None)]
+    assert summary.detections[0]["details"].startswith("ann as root: ls /etc; the server trusts the client's address")
+    assert "ls /etc" in render_telnet_summary(summary)
+
+
+def test_other_accounts_and_refusals(tmp_path) -> None:
+    summary = _read(tmp_path, _sh("1021", "ann", "bob", "date"))
+    assert [item["severity"] for item in summary.detections] == ["warning", "low"]
+    summary = _read(tmp_path, _sh("0", "ann", "root", "date", answer=b"\1Permission denied.\n"), name="refused.pcap")
+    assert _titles(summary)[0][:2] == ("low", "rsh without a password refused") and "Permission denied." in summary.detections[0]["details"]
+    assert [row.logon for row in summary.logons] == ["refused"]
+
+
+def test_a_command_that_never_ends_is_read_in_time() -> None:
+    """One byte a packet."""
+    client = (CLIENT, 1022)
+    shell = RemoteShell(client, (DEVICE, 514))
+    begin = time.perf_counter()
+    shell.says(client, b"0\0ann\0root\0", (1, 0.0))
+    for number in range(60_000):
+        shell.says(client, b"a", (number, 0.0))
+    assert time.perf_counter() - begin < 4 and not shell.commands
+    shell.says(client, b"\0", (60_000, 0.0))
+    assert [(row.account, row.command[:3]) for row in shell.commands] == [("root", "aaa")]
+
+
+def test_a_password_for_rexec(tmp_path) -> None:
+    path = save(tmp_path, _sh("1021", "ann", "made-up", "date", port=512, sport=40_000))
+    (login,) = analyze_telnet(path, show_status=False).logins
+    assert (login.account, login.secret, login.accepted, login.about) == ("ann", "made-up", True, "rexec")
+    assert [(hit.kind, hit.username, hit.secret) for hit in analyze_creds(path, show_status=False).hits] == [("rexec Login", "ann", "made-up")]
+    assert "made-up" not in str(_titles(analyze_telnet(path, show_status=False)))
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_a_dialog_over_rlogin(tmp_path, opened) -> None:
+    """Its clients use a port below 1024, like a server's: the numbers of the service tell."""
+    said = [("c", b"\0"), ("c", b"ann\0bob\0xterm/38400\0"), ("d", b"\0"), ("d", b"Welcome\r\nbob@hmi:~$ "), *_keys("date"), ("d", b"bob@hmi:~$ ")]
+    summary = _read(tmp_path, tcp(513, said, sport=1020, opened=opened))
+    assert [(row.client, row.account, row.logon, dict(row.terminals)) for row in summary.logons] == [(CLIENT, "bob", "accepted", {"xterm": 1})]
+    assert [(row.account, row.command) for row in summary.commands] == [("bob", "date")]
+    assert _titles(summary)[0][:2] == ("warning", "Logon over rlogin without a password")
+
+
+def test_rlogin_that_asks_for_a_password(tmp_path) -> None:
+    said = [("c", b"\0ann\0bob\0xterm/38400\0"), ("d", b"\0"), ("d", b"Password: "), *_keys("made-up", echo=False), ("d", b"Welcome\r\nbob@hmi:~$ ")]
+    summary = _read(tmp_path, tcp(513, said, sport=1020))
+    assert [(login.account, login.secret, login.accepted) for login in summary.logins] == [("bob", "made-up", True)]
+    assert [item["summary"] for item in summary.detections] == ["Session without encryption"]
+
+
+def test_rlogin_that_began_before_the_capture(tmp_path) -> None:
+    said = [("d", b"bob@hmi:~$ "), *_keys("./run.sh"), ("d", b"done\r\nbob@hmi:~$ ")]
+    summary = _read(tmp_path, tcp(513, said, sport=1020, opened=False))
+    assert [row.command for row in summary.commands] == ["./run.sh"] and [row.logon for row in summary.logons] == ["none"]
+
+
+def test_syslog_over_tcp_is_no_remote_shell(tmp_path) -> None:
+    summary = _read(tmp_path, tcp(514, [("c", b"<13>Jan  1 00:00:00 host app: text\n")] * 3))
+    assert (summary.session_count, summary.others, summary.detections) == (0, [], [])

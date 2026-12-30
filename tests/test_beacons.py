@@ -175,6 +175,14 @@ def test_the_client_is_who_opens_the_connection(tmp_path) -> None:
     assert (one.severity, one.title) == ("warning", "Regular check-ins on an unusual port")
 
 
+def test_an_agent_that_reports_to_its_server(tmp_path) -> None:
+    """Zabbix has a port of its own: inside the network that's a service, outside it isn't."""
+    inside = _found(tmp_path, _checkins(PEER, 10051, b"ZBXD\1", client=HOST, answer=b"ZBXD\1"))
+    assert inside.detections == []
+    outside = _found(tmp_path, _checkins(PUBLIC, 10051, b"ZBXD\1", client=HOST, answer=b"ZBXD\1"), "outside.pcap")
+    assert [item["severity"] in ("warning", "high") for item in outside.detections] == [True]
+
+
 def test_a_server_that_takes_no_connection(tmp_path) -> None:
     """A repeated SYN is the same attempt."""
     summary = _found(tmp_path, _refused())

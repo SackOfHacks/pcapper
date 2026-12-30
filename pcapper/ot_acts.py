@@ -210,6 +210,7 @@ class PointOrders:
     DONE = {"switch": "Point{} switched", "setpoint": "Setpoint{} written", "command": "Point{} commanded", "parameter": "Parameter{} written",
             "clock": "Clock set"}
     MANY = 20  # switched by one client: more than an operator at a screen does
+    ROW, PACE = 8, 6.0  # so many in a row, each within so many seconds of the one before, all to the same state: nor is that one
     IN_VAIN = 10  # different stations or points that a device does not have
 
     def __init__(self, protocol: str, station: str = "station") -> None:
@@ -218,6 +219,7 @@ class PointOrders:
         self.acts: dict[tuple, tuple[Tally, dict[Place, None]]] = {}
         self.selected: dict[tuple[str, str], dict[Place, Any]] = {}
         self.executed: dict[tuple[str, str], dict[Place, None]] = {}
+        self.rows: dict[tuple[str, str], list[Any]] = {}  # [state, when the last point was commanded, points in this row, longest row]
         self.missing: dict[tuple[tuple[str, str], str], tuple[Tally, set[Place]]] = {}
 
     def settle(self, pair: tuple[str, str], about: str, value: str, places: list[Place], origin: Any, refusal: Optional[str], select: bool = False) -> None:
@@ -227,6 +229,8 @@ class PointOrders:
             for place in places:
                 self.selected.setdefault(pair, {}).setdefault(place, (origin, refusal))
             return
+        if about in ("switch", "command"):
+            self._in_a_row(pair, value, [place for place in places if place not in self.executed.get(pair, ())], origin[1])
         if about in ("switch", "setpoint", "command"):
             self.executed.setdefault(pair, {}).update(dict.fromkeys(places))
         tally, where = self.tallies.setdefault((pair, about), (Tally(), {}))
@@ -236,6 +240,17 @@ class PointOrders:
         for place in places:
             where[place] = where.get(place, 0) + 1
             points[place] = None
+
+    def _in_a_row(self, pair: tuple[str, str], value: str, new: list[Place], ts: Optional[float]) -> None:
+        """Follows how many points were commanded one after another, each for
+        the first time: a program that goes through all of them does that."""
+        row = self.rows.setdefault(pair, [value, ts, 0, 0])
+        if not new or ts is None:
+            return
+        if value != row[0] or row[1] is None or not 0 <= ts - row[1] <= self.PACE:
+            row[2] = 0
+        row[0], row[1], row[2] = value, ts, row[2] + len(new)
+        row[3] = max(row[3], row[2])
 
     def vain(self, pair: tuple[str, str], what: str, places: Iterable[Place], origin: Any, refusal: Optional[str]) -> None:
         """A request for ``what`` ("stations", "points") the device does not have."""
@@ -268,6 +283,10 @@ class PointOrders:
             if about in ("switch", "command") and points >= self.MANY:
                 acts.tell(*pair, tally, "HIGH", f"Many points {about}ed over {self.protocol}", "",
                           f"{points:,} points, more than an operator at a screen does: {shown}", "T0831", counted)
+                continue
+            if about in ("switch", "command") and self.rows[pair][3] >= self.ROW:
+                acts.tell(*pair, tally, "HIGH", f"Points {about}ed one after another over {self.protocol}", "",
+                          f"{self.rows[pair][3]} in a row, at the pace of a program: {shown}", "T0806", counted)
                 continue
             severity, title, attack = {
                 "switch": ("MEDIUM", "Points switched", "T1692.001"), "setpoint": ("MEDIUM", "Setpoints written", "T0836"),
@@ -559,6 +578,7 @@ class Lookers:
     def __init__(self) -> None:
         self.asked: dict[str, tuple[Tally, Counter[str]]] = {}  # by client: the questions, and to whom
         self.busy: set[str] = set()  # clients that did something else, too
+        self.besides: dict[str, str] = {}  # by client: what it did that makes no difference
 
     def ask(self, talk: Talk, origin: Any) -> None:
         tally, devices = self.asked.setdefault(talk.client, (Tally(), Counter()))
@@ -569,7 +589,7 @@ class Lookers:
         for client, (tally, devices) in self.asked.items():
             if client not in self.busy:
                 acts.anomalies.append(IndustrialAnomaly(
-                    "MEDIUM", title, f"{plural(tally.asked, 'request')} {what}; this client did nothing else", client,
+                    "MEDIUM", title, f"{plural(tally.asked, 'request')} {what}; {self.besides.get(client, 'this client did nothing else')}", client,
                     "" if len(devices) > 1 else next(iter(devices)), tally.first or 0.0, attack="T0888", evidence=[f"packet {tally.packet}"],
                     top_destinations=devices.most_common() if len(devices) > 1 else []))
 

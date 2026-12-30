@@ -251,7 +251,10 @@ _LOOPS = {
 def _shown(value: object) -> str:
     """``value`` as text, the records of the beacon loop field by field."""
     if isinstance(value, beacon._Traffic):
-        fields = lambda records: [[getattr(record, name) for name in record.__slots__] for record in records]  # noqa: E731
+        def fields(records: object) -> list:
+            return [[fields(kept) if name == "requests" else kept for name in record.__slots__ for kept in [getattr(record, name)]]
+                    for record in records]  # type: ignore[attr-defined]
+
         return repr({
             "flows": {key: fields(conns) for key, conns in value.flows.items()}, "names": value.names, "untracked": value.untracked,
             "lookups": {key: fields([asked]) for key, asked in value.lookups.items()}, "requests": value.requests,

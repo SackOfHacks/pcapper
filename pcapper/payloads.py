@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
 from . import dns_wire
 from .icmp import icmp_message
-from .lite import UNSUPPORTED, WLAN_LINKTYPES, LitePacket, frame_bytes
+from .lite import UNSUPPORTED, WLAN_LINKTYPES, LitePacket, frame_bytes, is_piece
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .services import ethertype_name, ip_protocol_name
 from .tcp_order import SEQ, Directions, InOrder
@@ -287,7 +287,9 @@ def _without_ports(pkt: object) -> Optional[tuple[str, str, str, bytes]]:
         if kind in QUOTING:
             return None
         return message.src, message.dst, "ICMP" if message.version == 4 else "ICMPv6", message.body[4:] if kind in _ECHO else message.body
-    data, linktype = frame_bytes(pkt)
+    if is_piece(pkt):
+        return None  # another packet has all of the datagram
+    data, linktype = frame_bytes(pkt, whole=True)
     if type(pkt) is LitePacket:
         ether, l3, _l4 = pkt.headers()
         if l3 is None and ether not in (None, UNSUPPORTED) and ether[0] is not UNSUPPORTED:

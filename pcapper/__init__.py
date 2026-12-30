@@ -35,9 +35,9 @@ __all__ = ["__version__"]
 #
 # It used to carry one, and the two drifted: `pip install` reported 2.2.0 while
 # the banner still said 2.1.0, because the banner reads this attribute and the
-# wheel metadata read pyproject. tests/test_version.py fails if a second copy
+# wheel metadata read pyproject. tests/test_packaging.py fails if a second copy
 # is ever reintroduced.
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 
 # --- Scapy/cryptography deprecation noise (always on) ------------------------

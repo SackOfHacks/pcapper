@@ -21,7 +21,7 @@ from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .services import port_name
 from .small_segments import WholeSegments
 from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, smb1_blocks, smb1_logon, u16, u32, u64
-from .utils import env_int, memoize_analysis, plural, time_of, transport_of
+from .utils import asked_of_a_proxy, env_int, memoize_analysis, plural, time_of, transport_of
 
 MAX_LOGONS = env_int("PCAPPER_MAX_LOGONS", 100_000, minimum=1)
 
@@ -61,6 +61,7 @@ class Logon:
     challenge: Optional[ntlm_wire.Message] = None
     proof: Optional[ntlm_wire.Message] = None
     ticket: Optional[kerberos_wire.Message] = None
+    by_proxy: bool = False  # the server was asked, as a proxy, for the site that wants the logon
 
     @property
     def ends(self) -> Tuple[str, int, str, int]:
@@ -93,10 +94,11 @@ class _Cut:
 class _Link:
     """One connection."""
 
-    __slots__ = ("offers", "asked", "waiting", "seen", "cut", "open", "greeting")
+    __slots__ = ("offers", "asked", "waiting", "seen", "cut", "open", "greeting", "by_proxy")
 
     def __init__(self) -> None:
         self.open = False  # something of a logon is still to come
+        self.by_proxy = False
         self.offers: List[Logon] = []  # those that wait for the server's challenge
         self.asked: dict[Any, Logon] = {}  # ... for the client's answer to it, by the session that the carrier names
         self.waiting: dict[Any, Logon] = {}  # ... for the server's verdict
@@ -345,6 +347,7 @@ class LogonReader:
             link.seen.add((src, mark))
             where = (own, None) if own else (carrier, place) if carrier else _carrier(data, at, dport if asks else sport, is_tcp)
             ends = (src, sport, dst, dport) if asks else (dst, dport, src, sport)
+            link.by_proxy = link.by_proxy or where[0] == "HTTP" and asks and asked_of_a_proxy(data) is not None
             self._take(link, token, ends, where, packet, ts)
         if SMB1_MAGIC in data:
             self._old(link, data, position, (src, sport, dst, dport), packet, ts)
@@ -417,14 +420,14 @@ class LogonReader:
             link.offers.append(Logon(*ends, carrier, packet, ts, offer=token))
         elif token.kind == ntlm_wire.CHALLENGE:
             logon = link.offers.pop(0) if link.offers else Logon(*ends, carrier, packet, ts)
-            logon.challenge = token
+            logon.challenge, logon.by_proxy = token, link.by_proxy
             before = link.asked.get(place)
             if before is not None:
                 self._keep(before)
             link.asked[place] = logon
         else:
             logon = link.asked.pop(place, None) or (link.offers.pop(0) if link.offers else Logon(*ends, carrier, packet, ts))
-            logon.proof, logon.packet, logon.ts, logon.carrier = token, packet, ts, carrier
+            logon.proof, logon.packet, logon.ts, logon.carrier, logon.by_proxy = token, packet, ts, carrier, link.by_proxy
             self._add(link, place, logon)
 
     def _keep(self, logon: Logon) -> None:

@@ -1,6 +1,6 @@
-"""BACnet/IP messages (ASHRAE 135): the link layer (BVLC) and network layer that
-every one begins with, the application's services, and the objects, properties
-and values in them."""
+"""BACnet messages (ASHRAE 135): the link layer of BACnet/IP (BVLC) and the
+network layer that every one begins with, the application's services, and the
+objects, properties and values in them."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from typing import Any, Iterable, Iterator, NamedTuple, Optional
 from .bacnet_names import ABORTS, CONFIRMED, ERRORS, LINK_FUNCTIONS, NETWORK_MESSAGES, OBJECT_TYPES, PROPERTIES, REJECTS, UNCONFIRMED, reason
 
 PORT = 47808
+MS_TP = 165  # the link type
+ARCNET = {129: 4, 7: 2}
 REQUEST, REPORT, DONE, RESULT, SEGMENT, ERROR, REJECT, ABORT = range(8)  # a REPORT is a request that nothing answers, or news
 NOTICES = frozenset({1, 2, 31, 32})  # confirmed services in which a device reports something: the client acknowledges
 _NEWS = frozenset({0, 1, 2, 3, 11, 12, 13})  # and the unconfirmed ones that come from a device
@@ -23,6 +25,35 @@ def opens(data: bytes) -> bool:
     """Whether a datagram holds a message. It holds one, whatever the length
     field says: there are devices that leave the field's own layer out of it."""
     return len(data) >= 4 and data[0] == 0x81 and data[1] in LINK_FUNCTIONS
+
+
+def unit_without_ip(frame: bytes, linktype: int) -> Optional[tuple[str, str, bytes]]:
+    """(sender, receiver, message) of a frame that carries BACnet without IP:
+    on Ethernet behind the header of ISO 8802-2, on ARCNET, or on the serial bus
+    MS/TP, whose stations have numbers. The message gets the link layer of BACnet/IP."""
+    if linktype == MS_TP:  # 55 FF, kind, to, from, length, check
+        if len(frame) < 11 or frame[:2] != b"\x55\xff" or frame[2] not in (5, 6):  # tokens and polls carry nothing
+            return None
+        unit, ends = frame[8 : 8 + int.from_bytes(frame[5:7], "big")], [f"MS/TP {number}" if number < 255 else "MS/TP all" for number in (frame[4], frame[3])]
+        to_all = frame[3] == 255
+    elif linktype in ARCNET:  # from, to, two more bytes under Linux, then the number of BACnet
+        at = ARCNET[linktype]
+        if frame[at : at + 4] != b"\xcd\x82\x82\x03":
+            return None
+        unit, ends, to_all = frame[at + 4 :], [f"ARCNET {number}" if number else "ARCNET all" for number in frame[:2]], not frame[1]
+    elif linktype == 1:
+        at = 12
+        while frame[at : at + 2] in (b"\x81\x00", b"\x88\xa8"):
+            at += 4
+        size = int.from_bytes(frame[at : at + 2], "big")
+        if frame[at + 2 : at + 10] == b"\xaa\xaa\x03\x00\x10\x90\x00\x01":  # a serial frame, as sniffers by Cimetrics pass it on
+            return unit_without_ip(b"\x55\xff" + frame[at + 13 :], MS_TP)
+        if frame[at + 2 : at + 5] != b"\x82\x82\x03" or not 3 < size <= 1500:
+            return None
+        unit, ends, to_all = frame[at + 5 : at + 2 + size], [frame[6:12].hex(":"), frame[:6].hex(":")], bool(frame[0] & 1)
+    else:
+        return None
+    return ends[0], ends[1], bytes((0x81, 11 if to_all else 10)) + (len(unit) + 4).to_bytes(2, "big") + unit
 
 
 def length_is_right(data: bytes) -> bool:

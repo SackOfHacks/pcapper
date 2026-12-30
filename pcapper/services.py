@@ -17,11 +17,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from . import dns_wire
 from .frame_heads import is_empty_radio_frame
 from .lite import UNSUPPORTED, LitePacket
 from .opc_classic_wire import INTERFACES as OPC_INTERFACES
 from .openvpn import openvpn_tcp_session_start
-from .ot_ports import COAP_PORTS, OT_PORT_PROTOCOLS, PTP_PORTS
+from .ot_ports import COAP_PORTS, OT_CONNECTIONS_ONLY, OT_DATAGRAMS_ONLY, OT_PORT_PROTOCOLS, PTP_PORTS
 from .pcap_cache import PcapMeta, iter_packets
 from .rollup import rollup_path
 from .rpc_names import WMI_INTERFACES, interface
@@ -138,7 +139,7 @@ _OT_SERVICE_LABELS = {
     502: "Modbus/TCP",
     2222: "ENIP-IO",
     18245: "GE SRTP",
-    18246: "GE SRTP",
+    18246: "GE EGD",
     44818: "EtherNet/IP",
     47808: "BACnet/IP",
 }
@@ -150,8 +151,8 @@ COMMON_PORTS = {
 
 # Services in this table that only take datagrams: what answers on TCP/4433 is
 # anything but QUIC. And those that only take connections.
-_DATAGRAMS_ONLY = PTP_PORTS | {67, 69, 123, 784, 1701, 1718, 1719, 4433, 4569, 5353, 51820}
-_CONNECTIONS_ONLY = {20, 21, 22, 23, 25, 80, 110, 135, 139, 143, 445, 465, 587, 636, 993, 995, 1433, 1521, 1720, 1723, 2000, 2443, 3268, 3269,
+_DATAGRAMS_ONLY = PTP_PORTS | OT_DATAGRAMS_ONLY | {67, 69, 123, 784, 1701, 1718, 1719, 4433, 4569, 5353, 51820}
+_CONNECTIONS_ONLY = OT_CONNECTIONS_ONLY | {20, 21, 22, 23, 25, 80, 110, 135, 139, 143, 445, 465, 587, 636, 993, 995, 1433, 1521, 1720, 1723, 2000, 2443, 3268, 3269,
                      3306, 5061, 5432, 5900, 5984, 6379, 8000, 8080, 8443, 8883, 9042, 9200, 9300, 27017, 27018}
 # Names of further ports. They stay out of COMMON_PORTS, which --services takes
 # for proof of a server: most of these are asked by sending to everybody.
@@ -163,12 +164,32 @@ _FURTHER_TCP = {
     9092: "Kafka", 9100: "Printer",
 }
 _FURTHER_UDP = {
-    7: "Echo", 9: "Discard", 13: "Daytime", 37: "Time", 17: "Quote of the day", 19: "Chargen", 68: "DHCP client", 111: "RPC portmapper",
+    7: "Echo", 9: "Discard", 13: "Daytime", 37: "Time", 17: "Quote of the day", 19: "Chargen", 68: "DHCP client", 102: "R-GOOSE/R-SV",
+    111: "RPC portmapper",
     137: "NetBIOS names", 138: "NetBIOS datagrams", 443: "QUIC",
     520: "RIP", 546: "DHCPv6 client", 547: "DHCPv6", 623: "IPMI", 853: "DoQ", 1434: "MSSQL browser", 1812: "RADIUS", 1813: "RADIUS accounting",
     1900: "SSDP", 2049: "NFS", 2123: "GTP control", 2152: "GTP", 3544: "Teredo", 3702: "WS-Discovery", 4789: "VXLAN", 5355: "LLMNR",
     5938: "TeamViewer", 6081: "Geneve", 6343: "sFlow",
 }
+
+
+# Ports that give a name where nothing else does, as IANA or Wireshark have
+# them. They say nothing of who the server is: a client may have been given them.
+_SELDOM_TCP = {
+    43: "Whois", 49: "TACACS+", 70: "Gopher", 104: "DICOM", 512: "rexec", 513: "rlogin", 639: "MSDP", 646: "LDP", 647: "DHCP failover", 1089: "FF HSE",
+    1090: "FF HSE", 1091: "FF HSE", 1099: "Java RMI", 1414: "IBM MQ", 1494: "Citrix ICA", 1935: "RTMP", 2575: "HL7", 2628: "DICT", 2775: "SMPP",
+    3205: "iSNS", 3225: "FCIP", 3260: "iSCSI", 3493: "NUT", 3632: "distcc", 3690: "Subversion", 3868: "Diameter", 4222: "NATS", 4369: "Erlang EPMD",
+    5631: "pcAnywhere", 5671: "AMQPS", 6514: "Syslog over TLS", 6633: "OpenFlow", 6653: "OpenFlow", 9418: "Git",
+    10000: "NDMP", 10050: "Zabbix", 10051: "Zabbix", 11112: "DICOM", 13400: "DoIP", 17225: "TRDP", 20256: "Unitronics PCOM",
+}
+_SELDOM_UDP = {
+    49: "TACACS", 177: "XDMCP", 427: "SLP", 434: "Mobile IP", 513: "rwho", 521: "RIPng", 646: "LDP", 698: "OLSR", 862: "TWAMP", 1089: "FF HSE", 1090: "FF HSE",
+    1091: "FF HSE", 1645: "RADIUS", 1646: "RADIUS accounting", 1985: "HSRP", 2029: "HSRP", 2048: "WCCP", 2055: "NetFlow", 3222: "GLBP", 3386: "GTP'",
+    3503: "MPLS echo", 3784: "BFD", 3785: "BFD echo", 3799: "RADIUS CoA", 4011: "PXE", 4341: "LISP data", 4342: "LISP", 4739: "IPFIX", 4784: "BFD",
+    5050: "S-Bus", 5246: "CAPWAP", 5247: "CAPWAP data", 5351: "NAT-PMP", 5678: "MNDP", 6060: "Ether-S-I/O", 6696: "Babel", 6784: "BFD", 8611: "BJNP",
+    8612: "BJNP", 8805: "PFCP", 12222: "LWAPP", 12223: "LWAPP", 13400: "DoIP", 17224: "TRDP", 17225: "TRDP", 17500: "Dropbox LAN sync",
+}
+_GIVEN_TO_CLIENTS = 32768  # from here on
 
 
 # What an Ethernet frame carries, for the protocols that need no IP: the
@@ -184,19 +205,54 @@ ETHERTYPE_PROTOCOLS = {
 _FURTHER_ETHERTYPES = {
     0x0800: "IPv4", 0x0806: "ARP", 0x8035: "RARP", 0x86DD: "IPv6", 0x8809: "Slow Protocols (LACP)", 0x8847: "MPLS", 0x8848: "MPLS",
     0x8863: "PPPoE discovery", 0x8864: "PPPoE", 0x888E: "802.1X", 0x88AB: "POWERLINK", 0x88B9: "IEC 61850 GSE", 0x88CD: "SERCOS III",
-    0x88E3: "MRP", 0x88E5: "MACsec", 0x88E7: "802.1ah (MAC-in-MAC)", 0x88FB: "PRP", 0x892F: "HSR", 0x8902: "CFM", 0x8906: "FCoE", 0x8926: "VN-Tag",
+    0x88E3: "MRP", 0x88E5: "MACsec", 0x88E7: "802.1ah (MAC-in-MAC)", 0x88FB: "PRP/HSR supervision", 0x892F: "HSR", 0xF1C1: "FRER (802.1CB)", 0x8902: "CFM", 0x8906: "FCoE", 0x8926: "VN-Tag",
     0x9000: "Loopback", 0x6002: "DEC MOP", 0x6003: "DECnet", 0x88B5: "experimental", 0x88B6: "experimental", 0x88B7: "vendor protocol",
-    0x8903: "Cisco FabricPath",
+    0x8903: "Cisco FabricPath", 0x0842: "Wake-on-LAN", 0x22EA: "MSRP", 0x22F0: "AVTP (IEEE 1722)", 0x22F3: "TRILL", 0x3E3F: "POWERLINK v1",
+    0x4305: "B.A.T.M.A.N.", 0x809A: "IEEE 802.15.4", 0x809B: "AppleTalk", 0x80E1: "DLR", 0x80F3: "AppleTalk ARP", 0x8137: "IPX", 0x887B: "HomePlug",
+    0x88A2: "ATA over Ethernet", 0x88CA: "TIPC", 0x88D9: "LLTD", 0x88DC: "WSMP", 0x88E1: "HomePlug AV", 0x88F5: "MVRP", 0x88F6: "MMRP",
+    0x8914: "FCoE Initialization", 0x8915: "RoCE", 0x891D: "TTEthernet", 0x893A: "IEEE 1905", 0x894F: "NSH", 0xAEFE: "eCPRI",
+}
+# Without a type field: behind the header of ISO 8802-2, by the access point; the numbers of OSI's network layer; and Cisco's and others' own.
+_ACCESS_POINTS = {0x04: "SNA", 0x42: "STP", 0x82: "BACnet Ethernet", 0xBC: "Banyan VINES", 0xE0: "IPX", 0xF0: "NetBEUI"}
+_OSI = {0x81: "CLNP", 0x82: "ES-IS", 0x83: "IS-IS"}
+_BY_MAKER = {
+    b"\x00\x00\x0c": {0x0104: "PAgP", 0x0108: "STP", 0x010B: "PVST+", 0x0111: "UDLD", 0x2000: "CDP", 0x2001: "CGMP", 0x2003: "VTP", 0x2004: "DTP"},
+    b"\x00\x10\x90": {0x0001: "BACnet MS/TP"}, b"\x00\xe0\x2b": {0x00BB: "EDP"}, b"\x00\xe0\x52": {0x2000: "FDP"}, b"\x08\x00\x07": {0x809B: "AppleTalk"},
+}
+# Recordings of something else than a network.
+_LINKS = {
+    9: "PPP", 50: "PPP", 104: "Cisco HDLC", 107: "Frame Relay", 129: "ARCNET", 7: "ARCNET", 140: "MTP2", 141: "MTP3", 142: "SCCP", 165: "BACnet MS/TP", 177: "LAPD",
+    187: "Bluetooth", 201: "Bluetooth", 189: "USB", 220: "USB", 249: "USB", 251: "Bluetooth Low Energy", 256: "Bluetooth Low Energy", 254: "Bluetooth",
+    195: "IEEE 802.15.4", 215: "IEEE 802.15.4", 230: "IEEE 802.15.4", 283: "IEEE 802.15.4", 190: "CAN", 227: "CAN", 253: "Netlink", 3: "AX.25", 202: "AX.25",
 }
 _IP_PROTOCOLS = {1: "ICMP", 2: "IGMP", 4: "IP-in-IP", 6: "TCP", 17: "UDP", 41: "IPv6", 47: "GRE", 50: "ESP", 51: "AH", 58: "ICMPv6",
                  59: "IPv6 without payload", 88: "EIGRP",
-                 89: "OSPF", 103: "PIM", 112: "VRRP", 115: "L2TPv3", 132: "SCTP"}
+                 89: "OSPF", 103: "PIM", 112: "VRRP", 115: "L2TPv3", 132: "SCTP", 9: "IGRP", 33: "DCCP", 46: "RSVP", 54: "NHRP", 97: "EtherIP", 108: "IPComp",
+                 113: "PGM", 135: "Mobile IPv6", 136: "UDP-Lite", 137: "MPLS", 139: "HIP", 143: "Ethernet"}
 
 
 def ethertype_name(number: int) -> str:
     """What a frame's type field stands for; a small number is a length, as
     spanning tree and the like have it."""
     return ETHERTYPE_PROTOCOLS.get(number) or _FURTHER_ETHERTYPES.get(number) or ("LLC" if number < 0x600 else f"EtherType 0x{number:04X}")
+
+
+def link_name(linktype: int) -> str:
+    """What a capture recorded instead of a network's packets, "" when it did."""
+    return _LINKS.get(linktype, "")
+
+
+def length_frame_name(behind: bytes) -> str:
+    """The protocol of an Ethernet frame that has a length where others have
+    their type, by what stands ``behind`` that."""
+    if behind[:3] == b"\xaa\xaa\x03" and len(behind) >= 8:
+        maker, number = behind[3:6], int.from_bytes(behind[6:8], "big")
+        return _BY_MAKER.get(maker, {}).get(number) or (ethertype_name(number) if maker == bytes(3) else "SNAP")
+    if behind[:2] == b"\xfe\xfe" and len(behind) > 3:
+        return _OSI.get(behind[3], "OSI")
+    if behind[:2] == b"\xff\xff":
+        return "IPX"  # Novell's own way, without any header
+    return _ACCESS_POINTS.get(behind[0], "LLC") if behind else "LLC"
 
 
 def ip_protocol_name(number: int) -> str:
@@ -207,6 +263,32 @@ def port_name(port: int, tcp: bool) -> Optional[str]:
     """The service one expects on a TCP or UDP port, None when there is none."""
     further, other = (_FURTHER_TCP, _DATAGRAMS_ONLY) if tcp else (_FURTHER_UDP, _CONNECTIONS_ONLY)
     return further.get(port) or (None if port in other else COMMON_PORTS.get(port))
+
+
+def seldom_name(sport: int, dport: int, tcp: bool) -> Optional[str]:
+    """The name for packets whose ports have none in :func:`port_name`."""
+    names = _SELDOM_TCP if tcp else _SELDOM_UDP
+    return names.get(dport) or (names.get(sport) if dport >= _GIVEN_TO_CLIENTS or dport == sport else None)
+
+
+def datagram_name(data: bytes, at: int) -> Optional[str]:
+    """The protocol of a datagram that says so itself, whatever its ports."""
+    size = len(data) - at
+    if size >= 20 and data[at + 4 : at + 8] == b"\x21\x12\xa4\x42" and data[at] < 4 and int.from_bytes(data[at + 2 : at + 4], "big") <= size - 20:
+        return "STUN/TURN"
+    if size >= 20 and data[at : at + 4] in (b"RTPS", b"RTPX"):
+        return "RTPS (DDS)"
+    if size >= 12 and data[at : at + 8] == b"Art-Net\0":
+        return "Art-Net"
+    if size >= 16 and data[at : at + 4] == b"\xff\xff\x81\x00" and data[at + 12] == 1:
+        return "SOME/IP discovery"
+    if size >= 32 and data[at + 1 : at + 4] == b"\0\0\0" and {1: size == 148, 2: size == 92, 4: size % 16 == 0}.get(data[at]):
+        return "WireGuard"
+    if size >= 13 and 20 <= data[at] <= 26 and data[at + 1 : at + 3] in (b"\xfe\xff", b"\xfe\xfd"):
+        return "DTLS"
+    if size >= 32 and data[at : at + 8] == b"r6fnvWj8":
+        return "DNSCrypt"
+    return None
 
 
 def is_service_port(port: int) -> bool:
@@ -237,6 +319,8 @@ class ServiceAsset:
     connections: int = 0  # of TCP; pairs of ports for UDP
     clients: set[str] = field(default_factory=set)
     banners: Counter[str] = field(default_factory=Counter)
+    # On the port of a plant protocol: connections that carry something else (True), and the others.
+    fits: Counter[bool] = field(default_factory=Counter, repr=False, metadata={"export": False})
     heard: Counter[str] = field(default_factory=Counter)  # protocols told by its first bytes; "" for others -> connections
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
@@ -378,6 +462,8 @@ def _name(asset: ServiceAsset) -> str:
     known = {name: count for name, count in asset.heard.items() if name}
     if known:
         return _called(port_says, "HTTP proxy" if "HTTP proxy" in known else min(known, key=lambda name: (-known[name], name)))
+    if asset.fits[True] and not asset.fits[False]:
+        return f"{asset.protocol}/{asset.port}"
     if asset.heard and port_says in _BEGIN_ALIKE:
         return f"not {'HTTP' if port_says in _WEB_PORTS else port_says}"
     return port_says or f"{asset.protocol}/{asset.port}"
@@ -513,7 +599,7 @@ class _Talk:
     """One pair of sockets."""
 
     __slots__ = ("client", "client_port", "server", "port", "tcp", "packets", "bytes", "first", "last", "opened", "answered", "asked", "said",
-                 "start", "torn")
+                 "start", "torn", "fit")
 
     def __init__(self, client: str, client_port: int, server: str, port: int, tcp: bool) -> None:
         self.client, self.client_port, self.server, self.port, self.tcp = client, client_port, server, port, tcp
@@ -524,6 +610,9 @@ class _Talk:
         self.asked = self.said = b""  # how both sides begin
         self.start = -1  # the server's first sequence number for data
         self.torn = False  # its first bytes are not in the capture, or not in their place
+        from .port_heuristics import fit_of
+
+        self.fit = fit_of(tcp, port)
 
 
 def _sender_serves(sport: int, dport: int, payload: bytes) -> Optional[bool]:
@@ -538,6 +627,8 @@ def _sender_serves(sport: int, dport: int, payload: bytes) -> Optional[bool]:
         return bool(payload[2] & 0x80)
     if payload.startswith(b"SIP/2.0"):
         return True
+    if dns_wire.may_be_dns(payload) and 137 not in (sport, dport) and (message := dns_wire.alone(payload)) is not None:
+        return message.answers
     return sender_serves(sport, dport)
 
 
@@ -583,6 +674,8 @@ class _Reader:
             talk.start = (seq + 1) % (1 << 32)
             self.listening.add((src, sport))
         if payload:
+            if talk.fit is not None:
+                talk.fit.see(payload, len(payload) + lost, by_client)
             if by_client:
                 if len(talk.asked) < 400:
                     talk.asked += payload[:400]
@@ -662,18 +755,24 @@ class _Reader:
             speaks, software = "VNC", f"UltraVNC repeater ID {text_of(hello[1])}"
         if speaks or (len(talk.said) >= 5 and talk.tcp and not talk.torn and not _AS_USUAL.match(talk.asked)):
             asset.heard[speaks] += 1
-        if software:
+        if software and not _RELAYED.match(talk.asked):  # else it is what the site runs that a proxy was asked for
             asset.banners[software] += 1
+        if talk.fit is not None:
+            asset.fits[talk.fit.is_another] += 1
         asset.open_door = asset.open_door or _lets_in(_called(port_name(talk.port, talk.tcp) or "", speaks), talk.asked, talk.said)
 
-    def finish(self, proxies: Counter[tuple[str, int]]) -> list[ServiceAsset]:
-        """``proxies``: where SOCKS was spoken, and in how many connections."""
+    def finish(self, proxies: Counter[tuple[str, int]], names: dict[tuple[str, int], int]) -> list[ServiceAsset]:
+        """``proxies``: where SOCKS was spoken, and in how many connections;
+        ``names``: name servers on ports of their own, and of how many clients."""
         self._called(self._rpc.finish())
         for talk in self.talks.values():
             self._settle(talk)
         for (server, port), count in proxies.items():
             if (asset := self.assets.get((server, port, "TCP"))) is not None:
                 asset.heard["SOCKS"] += count
+        for (server, port), count in names.items():
+            if (asset := self.assets.get((server, port, "UDP"))) is not None:
+                asset.heard["DNS"] += count
         for (server, port), calls in self._calls.items():
             if (asset := self.assets.get((server, port, "TCP"))) is not None:
                 asset.calls = calls
@@ -704,6 +803,8 @@ def analyze_services(
 ) -> ServiceSummary:
     """The services that answered; with ``filter_ip`` those of that host and
     those it used."""
+    from .dns import analyze_dns_traffic  # it asks this module about ports
+
     summary = ServiceSummary(path=path)
     read = _Reader(filter_ip)
     try:
@@ -720,7 +821,8 @@ def analyze_services(
     socks = call_with_packet_view(analyze_socks, path, packets=packets, meta=meta, show_status=False)
     proxies = Counter((row.client, row.client_port) if row.dialled_out else (row.server, row.port) for row in socks.connections)
     proxies.update((worm.server, worm.port) for worm in socks.worms)  # who answers there is the user's side of the proxy
-    summary.assets, summary.within_rpc = read.finish(proxies), read.within_rpc
+    names = call_with_packet_view(analyze_dns_traffic, path, packets=packets, meta=meta, show_status=False).elsewhere
+    summary.assets, summary.within_rpc = read.finish(proxies, names), read.within_rpc
     _judge(summary)
     return summary
 

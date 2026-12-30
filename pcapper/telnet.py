@@ -1,7 +1,8 @@
 """Telnet: the dialogs with the option negotiation taken out of them: who logged
 on where and how that went, the commands that were typed, what the devices say
 they are, and what attacks the service itself. Whoever is on the way reads it
-all; ``--creds`` lists the passwords.
+all; ``--creds`` lists the passwords. With it come rexec, rlogin and rsh
+(:mod:`.r_services`).
 
 RFC 854 and 855, 1572 (environment), 2946 (encryption)."""
 
@@ -247,6 +248,8 @@ def _asked(prompt: str) -> str:
 class _Dialog(Talk):
     """One Telnet connection."""
 
+    service = ""  # one of the others
+
     def __init__(self, client: End, server: End) -> None:
         super().__init__(client, server)
         self._cutters = {True: _Cutter(), False: _Cutter()}  # the client's and the server's
@@ -484,6 +487,8 @@ def _banner(text: str) -> str:
 
 def _logon_of(dialog: _Dialog) -> Tuple[str, str]:
     """The account of a session and how its logon went."""
+    if dialog.service:
+        return dialog.logon()  # type: ignore[attr-defined]
     own = [login for login in dialog.logins if not login.about]
     login = next((one for one in reversed(own) if one.accepted), own[-1] if own else None)
     if login is None:
@@ -543,35 +548,39 @@ def _typed_commands(dialogs: Sequence[_Dialog]) -> List[dict]:
 def _exposure(dialogs: Sequence[_Dialog]) -> List[dict]:
     """Servers that let the internet in, and dialogs that anyone can read."""
     out = []
-    groups: dict[tuple[str, str], List[_Dialog]] = {}
+    groups: dict[tuple[str, str, str], List[_Dialog]] = {}
     for dialog in dialogs:
         if is_public_ip(dialog.client) and not is_public_ip(dialog.server) and dialog.received:
-            groups.setdefault((dialog.client, dialog.server), []).append(dialog)
+            groups.setdefault((dialog.client, dialog.server, dialog.service), []).append(dialog)
     for group in groups.values():
-        inside = [dialog for dialog in group if _logon_of(dialog)[1] == "accepted"]
-        out.append(finding("high" if inside else "warning", "Telnet logon from the internet" if inside else "Telnet answers the internet",
+        inside, name = [dialog for dialog in group if _logon_of(dialog)[1] == "accepted"], group[0].service or "Telnet"
+        out.append(finding("high" if inside else "warning", f"{name} logon from the internet" if inside else f"{name} answers the internet",
                            inside or group, f"{plural(len(group), 'session')} on port {group[0].server_port}"
                            + (f", let in as {_logon_of(inside[0])[0]}" if inside else ""), "T1133" if inside else ""))
-    servers: dict[str, List[_Dialog]] = {}
+    servers: dict[tuple[str, str], List[_Dialog]] = {}
     for dialog in dialogs:
         if not dialog.sealed and (dialog.commands or dialog.logins):
-            servers.setdefault(dialog.server, []).append(dialog)
+            servers.setdefault((dialog.server, dialog.service), []).append(dialog)
     for group in servers.values():
         count = sum(len(dialog.commands) for dialog in group)
-        out.append(finding("low", "Session without encryption", group, f"{plural(len(group), 'Telnet session')}"
+        noun = f"{group[0].service or 'Telnet'} session"
+        out.append(finding("low", "Session without encryption", group, plural(len(group), noun)
                            + (f", {plural(count, 'command')}" if count else "") + ": whoever is on the way reads the passwords and the output"))
     return out
 
 
 @memoize_analysis
 def analyze_telnet(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> TelnetSummary:
-    reading = read_talks(path, _Dialog, TELNET_PORTS, negotiates, limit=_MAX_SESSIONS, limit_name="PCAPPER_MAX_TELNET_SESSIONS", name="Telnet",
+    from .r_services import SERVICES, RemoteShell, trust_findings
+
+    reading = read_talks(path, lambda client, server: (RemoteShell if server[1] in SERVICES else _Dialog)(client, server), TELNET_PORTS | frozenset(SERVICES),
+                         negotiates, limit=_MAX_SESSIONS, limit_name="PCAPPER_MAX_TELNET_SESSIONS", name="Telnet",
                          packets=packets, meta=meta, show_status=show_status)
     summary = TelnetSummary(path, reading.total_packets, errors=reading.errors)
     dialogs: List[_Dialog] = [talk for talk in reading.talks if talk.is_telnet]
     logons: dict[tuple, TelnetLogon] = {}
     servers: dict[tuple, TelnetServer] = {}
-    tries: List[Try] = []
+    tries: dict[str, List[Try]] = {}
     left_out = 0
     for dialog in dialogs:
         account, logon = _logon_of(dialog)
@@ -603,8 +612,8 @@ def analyze_telnet(path: Path, show_status: bool = True, packets: list[object] |
         room = _MAX_COMMANDS - len(summary.commands)
         summary.commands += dialog.commands[:room]
         left_out += max(0, len(dialog.commands) - room)
-        tries += [Try(login.client, login.server, login.accepted, login.account, login.secret, login.packet, login.ts)
-                  for login in dialog.logins if login.secret is not None]
+        tries.setdefault(dialog.service or "Telnet", []).extend(Try(login.client, login.server, login.accepted, login.account, login.secret, login.packet, login.ts)
+                  for login in dialog.logins if login.secret is not None)
     if left_out:
         summary.errors.append(f"{plural(left_out, 'command')} beyond the first {_MAX_COMMANDS:,} not listed (PCAPPER_MAX_TELNET_COMMANDS).")
     summary.session_count = len(dialogs)
@@ -612,9 +621,10 @@ def analyze_telnet(path: Path, show_status: bool = True, packets: list[object] |
     summary.servers = sorted(servers.values(), key=lambda row: (-row.session_count, row.address))
     summary.logins.sort(key=lambda login: login.packet)
     summary.commands.sort(key=lambda row: row.packet)
-    summary.detections = guessing_findings("Telnet", tries)
+    summary.detections = [item for name, tried in tries.items() for item in guessing_findings(name, tried)]
+    summary.detections += trust_findings([dialog for dialog in dialogs if isinstance(dialog, RemoteShell)])
     for dialog in dialogs:
         summary.detections += _attacks(dialog)
-    summary.others, strange = others_of([talk for talk in reading.talks if not talk.is_telnet], 23, "Telnet")
+    summary.others, strange = others_of([talk for talk in reading.talks if not talk.is_telnet and not talk.service], 23, "Telnet")
     summary.detections += _typed_commands(dialogs) + _exposure(dialogs) + strange
     return summary

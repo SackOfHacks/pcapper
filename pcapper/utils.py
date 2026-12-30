@@ -17,7 +17,7 @@ from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Iterable, NamedTuple, Optional, Union
 from urllib.parse import parse_qsl
 
 try:
@@ -48,6 +48,8 @@ from .coloring import ANSI_BLACK, BACKGROUNDS, PALETTE
 from .file_types import detect_file_type_bytes
 from .lite import UNSUPPORTED as _LITE_UNSUPPORTED
 from .lite import LitePacket as _LitePacket
+from .lite import frame_bytes
+from .tunnels import frame_in
 
 PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 
@@ -1059,6 +1061,44 @@ def is_valid_ip(value: str) -> bool:
     return ip_object(value) is not None
 
 
+# RFC 6762 (appendix G), RFC 8375, and "internal" as ICANN set it aside in 2024.
+_PRIVATE_ENDINGS = frozenset({"local", "localdomain", "localhost", "internal", "intranet", "private", "corp", "home", "lan", "arpa"})
+
+
+def is_public_name(name: str) -> bool:
+    """Whether a site is one of the internet, by what it is called: an address
+    must be a public one, a name have an ending that isn't kept for networks
+    of their own."""
+    name = name.strip("[].").lower()
+    return is_public_ip(name) if ip_object(name) is not None else "." in name and name.rpartition(".")[2] not in _PRIVATE_ENDINGS
+
+
+# The address in a request's first line. Attacks on cameras and routers leave
+# blanks in it ("GET /shell?cd+/tmp;wget+ http://... HTTP/1.1"), and servers
+# take it like that. However long it is: a limit would be a way to hide one.
+REQUEST_TARGET = r"(?:[^\s]+|/[^\s]*(?:[ \t]+(?!HTTP/\d|[A-Z_]{3,16}[ \t]+/)[^\s]+){1,64})"  # up to the next request at most
+_ASKS_A_PROXY = re.compile(rb"(?:CONNECT |[A-Z]{3,9} (?i:(http|https|ftp)://))(?:[^\s/@]{0,255}@)?(\[[0-9A-Fa-f:.]{2,45}\]|[^\s/:?#]{1,255})(?::(\d{1,5}))?[\s/?#]")
+_PORT_OF = {b"": 443, b"http": 80, b"https": 443, b"ftp": 21}
+
+
+def asked_of_a_proxy(request: bytes) -> tuple[str, int] | None:
+    """The host, by name or address, and the port that a request of HTTP has a
+    proxy go to; None for a request to the server itself. What a client is up
+    to shows in these: every connection of its goes to the proxy."""
+    found = _ASKS_A_PROXY.match(request)
+    if found is None:
+        return None
+    port = int(found[3] or 0) or _PORT_OF[(found[1] or b"").lower()]
+    return found[2].decode("latin-1").strip("[].").lower(), port
+
+
+def site_answered(connects: bool, status: int) -> bool:
+    """Whether the status that a proxy gives is a word of the site: it wants a
+    logon for itself, or tells that it didn't reach the site. A CONNECT that
+    went through is a 2xx."""
+    return 200 <= status < 300 if connects else status not in (407, 502, 503, 504)
+
+
 def is_outside(address: str, seen_from: str) -> bool:
     """Whether ``address`` is a public host outside the network of the other
     one (which may well use public addresses itself)."""
@@ -1126,6 +1166,8 @@ def is_unicast_host_ip(value: str) -> bool:
     obj = ip_object(value)
     if obj is None:
         return False
+    if obj.is_loopback:  # of IPv6, too, whose ::1 is of a reserved range
+        return True
     if obj.is_multicast or obj.is_unspecified or obj.is_reserved:
         return False
     if isinstance(obj, ipaddress.IPv4Address):
@@ -1185,8 +1227,10 @@ def extract_packet_endpoints(
     pkt: object,
     *,
     include_arp: bool = True,
+    outermost: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Source/destination of the first IPv4, else IPv6, else ARP layer.
+    """Source/destination of the IP or ARP header that counts
+    (:func:`innermost`); ``outermost``: of the first one, a tunnel's own.
 
     Lite packets answer from their headers; a scapy packet keeps the answer
     on itself, since a --threats run asks every packet ~40 times (packets are
@@ -1194,16 +1238,16 @@ def extract_packet_endpoints(
     """
     if type(pkt) is _LitePacket:
         answer = pkt.lite_endpoints(include_arp)  # type: ignore[attr-defined]
-        if answer is not _LITE_UNSUPPORTED:
+        if answer is not _LITE_UNSUPPORTED and (outermost or not pkt.may_be_tunnel()):  # type: ignore[attr-defined]
             return answer[0] or None, answer[1] or None
         pkt = pkt.materialize()  # type: ignore[attr-defined]
     store = getattr(pkt, "__dict__", None)
-    cache_key = "_pcapper_ep" if include_arp else "_pcapper_ep_noarp"
+    cache_key = f"_pcapper_ep{'' if include_arp else '_noarp'}{'_outer' if outermost else ''}"
     if store is not None:
         cached = store.get(cache_key)
         if cached is not None:
             return cached
-    result = _extract_packet_endpoints(pkt, include_arp=include_arp)
+    result = _extract_packet_endpoints(pkt, include_arp=include_arp, outermost=outermost)
     if store is not None:
         store[cache_key] = result
     return result
@@ -1235,7 +1279,8 @@ def transport_of(pkt: object) -> Optional[tuple]:
     was on the wire, whatever scapy dissects it into, without the frame's
     padding; ``lost`` bytes of it the capture's snaplen cut off. Inside a
     tunnel the addresses are the inner packet's. A scapy packet keeps the
-    answer on itself, as with :func:`extract_packet_endpoints`."""
+    answer on itself, as with :func:`extract_packet_endpoints`. A fragment has
+    none where another packet stands for its datagram (:mod:`.ip_fragments`)."""
     if type(pkt) is _LitePacket:
         found = pkt.transport  # type: ignore[attr-defined]
         if found is _LITE_UNSUPPORTED:
@@ -1266,20 +1311,45 @@ def time_of(pkt: object) -> Optional[float]:
     return pkt.seconds if type(pkt) is _LitePacket else safe_float(getattr(pkt, "time", None))  # type: ignore[attr-defined]
 
 
+class Inner(NamedTuple):
+    """The headers of the packet that counts: in a tunnel, of the one inside."""
+
+    ether: Any  # of its frame; None in a tunnel that carries packets without one
+    net: Any  # IP, IPv6 or ARP
+    transport: Any  # TCP or UDP
+
+
+def innermost(pkt: object) -> Inner:
+    """The headers of a scapy packet that say who sends what to whom, None for
+    what it doesn't have. Those of a tunnel (GRE, VXLAN, IP in IP ...) name its
+    ends, which ``--vpn`` tells of; what an ICMP error quotes was sent by
+    somebody else. Kept on the packet."""
+    store = getattr(pkt, "__dict__", None)
+    if store is not None and "_pcapper_inner" in store:
+        return store["_pcapper_inner"]
+    ether = net = transport = frame = None
+    layer: Any = pkt
+    while layer:
+        kind = type(layer)
+        if kind is Ether:
+            frame = layer
+        elif kind is IP or kind is IPv6 or kind is ARP:
+            ether, frame, net, transport = frame, None, layer, None
+        elif kind is TCP or kind is UDP:
+            transport = layer
+        layer = getattr(layer, "payload", None)
+    if frame is not None and net is not None and frame_in(*frame_bytes(pkt, whole=True)) is not None:
+        ether, net, transport = frame, None, None  # a tunnel for whole frames, and one of another protocol in it
+    found = Inner(ether, net, transport)
+    if store is not None:
+        store["_pcapper_inner"] = found
+    return found
+
+
 def _innermost_transport(pkt: object) -> Optional[tuple]:
     """What :func:`transport_of` says of a scapy packet."""
-    found = None
-    layer = pkt
-    while layer:
-        if type(layer) in (TCP, UDP):  # not the TCP header that an ICMP error quotes
-            found = layer
-        layer = getattr(layer, "payload", None)
-    if found is None:
-        return None
-    ip = found.underlayer
-    while ip is not None and type(ip) not in (IP, IPv6):
-        ip = ip.underlayer
-    if ip is None:
+    _ether, ip, found = innermost(pkt)
+    if found is None or type(ip) not in (IP, IPv6):
         return None
     is_tcp = type(found) is TCP
     header = 4 * int(found.dataofs) if is_tcp and found.dataofs else 20 if is_tcp else 8
@@ -1320,12 +1390,7 @@ def tcp_ack_of(pkt: object) -> Optional[int]:
             start = source + (8 if kind == 4 else 32) + 8  # the TCP header follows both addresses
             return int.from_bytes(pkt.original[start : start + 4], "big") if l4[0] else None  # type: ignore[attr-defined]
         pkt = pkt.materialize()  # type: ignore[attr-defined]
-    found = None
-    layer = pkt
-    while layer:
-        if type(layer) in (TCP, UDP):
-            found = layer
-        layer = getattr(layer, "payload", None)
+    found = innermost(pkt).transport
     return int(found.ack or 0) if type(found) is TCP else None
 
 
@@ -1333,10 +1398,17 @@ def _extract_packet_endpoints(
     pkt: object,
     *,
     include_arp: bool = True,
+    outermost: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
     getlayer = getattr(pkt, "getlayer", None)
     if not callable(getlayer):
         return None, None
+    if not outermost:
+        net = innermost(pkt).net
+        if type(net) is ARP:
+            src, _, dst, _ = arp_ends(net) if include_arp else (None, None, None, None)
+            return (src or None), (dst or None)
+        return (str(net.src).strip() or None, str(net.dst).strip() or None) if net is not None else (None, None)
 
     # Single layer walk per protocol (getlayer) instead of haslayer + index.
     try:
@@ -1867,7 +1939,9 @@ def packet_length(pkt: object) -> int:
     the caplen: on a snaplen-truncated capture it is shorter than what was on
     the wire — see :func:`packet_wirelen`.
     """
-    original = getattr(pkt, "original", None)
+    if type(pkt) is _LitePacket:
+        return len(pkt.frame)  # type: ignore[attr-defined]
+    original = frame_bytes(pkt)[0] if getattr(pkt, "wirelen", None) is not None else getattr(pkt, "original", None)
     if isinstance(original, (bytes, bytearray)):
         return len(original)
     try:

@@ -10,6 +10,7 @@ import base64
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 from urllib.parse import unquote_plus
@@ -55,7 +56,7 @@ _RULES: tuple[tuple[str, str, str, str, str], ...] = (
     ("high", "Reverse shell command", "T1059.004", "sh -i|/dev/tcp/|nc |nc.exe |ncat |ncat.exe |netcat ",
      r"\b(?:ba|da|z|k)?sh[ \t]+-i\b|/dev/tcp/[\w.]+/\d"
      r"|\b(?:nc|ncat|netcat)(?:\.exe)?[ \t][^\r\n]{0,60}(?<=[ \t])-[a-z]{0,4}[ec][ \t]+\S*(?:sh|cmd|powershell)\b"),
-    ("high", "Impacket-style remote command", "T1021.002", "cmd|%comspec%", _CMD + r"[ \t]+/q[ \t]+/c[ \t]+\S"),
+    ("high", "Impacket-style remote command", "T1059.003", "cmd|%comspec%", _CMD + r"[ \t]+/q[ \t]+/c[ \t]+\S"),
     ("high", "WMI process creation command", "T1047", "wmic",
      r"\bwmic(?:\.exe)?[ \t][^\r\n]{0,120}\bprocess[ \t]+call[ \t]+create\b"),
     ("high", "PsExec command", "T1569.002", "psexec", r"\bpsexec(?:64)?(?:\.exe)?[ \t][^\r\n]{0,60}\\\\\w"),
@@ -91,6 +92,18 @@ _RULES: tuple[tuple[str, str, str, str, str], ...] = (
     ("warning", "Rundll32 command", "T1218.011", "rundll32", r"\brundll32(?:\.exe)?[\"']?[ \t]+[^\r\n,]{1,160},[ \t]*[#\w]"),
     ("warning", "Rights listing command", "T1033", "whoami", r"\bwhoami(?:\.exe)?[ \t]+/(?:all|priv|groups|user)\b"),
 )
+# What a command does, by the name of its rule, for a line that does several things.
+DOES = {
+    "Download command": "downloads", "Invoke-Expression command": "runs text as code", "Base64 decoding command": "decodes Base64",
+    "Encoded PowerShell command": "starts encoded PowerShell", "PowerShell command": "starts PowerShell",
+    "Windows shell command": "starts the Windows shell", "Scheduled task command": "makes a scheduled task", "Run key command": "sets a Run key",
+    "Backup deletion command": "deletes backups", "Recovery disabling command": "switches off recovery",
+    "Credential dumping command": "dumps credentials", "Service creation command": "makes a service",
+    "Event log clearing command": "clears event logs", "Account change command": "changes accounts", "Rundll32 command": "starts a DLL",
+}
+# Of these a line that does more than one is told with all of them; the other rules say how it is started.
+_ACTS = frozenset({"Backup deletion command", "Recovery disabling command", "Credential dumping command", "Event log clearing command",
+                   "Download command", "Run key command", "Account change command"})
 _COMPILED = tuple((*rule[:3], tuple(rule[3].split("|")), re.compile(rule[4], re.IGNORECASE | re.MULTILINE)) for rule in _RULES)
 _WORDS = tuple(sorted({word.encode() for rule in _COMPILED for word in rule[3]}))
 # A program's own text, with a place for what it fills in, a page's, and the
@@ -162,6 +175,25 @@ def commands_in(text: str) -> list[Command]:
             if not _NO_COMMAND_RE.search(line):
                 lines[begin] = Command(severity, what, attack, ("…" if first > begin else "") + line)
     return [lines[at] for at in sorted(lines)]
+
+
+def acts_in(line: str) -> list[tuple[str, str]]:
+    """(name of the rule, technique) of everything that a command line does."""
+    plain, said, found = _GAP_RE.sub(" ", line.lower()), None, []
+    for _severity, what, attack, words, rule in _COMPILED:
+        if what in _ACTS and any(word in plain for word in words):
+            said = only_said(line) if said is None else said
+            if any(not any(begin <= hit.start() < end for begin, end in said) for hit in islice(rule.finditer(line), 20)):
+                found.append((what, attack))
+    return found
+
+
+def besides(line: str, what: str, attack: str) -> tuple[str, list[tuple[str, str]]]:
+    """What a line does besides ``what``: in words (", also switches off
+    recovery") for the same technique, by rule and technique for others."""
+    others = [act for act in acts_in(line) if act[0] != what] if what in _ACTS else []
+    alike = [DOES[name] for name, technique in others if technique == attack]
+    return f", also {' and '.join(alike)}" if alike else "", [act for act in others if act[1] != attack]
 
 
 _RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{8,}")
@@ -341,13 +373,15 @@ def command_findings(commands: list[CommandLine]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str, str, str, str], list[CommandLine]] = {}
     for command in commands:
         groups.setdefault((command.severity, command.what, command.attack, command.src, command.dst), []).append(command)
+        for what, attack in besides(f"{command.text}\n{command.decoded}", command.what, command.attack)[1]:
+            groups.setdefault(("high", what, attack, command.src, command.dst), []).append(command)
     findings = []
     for (severity, what, attack, src, dst), told in groups.items():
         more = f"; +{len(told) - 1} more" if len(told) > 1 else ""
         findings.append({
             "severity": severity,
             "summary": what,
-            "details": f"{told[0].service}: {command_text(told[0])}{more}",
+            "details": f"{told[0].service}{besides(f'{told[0].text} {told[0].decoded}', what, attack)[0]}: {command_text(told[0])}{more}",
             "source": "Commands",
             "src": src,
             "dst": dst,

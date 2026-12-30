@@ -13,7 +13,8 @@ from typing import Optional
 
 from .capture_parts import capture_parts
 from .pcap_cache import capture_hashes, iter_packets, load_capture_meta, reads_whole_capture
-from .lite import MOST_NESTED, TOO_DEEP, LitePacket
+from .link_types import TAKEN_KEY
+from .lite import MOST_NESTED, TOO_DEEP, LitePacket, frame_bytes
 from .rawcap import largest_record
 from .utils import (
     WRONG_CHECKSUM,
@@ -101,7 +102,9 @@ class Ending:
         self.nested = 0
 
     def add(self, length: int, pkt: object) -> None:
-        """The next packet, with so many bytes in the file."""
+        """The next packet, with so many bytes in the file unless it had another form there."""
+        taken = pkt.taken if type(pkt) is LitePacket else (getattr(pkt, "__dict__", None) or {}).get(TAKEN_KEY)
+        length = length if taken is None else taken.stored
         self.nested += type(pkt) is LitePacket and pkt.headers() is TOO_DEEP
         if self.packets:
             self._place += _RECORD + self._last
@@ -214,7 +217,7 @@ def analyze_pcapmeta(path: Path, show_status: bool = True) -> PcapMetaSummary:
     try:
         for pkt in iter_packets(path, show_status=show_status, lite=True):
             packets += 1
-            length, on_wire = len(getattr(pkt, "original", b"") or b""), packet_wirelen(pkt)
+            length, on_wire = len(frame_bytes(pkt)[0]), packet_wirelen(pkt)
             ending.add(length, pkt)
             wire += on_wire
             held += length

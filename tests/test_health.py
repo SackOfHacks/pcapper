@@ -464,3 +464,22 @@ def test_a_quiet_capture_changes_nothing(tmp_path) -> None:
     assert (merged.slices, merged.duration_seconds, merged.outcomes) == (alone.slices, alone.duration_seconds, alone.outcomes)
     twice = merge_health_summaries([alone, alone])
     assert twice.slices == [] and twice.connections == 2  # the course over time is each capture's own
+
+
+def test_fragments_are_no_holes_in_the_capture(tmp_path) -> None:
+    link = _Link()
+    for number in range(30):
+        link.add(1.0 + number / 10, "s", b"x" * 1000)
+        link.add(1.05 + number / 10, "c")
+    cut = []
+    for packet in link.packets:
+        inside = bytes(packet[IP].payload)
+        for at in range(0, len(inside), 256):
+            piece = Ether(src=packet[Ether].src, dst=packet[Ether].dst) / IP(
+                src=packet[IP].src, dst=packet[IP].dst, ttl=packet[IP].ttl, id=packet[IP].id, proto=6, frag=at // 8,
+                flags="MF" if at + 256 < len(inside) else 0) / Raw(inside[at:at + 256])
+            piece.time = float(packet.time) + at / 1e6
+            cut.append(piece)
+    plain, pieces = _health(tmp_path, link.packets), _health(tmp_path, cut, name="pieces.pcap")
+    assert [(way.sender, way.segments, way.missing_count) for way in pieces.ways] == [(way.sender, way.segments, way.missing_count) for way in plain.ways]
+    assert not pieces.detections and pieces.total_packets == len(cut) == pieces.ip_packets

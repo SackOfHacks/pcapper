@@ -15,7 +15,8 @@ from typing import Optional
 
 from .certificates import analyze_certificates
 from .cycles import REAL_TIME, Cycle, CycleReader, datagram_beat, frame_beat, segment_beat
-from .frame_heads import carried, head_of, ip_ends
+from .frame_heads import carried, ip_ends, read_head
+from .lite import LitePacket, frame_bytes, is_piece
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
 from .services import port_name
@@ -25,11 +26,11 @@ from .utils import (
     env_int,
     format_bytes_as_mb,
     format_duration,
+    innermost,
     is_unicast_host_ip,
     memoize_analysis,
     packet_wirelen,
     plural,
-    tcp_ack_of,
     time_of,
     transport_of,
 )
@@ -290,7 +291,11 @@ class _Reader:
         self.ip_packets = self.tcp_packets = 0
 
     def packet(self, pkt: object, number: int, ts: float) -> None:
-        data, head = head_of(pkt)
+        if is_piece(pkt):  # what it is a part of comes with the packet that completes it
+            self.ip_packets += 1
+            return
+        data, linktype = frame_bytes(pkt, whole=True)
+        head = read_head(data, linktype)
         if not head.version:
             if head.ethertype in _CONTROL_FRAMES:
                 beat = frame_beat(head.ethertype, data)
@@ -325,27 +330,38 @@ class _Reader:
         if proto == 17 and start + 8 <= len(data):
             sport, dport = struct.unpack_from(">HH", data, start)
             if dport in _UDP_TUNNELS:
-                self._inside(pkt, number, ts, data[at + (8 if version == 4 else 7)])
+                self._inside(pkt, number, ts)
                 return
             body = data[start + 8:end]
             if sport in _ASKED or dport in _ASKED:
                 self.questions.datagram(*ends, sport, dport, body, ts)
             self._beat(datagram_beat(*ends, sport, dport, body), ts)
         elif proto in _TUNNELS:
-            self._inside(pkt, number, ts, data[at + (8 if version == 4 else 7)])
+            self._inside(pkt, number, ts)
 
     def _beat(self, beat: object, ts: float) -> None:
         if beat is not None:
             self.cycles.beat(beat, ts)  # type: ignore[arg-type]
 
-    def _inside(self, pkt: object, number: int, ts: float, ttl: int) -> None:
-        """A TCP segment in a tunnel. Its window isn't read."""
+    def _inside(self, pkt: object, number: int, ts: float) -> None:
+        """What a tunnel carries."""
         found = transport_of(pkt)
-        if found is None or not found[0]:
+        if found is None:
             return
-        _tcp, src, dst, sport, dport, seq, flags, payload, lost = found
+        ether, net, header = innermost(pkt.materialize() if type(pkt) is LitePacket else pkt)
+        ttl = int(getattr(net, "ttl", 0) or getattr(net, "hlim", 0) or 0)
+        mac = bytes.fromhex(str(ether.src).replace(":", "")) if ether is not None else b""
+        tcp, src, dst, sport, dport, seq, flags, payload, lost = found
+        self.questions.heard.add(dst)
+        if not tcp:
+            if sport in _ASKED or dport in _ASKED:
+                self.questions.datagram(src, dst, sport, dport, payload, ts)
+            self._beat(datagram_beat(src, dst, sport, dport, payload), ts)
+            return
         self.tcp_packets += 1
-        self.tcp.segment(number, ts, src, dst, sport, dport, seq, tcp_ack_of(pkt) or 0, flags, -1, len(payload) + lost, payload, 0, ttl, b"")
+        self.tcp.segment(number, ts, src, dst, sport, dport, seq, int(header.ack or 0), flags, int(header.window), len(payload) + lost, payload, 0, ttl, mac)
+        if payload:
+            self._beat(segment_beat(src, dst, sport, dport, payload), ts)
 
 
 def _portion(part: float, whole: float) -> str:

@@ -181,6 +181,8 @@ class _Study:
         self.asked_identity: dict[str, tuple[Tally, Counter[str]]] = {}
         self.asked_other: Counter[str] = Counter()
         self.undefined: dict[Pair, tuple[Tally, Counter[str]]] = {}
+        self.confirmed_other: dict[Pair, tuple[Tally, list[str]]] = {}
+        self.oversized: dict[Pair, tuple[Tally, list[str]]] = {}
 
     def row(self, rows: dict, key: Any, new: Callable[[], Any], what: str, ts: Optional[float] = None) -> Any:
         row = rows.get(key)
@@ -215,6 +217,16 @@ class _Study:
         if x.answer_origin is not None and ts is not None and x.answer_origin[1] is not None:
             self.delays[x.server][max(0, round((x.answer_origin[1] - ts) * 1e6))] += 1
         self._places(x, pair, name, refusal, span)
+        if x.confirms_other:
+            tally, shown = self.confirmed_other.setdefault(pair, (Tally(), []))
+            tally.add(x.origin, refusal)
+            if len(shown) < 2:
+                shown.append(f"asked for {_told(x, x.data)}, answered {_told(x, x.answer or b'')}")
+        if x.oversized:
+            tally, shown = self.oversized.setdefault(pair, (Tally(), []))
+            tally.add(x.origin, refusal)
+            if len(shown) < 2:
+                shown.append(f"{name} with {len(x.data):,} bytes")
         if writes:
             self._write(x, pair, name, refusal, span)
         elif span is not None:
@@ -233,7 +245,7 @@ class _Study:
         it all the same: it repeats the place, and a single value; a refusal
         says what was asked for, if not where."""
         x = wire.Exchange(ends, message)
-        x.answer, x.error = message.data, (message.data[0] if message.data else 0) if message.refused else None
+        x.answer, x.error = message.data, message.error
         if message.refused:
             x.data = b""
         pair, name = (x.client, x.server), wire.function_name(x.function, x.data)
@@ -276,7 +288,7 @@ class _Study:
         unit = self.units[pair].setdefault(x.unit, [0, 0, x.origin])
         unit[refusal is None or x.error in (10, 11)] += 1
 
-    def _write(self, x: wire.Exchange, pair: Pair, name: str, refusal: Optional[str], span: Optional[wire.Span], unknown: str = "-") -> None:
+    def _write(self, x: wire.Exchange, pair: Pair, name: str, refusal: Optional[str], span: Optional[wire.Span], unknown: str = "message cut short") -> None:
         ts, value = x.origin[1], wire.written_text(x.function, x.data)
         place = str(span) if span is not None else "file records" if x.function == 21 else unknown
         row = self.row(self.writes, (*pair, x.unit, name), lambda: ModbusWrites(*pair, x.unit, name), "writes", ts)
@@ -398,6 +410,12 @@ _MEANS = {
 }
 
 
+def _told(x: wire.Exchange, data: bytes) -> str:
+    """The place of a write with its value, or how many it says there are."""
+    span, value = wire.span_of(x.function, data), wire.written_text(x.function, data) if x.function in (5, 6, 22) else ""
+    return f"{span}: {value}".removesuffix(": ").removeprefix("holding ") if span is not None else "less"
+
+
 def _places_text(places: Counter[tuple[int, str]]) -> str:
     """The most frequent first: "register 5: 10, coil 3: on +2, unit 1", for
     several units "unit 1 register 5: 10, unit 2 register 5: 10"."""
@@ -460,6 +478,11 @@ def _discovery(study: _Study, acts: Acts) -> None:
     for pair, (tally, names) in study.undefined.items():
         if pair not in probed:
             acts.note(*pair, tally, "LOW", "Undefined Modbus functions", some([name for name, _n in names.most_common()]))
+    for pair, (tally, shown) in study.confirmed_other.items():
+        acts.note(*pair, tally, "LOW", "Modbus answers confirm another write",
+                  f"{'; '.join(shown)}: an answer repeats what was written, unless the device or somebody between changed it")
+    for pair, (tally, shown) in study.oversized.items():
+        acts.note(*pair, tally, "LOW", "Oversized Modbus requests", f"{'; '.join(shown)}, where the protocol has room for 252")
     for pair, tally in study.refused_reads.items():
         if pair not in probed:
             acts.note(*pair, tally, "LOW", "Modbus requests refused", "")
@@ -469,21 +492,26 @@ def _discovery(study: _Study, acts: Acts) -> None:
 class _Connection:
     """The packets of one connection to a Modbus port."""
 
-    __slots__ = ("packets", "bytes", "first", "last", "messages", "heard", "gap", "opened")
+    __slots__ = ("packets", "bytes", "first", "last", "messages", "heard", "gap", "opened", "said", "is_tcp")
 
-    def __init__(self) -> None:
+    def __init__(self, is_tcp: bool) -> None:
+        self.is_tcp = is_tcp  # any datagram may have come from this port
         self.packets = self.bytes = self.messages = 0
         self.first: Optional[float] = None
         self.last: Optional[float] = None
         self.heard = [False, False]  # whether packets of the device, of the client were captured
         self.gap = False
         self.opened = False  # its first packet was
+        self.said = [1, 1]  # of datagrams: the position of the next byte of the device, of the client
+
+
+_DATAGRAMS = frozenset({MODBUS_TCP_PORT})
 
 
 def _wanted(ports: frozenset[int]) -> Callable[[LitePacket], bool]:
     def keep(record: LitePacket) -> bool:
         l4 = record.lite_ports()
-        return l4 is UNSUPPORTED or l4 is not None and l4[0] and on_server_port(l4[1], l4[2], ports)
+        return l4 is UNSUPPORTED or l4 is not None and on_server_port(l4[1], l4[2], ports if l4[0] else _DATAGRAMS)
 
     return keep
 
@@ -520,10 +548,10 @@ def analyze_modbus(
             analysis.total_packets += 1
             analysis.total_bytes += size
             flow = transport_of(pkt)
-            if flow is None or not flow[0]:
+            if flow is None:
                 continue
-            _tcp, src, dst, sport, dport, seq, flags, payload, lost = flow
-            if not on_server_port(sport, dport, ports):
+            is_tcp, src, dst, sport, dport, seq, flags, payload, lost = flow
+            if not on_server_port(sport, dport, ports if is_tcp else _DATAGRAMS):
                 continue
             ends = (src, sport, dst, dport)
             back = (dst, dport, src, sport)
@@ -531,7 +559,7 @@ def analyze_modbus(
             client = ends if asks else back
             connection = connections.get(client)
             if connection is None:
-                connection = connections[client] = _Connection()
+                connection = connections[client] = _Connection(bool(is_tcp))
             connection.heard[asks] = True
             if flags & 0x02:
                 connection.opened |= asks
@@ -542,6 +570,8 @@ def analyze_modbus(
                 continue
             origin = (frame_number(pkt, stats.position(position)), time_of(pkt))
             _count(connection, size, origin[1])
+            if not is_tcp:  # some gateways take the same messages in datagrams
+                seq, connection.said[asks] = connection.said[asks], connection.said[asks] + len(payload) + lost
             told(reader.feed(client, asks, seq, payload, lost, origin))
         told(reader.rest())
     except Exception as exc:  # noqa: BLE001 - what was read so far is still true
@@ -628,15 +658,15 @@ def _finish(analysis: ModbusAnalysis, study: _Study, reader: wire.ModbusReader,
     _discovery(study, acts)
     analysis.actions, analysis.targets = acts.in_order(), study.targets
     analysis.anomalies = acts.anomalies + _gaps(analysis.talks, whole, heard, unasked) + _on_the_port(analysis) + foreign_anomalies(
-        "Modbus", [(Talk(*ends), strange, connections[ends].messages > 0) for ends, strange in foreign.items()])
+        "Modbus", [(Talk(*ends), strange, connections[ends].messages > 0) for ends, strange in foreign.items()
+                   if connections[ends].messages or connections[ends].is_tcp])
     if study.full:
         analysis.errors.append(f"Too many to keep all: {', '.join(sorted(study.full))} (PCAPPER_MAX_MODBUS_ROWS)")
 
 
 def _answer_text(message: wire.Message) -> str:
     name = wire.function_name(message.function, b"" if message.refused else message.data)
-    error = message.data[0] if message.refused and message.data else 0
-    return f"{name} refused ({wire.EXCEPTIONS.get(error, f'exception {error}')})" if message.refused else name
+    return f"{name} refused ({wire.EXCEPTIONS.get(message.error, f'exception {message.error}')})" if message.refused else name
 
 
 def _gaps(talks: list[ModbusTalk], whole: dict[Pair, bool], heard: dict[Pair, bool], unasked: dict[Pair, Counter[str]]) -> list[IndustrialAnomaly]:

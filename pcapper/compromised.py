@@ -205,12 +205,16 @@ def _signs(rows: Iterable[dict[str, object]]) -> dict[str, list[Sign]]:
     """The findings by the hosts that they say something about."""
     names = {**tactics("ics"), **tactics("enterprise")}
     found: dict[str, list[Sign]] = defaultdict(list)
+    rows = list(rows)
+    errands = {(row["proxy"], row["summary"]) for row in rows if row.get("proxy")}
     for row in rows:
         rank, tag = severity_rank(row.get("severity")), str(row.get("attack") or "")
         known = technique(tag.split()[0].strip(";,")) if tag else None
         if known is None or known.id in OPENINGS or rank < _MEDIUM or row["summary"] in DOER_UNKNOWN:
             continue
-        senders, receivers = _ends(row, "src", "top_sources"), _ends(row, "dst", "top_destinations")
+        # A proxy passes on what others ask it for: that speaks neither against it nor for it, also where its own side of it is seen.
+        senders, receivers = ([host for host in hosts if host != row.get("proxy") and (host, row["summary"]) not in errands] for hosts in (
+            _ends(row, "src", "top_sources"), _ends(row, "dst", "top_destinations")))
         tactic, source = known.tactic_ids[0], str(row.get("source", ""))
         in_plant = known.framework == "ics" or source in _ot_reports()
         refused = str(row["summary"]).endswith("refused")

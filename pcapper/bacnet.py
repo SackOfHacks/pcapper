@@ -1,5 +1,6 @@
-"""BACnet/IP, the protocol of building automation: what controllers are asked,
-told and commanded to do, and what they say to it."""
+"""BACnet, the protocol of building automation, over IP, right on Ethernet and
+on the serial bus MS/TP: what controllers are asked, told and commanded to do,
+and what they say to it."""
 
 from __future__ import annotations
 
@@ -10,9 +11,10 @@ from typing import Any, Iterable, NamedTuple, Optional
 from . import bacnet_wire as wire
 from .bacnet_names import LINK_FUNCTIONS, vendor_name
 from .bacnet_wire import Item, Message, find, nodes, number
-from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
+from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, _Matched, analyze_protocols_together, port_protocol_spec
 from .ot_acts import SENT, Act, Exchanges, Identities, Password, Talk, Tally
 from .tcp_order import Piece
+from .tunnels import innermost_frame
 from .utils import format_duration, is_public_ip, memoize_analysis, plural, some, whole_number
 
 BACNET_PORT = wire.PORT
@@ -406,7 +408,21 @@ def _command(name: str, said: list[wire.Node]) -> tuple[Optional[Act], str, str]
     return None, "", ""
 
 
+def _off_ip(pkt: object) -> Optional[_Matched]:
+    """BACnet right on Ethernet or on the serial bus: the message is the one
+    that a datagram has behind its link layer."""
+    found = wire.unit_without_ip(*innermost_frame(pkt))
+    if found is None:
+        return None
+    src, dst, unit = found
+    return _Matched(src=src, dst=dst, sport=0, dport=0, payload=unit, is_request=False, is_response=False, session_key=f"{src} -> {dst}")
+
+
 @memoize_analysis
 def analyze_bacnet(path: Path, show_status: bool = True) -> IndustrialAnalysis:
-    return analyze_port_protocol(
-        port_key="bacnet", path=path, protocol_name=PROTOCOL_NAME, udp_ports={BACNET_PORT}, reader=_Reader(), show_status=show_status)
+    spec = port_protocol_spec(path, PROTOCOL_NAME, udp_ports={BACNET_PORT}, reader=_Reader(), port_key="bacnet")
+    if "unavailable" not in spec:
+        by_port, may_be = spec["classify"], spec["prefilter"]
+        spec["classify"] = lambda pkt: by_port(pkt) or _off_ip(pkt)
+        spec["prefilter"] = lambda record: may_be(record) or wire.unit_without_ip(*innermost_frame(record)) is not None
+    return analyze_protocols_together(path, [spec], show_status=show_status)[0]

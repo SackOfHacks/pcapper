@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from .dns import analyze_dns_traffic
 from .pcap_cache import PcapMeta
 from .port_overrides import HOME_PORTS, overrides
 from .services import analyze_services, port_name
@@ -39,6 +40,17 @@ def confirmed_tcp_endpoints(
         if conv.reverse:  # the viewer (or a repeater) listens
             found[conv.client_ip, conv.client_port] = "VNC"
     return found
+
+
+def name_servers_elsewhere(
+    path: Path,
+    *,
+    packets: list[object] | None = None,
+    meta: PcapMeta | None = None,
+) -> frozenset[tuple[str, int]]:
+    """(address, port) of the name servers whose messages prove them on a port
+    that isn't for DNS."""
+    return frozenset(call_with_packet_view(analyze_dns_traffic, path, packets=packets, meta=meta, show_status=False).elsewhere)
 
 
 def protocols_within_rpc(

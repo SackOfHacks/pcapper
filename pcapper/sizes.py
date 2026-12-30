@@ -148,7 +148,7 @@ def _kind(pkt: object, data: bytes, head: Head, opened: set[tuple[str, int]]) ->
         if number in (6, 17) and 0 <= at <= len(data) - 4:
             ports = data[at] << 8 | data[at + 1], data[at + 2] << 8 | data[at + 3]
             return (*service_of(number == 6, *ends, *ports, opened), _way(*ends))
-        return ip_protocol_name(number), "", _way(*ends)
+        return ip_protocol_name(number) + (" fragments" if at < 0 else ""), "", _way(*ends)
     if head.wifi >= 0:
         kind = head.wifi >> 2
         return f"Wi-Fi {_WIFI_KINDS.get(kind, 'management') if not kind & 3 else 'data' if kind & 3 == 2 else 'control'}", "", NO_IP

@@ -1,7 +1,8 @@
 """Where the IP header of a frame starts and which priority the link below gives
 it, read from the frame's bytes: for reports on what a network does to every
 packet (:mod:`pcapper.health`, :mod:`pcapper.qos`, :mod:`pcapper.sizes`), Wi-Fi
-frames and rarer link types included. A tunnel's outer header is the one read."""
+frames and rarer link types included. A tunnel's outer header is the one read,
+unless a report on hosts asks for the one inside."""
 
 from __future__ import annotations
 
@@ -9,7 +10,8 @@ from functools import lru_cache
 from socket import AF_INET, AF_INET6, inet_ntop
 from typing import NamedTuple
 
-from .lite import WLAN_LINKTYPES, frame_bytes
+from .lite import MOST_NESTED, WLAN_LINKTYPES, frame_bytes
+from .tunnels import ip_headers, may_be_tunnel
 from .wlan import _frame_start
 
 _VLAN = frozenset({0x8100, 0x88A8, 0x9100, 0x9200, 0x9300})
@@ -17,6 +19,7 @@ _RAW_IP = frozenset({12, 14, 101, 228, 229})
 _LOOPBACK = frozenset({0, 108})
 _IP = {0x0800: 4, 0x86DD: 6}
 _PPP = {0x0021: 0x0800, 0x0057: 0x86DD}
+_ETHERTYPES, _LABELS = {4: 0x0800, 6: 0x86DD}, frozenset({0x8847, 0x8848})  # the latter are MPLS
 
 
 class Head(NamedTuple):
@@ -53,6 +56,12 @@ def _ethernet(data: bytes, at: int, sender: int, receiver: int) -> Head:
             continue
         if kind == 0x8864 and at + 8 <= len(data):  # PPPoE
             kind, at = _PPP.get((data[at + 6] << 8) | data[at + 7], kind), at + 8
+        elif kind in _LABELS:
+            for _label in range(MOST_NESTED):
+                at += 4
+                if at >= len(data) or data[at - 2] & 1:  # the last one: the version tells what follows
+                    break
+            kind = _ETHERTYPES.get(data[at] >> 4, kind) if at < len(data) and data[at - 2] & 1 else kind
         return _ip(data, at, kind, vlan, sender=sender, receiver=receiver)
     return _NONE
 
@@ -102,10 +111,19 @@ def read_head(data: bytes, linktype: int) -> Head:
     return _NONE
 
 
-def head_of(pkt: object) -> tuple[bytes, Head]:
-    """(the frame's bytes, its head) of a lite or a scapy packet."""
+def head_of(pkt: object, inside: bool = False) -> tuple[bytes, Head]:
+    """(the frame's bytes, its head) of a lite or a scapy packet; ``inside`` a
+    tunnel that of the packet which it carries."""
     data, linktype = frame_bytes(pkt)
-    return data, read_head(data, linktype)
+    head = read_head(data, linktype)
+    if inside and head.version and may_be_tunnel(data, head.version, head.at):
+        found = None
+        for header in ip_headers(data, linktype):
+            found = header if header.version else found
+        if found is not None and found.at != head.at:
+            head = head._replace(version=found.version, at=found.at, ethertype=_ETHERTYPES[found.version],
+                                 sender=found.frame + 6 if found.frame >= 0 else -1, receiver=found.frame)
+    return data, head
 
 
 def mac_ends(data: bytes, head: Head) -> tuple[str, str]:

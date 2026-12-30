@@ -83,6 +83,13 @@ def save(folder: Path, *conversations: list, name: str = "talk.pcap") -> Path:
     return path
 
 
+def recorded(path: Path, linktype: int, *records: bytes, wirelen: int = 0) -> Path:
+    """Records as they are, a second apart, in a capture of that link type."""
+    body = b"".join(struct.pack("<IIII", int(T0) + number, 0, len(data), wirelen or len(data)) + data for number, data in enumerate(records))
+    path.write_bytes(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 262_144, linktype) + body)
+    return path
+
+
 def dnp3(user: bytes, *, to: int = 4, by: int = 1, control: int = 0xC4) -> bytes:
     """A DNP3 link frame around a transport segment; ``control`` 0x44 is that
     of an outstation."""
@@ -892,9 +899,9 @@ def bsap(said: bytes, *, number: int = 1, answer: bool = False, task: int = 0xA0
 
 def bsap_line(said: bytes) -> bytes:
     """A frame of a BSAP serial line."""
-    from pcapper.bsap import _checksum
+    from pcapper.bsap import ccitt_checksum
 
-    return b"\x10\2" + said.replace(b"\x10", b"\x10\x10") + b"\x10\3" + _checksum(said + b"\3").to_bytes(2, "little")
+    return b"\x10\2" + said.replace(b"\x10", b"\x10\x10") + b"\x10\3" + ccitt_checksum(said + b"\3").to_bytes(2, "little")
 
 
 def epl(kind: int, to: int, by: int, data: bytes = b"") -> bytes:

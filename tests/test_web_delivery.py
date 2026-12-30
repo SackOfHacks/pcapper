@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 import quic_talk
 from dns_talk import Talk
-from ot_talk import CLIENT, save, tcp, udp
+from ot_talk import CLIENT, DEVICE, save, tcp, udp
 
+from pcapper.compromised import analyze_compromised
 from pcapper.file_types import disguise, program_flaw, what_runs
 from pcapper.files import analyze_files
 from pcapper.http import _identity_in, analyze_http
@@ -206,3 +207,47 @@ def test_a_program_fetched_in_ranges_keeps_who_fetched_it(tmp_path: Path) -> Non
                    + part)]
     item, = analyze_files(save(tmp_path, tcp(80, said_, device=SERVER)), show_status=False).artifacts
     assert (item.size_bytes, item.fetched_by, item.flaw) == (len(body), "Windows as from a share", "")
+
+
+# ---- through a company's proxy, whose address is one of the network
+
+PROXY = "10.0.0.250"
+
+
+def _by_proxy(path: str, body: bytes, *, host: str = "www.example.com", agent: str = "") -> list:
+    return web(f"http://{host}{path}", body, host=host, agent=agent, server=PROXY)
+
+
+@pytest.mark.parametrize("host, body, name, expected", [
+    ("www.example.com", program(), "setup.exe", ("high", "Executable received from a public host")),
+    ("www.example.com", program(), "report.pdf", ("critical", "Executable disguised as another file type")),
+    ("a.pages.dev", BATCH, "run.bat", ("high", "Script or macro received from a public host")),
+    ("files.corp", program(), "setup.exe", ("warning", "Executable moved between internal hosts")),
+    ("10.0.0.7", program(), "report.pdf", ("high", "Executable disguised as another file type")),
+])
+def test_a_proxy_stands_for_the_site_that_it_was_asked_for(tmp_path, host: str, body: bytes, name: str, expected: tuple[str, str]) -> None:
+    assert said(save(tmp_path, _by_proxy(f"/{name}", body, host=host))) == [expected]
+
+
+def test_an_opened_share_behind_a_proxy(tmp_path) -> None:
+    path = save(tmp_path, _by_proxy("/made-up.dll", program(), agent=WEBDAV))
+    assert said(path) == [("high", "Program opened from a WebDAV share")]
+    assert ("warning", "Share on a public web server opened") in said(path, analyze_http)
+
+
+def test_a_service_for_anybody_is_outside_whatever_address_answers(tmp_path) -> None:
+    path = save(tmp_path, web("/run.bat", BATCH, host=TUNNEL, server=DEVICE))
+    assert said(path) == [("high", "Script or macro received from a public host")]
+    assert ("warning", TUNNEL_REACHED) in said(path, analyze_http)
+
+
+def test_malware_that_calls_a_host_of_this_network(tmp_path) -> None:
+    path = save(tmp_path, web("/dns/request?ui=x", b"ok", host="relay.corp", agent="DNSObserver", server=DEVICE))
+    assert ("critical", "RedFlick malware asks for orders") in said(path, analyze_http)
+
+
+def test_a_proxy_is_not_blamed_for_what_it_passes_on(tmp_path) -> None:
+    path = save(tmp_path, _by_proxy("/report.pdf", program()), web(f"http://{TUNNEL}/run.bat", BATCH, host=TUNNEL, server=PROXY, sport=40_001))
+    verdict = analyze_compromised(path, show_status=False)
+    assert [host.ip for host in verdict.compromised_hosts] == [CLIENT]
+    assert not [host for host in verdict.single_signs if host.ip == PROXY]

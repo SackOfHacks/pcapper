@@ -123,7 +123,7 @@ def _relayed(logons: List[Logon]) -> Iterable[Dict[str, object]]:
     for legs in by_challenge.values():
         for inward in legs:
             onward = next((leg for leg in legs if leg is not inward and leg.client == inward.server and leg.server != inward.client), None)
-            if onward is None:
+            if onward is None or inward.by_proxy and inward.carrier == onward.carrier == "HTTP":  # the client asked for that
                 continue
             told.add((onward.client, onward.server))
             named = inward if inward.proof else onward

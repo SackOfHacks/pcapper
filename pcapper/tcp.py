@@ -17,6 +17,7 @@ from .utils import (
     env_int,
     extract_packet_endpoints,
     format_duration,
+    innermost,
     ip_object,
     is_private_ip,
     is_public_ip,
@@ -92,11 +93,12 @@ MAX_TCP_FLOWS = env_int("PCAPPER_MAX_TCP_FLOWS", 50000, minimum=1)
 _FLOOD_TRIES, _FLOOD_RATE = 200, 100
 # A service retried in vain: SYNs of one client, and the share left unanswered.
 _RETRIED_SYNS = 50
+_TWICE = 0.05  # seconds
 
 
-def _tcp_fields(pkt: object, tcp_layer: object) -> tuple[int, int, int, int]:
+def _tcp_fields(net: object, tcp_layer: object) -> tuple[int, int, int, int]:
     """``(sport, dport, flags, payload_len)`` of a dissected packet's TCP
-    layer, ``flags`` as an int."""
+    layer and the IP layer that carries it, ``flags`` as an int."""
     sport = int(getattr(tcp_layer, "sport", 0))
     dport = int(getattr(tcp_layer, "dport", 0))
     flags = getattr(tcp_layer, "flags", 0)
@@ -109,7 +111,7 @@ def _tcp_fields(pkt: object, tcp_layer: object) -> tuple[int, int, int, int]:
     # checks silently never fire. IP header math is immune to padding.
     payload_len = 0
     try:
-        ip4 = pkt.getlayer(IP) if IP is not None else None
+        ip4 = net if type(net) is IP else None
         if ip4 is not None and getattr(ip4, "ihl", None):
             payload_len = max(
                 0,
@@ -118,7 +120,7 @@ def _tcp_fields(pkt: object, tcp_layer: object) -> tuple[int, int, int, int]:
                 - int(getattr(tcp_layer, "dataofs", 5)) * 4,
             )
         else:
-            ip6 = pkt.getlayer(IPv6) if IPv6 is not None else None
+            ip6 = net if type(net) is IPv6 else None
             if ip6 is not None and getattr(ip6, "plen", None) is not None:
                 extension_header_bytes = 0
                 layer = getattr(tcp_layer, "underlayer", None)
@@ -160,7 +162,7 @@ def _lite_tcp_fields(
 
     Only that TCP header and the IP header before it are read -- the payload
     length comes from the IP header, as there -- and they are what
-    ``getlayer(TCP)``/``getlayer(IP)`` return whatever scapy builds from the
+    :func:`.utils.innermost` returns whatever scapy builds from the
     payload, so a payload it dissects further (SMB, LDAP, TLS ...) needs no
     dissection either.
     """
@@ -204,7 +206,24 @@ def _span(tries: Iterable[Exchange]) -> tuple[Optional[float], float]:
     return (min(firsts), max(lasts) - min(firsts)) if firsts and lasts else (None, 0.0)
 
 
-def _floods(tried: dict[tuple[str, int], list[Exchange]]) -> list[dict[str, object]]:
+class _Unlisted:
+    """SYNs to one service beyond the most connections that are listed."""
+
+    __slots__ = ("count", "last", "sources")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.last: Optional[float] = None
+        self.sources: Counter[str] = Counter()
+
+    def add(self, src: str, ts: Optional[float]) -> None:
+        self.count += 1
+        self.last = ts if ts is not None else self.last
+        if src in self.sources or len(self.sources) < MAX_TCP_FLOWS:
+            self.sources[src] += 1
+
+
+def _floods(tried: dict[tuple[str, int], list[Exchange]], unlisted: dict[tuple[str, int], _Unlisted]) -> list[dict[str, object]]:
     """Services that get connections faster than any client opens them, none finished."""
     out: list[dict[str, object]] = []
     for (server, port), tries in tried.items():
@@ -212,16 +231,22 @@ def _floods(tried: dict[tuple[str, int], list[Exchange]]) -> list[dict[str, obje
         if len(open_only) < max(_FLOOD_TRIES, 0.8 * len(tries)):
             continue
         start, seconds = _span(open_only)
-        rate = len(open_only) / max(seconds, 1.0)
+        sources = Counter(t.client for t in open_only)
+        total, answered = len(open_only), f"{sum(1 for t in open_only if t.syn_ack):,} answered"
+        more = unlisted.get((server, port))
+        if more is not None:
+            answered += f" of the first {total:,}"
+            # So many that their ports come round: each SYN is a new one.
+            total, seconds = sum(t.syn for t in open_only) + more.count, max(seconds, (more.last or 0.0) - (start or 0.0))
+            sources.update(more.sources)
+        rate = total / max(seconds, 1.0)
         if rate < _FLOOD_RATE:
             continue
-        sources = Counter(t.client for t in open_only)
-        answered = sum(1 for t in open_only if t.syn_ack)
         out.append({
             "severity": "high", "summary": "SYN flood", "dst": server, "ts": start, "attack": "T1499.001",
             "src": next(iter(sources)) if len(sources) == 1 else "", "top_sources": sources.most_common(5) if len(sources) > 1 else [],
-            "details": f"port {port} got {len(open_only):,} connections never finished in {format_duration(seconds)} ({rate:,.0f} a second) from "
-                       f"{plural(len(sources), 'address', 'addresses')}, {answered:,} answered",
+            "details": f"port {port} got {total:,} connections never finished in {format_duration(seconds)} ({rate:,.0f} a second) from "
+                       f"{plural(len(sources), 'address', 'addresses')}, {answered}",
         })
     return out
 
@@ -278,7 +303,9 @@ def analyze_tcp(
     land: dict[tuple[str, int], list] = {}  # packets, first seen
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
+    last_syn: dict[tuple, float] = {}
     skipped_packets = skipped_flows = 0
+    unlisted: dict[tuple[str, int], _Unlisted] = {}  # by service
     first_skip_error: str | None = None
 
     # From disk, lite records: a plain TCP segment's header fields are read
@@ -296,13 +323,13 @@ def analyze_tcp(
             # transport layer, and None means none at all.
             l4 = pkt.lite_ports()
             if l4 is None or (l4 is not UNSUPPORTED and not l4[0]):
-                continue  # no TCP layer anywhere: getlayer(TCP) is None
+                continue  # no TCP layer anywhere
             fields = _lite_tcp_fields(pkt, l4)
             if fields is None:
                 pkt = pkt.materialize()
         if fields is None:
-            tcp_layer = pkt.getlayer(TCP)
-            if tcp_layer is None:
+            _ether, net, tcp_layer = innermost(pkt)
+            if type(tcp_layer) is not TCP:
                 continue
         try:
             ts = time_of(pkt)
@@ -314,13 +341,20 @@ def analyze_tcp(
             if ts is not None:
                 first_seen = ts if first_seen is None or ts < first_seen else first_seen
                 last_seen = ts if last_seen is None or ts > last_seen else last_seen
-            sport, dport, flags, payload_len = fields if fields is not None else _tcp_fields(pkt, tcp_layer)
+            sport, dport, flags, payload_len = fields if fields is not None else _tcp_fields(net, tcp_layer)
 
             key = (src, sport, dst, dport)
             if key not in ways and len(ways) >= MAX_TCP_FLOWS:
                 skipped_flows += 1
+                if flags & 0x12 == 0x02 and ((dst, dport) in unlisted or len(unlisted) < MAX_TCP_FLOWS):
+                    unlisted.setdefault((dst, dport), _Unlisted()).add(src, ts)
                 continue
-            _add_way(ways, key, flags, pkt_len, ts)
+            tried_at = last_syn.get(key) if flags & 0x12 == 0x02 else None
+            # A mirrored port shows every packet twice: no program tries again that soon.
+            twice = tried_at is not None and ts is not None and 0 <= ts - tried_at < _TWICE
+            _add_way(ways, key, flags & ~0x02 if twice else flags, pkt_len, ts)
+            if flags & 0x12 == 0x02 and ts is not None:
+                last_syn[key] = ts
             if flags & 0x12 == 0x02:
                 syn_counts[src] += 1
                 if src == dst and sport == dport and src_ip:
@@ -371,7 +405,7 @@ def analyze_tcp(
         if exchange.syn:
             tried[(exchange.server, exchange.server_port)].append(exchange)
 
-    detections = scans + _floods(tried) + _retried(tried, scanners)
+    detections = scans + _floods(tried, unlisted) + _retried(tried, scanners)
     for (host, port), (count, ts) in land.items():
         address = ip_object(host)
         if address is not None and not address.is_loopback:

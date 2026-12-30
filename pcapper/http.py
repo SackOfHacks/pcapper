@@ -26,7 +26,7 @@ from .file_types import disguise
 from .files import _safe_decompress
 from .lookups import api_request, read_json, vt_attributes
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .vendor_hosts import is_vendor_domain, registered_domain, tunnel_finding, tunnel_service
+from .vendor_hosts import anybodys_site, is_vendor_domain, registered_domain, tunnel_finding, tunnel_service
 from .utils import (
     limit_note,
     counter_inc,
@@ -34,6 +34,7 @@ from .utils import (
     form_fields,
     is_outside,
     is_public_ip,
+    is_public_name,
     memoize_analysis,
     network_egress_allowed,
     packet_length,
@@ -517,6 +518,8 @@ def _finding(severity: str, summary: str, details: str, *, kind: str, src: str, 
         item["evidence"] = [str(quote) for quote in quotes[:8]]
     if attack and severity not in ("info", "low"):
         item["attack"] = attack
+    if dst and quotes and not is_public_ip(dst) and all(quote.uri[:7].lower() == "http://" or quote.method == "CONNECT" for quote in quotes):
+        item["proxy"] = dst  # it only passed on what it was asked for
     return item
 
 
@@ -1085,7 +1088,7 @@ def analyze_http(
             if answer is not None and not asked.proof and "root:x:0:0:" in _answer_text(answer):
                 asked.proof = "the answer holds the server's /etc/passwd; "
         agent = headers.get("user-agent", "")
-        public = is_public_ip(server) or uri.startswith("http://")
+        public = is_public_ip(server) or uri[:7].lower() == "http://" and is_public_name(name) or bool(anybodys_site(name))
         visitor = is_public_ip(client) and not is_public_ip(server)  # there may be many computers behind that address
         if agent:
             if agent in agents or len(agents) < MAX_HTTP_UNIQUE:
@@ -1116,8 +1119,10 @@ def analyze_http(
             alone = _IP_ALONE_RE.fullmatch(_answer_text(answer)) if answer is not None and code == 200 and len(answer.start) < 100 else None
             if asks_own_address(name) or (alone and is_public_ip(alone.group(1))):
                 browsers[client].lookups.setdefault(host or server, (quote, "accept-language" in headers))
-            if not is_vendor_domain(name):
+            if not is_vendor_domain(name) or agent in _MALWARE_AGENTS:
                 told.note(client, name if is_public_ip(name) else registered_domain(name), quote, headers, body)
+        elif agent in _MALWARE_AGENTS:  # it calls a relay or a stand-in of this network
+            told.note(client, name or server, quote, headers, body)
         for part in headers.get("cookie", "").split(";"):
             key, _, value = part.strip().partition("=")
             if _SESSION_COOKIE_RE.search(key) and _UNIQUE_RE.search(unquote(value)) and ((name, part.strip()) in cookies or len(cookies) < _MAX_COOKIES):

@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from .pcap_cache import PcapMeta
 from .tls_wire import OtherTalk, TlsSession, analyze_tls_sessions
-from .utils import env_int, ip_object, is_public_ip, memoize_analysis, plural, x509_names
+from .utils import env_int, ip_object, memoize_analysis, plural, x509_names
 
 MAX_CERTIFICATES = env_int("PCAPPER_MAX_CERTIFICATES", 10_000, minimum=1)
 
@@ -282,7 +282,7 @@ class _Shown(NamedTuple):
 
     @property
     def names_another(self) -> bool:
-        return bool(self.session.name) and not self.own.names_host(self.session.name)
+        return bool(self.session.wanted) and not self.own.names_host(self.session.wanted)
 
     @property
     def when(self) -> Optional[float]:
@@ -291,8 +291,7 @@ class _Shown(NamedTuple):
     @property
     def public(self) -> bool:
         """A server on the internet that a client should not trust blindly."""
-        return (self.session.carrier == "TCP" and is_public_ip(self.session.server)
-                and self.session.server_port not in _LENIENT_PORTS)
+        return self.session.carrier == "TCP" and self.session.public and self.session.place[1] not in _LENIENT_PORTS
 
 
 def _tool_of(shown: _Shown) -> str:
@@ -342,6 +341,8 @@ def session_finding(severity: str, title: str, details: str, group: Sequence[Uni
         out["top_destinations"] = servers.most_common(10)
     if attack:
         out["attack"] = attack
+    if getattr(first, "asked", None):
+        out["proxy"] = first.server  # which only connected them
     return out
 
 
@@ -365,12 +366,16 @@ def certificate_findings(sessions: Iterable[TlsSession]) -> Tuple[List[Dict[str,
     explains. Each is told of once, by the first rule that fits."""
     groups: Dict[tuple, List[_Shown]] = {}
     seen: Dict[tuple, bool] = {}
+    alike: Dict[object, Tuple[str, int]] = {}  # behind a proxy
     for session in sessions:
         own = _read(session.chain[0]) if session.chain else None
         if own is None:
             continue
         item = _Shown(session, own)
-        server = (session.server, session.server_port)
+        server = session.place
+        if session.asked:  # nobody sees its address: the same name or the same certificate is the same server
+            server = alike.get(server) or alike.get(session.chain[0]) or server
+            alike[session.place] = alike[session.chain[0]] = server
         tool = _tool_of(item)
         if tool:
             key: tuple = ("tool", tool, *server)
@@ -422,7 +427,7 @@ def _tell_authority(group: List[_Shown]) -> List[Dict[str, object]]:
 
 
 def _tell_tor(group: List[_Shown]) -> List[Dict[str, object]]:
-    relays = len({(shown.session.server, shown.session.server_port) for shown in group})
+    relays = len({shown.session.place for shown in group})
     text = (f"{plural(relays, 'relay')}, {plural(len(group), 'connection')}: certificates with made-up names such as "
             f"{group[0].own.holder}, issued by {group[0].own.authority}")
     return [_finding("warning", "Tor connection", text, group, "T1090.003")]
@@ -433,8 +438,10 @@ def _tell_self_signed(group: List[_Shown]) -> List[Dict[str, object]]:
     if not accepted:
         return [_finding("low", "Self-signed certificate on a public server", f"{group[0].own.holder}; {_outcome(group)}", group)]
     own, session = accepted[0].own, accepted[0].session
-    asked = (f"asked for {session.name}" if accepted[0].names_another else "no name asked for" if not session.name
-             else "asked for by its address" if ip_object(session.name) else "")
+    name = session.wanted
+    others = len({shown.session.wanted for shown in accepted if shown.names_another}) - 1
+    asked = (f"asked for {name}" + (f" and {plural(others, 'other name')}" if others > 0 else "") if accepted[0].names_another else f"asked for by its address, {session.asked[0]}" if session.asked and not name
+             else "no name asked for" if not name else "asked for by its address" if ip_object(name) else "")
     text = "; ".join(part for part in (f"issued by {own.holder} to itself", asked, _connections(accepted)) if part)
     severity = "high" if asked else "warning"
     return [_finding(severity, "Self-signed certificate accepted", text, accepted,
@@ -452,7 +459,7 @@ def _tell_refused(group: List[_Shown]) -> List[Dict[str, object]]:
 def _tell_another(group: List[_Shown]) -> List[Dict[str, object]]:
     own = group[0].own
     names = own.names[0] + (f" and {len(own.names) - 1:,} more" if len(own.names) > 1 else "") if own.names else own.holder
-    text = f"asked for {group[0].session.name}, got the one of {names}, issued by {own.authority}; {_connections(group)}"
+    text = f"asked for {group[0].session.wanted}, got the one of {names}, issued by {own.authority}; {_connections(group)}"
     return [_finding("warning", "Certificate for another name accepted", text, group)]
 
 
@@ -515,12 +522,12 @@ def _rows(sessions: Iterable[TlsSession]) -> List[CertificateInfo]:
                 for flag in _flags_of(certificate, ts) if certificate and role != "authority" else ():
                     if flag not in row.flags:
                         row.flags.append(flag)
-                if role == "server" and certificate and session.name and not certificate.names_host(session.name):
+                if role == "server" and certificate and session.wanted and not certificate.names_host(session.wanted):
                     row.flags += [flag for flag in ("other name",) if flag not in row.flags]
-                row.servers[f"{session.server}:{session.server_port}"] += 1
+                row.servers["{}:{}".format(*session.place)] += 1
                 row.clients[session.client] += 1
-                if session.name and role == "server":
-                    row.names[session.name] += 1
+                if session.wanted and role == "server":
+                    row.names[session.wanted] += 1
                 row.session_count += 1
                 row.accepted_count += session.data[True] > 0
                 if ts is not None:

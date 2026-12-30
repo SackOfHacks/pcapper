@@ -33,7 +33,8 @@ except Exception:  # pragma: no cover
 
 from .capture_parts import capture_parts, capture_size, part_group, real_path
 from .progress import build_busy_statusbar, build_statusbar
-from .lite import NUMBER_KEY, LitePacket
+from .link_types import TAKEN_KEY, Taken, turned
+from .lite import NUMBER_KEY, LitePacket, frame_bytes
 from .rawcap import LiteStream, Scapy_Exception, Sections, largest_record, raw_reading_available
 from .utils import (
     plural,
@@ -169,29 +170,25 @@ def _pcapng_metadata_steps():  # type: ignore[no-untyped-def]
                 break
             blocks += 1
             block_type = struct.unpack("<I", header[:4])[0]
-            if block_type == 0x0A0D0D0A:
-                block_len = struct.unpack("<I", header[4:8])[0]
-                if block_len < 12:
-                    block_len = struct.unpack(">I", header[4:8])[0]
+            magic = b""
+            if block_type == 0x0A0D0D0A:  # behind its length stands in which order the bytes come
+                magic = yield ("read", 4)
+                endian = {b"\x4d\x3c\x2b\x1a": "<", b"\x1a\x2b\x3c\x4d": ">"}.get(magic, endian)
+                block_len = struct.unpack(f"{endian}I", header[4:8])[0]
             else:
                 block_len = struct.unpack(f"{endian}I", header[4:8])[0]
 
-            if block_len < 12 or block_len > 64 * 1024 * 1024:
+            if block_len < (28 if magic else 12) or block_len > 64 * 1024 * 1024:
                 stopped("damaged: a block has an impossible length")
                 break
 
             if block_type == 0x0A0D0D0A:
                 body_len = block_len - 12
-                body = yield ("read", body_len)
+                body = magic + (yield ("read", max(0, body_len - 4)))
                 if len(body) < body_len or len(body) < 4:
                     stopped("the file ends in the middle of a block")
                     break
                 first = len(interfaces)
-                bom = struct.unpack("<I", body[:4])[0]
-                if bom == 0x1A2B3C4D:
-                    endian = "<"
-                elif bom == 0x4D3C2B1A:
-                    endian = ">"
                 if len(body) >= 16:
                     opt_offset = 16
                     while opt_offset + 4 <= len(body):
@@ -797,7 +794,23 @@ def _modified_pcap_record_size(path: Path, endian: str, snaplen: int) -> int:
 
 if PcapReader is not None:
 
-    class ClassicPcapReader(PcapReader):  # type: ignore[misc, valid-type]
+    class _WholeDatagrams:
+        """A scapy reader whose fragmented datagrams come whole (:mod:`ip_fragments`)."""
+
+        def __iter__(self) -> Iterator[object]:
+            from .ip_fragments import of_scapy
+
+            return of_scapy().join(self._one_by_one())
+
+        def _one_by_one(self) -> Iterator[object]:
+            while True:
+                try:
+                    packet = next(self)  # type: ignore[call-overload]
+                except StopIteration:
+                    return
+                yield packet
+
+    class ClassicPcapReader(_WholeDatagrams, PcapReader):  # type: ignore[misc, valid-type]
         """scapy's reader of a pcap, but with every packet whole (scapy cuts it
         at 65,535 bytes), and with times and damage as
         :class:`pcapper.rawcap._ClassicReader` takes them."""
@@ -822,10 +835,17 @@ if PcapReader is not None:
                 raise EOFError from exc
             if frac >= 0x80000000:
                 frac -= 0x100000000
+            found = turned(data, self.linktype, wirelen)
+            layer = self.LLcls
+            if found is not None:
+                data, linktype, wirelen, tag = found
+                layer = conf.l2types.num2layer.get(linktype, conf.raw_layer)
             try:
-                pkt = self.LLcls(data, **kwargs)
+                pkt = layer(data, **kwargs)
             except Exception:
                 pkt = conf.raw_layer(data)
+            if found is not None:
+                pkt.__dict__[TAKEN_KEY] = Taken(tag, caplen)
             pkt.time = EDecimal(sec + Decimal(10) ** Decimal(-9 if self.nano else -6) * frac)
             pkt.wirelen = wirelen
             return pkt
@@ -860,11 +880,21 @@ if PcapReader is not None:
                 Path(str(filename)), self.endian, int(self.snaplen or 0)
             )
 
-    class WholePcapNgReader(Sections, PcapNgReader):  # type: ignore[misc, valid-type]
+    class WholePcapNgReader(_WholeDatagrams, Sections, PcapNgReader):  # type: ignore[misc, valid-type]
         """scapy's reader of a pcapng, but with every packet whole, and without a
         time where the file has none (scapy takes the present)."""
 
         _timeless = False
+        _taken: Optional[Taken] = None
+
+        def _read_block(self, size=1 << 30):  # type: ignore[no-untyped-def, override]
+            read = super()._read_block(size)
+            if read is None:
+                return None
+            data, said = read
+            found = turned(data, said.linktype, said.wirelen)
+            self._taken = Taken(found.tag, len(data)) if found is not None else None
+            return (data, said) if found is None else (found.data, said._replace(linktype=found.linktype, wirelen=found.wirelen))
 
         def _read_block_spb(self, block, size):  # type: ignore[no-untyped-def]
             self._timeless = True
@@ -878,6 +908,8 @@ if PcapReader is not None:
                 raise EOFError from exc
             if self._timeless:
                 pkt.time = None
+            if self._taken is not None:
+                pkt.__dict__[TAKEN_KEY] = self._taken
             return pkt
 
 else:  # pragma: no cover - scapy missing
@@ -1290,9 +1322,9 @@ def _bpf_filtered_in_process(path: Path, bpf: str) -> Iterator[object]:
             program = programs.get(linktype)
             if program is None:
                 program = programs[linktype] = compile_filter(bpf, linktype=linktype)
-            data = record.original
+            data = record.original  # all of a fragmented datagram: its last fragment alone has no ports
             header.caplen = len(data)
-            header.len = int(record.wirelen or len(data))
+            header.len = max(int(record.wirelen or 0), len(data))
             if offline_filter(ctypes.byref(program), ctypes.byref(header), data):
                 yield record
     finally:
@@ -1346,7 +1378,7 @@ def _number_filtered(path: Path, packets: list[object]) -> None:
             if pkt is None:
                 break
             # tcpdump writes whole microseconds.
-            if record.original == getattr(pkt, "original", None) and abs(float(record.time) - float(pkt.time)) < 2e-6:  # type: ignore[attr-defined]
+            if record.frame == frame_bytes(pkt)[0] and abs(float(record.time) - float(pkt.time)) < 2e-6:  # type: ignore[attr-defined]
                 _keep_number(pkt, number)
                 pkt = next(waiting, None)
     finally:
@@ -2232,6 +2264,8 @@ def primed_part_resume(path: Path) -> Optional[tuple[int, int]]:
         return None
     lite = stream._stream
     reader = getattr(lite, "_current", None)
+    if getattr(reader, "busy", False):
+        return None
     index = getattr(lite, "_seg_index", None)
     handle = getattr(reader, "f", None)
     raw = getattr(handle, "raw", None)
@@ -2255,6 +2289,8 @@ def primed_resume_point(path: Path) -> Optional[int]:
     if stream is None or stream.complete:
         return None
     reader = getattr(stream._stream, "_current", None)
+    if getattr(reader, "busy", False):  # a fragment waits for its rest
+        return None
     handle = getattr(reader, "f", None)
     raw = getattr(handle, "raw", None)
     if not isinstance(raw, _CaptureRaw) or raw.closed or _LIVE_RAW.get(_path_key(path)) is not raw:
@@ -2743,7 +2779,7 @@ class PassStats:
 
     def add(self, record: object) -> None:
         self.packets += 1
-        self.bytes += len(record.original)  # type: ignore[attr-defined]
+        self.bytes += len(record.frame)  # type: ignore[attr-defined]
         if record._tspec[0] == "none":  # type: ignore[attr-defined]
             return
         key = _record_time_key(record)

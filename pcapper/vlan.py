@@ -17,6 +17,7 @@ from .lldp_dcp import parse_cdp
 from .pcap_cache import PcapMeta, iter_packets
 from .services import ethertype_name, ip_protocol_name, port_name
 from .transport import sender_serves
+from .tunnels import innermost_frame
 from .utils import is_public_ip, is_unicast_host_ip, memoize_analysis, packet_length, plural, some, time_of
 
 _TAGS = {b"\x81\x00", b"\x88\xa8", b"\x91\x00", b"\x92\x00"}  # 802.1Q, 802.1ad and what came before it
@@ -59,11 +60,17 @@ class VlanSummary:
 
 
 def _frame(pkt: object) -> tuple[bytes, int]:
-    """A frame's bytes, and where its type stands (-1: it is no Ethernet)."""
+    """A frame's bytes, and where its type stands (-1: it is no Ethernet). Of a
+    tunnel without a tag of its own, the frame that it carries."""
     if type(pkt) is LitePacket:
-        return pkt.original, {1: 12, 113: 14}.get(pkt.linktype, -1)
-    at = {"Ether": 12, "Dot3": 12, "CookedLinux": 14}.get(type(pkt).__name__, -1)
-    return (bytes_of(pkt) if at > 0 else b""), at
+        data, at = pkt.original, {1: 12, 113: 14}.get(pkt.linktype, -1)
+    else:
+        at = {"Ether": 12, "Dot3": 12, "CookedLinux": 14}.get(type(pkt).__name__, -1)
+        data = bytes_of(pkt) if at > 0 else b""
+    if data[at : at + 2] in _TAGS:
+        return data, at
+    inside, linktype = innermost_frame(pkt)
+    return (inside, 12) if linktype == 1 and at > 0 else (data, at)
 
 
 def _mac(raw: bytes) -> str:

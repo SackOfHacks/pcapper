@@ -19,13 +19,14 @@ from .openvpn import ControlChannel, openvpn_tcp_session_start
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tcp_order import SEQ, Directions, InOrder
 from .tls_names import CERTIFICATE_ALERTS, alert_name, version_name
-from .utils import env_int, memoize_analysis, plural, tcp_ack_of, time_of, transport_of
+from .utils import REQUEST_TARGET, asked_of_a_proxy, env_int, ip_object, is_public_name, memoize_analysis, plural, tcp_ack_of, time_of, transport_of
 
 MAX_SESSIONS = env_int("PCAPPER_TLS_MAX_SESSIONS", 100_000, minimum=1)
 
 _CHANGE_CIPHER, _ALERT, _HANDSHAKE, _DATA, _HEARTBEAT = range(20, 25)
 _HELLO, _ANSWER, _VERIFY_REQUEST, _CERTIFICATE = 1, 2, 3, 11
 _MESSAGES = frozenset({0, 1, 2, 3, 4, 5, 8, 11, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 67})
+_TELLING = frozenset({_HELLO, _ANSWER, _VERIFY_REQUEST, _CERTIFICATE})  # those that are read
 _FROM_CLIENT = frozenset({_HELLO, 15, 16})
 _LONGEST_RECORD = 0x4000 + 2048
 _LONGEST_MESSAGE = 1 << 18
@@ -333,10 +334,26 @@ class TlsSession:
     data: Dict[bool, int] = field(default_factory=lambda: {True: 0, False: 0})  # application data, bytes
     plain: bytes = b""  # what the server said instead of TLS
     follower: Optional["TlsSession"] = None
+    asked: Optional[Tuple[str, int]] = None  # the server is a proxy, which was to connect to this host and port
 
     @property
     def name(self) -> str:
         return self.hello.name if self.hello else ""
+
+    @property
+    def wanted(self) -> str:
+        """The server's name, given in the hello or to the proxy."""
+        return self.name or (self.asked[0] if self.asked and ip_object(self.asked[0]) is None else "")
+
+    @property
+    def place(self) -> Tuple[str, int]:
+        """Where the client got to: the server and its port, or what it had a proxy connect it to."""
+        return self.asked or (self.server, self.server_port)
+
+    @property
+    def public(self) -> bool:
+        """Whether that is on the internet."""
+        return is_public_name(self.place[0])
 
     @property
     def protocol(self) -> str:
@@ -380,7 +397,7 @@ _OPENINGS: Tuple[Tuple[bytes, str], ...] = (
     (b"\x17\x24", "TeamViewer"), (b"\x11\x30", "TeamViewer"), (b"CONNECT ", "HTTP to a proxy"),
     (b"PRI * HTTP/2.0\r\n", "HTTP/2"),
 )
-HTTP_REQUEST = re.compile(rb"((?i:GET|POST|HEAD|PUT|OPTIONS|DELETE|PATCH)) (\S+) HTTP/1\.[01]\r\n")  # "Get" is wrong, but servers take it
+HTTP_REQUEST = re.compile(rf"((?i:GET|POST|HEAD|PUT|OPTIONS|DELETE|PATCH)) ({REQUEST_TARGET}) HTTP/1\.[01]\r\n".encode())  # "Get" is wrong, but servers take it
 _LONG_REQUEST = re.compile(rb"((?i:GET|POST|HEAD|PUT|OPTIONS|DELETE|PATCH)) ((?:/|https?://)[!-~]{100,})$")  # that goes on in the next segment
 _TEXT_COMMAND = re.compile(rb"(?:USER|EHLO|HELO|NICK|PASS|CAPA|AUTH) ?[^\r\n]{0,60}\r?\n")
 
@@ -543,7 +560,8 @@ class _Records(InOrder):
                 break
             if len(self.message) < 4 + size:
                 break
-            out.append((origin, kind, bytes(self.message[4 : 4 + size])))
+            if kind in _TELLING:  # the others' numbers mean something else as those of a record
+                out.append((origin, kind, bytes(self.message[4 : 4 + size])))
             del self.message[: 4 + size]
         return out
 
@@ -587,7 +605,8 @@ class _Datagrams:
             if len(body) >= size:
                 self.done.add(number)
                 del self.parts[number]
-                out.append((origin, kind, body))
+                if kind in _TELLING:
+                    out.append((origin, kind, body))
         return out
 
 
@@ -651,6 +670,7 @@ class TlsSessions:
         self._channels: Dict[tuple, ControlChannel] = {}
         self._seen: Dict[bytes, bytes] = {}  # one copy of every certificate
         self._others: Dict[tuple, OtherTalk] = {}  # by the client's direction
+        self._asked: Dict[tuple, Tuple[str, int]] = {}  # likewise: what a proxy is to connect to, until TLS begins
 
     def feed(self, src: str, dst: str, sport: int, dport: int, seq: int, data: bytes, *, lost: int = 0, flags: int = 0,
              ack: Optional[int] = None, packet: int = 0, ts: Optional[float] = None) -> Optional[TlsSession]:
@@ -675,6 +695,8 @@ class TlsSessions:
                     session = self._control(src, dst, sport, dport, frame, number, when) or session
                 return session
             if not (_starts_record(data) or _ssl2_hello(data)):
+                if data[:8] == b"CONNECT " and len(self._asked) < self._most and (asked := asked_of_a_proxy(data)):
+                    self._asked[key] = asked
                 return None
             session = self._begin(key, data[5] if data[0] == _HANDSHAKE else _HELLO if data[0] & 0x80 else 0, packet)
             if session is None:
@@ -784,7 +806,7 @@ class TlsSessions:
                 del self._others[(*ends, carrier)]
             else:
                 talk.tunnel = True
-        session = TlsSession(*ends, carrier=carrier, packet=packet)
+        session = TlsSession(*ends, carrier=carrier, packet=packet, asked=self._asked.pop((*ends, carrier), None))
         self._sessions.append(session)
         self._open[key] = self._open[(dst, dport, src, sport, carrier)] = session
         return session
@@ -807,7 +829,10 @@ class TlsSessions:
         capture does not show."""
         ends = (session.client, session.client_port, session.server, session.server_port, session.carrier)
         session.follower = self._begin(ends, _HELLO, packet)
-        return session.follower or session
+        if session.follower is None:
+            return session
+        session.follower.asked = session.asked
+        return session.follower
 
     def _read(self, events: list) -> None:
         for (session, from_client, packet, ts), kind, value in events:

@@ -107,7 +107,7 @@ from .teamviewer import analyze_teamviewer
 from .telnet import analyze_telnet
 from .tls import analyze_tls
 from .udp import analyze_udp
-from .utils import call_with_packet_view, fan_out, memoize_analysis, safe_float, time_of
+from .utils import call_with_packet_view, fan_out, memoize_analysis, packet_length, safe_float, time_of
 from .vlan import analyze_vlans
 from .vnc import analyze_vnc
 from .voip import analyze_voip
@@ -282,6 +282,7 @@ def told(name: str, record: object) -> dict[str, object]:
         ("evidence", found.evidence),
         ("top_sources", found.sources),
         ("top_destinations", found.destinations),
+        ("proxy", record.get("proxy") if isinstance(record, dict) else ""),
     ):
         if value:
             row[key] = value
@@ -363,7 +364,7 @@ def analyze_threats(
     ending = Ending()
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=False, lite=True):
         total += 1
-        ending.add(len(getattr(pkt, "original", b"") or b""), pkt)
+        ending.add(packet_length(pkt), pkt)
         ts = time_of(pkt)
         if ts is not None:
             first_seen = ts if first_seen is None or ts < first_seen else first_seen

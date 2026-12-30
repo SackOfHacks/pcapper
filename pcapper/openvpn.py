@@ -221,9 +221,9 @@ class ControlChannel:
 def _stamped(data: bytes) -> bool:
     """A packet counter near its start and the time: what ``--tls-auth`` and
     ``--tls-crypt`` put into every control message against replay. From 2.6
-    on the counter may start at 0x0f000001."""
+    on the counter may start at 0x0f000001 (a build before it: 0x0a010001)."""
     number, when = int.from_bytes(data[:4], "big"), int.from_bytes(data[4:8], "big")
-    return len(data) >= 8 and 1 <= number & 0xF0FFFFFF <= 64 and 946_684_800 <= when < 4_102_444_800
+    return len(data) >= 8 and 1 <= number & 0xFFFF <= 64 and number >> 16 in (0, 0x0F00, 0x0A01) and 946_684_800 <= when < 4_102_444_800
 
 
 def _sealed_reset(frame: bytes) -> bool:

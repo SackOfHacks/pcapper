@@ -180,3 +180,33 @@ def test_the_report_alone_and_merged(tmp_path) -> None:
     assert "6 GOOSE messages" in render_goose_summary(merged)
     rows = [row for row in analyze_threats(path, show_status=False).detections if row["source"] == "GOOSE"]
     assert [(row["severity"], row["src"]) for row in rows] == [("high", CLIENT_MAC)]
+
+
+# ---- floods and numbers that are too high ---------------------------------------
+
+
+def test_one_message_sent_over_and_over(tmp_path) -> None:
+    """A switch may copy each message, and a second network; a flood is another matter."""
+    many = _read(tmp_path, _said(goose(1, 0), *[goose(1, 1)] * 5_000, every=0.0002))
+    (finding,) = many.anomalies
+    assert (finding.severity, finding.title, finding.attack) == ("HIGH", "GOOSE flood", "T0814") and "5,001 times the same 2 messages within" in finding.description
+    (row,) = many.publishers
+    assert (row.frames, row.copy_count) == (2, 4_999)
+    twice = [message for number in range(600) for message in (goose(1, number),) * 2]
+    assert not _read(tmp_path, _said(*twice, every=0.0005), name="twice.pcap").anomalies
+
+
+def test_a_number_far_ahead_that_nobody_goes_on_from(tmp_path) -> None:
+    """The devices then ignore the publisher's own messages: theirs are older."""
+    analysis = _read(tmp_path, _said(goose(1, 7), goose(1, 8), goose(1, 9_999), goose(1, 9), goose(1, 10), goose(1, 11)))
+    (finding,) = analysis.anomalies
+    assert (finding.severity, finding.title, finding.src, finding.dst, finding.attack) == ("HIGH", "GOOSE messages forged", CLIENT_MAC, GOOSE_GROUP, "T1692.002")
+    assert "1 message with number 9,999 in state 1, while the publisher went on with its own" in finding.description
+    # Without the publisher's own messages behind it it's a gap in the capture.
+    gap = _read(tmp_path, _said(goose(1, 7), goose(1, 8), goose(1, 9_999), goose(1, 10_000)), name="gap.pcap")
+    assert not gap.anomalies and gap.publishers[0].missing_count == 9_990
+
+
+def test_a_publisher_that_does_not_number_its_messages(tmp_path) -> None:
+    analysis = _read(tmp_path, _said(*[goose(1, 5, ON if number % 2 else OFF) for number in range(60)]))
+    assert [(row.severity, row.title) for row in analysis.anomalies] == [("LOW", "GOOSE messages not numbered")]

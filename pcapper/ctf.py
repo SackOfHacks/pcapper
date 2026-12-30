@@ -216,7 +216,7 @@ class _Reader:
     def frame(self, pkt: object, number: int) -> None:
         """What stands outside of the payloads, and what a field of the headers
         spells from packet to packet."""
-        data, linktype = frame_bytes(pkt)
+        data, linktype = frame_bytes(pkt, whole=True)
         for text in getattr(pkt, "comments", None) or ():
             said = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
             self.text(said, ("", 0, "", 0, ""), number, time_of(pkt), "packet comment")

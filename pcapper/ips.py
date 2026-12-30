@@ -17,6 +17,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .lookups import LOOKUP_ERRORS, api_request, read_json
 from .netbios import analyze_netbios, browser_role, collect_netbios_host_intel
 from .pcap_cache import PcapMeta, iter_packets
+from .protocols import carried_in
 from .services import answers_a_client, is_service_port
 from .tls_wire import TlsSession, analyze_tls_sessions
 from .utils import (
@@ -26,6 +27,7 @@ from .utils import (
     arp_ends,
     counter_inc,
     env_int,
+    innermost,
     ip_object,
     is_private_ip,
     is_public_ip,
@@ -580,28 +582,20 @@ def _packet_facts(pkt: object) -> Optional[tuple]:
             return (src_ip, dst_ip, 4 if l3[0] == 4 else 6, "TCP" if l4[0] else "UDP", l4[1], l4[2], flags,
                     ether[1:3] if ether is not None else None)
         pkt = pkt.materialize()
-    ether_layer = pkt.getlayer(Ether) if Ether is not None else None  # type: ignore[attr-defined]
-    macs = (str(ether_layer.src), str(ether_layer.dst)) if ether_layer is not None else None
-    ip_layer, version = pkt.getlayer(IP) if IP is not None else None, 4  # type: ignore[attr-defined]
-    if ip_layer is None:
-        ip_layer, version = pkt.getlayer(IPv6) if IPv6 is not None else None, 6  # type: ignore[attr-defined]
-    if ip_layer is None:
-        arp_layer = pkt.getlayer(ARP) if ARP is not None else None  # type: ignore[attr-defined]
-        if arp_layer is None:
-            return None
-        src_ip, _, dst_ip, _ = arp_ends(arp_layer)
-        if int(getattr(arp_layer, "op", 0) or 0) == 1:
-            dst_ip = ""
-        return src_ip, dst_ip, 0, _infer_other_protocol(pkt, arp_layer, True), None, None, 0, macs
-    src_ip, dst_ip = str(getattr(ip_layer, "src", "")), str(getattr(ip_layer, "dst", ""))
-    for layer, protocol in ((TCP, "TCP"), (UDP, "UDP")):
-        found = pkt.getlayer(layer) if layer is not None else None  # type: ignore[attr-defined]
-        if found is not None:
-            sport, dport = getattr(found, "sport", None), getattr(found, "dport", None)
-            known = sport is not None and dport is not None
-            return (src_ip, dst_ip, version, protocol, int(sport) if known else None, int(dport) if known else None,
-                    getattr(found, "flags", 0) if protocol == "TCP" else b"" if getattr(found, "len", None) == 8 else bytes(found.payload)[:4], macs)
-    return src_ip, dst_ip, version, _infer_other_protocol(pkt, ip_layer, False), None, None, 0, macs
+    ether, net, found = innermost(pkt)
+    macs = (str(ether.src), str(ether.dst)) if ether is not None else None
+    if net is None:
+        return None
+    if type(net) is ARP:
+        src_ip, _, dst_ip, _ = arp_ends(net)
+        return src_ip, "" if int(net.op or 0) == 1 else dst_ip, 0, "ARP", None, None, 0, macs
+    ends = str(net.src), str(net.dst), 4 if type(net) is IP else 6
+    if found is None:
+        return *ends, _infer_other_protocol(net), None, None, 0, macs
+    sport, dport = found.sport, found.dport
+    known = sport is not None and dport is not None
+    return (*ends, "TCP" if type(found) is TCP else "UDP", int(sport) if known else None, int(dport) if known else None,
+            found.flags if type(found) is TCP else b"" if found.len == 8 else bytes(found.payload)[:4], macs)
 
 
 @lru_cache(maxsize=100000)
@@ -835,20 +829,19 @@ def _virustotal_lookup(ip_text: str, api_key: str) -> Optional[dict[str, object]
     }
 
 
-def _infer_other_protocol(pkt, ip_layer, is_arp: bool) -> str:
-    """Protocol label for a packet that is neither TCP nor UDP.
+def _infer_other_protocol(ip_layer) -> str:  # type: ignore[no-untyped-def]
+    """Protocol label for a packet that is neither TCP nor UDP, by its IP layer.
 
     scapy has no single ``ICMPv6`` layer class (the old import of one silently
     failed, so ICMPv6 was always reported as OTHER); the IPv6 next-header
     field is the reliable test.
     """
-    if is_arp:
-        return "ARP"
-    if ICMP is not None and pkt.getlayer(ICMP) is not None:
+    if ICMP is not None and ip_layer.getlayer(ICMP) is not None:
         return "ICMP"
-    if ip_layer is not None and getattr(ip_layer, "nh", None) == _IPV6_NH_ICMPV6:
+    if getattr(ip_layer, "nh", None) == _IPV6_NH_ICMPV6:
         return "ICMPv6"
-    return "OTHER"
+    name = carried_in(ip_layer)
+    return name if name.endswith("fragments") else "OTHER"
 
 
 @memoize_analysis
@@ -983,7 +976,7 @@ def analyze_ips(
         counter_inc(src_counts, ip_text)
         for category in _classify_ip(ip_text):
             counter_inc(ip_category_counts, category)
-        eth_layer = pkt.getlayer(Ether) if Ether is not None else None  # type: ignore[attr-defined]
+        eth_layer = innermost(pkt.materialize() if type(pkt) is LitePacket else pkt).ether
         if eth_layer is not None:
             _record_mac(ip_text, str(getattr(eth_layer, "src", "")))
         if ip_text not in endpoints and len(endpoints) >= MAX_ENDPOINTS:

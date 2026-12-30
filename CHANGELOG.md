@@ -6,6 +6,83 @@ Every change adds its entry under **Unreleased**. A release adds its `## X.Y.Z �
 
 ## Unreleased
 
+## 4.1.0 — 2026-12-30
+
+### Public captures of every protocol
+
+More than 8,000 captures that nobody had shown pcapper before, from 63 public repositories, the Wireshark wiki, Zenodo and others, went through every report. The counts, names and fingerprints
+were compared with tshark's and with the results that CISA, Zeek, nDPI and FoxIO publish next to their captures. No report crashed; what was missed or named wrongly is mended.
+
+#### Attacks that were missed
+
+- **Blanks in the address of a web request.** Attacks on cameras and routers leave them in (`GET /shell?cd+/tmp;wget+ http://...`), and servers take it. To pcapper such a request was none. Uploads by BITS and the
+  requests of SCCM and Outlook have methods of their own (`BITS_POST`, `CCM_POST`, `RPC_IN_DATA`), which are read as well.
+- **Behind IPsec's authentication header**, which signs and doesn't encrypt, and behind more than eight IPv6 extension headers. A flood of 15,000 pings a second was "no findings".
+- **Inside GTP-U, Teredo, L2TPv3 and Ethernet in IP.** Every report now tells of the hosts inside, as with the other tunnels.
+- **`--iec104`, `--dnp3`, `--iec101-103`: "Points switched one after another"** (T0806), when a program goes through the points of a station. The captures of Industroyer2 show it, and no other real one among 1,000 with these protocols. What the
+  station refuses is told, too.
+- **rexec, rlogin and rsh.** `--telnet` has their logons and commands, and tells who runs commands as root without a password. TCP 514 was taken for syslog.
+- **`--goose`**: a flood of one and the same message; a message whose number is far ahead, after which the devices ignore the publisher's own.
+- **`--knx`**: an interface kept busy with connections, a device searched for its properties, a scan that opens connections as well.
+- **`--email`**: a session that began before the capture, and mail sent through a web proxy.
+- **`--rpc`, `--wmi`** stopped at Impacket's `lookupsid`, which starts with account number 0.
+
+#### What wasn't read
+
+- **Captures of taps, serial lines and firewalls**: frames with their preamble, netANALYZER, Cisco HDLC, Frame Relay, PPP lines that speak HDLC, pflog, enc, NFLOG and macOS' pktap.
+- **Rings and signed networks**: frames with the tag of HSR or FRER (IEEE 802.1CB), and MACsec without encryption.
+- **`--bacnet`** on Ethernet, MS/TP and ARCNET, **`--dlms`** in the serial framing that gateways pass on, **`--modbus`** over UDP, OSPF behind an authentication header, CDP and IS-IS over serial lines.
+- **pcapng files**: one written on a big-endian machine was called damaged, a Simple Packet Block without a size limit was empty, and packets without a time stopped the reports on plant protocols.
+
+#### What was wrong
+
+- **Names of protocols.** Video over RTP was DNP3, MSN Messenger was CODESYS, NFS was Crimson, FIX was ROC Plus, and anything on UDP 443 was QUIC. A port names a protocol only on the transport that it uses, and ports that others use,
+  too, only as long as the content fits. More than 100 further protocols have a name, among them SuiteLink, IS-IS, BFD, TRDP, RTPS and DoIP.
+- **`--tcp`** counted a SYN flood only up to the number of connections that it lists.
+- **Client and server** of rlogin, rsh and NFS, whose clients use ports below 1024.
+- **`--beacon`, `--scan`**: agents of Zabbix, iSCSI, DICOM or DHCP failover inside the network were "check-ins on an unusual port", and a peer-to-peer program half of whose peers answer was taken for a bot.
+- "2 public addresses" named one address twice; hosts on `::1` were not counted.
+
+Packets with 180 extension headers took scapy 9 ms each; `--threats` over 17,000 of them now needs 7 seconds instead of 171. The head of a SIP or WinRM message that comes in 60,000 packets of
+a single byte was searched from its beginning with each of them: 2 seconds instead of 18.
+
+### The captures of Network_Detections, as other networks would have recorded them
+
+The 268 captures of [Pb-22/Network_Detections](https://github.com/Pb-22/Network_Detections) were scored against what its files expect of each, then recorded anew
+in 36 ways without a changed byte of what the programs say: in VLANs and tunnels, over IPv6, in IP fragments, on other ports, through a proxy, from a mirrored port, without the
+handshake, out of order. What pcapper then missed or told differently is mended. Over 2,283 other captures three findings changed, all rightly. The web traffic of 1,063 of them was recorded
+anew behind a proxy as well.
+
+#### Attacks that were missed
+
+- **IP fragments.** Of a datagram in fragments only the first was read, so whoever cut up his packets got past every report, and large answers of DNS and Kerberos were
+  lost. Datagrams are put together before any report sees them, over IPv4 and IPv6, also inside a tunnel; packets keep their number, time and size. `--packet` shows the bytes of
+  the packet asked for and, if it completes a datagram, what that says.
+- **A mirrored network** (ERSPAN, VXLAN, Geneve, Ethernet in GRE). What stands right on Ethernet was not read in there: GOOSE, PROFINET, LLDP, VLAN tags, logins over PPPoE. In
+  ERSPAN a VPN was missed, too.
+- **What goes through a web proxy.** Every connection of a client ends at the proxy, whose address is an internal one, so what malware did there passed for traffic inside the network: `--beacon` found
+  none of its check-ins, `--certificates` no self-signed certificate behind `CONNECT`, `--tls` no tunnel service, `--ioc` no listed address, and a program from the internet was "moved between internal hosts".
+  All of it is now judged by the site that the proxy was asked for. Malware known by what it calls itself is told whatever address it calls.
+- **DNS on a port of its own**, tunnels of iodine and dnscat2 included. A question with its answer proves it; `--protocols` and `--services` name it, and `--dns` tells of a name server outside that
+  is reached past port 53 (T1571).
+- **Everything that a command line does.** One that deletes the backups and switches off recovery was told as the first of them only. What belongs to another technique, such as clearing an
+  event log, is a finding of its own.
+- **`--modbus`**: an answer that confirms another register, value or number than the one written; requests longer than the protocol allows; a length that leaves no room for a function.
+
+#### What was wrong
+
+- **Wrong hosts for traffic inside a tunnel.** `--ips`, `--tcp`, `--udp` and the reports on plant protocols put the two ends of the tunnel next to the ports of the packets
+  inside: a command to a controller was blamed on the router that carried it, some findings were made up and others lost. Every report now tells of the hosts inside. `--vpn` tells of the
+  tunnel, `--sizes` and `--qos` of the packets as they crossed the wire, and `--ioc` holds the list against both.
+- **The proxy was blamed.** It was called infected or an attacker for what it fetched for others, told to run the outdated software that websites name in their answers, and, when it passed on an NTLM logon that it was asked to
+  pass on, taken for an attacker. `--tls` and `--certificates` now have a row for each site instead of one for the proxy.
+- **An answer was tied to the wrong request** when the capture lacks the first request of a connection: a file had the name of another, or "PNG under a .ttf name" was a finding.
+- **`--modbus`** gave "exception 0" as the reason of a refusal that holds none, and told a write where a client sent the code of a refusal.
+- **An answer that the capture shows a moment before its question** left the lookup unanswered, and a tunnel through DNS was "tried" instead of proven.
+- **EarthWorm without its handshake** was told a second time, as an open proxy used from the internet.
+- **A mirrored port** shows every packet twice; the SYNs of ordinary connections no longer count as a service retried in vain.
+- **"Impacket-style remote command"** has the technique of the Windows command shell (T1059.003), which the packets show, instead of that of SMB shares.
+
 ## 4.0.0 — 2026-12-30
 
 ### Every report rebuilt on what the packets prove

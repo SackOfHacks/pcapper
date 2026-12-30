@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import routing_wire as wire
-from .lite import UNSUPPORTED, LitePacket, frame_bytes
+from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .routing_wire import Said, Share
 from .tcp_order import Directions, Messages, Piece
+from .tunnels import innermost_frame
 from .utils import env_int, format_duration, memoize_analysis, plural, some, tcp_ack_of, time_of, transport_of
 
 MAX_ROWS = env_int("PCAPPER_MAX_ROUTING_ROWS", 20_000, minimum=100)
@@ -495,7 +496,7 @@ def _may_route(pkt: object) -> bool:
         return _BGP in (ports[1], ports[2]) if ports[0] else ports[2] in _BY_PORT or ports[1] in (520, 521) or ports[2] in (4789, 8472)
     l3 = pkt.headers()[1]
     if l3 is None:
-        return pkt.linktype == 1  # IS-IS under an EtherType of its own
+        return pkt.linktype in (1, 113)  # IS-IS under an EtherType of its own
     return l3 is UNSUPPORTED or l3[0] != 1
 
 
@@ -519,13 +520,13 @@ def analyze_routing(path: Path, show_status: bool = True, packets: list[object] 
             total += 1
             if not _may_route(pkt):
                 continue
-            data, linktype = frame_bytes(pkt)
+            data, linktype = innermost_frame(pkt)
             number, ts = frame_number(pkt, total), time_of(pkt)
             mac, body = wire.isis_of(data, linktype)
             if body:
                 said = wire.isis(body)
                 if said is not None:
-                    read.router("IS-IS", said, _Origin(mac, "", number, ts))
+                    read.router("IS-IS", said, _Origin(mac or said.router, "", number, ts))  # a serial line has no addresses
                 continue
             found = wire.innermost(data, linktype)
             if found is None:

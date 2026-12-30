@@ -197,7 +197,7 @@ def _collect_os_fingerprints(
     shown: dict[str, str] = {}
     looked: Counter[str] = Counter()
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        data, head = head_of(pkt)
+        data, head = head_of(pkt, inside=True)
         if not head.version:
             continue
         number, at = carried(data, head)

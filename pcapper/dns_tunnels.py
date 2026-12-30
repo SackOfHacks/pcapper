@@ -35,6 +35,8 @@ _MOST = 2000  # tunnels that are followed
 _BASE32 = {letter: at for at, letter in enumerate("abcdefghijklmnopqrstuvwxyz012345")}
 _VERSION = re.compile(r"vaaaak[a-h][a-z0-5]{4,5}\.(.{3,250})")  # 0x000005xx in its Base32, and a number against caches
 _PRIVATE = 65399  # a record type that it asks for
+_TEST = re.compile(r"y[tsuvrhijk][a-z][a-z0-9]{3,4}\.(.{3,250})")  # which types and letters get through: asked before it says its version, too
+_MOST_TESTS = 40
 _BITS = {"base32": 5, "base64": 6, "base64u": 6, "base128": 7}  # that a letter of a name carries
 _DOWN_BITS = {"t": 5, "s": 6, "u": 6, "v": 7, "r": 8, "h": 5, "i": 6, "j": 6, "k": 7}  # by the first letter of an answer
 _NO_ENTRY = {b"VNAK": "another version", b"VFUL": "no place left", b"LNAK": "wrong password"}
@@ -75,6 +77,7 @@ class Tunnel:
     called: str = ""  # what a session of dnscat2 calls itself in clear, the number of a client of CAV3RN
     asked: dict[str, str] = field(default_factory=dict)  # CAV3RN: which questions, with the last answer
     sample: str = ""  # one of the names
+    port: int = 53
 
 
 @dataclass
@@ -99,6 +102,7 @@ class Tunnels:
     def __init__(self) -> None:
         self._iodine: dict[str, dict[str, Tunnel]] = {}  # client: domain
         self._bits: dict[tuple[str, str], int] = {}  # of iodine: how it writes in names, once agreed
+        self._tests: dict[str, list[dict[str, Any]]] = {}  # client: what may be its tests, before it is known
         self._dnscat: dict[tuple[str, str], tuple[Tunnel, dict[bytes, _Session]]] = {}
         self._cavern: dict[tuple[str, str], Tunnel] = {}
 
@@ -111,6 +115,11 @@ class Tunnels:
             if name.endswith(f".{domain}"):
                 self._packet(tunnel, row, said)
                 return
+        if name[:1] == "y" and _TEST.fullmatch(name) and len(self._tests) < _MOST:
+            tests = self._tests.setdefault(row["client"], [])
+            tests.append(row)
+            del tests[:-_MOST_TESTS]
+            return
         if found := _HEX_LABELS.match(name, 7 if name.startswith("dnscat.") else 0):
             self._message(row, said, found.group())
         if name[7:8] and (asked := _CAV3RN.fullmatch(name)):
@@ -124,7 +133,7 @@ class Tunnels:
         return sorted(out, key=lambda tunnel: tunnel.packet)
 
     def _begin(self, tool: str, row: dict[str, Any], domain: str) -> Tunnel:
-        return Tunnel(tool, row["client"], domain, row["ts"], row["packet"], sample=row["name"])
+        return Tunnel(tool, row["client"], domain, row["ts"], row["packet"], sample=row["name"], port=row["server_port"])
 
     @staticmethod
     def _count(tunnel: Tunnel, row: dict[str, Any]) -> None:
@@ -140,7 +149,10 @@ class Tunnels:
         if tunnel is None:
             if len(mine) >= 64 or len(self._iodine) > _MOST:
                 return
-            tunnel = mine[domain] = self._begin(IODINE, row, domain)
+            tests = [one for one in self._tests.pop(row["client"], ()) if one["name"].endswith(f".{domain}")]
+            tunnel = mine[domain] = self._begin(IODINE, tests[0] if tests else row, domain)
+            for one in tests:
+                self._count(tunnel, one)
         self._count(tunnel, row)
         self._bits.pop((row["client"], domain), None)
         told = _answer(said)

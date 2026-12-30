@@ -1657,7 +1657,7 @@ class PcapperArgumentParser(argparse.ArgumentParser):
 # The OT/ICS/INDUSTRIAL FUNCTIONS flags (help group, and the progress bar's
 # cost classes).
 _ICS_FLAGS: list[tuple[str, str]] = [
-    ("--bacnet", "BACnet (building automation): devices, values written, devices restarted or silenced, programs and files."),
+    ("--bacnet", "BACnet (building automation) over IP, Ethernet, MS/TP and ARCNET: devices, values written, devices restarted or silenced, programs and files."),
     ("--cip", "CIP (Rockwell and others): tags written, programs loaded, mode changes and restarts, with the controller's answer."),
     ("--coap", "CoAP: devices with their resources, who read, wrote or observed them, with values and refusals."),
     (
@@ -1682,7 +1682,7 @@ _ICS_FLAGS: list[tuple[str, str]] = [
     ("--mms", "MMS, spoken by IEC 61850 substations: commands, settings and files with the device's answer, its reports, what it says it is."),
     (
         "--modbus",
-        "Modbus/TCP: registers and coils read and written by unit, with the answer; ranges polled, response times.",
+        "Modbus over TCP and UDP: registers and coils read and written by unit, with the answer; ranges polled, response times.",
     ),
     ("--modicon", "Schneider UMAS (Modbus function 0x5A): programs, start and stop, reservations, values written."),
     ("--mqtt", "MQTT: clients with their accounts, topics with who published and who received them, Sparkplug commands, what the broker refused."),
@@ -2444,7 +2444,7 @@ def build_parser(plugins: list[PluginSpec] | None = None) -> argparse.ArgumentPa
         ),
         (
             "--telnet",
-            "Telnet: sessions with logon and outcome, commands typed, banners.",
+            "Telnet, rlogin, rsh and rexec: sessions with logon and outcome, commands typed, banners.",
         ),
         ("--threats", "The findings of all reports in one list, worst first."),
         (
