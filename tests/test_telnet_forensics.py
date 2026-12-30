@@ -4,12 +4,15 @@ the service."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from ot_talk import CLIENT, DEVICE, OTHER, save, tcp
 from scapy.all import rdpcap
 
 from pcapper import telnet
 from pcapper.creds import analyze_creds
+from pcapper.r_services import RemoteShell
 from pcapper.reporting import render_telnet_summary
 from pcapper.telnet import analyze_telnet, negotiates
 from pcapper.utils import to_serializable
@@ -224,6 +227,19 @@ def test_other_accounts_and_refusals(tmp_path) -> None:
     summary = _read(tmp_path, _sh("0", "ann", "root", "date", answer=b"\1Permission denied.\n"), name="refused.pcap")
     assert _titles(summary)[0][:2] == ("low", "rsh without a password refused") and "Permission denied." in summary.detections[0]["details"]
     assert [row.logon for row in summary.logons] == ["refused"]
+
+
+def test_a_command_that_never_ends_is_read_in_time() -> None:
+    """One byte a packet."""
+    client = (CLIENT, 1022)
+    shell = RemoteShell(client, (DEVICE, 514))
+    begin = time.perf_counter()
+    shell.says(client, b"0\0ann\0root\0", (1, 0.0))
+    for number in range(60_000):
+        shell.says(client, b"a", (number, 0.0))
+    assert time.perf_counter() - begin < 4 and not shell.commands
+    shell.says(client, b"\0", (60_000, 0.0))
+    assert [(row.account, row.command[:3]) for row in shell.commands] == [("root", "aaa")]
 
 
 def test_a_password_for_rexec(tmp_path) -> None:

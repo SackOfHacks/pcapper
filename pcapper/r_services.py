@@ -62,20 +62,21 @@ class RemoteShell(_Dialog):
         by_client = self.by_client(end)
         if not self._past_head[by_client]:
             self._head[by_client] += data
-            data = self._enter(origin) if by_client else self._answer()
+            data = self._enter(origin, b"\0" in data) if by_client else self._answer()
         if self.service == "rlogin" and data:
             if by_client:
                 self._typed(_RESIZED.sub(b"", data).decode("latin-1"), origin)
             else:
                 self._heard(data.decode("latin-1"))
 
-    def _enter(self, origin: Origin) -> bytes:
-        """What the client says first; the rest of it belongs to the dialog."""
+    def _enter(self, origin: Origin, may_end: bool) -> bytes:
+        """What the client says first; the rest of it belongs to the dialog.
+        Without a zero byte in what has just come it can't be complete."""
         head = self._head[True]
         if self.service == "rlogin" and head[:1] != b"\0":  # in the middle of the dialog
             self._past_head[True] = True
             return head
-        found = (_ENTRY if self.service == "rlogin" else _ORDER).match(head)
+        found = (_ENTRY if self.service == "rlogin" else _ORDER).match(head) if may_end else None
         if found is None:
             self._past_head[True] = len(head) > _MOST
             return b""

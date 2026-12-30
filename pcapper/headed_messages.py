@@ -96,6 +96,7 @@ class HeadedMessages(InOrder):
                 if not self.buffer:
                     data = data.lstrip(b"\r\n")  # SIP keeps connections open with empty lines
                     self.origin, self.begun = origin, False
+                read = len(self.buffer)
                 self.buffer += data
                 if not self.begun:
                     if b"\n" not in self.buffer and len(self.buffer) < _MOST_LINE:
@@ -105,9 +106,9 @@ class HeadedMessages(InOrder):
                         if not self.opens(data):
                             break
                         self.buffer += data
-                        self.origin = origin
+                        self.origin, read = origin, 0
                     self.begun = True
-                end = _HEAD_END_RE.search(self.buffer)
+                end = _HEAD_END_RE.search(self.buffer, max(0, read - 3))  # not in what was searched with the last segment
                 if end is None:
                     if len(self.buffer) > _MOST_HEAD:
                         self.buffer.clear()

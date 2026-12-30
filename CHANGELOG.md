@@ -43,7 +43,8 @@ were compared with tshark's and with the results that CISA, Zeek, nDPI and FoxIO
 - **`--beacon`, `--scan`**: agents of Zabbix, iSCSI, DICOM or DHCP failover inside the network were "check-ins on an unusual port", and a peer-to-peer program half of whose peers answer was taken for a bot.
 - "2 public addresses" named one address twice; hosts on `::1` were not counted.
 
-Packets with 180 extension headers took scapy 9 ms each; `--threats` over 17,000 of them now needs 7 seconds instead of 171.
+Packets with 180 extension headers took scapy 9 ms each; `--threats` over 17,000 of them now needs 7 seconds instead of 171. The head of a SIP or WinRM message that comes in 60,000 packets of
+a single byte was searched from its beginning with each of them: 2 seconds instead of 18.
 
 ### The captures of Network_Detections, as other networks would have recorded them
 
