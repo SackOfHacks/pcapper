@@ -2,7 +2,9 @@
 
 ``--protocols`` names traffic by the server's port. A viewer or a TLS server on
 a port of its own is then just "TCP", and something else on port 443 is
-"HTTPS". What ``--services`` heard there goes before the port."""
+"HTTPS". What ``--services`` heard there goes before the port. Calls of RPC can
+make up a protocol of their own, WMI for one: which connection carries it, no
+port tells, since a process answers all its callers on the same one."""
 
 from __future__ import annotations
 
@@ -32,11 +34,22 @@ def confirmed_tcp_endpoints(
         if asset.service_name.startswith("not "):  # what its port is for
             found[asset.ip, asset.port] = "TCP"
         elif any(asset.heard):
-            found[asset.ip, asset.port] = asset.service_name
+            found[asset.ip, asset.port] = "RPC" if asset.calls else asset.service_name
     for conv in call_with_packet_view(analyze_vnc, path, **view).conversations:
         if conv.reverse:  # the viewer (or a repeater) listens
             found[conv.client_ip, conv.client_port] = "VNC"
     return found
+
+
+def protocols_within_rpc(
+    path: Path,
+    *,
+    packets: list[object] | None = None,
+    meta: PcapMeta | None = None,
+) -> dict[tuple, str]:
+    """``{(a socket, the other one): protocol}`` of the connections whose calls
+    of RPC make up another protocol; the lower socket comes first."""
+    return call_with_packet_view(analyze_services, path, packets=packets, meta=meta, show_status=False).within_rpc
 
 
 def moved_ports(path: Path) -> dict[tuple[bool, int], Optional[str]]:

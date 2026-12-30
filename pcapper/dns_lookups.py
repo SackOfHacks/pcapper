@@ -21,6 +21,7 @@ from .utils import plural, time_of, transport_of
 PORTS = {53: "DNS", 5353: "mDNS", 5355: "LLMNR"}
 GROUPS = frozenset({"224.0.0.251", "ff02::fb", "224.0.0.252", "ff02::1:3"})
 _OPERATIONS = frozenset({0, 1, 2, 4, 5, 6})
+IODINE_RAW = b"\x10\xd1\x9e"  # what a tunnel of iodine sends over UDP once it has left DNS
 _MOST_WAITING = 100_000  # queries whose answers are waited for, by where they went
 _MOST_ALIKE = 256  # with one number from one port: some clients number every query 0
 _MOST_ANSWERS = 20  # that a row lists
@@ -154,8 +155,7 @@ class Lookups:
             return
         key = (src, dst, sport, dport)
         if flags & 0x02:
-            if self._streams.opens(key, seq):
-                self._pieces(self._streams.restart(key))
+            self._pieces(self._streams.renews(key, seq) or [])
         elif data:
             self._pieces(self._streams.feed(key, seq, data, lost, (packet, ts)))
 
@@ -172,7 +172,7 @@ class Lookups:
                 self._message(piece.data, *piece.key, True, *piece.origin)
 
     def _message(self, data: bytes, src: str, dst: str, sport: int, dport: int, tcp: bool, packet: int, ts: Optional[float]) -> None:
-        message = wire.read(data[2:] if tcp else data)
+        message = wire.read(data[2:] if tcp else data) if data[:3] != IODINE_RAW else None
         if message is None or not _is_dns(message):
             # Scanners send from port 53, too, to pass firewalls.
             if not is_service_port(sport if dport in PORTS else dport):

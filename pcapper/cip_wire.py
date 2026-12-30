@@ -278,7 +278,7 @@ class CipReader:
     def opened(self, ends: Ends, seq: int) -> list[Encapsulated]:
         """A SYN: another connection on these ports, unless it was only sent
         or captured twice."""
-        return self._read(self._streams.restart(ends)) if self._streams.opens(ends, seq) else []
+        return self._read(self._streams.renews(ends, seq) or [])
 
     @property
     def waiting(self) -> bool:

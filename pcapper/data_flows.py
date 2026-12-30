@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import meterpreter
+from . import implants, meterpreter
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .services import is_service_port, port_name
@@ -22,13 +22,14 @@ MAX_CONNECTIONS = env_int("PCAPPER_MAX_DATA_FLOWS", 200_000, minimum=100)
 _MOST_BEGUN = 65_536  # connections remembered of which only the beginning was seen
 _GAP = 64 << 20  # a hole in the numbers wider than this is no lost data
 _OPENING = 64  # bytes kept of what each side says first
+_WHOLE, _MOST_HEAD = 536, 2048  # a segment that nobody cut has so many bytes, if there are more to send; as many are put together
 _FTP_DATA = 20  # from which the server dials the client
 _NOT_KNOWN = (None, "", "unknown")
 _FIRST_PIECES = 20  # of a connection that nothing is known of: one may be a packet of Meterpreter's, also where the capture lacks the beginning
 _CHATTY = frozenset({53, 123, 161, 514})  # datagrams to them come from ever new ports: one row for each pair of hosts
-WEB_PORTS = frozenset({53, 80, 443, 8000, 8080, 8443})  # what else is spoken there is not the service of the port's name
-_HTTP_HOST = re.compile(rb"\r\n[Hh]ost:[ \t]*([^\s]+)")
-_TARGET = re.compile(rb"[A-Z]{3,7} (?:https?://)?([^\s/]+)")  # what a proxy is asked for
+WEB_PORTS = frozenset({53, 80, 443, 8000, 8080, 8081, 8443, 8888})  # what else is spoken there is not the service of the port's name
+_HTTP_HOST = re.compile(rb"\r\n[Hh]ost:[ \t]*([^\s]+)[ \t]*\r")
+_TARGET = re.compile(rb"[A-Z]{3,7} (?:https?://)?([^\s/]+)[\s/]")  # what a proxy is asked for
 
 
 class DataTalk:
@@ -36,7 +37,7 @@ class DataTalk:
 
     __slots__ = ("client", "client_port", "server", "port", "tcp", "sent", "received", "sent_packets", "received_packets", "packet", "first", "last",
                  "start", "answered", "says", "host", "opening", "reply", "ends", "ports", "longest", "_run", "source",
-                 "steady", "obeys")
+                 "steady", "obeys", "greeted", "knock", "_head", "_head_at")
 
     def __init__(self, client: str, client_port: int, server: str, port: int, tcp: bool, start: Optional[int] = None, answered: bool = False) -> None:
         self.client, self.client_port, self.server, self.port, self.tcp = client, client_port, server, port, tcp
@@ -54,6 +55,9 @@ class DataTalk:
         self.longest = self._run = 0  # bytes that the client sent before the server said something again: the most, and right now
         self.source, self.steady = b"", 0  # the source that datagrams name if they are RTP, and how many name the same
         self.obeys: Optional[bool] = None  # in a session of Meterpreter: whether the client is the controlled side
+        self.greeted = 0  # as an implant of Sliver does: 1 by the client, 2 by the server, 3 by both
+        self.knock = ""  # the address that a magic packet for BPFDoor names
+        self._head, self._head_at = b"", 0  # what the client says first, as long as it comes in small pieces
 
     def __repr__(self) -> str:
         return f"DataTalk({', '.join(f'{name}={getattr(self, name)!r}' for name in self.__slots__)})"
@@ -66,9 +70,19 @@ class DataTalk:
             self.packet = self.packet or packet
             if self.says is None and data:
                 self._opens(seq, data)
+                if self.tcp and len(data) < _WHOLE:
+                    self._head, self._head_at = data, seq
+            elif self._head:
+                self._goes_on(seq, data)
             if not self.tcp and len(data) >= 12 and data[0] >> 6 == 2:
                 self.steady += data[8:12] == self.source
                 self.source = data[8:12]
+        if self.sent_packets + self.received_packets < _FIRST_PIECES:
+            if self.tcp and implants.greets(data):
+                self.says = implants.SLIVER
+                self.greeted |= 1 if by_client else 2
+            elif by_client and not self.knock:
+                self.knock = implants.knocks(data, self.tcp)
         if self.tcp and (self.says == meterpreter.NAME or self.says in _NOT_KNOWN and self.sent_packets + self.received_packets < _FIRST_PIECES):
             answer = meterpreter.answers(data)
             if answer is not None:
@@ -85,7 +99,7 @@ class DataTalk:
             self.received += fresh
             self.received_packets += 1
             self.answered = True
-            self._run = 0
+            self._run, self._head = 0, b""
             self.reply = self.reply or data[:_OPENING]
 
     def _fresh(self, by_client: bool, seq: int, size: int) -> int:
@@ -101,6 +115,15 @@ class DataTalk:
             self.ends[by_client] = (seq, end)
             return before
         return 0
+
+    def _goes_on(self, seq: int, data: bytes) -> None:
+        """More of a beginning that was cut into pieces."""
+        if (seq - self._head_at) % SEQ != len(self._head) or self.says in (meterpreter.NAME, implants.SLIVER):
+            return
+        self._head += data
+        self._opens(self._head_at, self._head)
+        if len(self._head) >= (_OPENING if self.host else _MOST_HEAD):
+            self._head = b""
 
     def _opens(self, seq: int, data: bytes) -> None:
         if not self.tcp:

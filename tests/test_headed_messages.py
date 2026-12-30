@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 
 from pcapper.headed_messages import HeadedMessages, read_message
-from pcapper.tcp_order import Directions
+from pcapper.tcp_order import Directions, Lines
 
 _OPENS = re.compile(rb"HTTP/1\.1 |POST ").match
 _HEAD = b"POST /a HTTP/1.1\r\nHost: one\r\n"
@@ -64,3 +64,18 @@ def test_messages_that_have_no_body_in_spite_of_their_headers() -> None:
     asked = iter([True, False])
     streams = Directions(lambda: HeadedMessages(_OPENS, lambda _message: next(asked)))
     assert [m.body for m in streams.feed("a", 0, b"HTTP/1.1 200 OK\r\n" + size + after, 0, 0)] == [b"", b"ab"]
+
+
+def test_a_syn_tells_which_byte_is_the_first() -> None:
+    streams = Directions(lambda: Lines(lambda _line: True))
+    assert streams.renews("a", 99) == [] and streams.renews("a", 99) is None  # sent twice
+    assert streams.feed("a", 106, b"two\n") == [] and [line for _origin, line in streams.feed("a", 100, b"one a\n")] == [b"one a", b"two"]
+    streams.feed("a", 110, b"rest")
+    assert [line for _origin, line in streams.renews("a", 5_000)] == [b"rest"]  # what the connection before it left
+    assert [line for _origin, line in streams.feed("a", 5_001, b"new\n")] == [b"new"]
+
+
+def test_a_capture_somebody_made_up_need_not_count_the_syn() -> None:
+    streams = Directions(lambda: Lines(lambda _line: True))
+    streams.renews("a", 0)
+    assert [line for _origin, line in streams.feed("a", 0, b"first\n")] == [b"first"]

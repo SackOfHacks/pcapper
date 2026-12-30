@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import base64
 import re
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 from urllib.parse import unquote_plus
 
 from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .small_segments import WholeSegments
 from .utils import memoize_analysis, plural, time_of, transport_of
 
 
@@ -36,9 +38,16 @@ _PS_OPTION = (
 # needs one of the words behind the technique to meet the rule: looking for
 # them comes first, since it costs far less than the rule.
 _RULES: tuple[tuple[str, str, str, str, str], ...] = (
-    ("high", "Backup deletion command", "T1490", "vssadmin|wmic|wbadmin|bcdedit",
-     r"\bvssadmin(?:\.exe)?[ \t]+delete\b|\bwmic(?:\.exe)?[ \t]+shadowcopy[ \t]+delete\b|\bwbadmin(?:\.exe)?[ \t]+delete\b"
-     r"|\bbcdedit(?:\.exe)?[ \t]+/set\b[^\r\n]{0,60}\b(?:recoveryenabled|bootstatuspolicy)\b"),
+    ("high", "Backup deletion command", "T1490", "vssadmin|wmic|wbadmin|diskshadow|win32_shadowcopy",
+     r"\bvssadmin(?:\.exe)?[\"']?[ \t]+(?:delete[ \t]+shadows|resize[ \t]+shadowstorage)\b|\bwbadmin(?:\.exe)?[\"']?[ \t]+delete\b"
+     r"|\bwmic(?:\.exe)?[\"']?[ \t](?:[^\r\n&|]{0,80}[ \t])?shadowcopy[ \t](?:[^\r\n&|]{0,80}[ \t])?delete\b"
+     r"|\bdiskshadow(?:\.exe)?[\"']?[ \t][^\r\n&|]{0,80}\bdelete[ \t]+shadows\b"
+     r"|\bwin32_shadowcopy\b[^\r\n]{0,200}(?:\.delete\(|\bremove-(?:wmiobject|ciminstance)\b)"
+     r"|\bremove-(?:wmiobject|ciminstance)\b[^\r\n]{0,120}\bwin32_shadowcopy\b"),
+    ("high", "Recovery disabling command", "T1490", "bcdedit|reagentc",
+     r"\bbcdedit(?:\.exe)?[\"']?[ \t]+[/-]set[ \t]+(?:[\"']?\{[\w-]{1,40}\}[\"']?[ \t]+)?"
+     r"(?:recoveryenabled[ \t]+(?:no|off|0|false)|bootstatuspolicy[ \t]+ignoreallfailures)\b"
+     r"|\breagentc(?:\.exe)?[\"']?[ \t]+/disable\b"),
     ("high", "Credential dumping command", "T1003", "sekurlsa::|procdump|reg save|reg.exe save",
      r"\bsekurlsa::|\bprocdump(?:64)?(?:\.exe)?[ \t][^\r\n]{0,80}\blsass"
      r"|\breg(?:\.exe)?[ \t]+save[ \t]+(?:hklm|hkey_local_machine)\\(?:sam|system|security)\b"),
@@ -90,23 +99,67 @@ _NO_COMMAND_RE = re.compile(
     r"%[lw]?s(?![A-Za-z])|%S(?![A-Za-z])|(?i:<(?:br|/?(?:p|li|td|pre|code|span|div|b|strong|em))\b)|^REG_(?:EXPAND_)?SZ\b")
 _LINE_END_RE, _GAP_RE = re.compile(r"[\r\n]"), re.compile(r"[ \t]+")
 _MOST_BEFORE, _MOST_TEXT = 400, 65536
+# The beginning of a line that hands the rest to the shell of Windows, and what matters to that in it: an escape, a
+# text in quotation marks (or a mark that nothing closes), a redirection, what joins two commands.
+_TO_CMD_RE = re.compile(r"(?i)\s*[\"']?(?:%comspec%|(?:[^\s\"'&|<>]{0,200}\\)?cmd(?:\.exe)?)[\"']?(?:[ \t]+/[a-z](?::\w{1,10})?)*[ \t]*/[ckr][ \t]*")
+_SHELL_RE = re.compile(r"\^.?|\"[^\"]*\"?|[<>]&?|&&?|\|\|?")
+_FIRST_WORD_RE = re.compile(r"[\s(@]*(rem\b|::|echo\b)", re.IGNORECASE)
+
+
+def only_said(line: str) -> list[tuple[int, int]]:
+    """The parts (from, to) of a line for cmd.exe that it does not run: a
+    remark, which goes on to the line's end, and what is echoed to the screen
+    alone. What goes into a file or into another program may well be run."""
+    begin = to_cmd.end() if (to_cmd := _TO_CMD_RE.match(line)) else 0
+    if line[begin : begin + 1] == '"' and line.rstrip().endswith('"') and line.count('"', begin) % 2 == 0 and _FIRST_WORD_RE.match(line, begin + 1):
+        begin += 1  # the marks around all of it are cmd's own
+    parts: list[tuple[int, int]] = []
+    first = _FIRST_WORD_RE.match(line, begin)
+    kept = False  # what is echoed
+    for sign in (*_SHELL_RE.finditer(line, begin), None):
+        what, at = (sign.group(), sign.start()) if sign else ("", len(line))
+        if what[:1] in ("^", '"'):
+            continue
+        if first and first[1].lower() != "echo":
+            return [*parts, (begin, len(line))]
+        if what[:1] in ("<", ">"):
+            kept = True
+            continue
+        if first and not kept and what != "|":
+            parts.append((begin, at))
+        begin = at + len(what)
+        first, kept = _FIRST_WORD_RE.match(line, begin), False
+    return parts
 
 
 def commands_in(text: str) -> list[Command]:
     """The lines of a printable text that are commands, each by the gravest
     of what it does."""
     lines: dict[int, Command] = {}
+    said: dict[int, list[tuple[int, int]]] = {}  # by the line's begin, in order
     plain = _GAP_RE.sub(" ", text.lower())
+    breaks: list[int] = []  # where lines end
     for severity, what, attack, words, rule in _COMPILED:
         if not any(word in plain for word in words):
             continue
+        begin = stop = -1  # of the line that the last hit was in
         for hit in rule.finditer(text):
-            begin = max(text.rfind("\n", 0, hit.start()), text.rfind("\r", 0, hit.start())) + 1
-            end = _LINE_END_RE.search(text, hit.end())
-            stop = end.start() if end else len(text)
+            if not begin <= hit.start() <= hit.end() <= stop:
+                breaks = breaks or [end.start() for end in _LINE_END_RE.finditer(text)] or [len(text)]
+                before = bisect_left(breaks, hit.start())
+                begin = breaks[before - 1] + 1 if before else 0
+                after = bisect_left(breaks, hit.end())
+                stop = breaks[after] if after < len(breaks) else len(text)
+            if begin in lines:
+                continue
+            if begin not in said:
+                said[begin] = only_said(text[begin : min(stop, begin + _MOST_TEXT)])
+            before = bisect_right(said[begin], (hit.start() - begin, _MOST_TEXT + 1)) - 1
+            if before >= 0 and hit.start() - begin < said[begin][before][1]:
+                continue
             first = max(begin, hit.start() - _MOST_BEFORE)
             line = text[first : min(stop, hit.start() + _MOST_TEXT)].strip()
-            if begin not in lines and not _NO_COMMAND_RE.search(line):
+            if not _NO_COMMAND_RE.search(line):
                 lines[begin] = Command(severity, what, attack, ("…" if first > begin else "") + line)
     return [lines[at] for at in sorted(lines)]
 
@@ -114,12 +167,16 @@ def commands_in(text: str) -> list[Command]:
 _RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{8,}")
 _WIDE_RUN_RE = re.compile(rb"(?:[\x20-\x7e\t\r\n]\0){8,}")
 _REQUEST_RE = re.compile(rb"[A-Z]{3,8} /\S* HTTP/1")
+_MORE = {1: re.compile(rb"[\x20-\x7e\t\r\n]+"), 2: re.compile(rb"(?:[\x20-\x7e\t\r\n]\0)+")}  # by the bytes of a character
 
 
-def commands_in_payload(payload: bytes) -> list[tuple[Command, bool]]:
+CLOSED, NARROW, WIDE = 0, 1, 2  # a command ends in its packet; it runs on to the end, as ASCII, as UTF-16
+
+
+def commands_in_payload(payload: bytes) -> list[tuple[Command, int]]:
     """The commands in a packet's payload, as ASCII or UTF-16 text and in the
     address of a web request; and whether each runs on to the payload's end."""
-    found: list[tuple[Command, bool]] = []
+    found: list[tuple[Command, int]] = []
     plain = payload.lower()
     if b"\0" in plain:
         plain = plain.replace(b"\0", b"")  # UTF-16 as ASCII
@@ -128,21 +185,22 @@ def commands_in_payload(payload: bytes) -> list[tuple[Command, bool]]:
             break
     else:
         return found if not _REQUEST_RE.match(payload) else _in_address(payload)
-    for runs, step in ((_RUN_RE, 1), (_WIDE_RUN_RE, 2)):
+    for runs, step in ((_RUN_RE, NARROW), (_WIDE_RUN_RE, WIDE)):
         for run in runs.finditer(payload):
-            text = run.group()[::step].decode("ascii")
-            found += [(item, run.end() == len(payload) and text.rstrip().endswith(item.text.lstrip("…"))) for item in commands_in(text)]
+            text, left = run.group()[::step].decode("ascii"), payload[run.end():]
+            to_the_end = not left or step == WIDE and len(left) == 1 and 0x20 <= left[0] < 0x7F  # half of a character
+            found += [(item, step if to_the_end and text.rstrip().endswith(item.text.lstrip("…")) else CLOSED) for item in commands_in(text)]
     if _REQUEST_RE.match(payload):
         known = {item.text for item, _open in found}
-        found += [(item, False) for item, _open in _in_address(payload) if item.text not in known]
+        found += [(item, CLOSED) for item, _open in _in_address(payload) if item.text not in known]
     return found
 
 
-def _in_address(payload: bytes) -> list[tuple[Command, bool]]:
+def _in_address(payload: bytes) -> list[tuple[Command, int]]:
     asked = payload.split(b"\r\n", 1)[0]
     if b"%20" not in asked and b"+" not in asked:
         return []
-    return [(item, False) for item in commands_in(unquote_plus(asked.decode("latin-1")))]
+    return [(item, CLOSED) for item in commands_in(unquote_plus(asked.decode("latin-1")))]
 
 
 # PowerShell takes any beginning of -EncodedCommand (-e, -en, -enc ...) and -ec.
@@ -181,11 +239,12 @@ class CommandLine:
     ts: Optional[float]
     times: int = 1
     decoded: str = ""
+    port: int = 0  # the server's, where the capture shows who opened the connection
 
     @property
     def service(self) -> str:
-        """The port it went over: the lower one is the server's."""
-        return f"{self.protocol}/{min(self.src_port, self.dst_port) or max(self.src_port, self.dst_port)}"
+        """The port it went over: else the lower one is the server's."""
+        return f"{self.protocol}/{self.port or min(self.src_port, self.dst_port) or max(self.src_port, self.dst_port)}"
 
 
 @dataclass
@@ -198,6 +257,15 @@ class CommandLineSummary:
 
 _MOST_COMMANDS = 5000
 _MOST_SHOWN = 200
+_MOST_SERVERS = 200_000
+
+
+def _goes_on(data: bytes, form: int) -> tuple[str, bytes]:
+    """The rest of a line that began in the packet before, and what stands behind it."""
+    more = _MORE[form].match(data)
+    text = more.group()[::form].decode("ascii") if more else ""
+    line = _LINE_END_RE.split(text, maxsplit=1)[0]
+    return line, data[form * len(line):]
 
 
 @memoize_analysis
@@ -207,33 +275,37 @@ def analyze_command_lines(
     """Every command line in a TCP or UDP payload of the capture."""
     summary = CommandLineSummary(path)
     known: dict[tuple[str, str, str], CommandLine] = {}
-    # A command that a packet's end cuts, and the sequence number it goes on at.
-    running: dict[tuple[str, str, int, int], tuple[CommandLine, int]] = {}
+    # A command that a packet's end cuts, the sequence number it goes on at, and how it is written.
+    running: dict[tuple[str, str, int, int], tuple[CommandLine, int, int, bytes]] = {}
+    servers: set[tuple[str, int]] = set()  # that a connection was opened to
     omitted = 0
+    segments = WholeSegments(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True))
     try:
-        for position, pkt in enumerate(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True), 1):
+        for pkt in segments:
             sent = transport_of(pkt)
-            if sent is None or not sent[7]:
+            if sent is None:
                 continue
-            is_tcp, src, dst, sport, dport, seq, _flags, payload, _lost = sent
+            is_tcp, src, dst, sport, dport, seq, flags, payload, _lost = sent
+            if is_tcp and flags & 0x02 and len(servers) < _MOST_SERVERS:
+                servers.add((src, sport) if flags & 0x10 else (dst, dport))
+            if not payload:
+                continue
             flow = (src, dst, sport, dport)
             if is_tcp and flow in running:
-                command, expected = running[flow]
+                command, expected, form, half = running[flow]
                 if seq == expected:
-                    more = _RUN_RE.match(payload)
-                    text = more.group().decode("ascii") if more else ""
-                    line = _LINE_END_RE.split(text, maxsplit=1)[0]
+                    line, rest = _goes_on(half + payload, form)
                     command.text += line
-                    if len(line) == len(payload) and len(command.text) < _MOST_TEXT:
-                        running[flow] = (command, (seq + len(payload)) & 0xFFFFFFFF)
+                    if len(rest) < form and len(command.text) < _MOST_TEXT:
+                        running[flow] = (command, (seq + len(payload)) & 0xFFFFFFFF, form, rest)
                         continue
                     del running[flow]
-                    payload = payload[len(line):]
+                    payload = rest
                 elif (seq - expected) & 0x80000000 == 0:
                     del running[flow]  # what follows was not captured
             if payload[:1] in (b"\x14", b"\x15", b"\x16", b"\x17") and payload[1:2] == b"\x03":
                 continue  # TLS
-            for item, open_ended in commands_in_payload(payload):
+            for item, goes_on in commands_in_payload(payload):
                 line_key = (item.text, src, dst)
                 if line_key in known:
                     known[line_key].times += 1
@@ -243,9 +315,11 @@ def analyze_command_lines(
                     continue
                 command = known[line_key] = CommandLine(
                     *item, src=src, dst=dst, protocol="TCP" if is_tcp else "UDP", src_port=sport, dst_port=dport,
-                    packet=frame_number(pkt, position), ts=time_of(pkt))
-                if open_ended and is_tcp:
-                    running[flow] = (command, (seq + len(payload)) & 0xFFFFFFFF)
+                    packet=frame_number(pkt, segments.position), ts=time_of(pkt),
+                    port=dport if (dst, dport) in servers else sport if (src, sport) in servers else 0)
+                if goes_on and is_tcp:
+                    end = (seq + len(sent[7])) & 0xFFFFFFFF
+                    running[flow] = (command, end, goes_on, payload[len(payload) - 1 :] if goes_on == WIDE and payload[-1] else b"")
     except Exception as exc:
         summary.errors.append(f"Error reading capture: {type(exc).__name__}: {exc}")
     if omitted:

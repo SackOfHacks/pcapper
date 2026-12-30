@@ -228,6 +228,21 @@ class _Study:
             text = ", ".join(dict.fromkeys(value for key, value in said.items() if value and key != "vendor URL"))
             device.identity = max(device.identity, text, key=len)
 
+    def answer_alone(self, ends: wire.Ends, message: wire.Message) -> None:
+        """An answer whose request the capture lacks. One to a write tells of
+        it all the same: it repeats the place, and a single value; a refusal
+        says what was asked for, if not where."""
+        x = wire.Exchange(ends, message)
+        x.answer, x.error = message.data, (message.data[0] if message.data else 0) if message.refused else None
+        if message.refused:
+            x.data = b""
+        pair, name = (x.client, x.server), wire.function_name(x.function, x.data)
+        if x.function in wire.WRITES:
+            self.talk(x.client, x.server, x.port).write_count += 1
+            self._write(x, pair, name, x.refusal, wire.span_of(x.function, x.data) if x.data and x.function != 23 else None, "request not captured")
+        elif x.refusal:
+            self.refused_reads[pair].add(x.origin, x.refusal)
+
     def tally(self, pair: Pair, about: str, unit: int, place: str = "") -> Tally:
         tally, places = self.tallies.setdefault((pair, about, unit), (Tally(), Counter()))
         if place in places or len(places) < 1000:
@@ -261,9 +276,9 @@ class _Study:
         unit = self.units[pair].setdefault(x.unit, [0, 0, x.origin])
         unit[refusal is None or x.error in (10, 11)] += 1
 
-    def _write(self, x: wire.Exchange, pair: Pair, name: str, refusal: Optional[str], span: Optional[wire.Span]) -> None:
+    def _write(self, x: wire.Exchange, pair: Pair, name: str, refusal: Optional[str], span: Optional[wire.Span], unknown: str = "-") -> None:
         ts, value = x.origin[1], wire.written_text(x.function, x.data)
-        place = str(span) if span is not None else "file records" if x.function == 21 else "-"
+        place = str(span) if span is not None else "file records" if x.function == 21 else unknown
         row = self.row(self.writes, (*pair, x.unit, name), lambda: ModbusWrites(*pair, x.unit, name), "writes", ts)
         row.write_count += 1
         row.accepted_count += refusal == ""
@@ -454,7 +469,7 @@ def _discovery(study: _Study, acts: Acts) -> None:
 class _Connection:
     """The packets of one connection to a Modbus port."""
 
-    __slots__ = ("packets", "bytes", "first", "last", "messages", "heard", "gap")
+    __slots__ = ("packets", "bytes", "first", "last", "messages", "heard", "gap", "opened")
 
     def __init__(self) -> None:
         self.packets = self.bytes = self.messages = 0
@@ -462,6 +477,7 @@ class _Connection:
         self.last: Optional[float] = None
         self.heard = [False, False]  # whether packets of the device, of the client were captured
         self.gap = False
+        self.opened = False  # its first packet was
 
 
 def _wanted(ports: frozenset[int]) -> Callable[[LitePacket], bool]:
@@ -518,6 +534,7 @@ def analyze_modbus(
                 connection = connections[client] = _Connection()
             connection.heard[asks] = True
             if flags & 0x02:
+                connection.opened |= asks
                 told(reader.opened(client, asks, seq))
             if reader.waiting and flags & 0x10:
                 told(reader.acknowledged(client, asks, tcp_ack_of(pkt) or 0))
@@ -548,8 +565,16 @@ def _count(connection: _Connection, size: int, ts: Optional[float]) -> None:
 def _finish(analysis: ModbusAnalysis, study: _Study, reader: wire.ModbusReader,
             connections: dict[wire.Ends, _Connection], foreign: dict[wire.Ends, Foreign]) -> None:
     lone: Counter[wire.Ends] = Counter()
-    for ends, message in reader.lone:
+    unasked: dict[Pair, Counter[str]] = defaultdict(Counter)
+    for number, (ends, message) in enumerate(reader.lone):
         lone[ends] += 1
+        connection = connections[ends]
+        if number in reader.again:
+            pass
+        elif connection.opened and connection.heard[True] and not connection.gap:
+            unasked[(ends[0], ends[2])][_answer_text(message)] += 1
+        else:
+            study.answer_alone(ends, message)
         study.row(study.devices, (ends[2], message.unit), lambda: ModbusDevice(ends[2], message.unit), "devices")  # noqa: B023 - called at once
     whole: dict[Pair, bool] = defaultdict(lambda: True)  # nothing of the pair's requests is missing
     heard: dict[Pair, bool] = defaultdict(bool)  # packets of the device were captured
@@ -602,13 +627,19 @@ def _finish(analysis: ModbusAnalysis, study: _Study, reader: wire.ModbusReader,
     acts = _acts_of(study)
     _discovery(study, acts)
     analysis.actions, analysis.targets = acts.in_order(), study.targets
-    analysis.anomalies = acts.anomalies + _gaps(analysis.talks, whole, heard) + _on_the_port(analysis) + foreign_anomalies(
+    analysis.anomalies = acts.anomalies + _gaps(analysis.talks, whole, heard, unasked) + _on_the_port(analysis) + foreign_anomalies(
         "Modbus", [(Talk(*ends), strange, connections[ends].messages > 0) for ends, strange in foreign.items()])
     if study.full:
         analysis.errors.append(f"Too many to keep all: {', '.join(sorted(study.full))} (PCAPPER_MAX_MODBUS_ROWS)")
 
 
-def _gaps(talks: list[ModbusTalk], whole: dict[Pair, bool], heard: dict[Pair, bool]) -> list[IndustrialAnomaly]:
+def _answer_text(message: wire.Message) -> str:
+    name = wire.function_name(message.function, b"" if message.refused else message.data)
+    error = message.data[0] if message.refused and message.data else 0
+    return f"{name} refused ({wire.EXCEPTIONS.get(error, f'exception {error}')})" if message.refused else name
+
+
+def _gaps(talks: list[ModbusTalk], whole: dict[Pair, bool], heard: dict[Pair, bool], unasked: dict[Pair, Counter[str]]) -> list[IndustrialAnomaly]:
     """Requests without an answer, and answers that nobody asked for."""
     found = []
     for row in talks:
@@ -618,10 +649,13 @@ def _gaps(talks: list[ModbusTalk], whole: dict[Pair, bool], heard: dict[Pair, bo
             found.append(IndustrialAnomaly(
                 "LOW", "Modbus requests without an answer", f"{row.unanswered_count:,} of {row.request_count:,}: the device or its link failed",
                 *pair, row.first_seen or 0.0))
-        if whole[pair] and row.lone_count >= max(_MANY, _SHARE * answers):
+        many = whole[pair] and row.lone_count >= max(_MANY, _SHARE * answers)
+        if many or unasked.get(pair):
+            what = some([name for name, _n in unasked[pair].most_common()], 3) if pair in unasked else ""
             found.append(IndustrialAnomaly(
-                "MEDIUM", "Modbus answers nobody asked for", f"{row.lone_count:,} of {answers:,}, although no request is missing from the capture",
-                row.server, row.client, row.first_seen or 0.0, attack="T1692.002"))
+                "MEDIUM" if many else "LOW", "Modbus answers nobody asked for", f"{row.lone_count if many else sum(unasked.pop(pair).values()):,} of "
+                f"{answers:,}, although no request is missing from the capture" + (f": {what}" if what else ""),
+                row.server, row.client, row.first_seen or 0.0, attack="T1692.002" if many else ""))
     return found
 
 

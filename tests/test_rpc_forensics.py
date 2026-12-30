@@ -327,6 +327,11 @@ def test_the_endpoint_mapper(tmp_path) -> None:
     assert _found(summary) == [("low", "RPC services of a host listed", None)] and "told of 12 interfaces" in _details(summary)
 
 
+def test_a_sealed_answer_of_the_endpoint_mapper_is_no_empty_one(tmp_path) -> None:
+    sealed = _analyze(tmp_path, t.Rpc(t.EPM, account="ann").call(3, bytes(80), bytes(80), sealed=True).tcp(135))
+    assert "0 interfaces" not in render_rpc_summary(sealed)
+
+
 def test_a_host_that_answers_the_internet(tmp_path) -> None:
     calls = t.Rpc(t.SVCCTL).call(6, t.handle(3), bytes(28) + t.OK)
     assert _found(_analyze(tmp_path, calls.tcp(client="93.184.216.34"))) == [("warning", "RPC answers the internet", None)]

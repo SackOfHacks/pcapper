@@ -247,3 +247,43 @@ def test_unnamed_ports_of_a_host_share_a_row(tmp_path) -> None:
     finally:
         set_verbose_output(False)
     assert "50007" in text and "handshake" in text
+
+
+# ---- what is made up of calls of RPC ----
+
+
+def test_wmi_on_the_port_that_the_endpoint_mapper_gave(tmp_path) -> None:
+    """No port says so: a process answers all its callers on the same one. The
+    calls tell, to --services as to --protocols."""
+    import rpc_talk as rpc
+
+    from pcapper.protocols import analyze_protocols
+    from pcapper.reporting import render_protocols_summary
+    from pcapper.reporting.protocols import shown_by
+
+    wmi = rpc.Rpc(rpc.IWBEM, account="ann").call(6, bytes(60)).tcp(port=51_382)
+    other = rpc.Rpc("12345778-1234-abcd-ef00-0123456789ab").call(0, bytes(20)).tcp(port=49_700, sport=40_500)
+    path = save(tmp_path, wmi, other)
+    named = {asset.port: asset.service_name for asset in analyze_services(path, show_status=False).assets}
+    assert named == {51_382: "WMI", 49_700: "RPC"}
+    summary = analyze_protocols(path, show_status=False)
+    assert {(talk.protocol, talk.server_ports == {51_382}) for talk in summary.conversations} == {("WMI", True), ("RPC", False)}
+    text = render_protocols_summary(summary)
+    assert shown_by("WMI") == "--wmi" and "--wmi" in text and "--rpc" in text
+
+
+def test_every_report_that_a_protocol_points_to_exists() -> None:
+    from pcapper.cli import _builtin_flag_map
+    from pcapper.reporting.protocols import _SHOWN_BY
+
+    assert not {flag for flag in _SHOWN_BY.values() if flag not in _builtin_flag_map()}
+
+
+def test_the_next_steps_begin_with_the_most_frequent_protocol(tmp_path) -> None:
+    from pcapper.protocols import analyze_protocols
+    from pcapper.reporting import render_protocols_summary
+
+    talks = [udp(port, [("c", b"x" * 9)] * many, sport=40_000 + port, at=T0 + port) for port, many in ((161, 9), (53, 5), (123, 3), (162, 1))]
+    text = render_protocols_summary(analyze_protocols(save(tmp_path, *talks, tcp(8000, [], sport=39_000)), show_status=False))
+    steps = [line.split()[2] for line in text.partition("Next ")[2].splitlines() if "traffic holds" in line]
+    assert steps == ["--snmp", "--dns", "--ntp"]  # traps are shown by --snmp, too, and a handshake alone holds nothing

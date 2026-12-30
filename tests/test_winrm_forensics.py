@@ -11,6 +11,7 @@ from ot_talk import CLIENT, DEVICE, save, tcp
 from smb_talk import ntlm3
 
 import pcapper.winrm as winrm
+from pcapper import reporting
 from pcapper.pcap_cache import iter_packets
 from pcapper.reporting import render_winrm_summary
 from pcapper.winrm import analyze_winrm
@@ -192,3 +193,33 @@ def test_limits_are_told(tmp_path, monkeypatch) -> None:
 def test_packets_held_in_memory_give_the_same_summary(tmp_path) -> None:
     path = save(tmp_path, tcp(5985, _ntlm("ann")), _omi("", ROOT))
     assert analyze_winrm(path, show_status=False, packets=list(iter_packets(path, show_status=False))) == analyze_winrm(path, show_status=False)
+
+
+def _written(order: str, agent: str = "Microsoft WinRM Client") -> tuple[str, bytes]:
+    values = {"User-Agent": agent, "Content-Length": "0"}
+    return "c", ("POST /wsman HTTP/1.1\r\n" + "".join(f"{name}: {values.get(name, 'x')}\r\n" for name in order.split(",")) + "\r\n").encode()
+
+
+@pytest.mark.parametrize("order, library, severity, title", [
+    ("Connection,Content-Type,User-Agent,Content-Length,Host", "Windows", "", ""),
+    ("Connection,Transfer-Encoding,Content-Type,Authorization,User-Agent,Host", "Windows", "", ""),
+    ("Host,User-Agent,Accept-Encoding,Accept,Connection,Content-Type,Content-Length", "Python", "high", "Tool poses as Windows' WinRM client"),
+    ("User-Agent,Authorization,Content-Type,Accept,Date,Content-Length,Host", "Ruby", "high", "WinRM client of evil-winrm's kind"),
+    ("Host,User-Agent,Content-Type,Content-Length", "Rex", "high", "WinRM client of Metasploit's kind"),
+    ("User-Agent,Content-Type,Accept,X-More,Date,Content-Length,Host", "", "", ""),
+])
+def test_the_order_of_the_headers_shows_whose_client_it_is(tmp_path, order: str, library: str, severity: str, title: str) -> None:
+    summary = _run(tmp_path, tcp(5985, [_written(order), _answer()]))
+    row, = summary.sessions
+    assert row.library == library
+    assert [(item["severity"], item["summary"]) for item in summary.detections if item["summary"].startswith(("Tool", "WinRM client"))] == (
+        [(severity, title)] if title else [])
+
+
+def test_a_tool_that_says_what_it_is_weighs_less(tmp_path) -> None:
+    ruby, python = "User-Agent,Content-Type,Accept,Date,Content-Length,Host", "Host,User-Agent,Accept-Encoding,Accept,Connection,Content-Type,Content-Length"
+    summary = _run(tmp_path, tcp(5985, [_written(ruby, "Ruby WinRM Client"), _answer()]))
+    assert [(item["severity"], item["summary"], item["attack"]) for item in summary.detections] == [("warning", "WinRM client of evil-winrm's kind", "T1021.006")]
+    reporting.set_verbose_output(True)
+    assert "Ruby WinRM Client, written as Ruby does" in render_winrm_summary(summary, verbose=True)
+    assert not _run(tmp_path, tcp(5985, [_written(python, "Python WinRM client"), _answer()]), name="python.pcap").detections  # Ansible has it, too

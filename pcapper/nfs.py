@@ -20,7 +20,7 @@ from typing import Any, Optional
 from . import nfs_wire as wire
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .tcp_order import SEQ, Directions, Messages, Piece
+from .tcp_order import Directions, Messages, Piece
 from .utils import env_int, format_bytes_as_mb, is_outside, memoize_analysis, plural, some, tcp_ack_of, time_of, transport_of
 
 MAX_ROWS = env_int("PCAPPER_MAX_NFS_ROWS", 50_000, minimum=100)
@@ -602,9 +602,7 @@ def analyze_nfs(path: Path, show_status: bool = True, packets: list[object] | No
                 continue
             key = (src, dst, sport, dport)
             if flags & 0x02:
-                if streams.opens(key, seq):
-                    told(streams.restart(key))
-                    streams.begins(key, (seq + 1) % SEQ)
+                told(streams.renews(key, seq) or [])
                 continue
             ack = tcp_ack_of(pkt) if streams.waiting else None
             if ack is not None:

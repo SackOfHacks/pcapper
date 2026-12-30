@@ -19,7 +19,7 @@ from .tls_names import BROKEN_VERSIONS, OLD_VERSIONS, suite_name, version_name
 from .tls_wire import HTTP_REQUEST, Heartbeat, OtherTalk, TlsSession, analyze_tls_sessions, spoken_by
 from .utils import format_bytes_as_mb as size_of
 from .utils import ip_object, is_public_ip, memoize_analysis, network_egress_allowed, plural, vt_api_key
-from .vendor_hosts import tor_gateway
+from .vendor_hosts import tor_gateway, tunnel_finding, tunnel_service
 
 # Where TLS is expected, from the first byte on or after a STARTTLS.
 _USUAL_PORTS = frozenset({
@@ -238,6 +238,20 @@ def _gateways(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
         text = f"{name}; {plural(len(group), 'connection')}, " + ("data both ways" if reached else "none of them completed")
         out.append(session_finding("high" if reached else "warning", "Tor service reached through a website" if reached else
                                    "Tor service asked for through a website", text, group, _evidence(group), "T1090.003"))
+    return out
+
+
+def _tunnels(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
+    groups: Dict[tuple, List[TlsSession]] = {}
+    for session in sessions:
+        if session.name and is_public_ip(session.server) and (service := tunnel_service(session.name)):
+            groups.setdefault((session.client, service), []).append(session)
+    out = []
+    for (_client, service), group in groups.items():
+        reached = any(session.established for session in group)
+        amount = f"{plural(len(group), 'connection')}, {_volume(sum(s.sent for s in group), sum(s.received for s in group))}" if reached else             f"none of {plural(len(group), 'connection')} completed"
+        severity, title, text = tunnel_finding((session.name for session in group), reached, amount)
+        out.append(session_finding(severity, title, text, group, _evidence(group), "T1572"))
     return out
 
 
@@ -502,7 +516,7 @@ def analyze_tls(
     _add_others(summary, others)
     about, told = certificate_findings(sessions)
     check_ins, beacon_errors = beacons_over("TLS", path, packets, meta, address)
-    found = _heartbleed(sessions) + _off_tls(others) + _gateways(sessions) + _odd_ports(sessions, told) + _scans(sessions)
+    found = _heartbleed(sessions) + _off_tls(others) + _gateways(sessions) + _tunnels(sessions) + _odd_ports(sessions, told) + _scans(sessions)
     found += _downgrades(sessions) + _old_choices(sessions) + _refusals(sessions)
     found += [{**item, "from": "Certificates"} for item in about]
     left = {(session.client, session.server) for session in sessions}

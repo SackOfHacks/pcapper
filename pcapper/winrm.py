@@ -73,7 +73,8 @@ class WinrmSession:
     sealed: str = ""  # by what; empty: sent in clear
     use: str = ""
     powershell: str = ""  # the client's version
-    program: str = ""
+    program: str = ""  # as it calls itself
+    library: str = ""  # whose way of writing requests it has
     accepted_count: int = 0
     refused_count: int = 0
     connection_count: int = 0
@@ -132,6 +133,29 @@ class WinrmSummary:
     errors: list[str] = field(default_factory=list)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
+
+
+# The order of the headers shows whose client it is, whatever it calls itself:
+# measured by github.com/Pb-22/Network_Detections (2026) in 80 requests of
+# Windows' own clients, 529 of Python's, 30 of Ruby's, and in Metasploit's Rex.
+_WINDOWS, _PYTHON, _RUBY, _REX = "Windows", "Python", "Ruby", "Rex"
+_LAYOUTS = {
+    _WINDOWS: re.compile("connection,(?:transfer-encoding,)?content-type,(?:authorization,)?user-agent,(?:content-length,)?host"),
+    _PYTHON: re.compile("host,user-agent,accept-encoding,accept,connection,(?:content-type,content-length|content-length,content-type)(?:,authorization)?"),
+    _RUBY: re.compile("user-agent,(?:authorization,)?content-type,accept,date,content-length,host"),
+    _REX: re.compile("host,user-agent,(?:authorization,)?content-type,content-length"),
+}
+_OF_TOOLS = {
+    _RUBY: ("WinRM client of evil-winrm's kind", "Ruby's WinRM library, which evil-winrm uses, and Vagrant and Chef do too"),
+    _REX: ("WinRM client of Metasploit's kind", "Metasploit's library Rex; a plain Python script may have the same"),
+    _PYTHON: ("Tool poses as Windows' WinRM client", "a Python program"),
+}
+_CALLS_ITSELF_WINDOWS = "Microsoft WinRM Client"
+
+
+def _library(message: HeadedMessage) -> str:
+    order = ",".join(name for name, _value in message.headers[:12])
+    return next((name for name, layout in _LAYOUTS.items() if layout.fullmatch(order)), "")
 
 
 def shortened(text: str) -> str:
@@ -324,6 +348,7 @@ class _Reader:
         elif "subscription" in address.lower():
             session.use = "event forwarding"
         session.program = session.program or message.get("user-agent")[:80]
+        session.library = session.library or _library(message)
         if header := message.get("authorization"):
             kind, account, connection.judged = _logon(header)
             session.logon, session.account = kind, account or session.account
@@ -400,7 +425,7 @@ def _joined(connections: Iterable[_Connection]) -> list[WinrmSession]:
             continue
         for name in ("accepted_count", "refused_count", "connection_count", "request_count", "clear_count", "client_bytes", "server_bytes"):
             setattr(row, name, getattr(row, name) + getattr(new, name))
-        for name in ("sealed", "use", "powershell", "program"):
+        for name in ("sealed", "use", "powershell", "program", "library"):
             setattr(row, name, getattr(row, name) or getattr(new, name))
         for name, best in (("first_seen", min), ("last_seen", max)):
             times = [ts for ts in (getattr(row, name), getattr(new, name)) if ts is not None]
@@ -432,6 +457,13 @@ def _findings(sessions: list[WinrmSession], commands: list[RemoteCommand]) -> It
             + ("" if accepted else f"; {told[0].outcome}"), **base, **({"attack": "T1021.006"} if accepted else {})}
     for row in sessions:
         ends = {"src": row.client, "dst": row.server, "ts": row.first_seen}
+        poses = row.program.startswith(_CALLS_ITSELF_WINDOWS)
+        if row.library in _OF_TOOLS and (poses or row.library != _PYTHON):
+            title, whose = _OF_TOOLS[row.library]
+            yield {
+                "severity": "high" if poses else "warning", "summary": title, "attack": "T1021.006", **ends,
+                "details": (f"it calls itself {row.program}, " + ("but" if poses else "and") if row.program else "it gives no name,")
+                + f" the order of its headers is that of {whose}"}
         if is_outside(row.client, row.server) and row.accepted_count:
             yield {
                 "severity": "high", "summary": "WinRM logon from the internet", "attack": "T1133", **ends,

@@ -180,6 +180,8 @@ _CLIENTS = (
     ("powershell/", "PowerShell"), ("certutil url agent", "certutil"), ("microsoft bits/", "BITS"), ("curl/", "curl"),
     ("wget/", "Wget"), ("python-requests/", "Python"), ("python-urllib", "Python"), ("go-http-client/", "a Go program"),
 )
+# What Windows itself fetches with when somebody opens \\host@80\share, or a program there.
+_WINDOWS_WEBDAV = re.compile(r"Microsoft-WebDAV-MiniRedir/\d+(?:\.\d+)+$")
 
 
 # Services whose answer is the public address of whoever asks: seen giving it
@@ -206,3 +208,8 @@ def client_of(user_agent: str) -> Optional[str]:
     """The command-line or script client a User-Agent names."""
     text = user_agent.lower()
     return next((name for mark, name in _CLIENTS if mark in text), None)
+
+
+def opens_shares(user_agent: str) -> bool:
+    """Whether it is Windows, which opens a web server's folder like a share."""
+    return _WINDOWS_WEBDAV.match(user_agent) is not None

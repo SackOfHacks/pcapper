@@ -161,7 +161,6 @@ def _fingerprint_os_hint(
     return None, 0
 
 
-
 def _options(data: bytes) -> tuple[Optional[int], Optional[int], bool, bool]:
     """(largest segment, window scale, selective acknowledgements, timestamps)
     of a SYN's options."""

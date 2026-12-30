@@ -68,10 +68,16 @@ class Message(NamedTuple):
     flags: int = 0
     counts: Tuple[int, ...] = (0, 0, 0, 0)  # of the questions and of each section's records, as the message says itself
     whole: bool = True  # False: it holds less than it says, or what cannot be read
+    first_name: bytes = b""  # that the first question asks for, as it was sent
 
 
 def _name(message: bytes, at: int) -> Tuple[str, int]:
     """The name at an offset, and the offset behind it."""
+    name, after = _raw_name(message, at)
+    return name.decode("utf-8", "replace").lower(), after
+
+
+def _raw_name(message: bytes, at: int) -> Tuple[bytes, int]:
     labels: List[bytes] = []
     after = 0
     for _step in range(256):
@@ -82,7 +88,7 @@ def _name(message: bytes, at: int) -> Tuple[str, int]:
             continue
         at += 1
         if not size:
-            return b".".join(labels).decode("utf-8", "replace").lower(), after or at
+            return b".".join(labels), after or at
         if size >= 64 or at + size > len(message):
             break
         labels.append(message[at : at + size])
@@ -105,11 +111,12 @@ def read(message: bytes) -> Optional[Message]:
         return None
     questions: List[Tuple[str, int]] = []
     records: List[Record] = []
-    at, result, whole = 12, flags & 15, True
+    at, result, whole, first_name = 12, flags & 15, True, b""
     try:
         for _question in range(counts[0]):
-            name, at = _name(message, at)
-            questions.append((name, message[at] << 8 | message[at + 1]))
+            raw, at = _raw_name(message, at)
+            first_name = first_name or raw
+            questions.append((raw.decode("utf-8", "replace").lower(), message[at] << 8 | message[at + 1]))
             at += 4
         for section in (1, 2, 3):
             for _record in range(min(counts[section], _MOST_RECORDS)):
@@ -127,7 +134,7 @@ def read(message: bytes) -> Optional[Message]:
             return None
         whole = False
     return Message(bool(flags & 0x8000), flags >> 11 & 15, result, tuple(questions), tuple(records), message[0] << 8 | message[1], flags,
-                   counts, whole)
+                   counts, whole, first_name)
 
 
 def _value(message: bytes, at: int, kind: int, size: int) -> str:

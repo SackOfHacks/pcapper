@@ -19,6 +19,7 @@ from .ldap_ber import bind_refusal, iter_ldap_messages
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .services import port_name
+from .small_segments import WholeSegments
 from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, smb1_blocks, smb1_logon, u16, u32, u64
 from .utils import env_int, memoize_analysis, plural, time_of, transport_of
 
@@ -454,10 +455,10 @@ def analyze_logon_tokens(
 ) -> LogonReading:
     """Every logon with NTLM or a Kerberos ticket in a capture, whatever carries it."""
     reader = LogonReader()
-    total = skipped = 0
+    skipped = 0
     first_error = ""
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        total += 1
+    segments = WholeSegments(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True))
+    for pkt in segments:
         try:
             if type(pkt) is LitePacket and not _marked(pkt.original):
                 if not reader.watched:
@@ -467,7 +468,7 @@ def analyze_logon_tokens(
                     continue
             segment = transport_of(pkt)
             if segment is not None:
-                reader.feed(segment, frame_number(pkt, total), time_of(pkt))
+                reader.feed(segment, frame_number(pkt, segments.position), time_of(pkt))
         except Exception as exc:  # noqa: BLE001 -- one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"
@@ -475,4 +476,4 @@ def analyze_logon_tokens(
     logons = reader.finish()
     if reader.full:
         errors.append(f"Only the first {MAX_LOGONS:,} logons are listed (PCAPPER_MAX_LOGONS raises the limit).")
-    return LogonReading(path, total, (reader.counts[0], reader.counts[1], reader.counts[2], reader.counts[3]), logons, errors)
+    return LogonReading(path, segments.count, (reader.counts[0], reader.counts[1], reader.counts[2], reader.counts[3]), logons, errors)

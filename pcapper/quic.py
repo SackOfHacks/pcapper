@@ -18,6 +18,7 @@ from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tls_wire import client_hello
 from .utils import env_int, is_public_ip, memoize_analysis, plural, some, time_of, transport_of
 from .utils import format_bytes_as_mb as size_of
+from .vendor_hosts import tunnel_finding, tunnel_service
 
 MAX_QUIC_CONNECTIONS = env_int("PCAPPER_MAX_QUIC_FLOWS", 50_000, minimum=1)
 _USUAL_PORTS = frozenset({80, 443, 784, 853, 8853, 4433, 4443, 8443, 9443})  # HTTP/3, DNS, and what servers in tests listen on
@@ -183,7 +184,16 @@ def _findings(rows: list[dict[str, Any]]) -> list[dict[str, object]]:
         if is_public_ip(row["server"]) and not is_public_ip(row["client"]) and row["ja4"]:
             groups.setdefault((row["client"], row["server"], row["server_port"], application(row), bool(row["sni"] or row["ech"])), []).append(row)
     out = []
+    through: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if row["sni"] and is_public_ip(row["server"]) and (service := tunnel_service(row["sni"])):
+            through.setdefault((row["client"], service), []).append(row)
+    for group in through.values():
+        severity, title, text = tunnel_finding((row["sni"] for row in group), any(row["server_bytes"] for row in group), "over QUIC")
+        out.append(_finding(severity, title, text, group, "T1572"))
     for (_client, _server, port, use, named), group in groups.items():
+        if any(row["sni"] and tunnel_service(row["sni"]) for row in group):
+            continue
         reached = any(row["server_bytes"] for row in group)
         names = some(dict.fromkeys(row["sni"] for row in group if row["sni"]), 2)
         if use == "SMB":

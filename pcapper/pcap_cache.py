@@ -305,8 +305,6 @@ def _pcapng_metadata_steps():  # type: ignore[no-untyped-def]
     return interfaces, section_info
 
 
-
-
 def _scan_pcapng_metadata(path: Path) -> tuple[list[dict[str, object]], dict[str, str]]:
     """:func:`_pcapng_metadata_steps` over a read of the file of its own."""
     steps = _pcapng_metadata_steps()

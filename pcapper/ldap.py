@@ -355,8 +355,8 @@ class _Reader:
             return
         key = (ends, asks)
         if flags & 0x02:
-            if self.streams.opens(key, seq):
-                self._read(self.streams.restart(key))
+            if (left := self.streams.renews(key, seq)) is not None:
+                self._read(left)
                 if asks:
                     self._close(ends)
                     self.links[ends] = _Link(ends, origin)

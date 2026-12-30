@@ -52,7 +52,7 @@ What happened ──────────────────────
   21:57:36Z  10.0.0.101 called 92.62.115.177 (sweyblidian.com): regular attempts to reach a public host, every 14.4 s,
              73 times in 17m 17s: refused on TCP/80, sweyblidian.com
   10.0.0.101 looks infected.
-  Encrypted: 76% of the data (HTTPS, QUIC) and 58% of the RPC calls. Of it shows who, when and how much, not what.
+  Encrypted: 76% of the data (HTTPS, QUIC) and 58% of the RPC calls. Only who, when and how much can be seen of it.
 ```
 
 The poisoned document, the malware asking for its own address, the C2 server with its heartbeat, the Cobalt Strike certificate, the stealer it pulls in. In order, with the time and the hosts. Right below it come the findings, each with its proof. Want everything that one machine did? `--timeline -ip 10.0.0.101`. Go get a coffee, you've earned it.

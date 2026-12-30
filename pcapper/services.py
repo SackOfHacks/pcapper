@@ -4,7 +4,8 @@ internet, and which run software that its makers no longer mend. The names of
 ports, Ethernet types and IP protocols for all reports are here, too.
 
 A port that was only asked is no service: the server has to take the connection,
-or to send something back."""
+or to send something back. What a port of RPC is for, no number tells, since
+Windows picks one at random: the interfaces do that its clients ask for."""
 
 from __future__ import annotations
 
@@ -18,11 +19,16 @@ from typing import Optional
 
 from .frame_heads import is_empty_radio_frame
 from .lite import UNSUPPORTED, LitePacket
+from .opc_classic_wire import INTERFACES as OPC_INTERFACES
 from .openvpn import openvpn_tcp_session_start
 from .ot_ports import COAP_PORTS, OT_PORT_PROTOCOLS, PTP_PORTS
 from .pcap_cache import PcapMeta, iter_packets
 from .rollup import rollup_path
+from .rpc_names import WMI_INTERFACES, interface
+from .rpc_wire import SMB_PORTS, WBEM_SERVICES, RpcBind, RpcReader, is_wmi
+from .socks import analyze_socks
 from .utils import (
+    call_with_packet_view,
     env_int,
     is_public_ip,
     is_unicast_host_ip,
@@ -236,6 +242,7 @@ class ServiceAsset:
     last_seen: Optional[float] = None
     handshake_confirmed: bool = False  # it took a connection from its start
     discovery_method: str = "answer"  # or "handshake"
+    calls: Counter[str] = field(default_factory=Counter)  # RPC: what the interfaces are for that clients bound and called here
     open_door: str = ""  # how it let somebody in without a password
     guests: Counter[str] = field(default_factory=Counter)  # public clients of a server of this network -> connections
     guests_since: Optional[float] = None
@@ -245,6 +252,8 @@ class ServiceAsset:
 class ServiceSummary:
     path: Path
     assets: list[ServiceAsset] = field(default_factory=list)
+    # Connections by their two sockets, the lower first, with the protocol that their calls of RPC make up: WMI, OPC Classic.
+    within_rpc: dict[tuple, str] = field(default_factory=dict, repr=False, metadata={"export": False})
     detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     first_seen: Optional[float] = None
@@ -356,8 +365,16 @@ def _called(port_says: str, speaks: str) -> str:
     return speaks
 
 
+# Protocols of their own that travel as calls of RPC, by the interfaces; those in the other set are called at the client.
+_WITHIN_RPC = {**dict.fromkeys(WMI_INTERFACES, "WMI"), **dict.fromkeys(OPC_INTERFACES, "OPC Classic")}
+_AT_THE_CLIENT = frozenset({"IWbemObjectSink", *(known.name for known in OPC_INTERFACES.values() if known.of_client)})
+_CALL_BYTES = 256  # of the parameters, which tell a call of WMI whose bind the capture lacks
+
+
 def _name(asset: ServiceAsset) -> str:
     port_says = port_name(asset.port, asset.protocol == "TCP") or ""
+    if within := next((name for name in _WITHIN_RPC.values() if name in asset.calls), ""):
+        return within
     known = {name: count for name, count in asset.heard.items() if name}
     if known:
         return _called(port_says, "HTTP proxy" if "HTTP proxy" in known else min(known, key=lambda name: (-known[name], name)))
@@ -427,14 +444,14 @@ def _mended_until(asset: ServiceAsset, banner: str) -> Optional[tuple[str, str]]
 
 
 # Services that a network keeps to itself: to run its machines, and its data.
-_ADMINISTRATION = frozenset({"SSH", "Telnet", "RDP", "VNC", "SMB", "NetBIOS", "RPC", "WinRM", "WinRM TLS", "rsync", "IPMI", "SNMP", "TFTP", "NFS",
+_ADMINISTRATION = frozenset({"SSH", "Telnet", "RDP", "VNC", "SMB", "NetBIOS", "RPC", "WMI", "WinRM", "WinRM TLS", "rsync", "IPMI", "SNMP", "TFTP", "NFS",
                              "RPC portmapper", "LDAP", "LDAP-GC", "Kerberos", "Kpasswd"})
 _DATABASES = frozenset({"MSSQL", "MySQL", "MariaDB", "PostgreSQL", "Oracle", "Redis", "MongoDB", "Elasticsearch", "Memcached", "CouchDB",
                         "Cassandra"})
 
 
 # Reports that say so themselves when their protocol answers the internet. SSH's tells only of logons.
-_TOLD_BY = {"Telnet": "Telnet", "RDP": "RDP", "VNC": "VNC", "RPC": "RPC", "WinRM": "WinRM", "WinRM TLS": "WinRM", "NetBIOS": "NetBIOS",
+_TOLD_BY = {"Telnet": "Telnet", "RDP": "RDP", "VNC": "VNC", "RPC": "RPC", "WMI": "RPC", "WinRM": "WinRM", "WinRM TLS": "WinRM", "NetBIOS": "NetBIOS",
             "SNMP": "SNMP",
             "LDAP": "LDAP", "LDAP-GC": "LDAP", "Kerberos": "Kerberos"}
 
@@ -532,9 +549,14 @@ class _Reader:
         self.assets: dict[tuple[str, int, str], ServiceAsset] = {}
         self.listening: set[tuple[str, int]] = set()  # took a TCP connection
         self.vain: dict[tuple[str, int, str], list] = {}  # what services were sent that left unanswered: [packets, bytes]
+        self.within_rpc: dict[tuple, str] = {}
+        self._rpc = RpcReader(_CALL_BYTES)
+        self._calls: dict[tuple[str, int], Counter[str]] = {}  # (server, port): what its interfaces are for
 
     def packet(self, found: tuple, size: int, ts: Optional[float]) -> None:
-        tcp, src, dst, sport, dport, seq, flags, payload, _lost = found
+        tcp, src, dst, sport, dport, seq, flags, payload, lost = found
+        if tcp and payload and sport not in SMB_PORTS and dport not in SMB_PORTS and self._rpc.wants(sport, dport, payload, 0):
+            self._called(self._rpc.feed(src, dst, sport, dport, seq, payload, lost=lost, flags=flags))
         by_client = True
         talk = self.talks.get((tcp, src, sport, dst, dport))
         if talk is None:
@@ -570,6 +592,20 @@ class _Reader:
                     talk.torn = seq != talk.start
                 if len(talk.said) < 1500:
                     talk.said += payload[:1500]
+
+    def _called(self, events: Iterable[object]) -> None:
+        """What clients bind and call at the ports of RPC."""
+        for event in events:
+            uuid = event.interface or (WBEM_SERVICES if is_wmi(event) else "")  # type: ignore[attr-defined, arg-type]
+            if not uuid or type(event) is RpcBind and event.refused:
+                continue
+            place, name = (event.server, event.server_port), _WITHIN_RPC.get(uuid, "")  # type: ignore[attr-defined]
+            if name and len(self.within_rpc) < self.most:
+                ends = ((event.client, event.client_port), place)  # type: ignore[attr-defined]
+                self.within_rpc[ends if ends[0] < ends[1] else ends[::-1]] = name
+            known = OPC_INTERFACES.get(uuid) or interface(uuid)
+            about = f"callbacks of {name}" if known.name in _AT_THE_CLIENT else name or known.purpose.partition(":")[0] or known.name  # type: ignore[union-attr]
+            self._calls.setdefault(place, Counter())[about] += 1
 
     def _begin(self, tcp: bool, client: str, client_port: int, server: str, port: int) -> _Talk:
         if len(self.talks) >= self.most:
@@ -630,9 +666,17 @@ class _Reader:
             asset.banners[software] += 1
         asset.open_door = asset.open_door or _lets_in(_called(port_name(talk.port, talk.tcp) or "", speaks), talk.asked, talk.said)
 
-    def finish(self) -> list[ServiceAsset]:
+    def finish(self, proxies: Counter[tuple[str, int]]) -> list[ServiceAsset]:
+        """``proxies``: where SOCKS was spoken, and in how many connections."""
+        self._called(self._rpc.finish())
         for talk in self.talks.values():
             self._settle(talk)
+        for (server, port), count in proxies.items():
+            if (asset := self.assets.get((server, port, "TCP"))) is not None:
+                asset.heard["SOCKS"] += count
+        for (server, port), calls in self._calls.items():
+            if (asset := self.assets.get((server, port, "TCP"))) is not None:
+                asset.calls = calls
         for key, (count, size) in self.vain.items():
             asset = self.assets.get(key)
             if asset is not None:
@@ -673,7 +717,10 @@ def analyze_services(
                 read.packet(found, packet_length(pkt), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
         summary.errors.append(f"{type(exc).__name__}: {exc}")
-    summary.assets = read.finish()
+    socks = call_with_packet_view(analyze_socks, path, packets=packets, meta=meta, show_status=False)
+    proxies = Counter((row.client, row.client_port) if row.dialled_out else (row.server, row.port) for row in socks.connections)
+    proxies.update((worm.server, worm.port) for worm in socks.worms)  # who answers there is the user's side of the proxy
+    summary.assets, summary.within_rpc = read.finish(proxies), read.within_rpc
     _judge(summary)
     return summary
 
@@ -699,6 +746,7 @@ def merge_services_summaries(summaries: Iterable[ServiceSummary]) -> ServiceSumm
             have.clients |= asset.clients
             have.banners.update(asset.banners)
             have.heard.update(asset.heard)
+            have.calls.update(asset.calls)
             have.guests.update(asset.guests)
             if asset.guests_since is not None and (have.guests_since is None or asset.guests_since < have.guests_since):
                 have.guests_since = asset.guests_since

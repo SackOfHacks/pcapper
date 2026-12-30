@@ -1332,8 +1332,8 @@ def analyze_smb(
             if not payload and not lost and not opening:
                 continue
             flow = (src, src_port, dst, dst_port)
-            if opening and reader.opens(flow, seq):
-                _handle(reader.restart(flow))
+            if opening:
+                _handle(reader.renews(flow, seq) or [])
             if not payload and not lost:
                 continue
             smb_packets += 1

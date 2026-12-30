@@ -22,6 +22,7 @@ from .lldp_dcp import CDP, DCP, announcement
 from .niagara import hello_host
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .quic import analyze_quic
+from .small_segments import WholeSegments
 from .tls_wire import analyze_tls_sessions
 from .utils import env_int, is_private_ip, memoize_analysis, ntlm_names, plural, time_of, transport_of
 
@@ -735,13 +736,13 @@ def analyze_hostname(
             return summary
     reader = _Reader()
     skipped, first_error = 0, ""
+    segments = WholeSegments(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True))
     try:
-        for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-            summary.total_packets += 1
+        for pkt in segments:
             try:
                 found = transport_of(pkt)
                 raw = getattr(pkt, "original", None) or b""
-                ts, number = time_of(pkt), frame_number(pkt, summary.total_packets)
+                ts, number = time_of(pkt), frame_number(pkt, segments.position)
                 if found is not None:
                     reader.segment(found, raw, ts, number)
                 elif raw[12:14] in (b"\x88\xcc", b"\x88\x92", b"\x81\x00") or raw[:4] == b"\x01\x00\x0c\xcc":
@@ -751,6 +752,7 @@ def analyze_hostname(
                 first_error = first_error or f"{type(exc).__name__}: {exc}"
     except Exception as exc:  # noqa: BLE001 — a damaged file: what was read counts
         summary.errors.append(f"{type(exc).__name__}: {exc}")
+    summary.total_packets = segments.count
     view: Dict[str, Any] = {"show_status": False, "packets": packets, "meta": meta}
     tls, quic, dhcp = analyze_tls_sessions(path, **view), analyze_quic(path, **view), analyze_dhcp(path, **view)
     reader.tls(tls.sessions)

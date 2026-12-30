@@ -42,6 +42,8 @@ def _brief(text: str, room: int = 70) -> str:
     if len(text) <= room:
         return text
     begun = text[:room]
+    if begun.count('"') % 2 and begun.rindex('"') < room - 12:  # what somebody ran, say: its beginning tells more than nothing
+        return f'{st.cut(text, room - 1)}"'
     if " (" in begun and begun.rindex(" (") > begun.rfind(")"):
         return begun[: begun.rindex(" (")].rstrip(",:")
     at = max(begun.rfind(mark) for mark in (", ", ": ", " ("))

@@ -47,6 +47,8 @@ class InOrder:
         if self.expected is None:
             self.first = self.expected = seq
         ahead = self._ahead(seq)
+        if ahead == -1 and self.first == self.expected and len(data) > 1:  # made up: the SYN wasn't counted
+            self.first, self.expected, ahead = seq, seq, 0
         if not -_FAR < ahead < _FAR:
             done = self.finish()
             self.first = self.expected = seq
@@ -260,6 +262,16 @@ class Directions:
         these ports; else it is the one being read, sent or captured twice."""
         direction = self._open.get(key)
         return direction is None or direction.first != (seq + 1) % SEQ
+
+    def renews(self, key: Any, seq: int) -> Optional[list]:
+        """A SYN with this sequence number: what the connection before it left,
+        None when it belongs to the one being read. From here on it is known
+        which byte is the first, even if another segment comes before it."""
+        if not self.opens(key, seq):
+            return None
+        out = self.restart(key)
+        self.begins(key, (seq + 1) % SEQ)
+        return out
 
     def begins(self, key: Any, seq: int) -> None:
         """The direction's next byte, known from what the other side has

@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from .attack import technique
@@ -26,7 +26,7 @@ from .findings import host_of, read
 from .ips import IpSummary
 from .protocols import Conversation, ProtocolSummary
 from .services import is_service_port
-from .utils import format_bytes_as_mb, is_outside, is_public_ip, is_unicast_host_ip, plural, some
+from .utils import format_bytes_as_mb, is_public_ip, is_unicast_host_ip, plural, some
 from .vendor_hosts import is_cdn_domain, is_vendor_domain
 from .verdict_summary import OPENINGS
 
@@ -62,7 +62,7 @@ _BY_TECHNIQUE = {
     "T1558.001": "{a} used a forged ticket at {b}", "T1558": "{a} asked {b} for tickets to crack", "T1606": "{a} used a forged logon at {b}",
     "T1550": "{a} used another's logon at {b}", "T1016": "{a} asked {b} for its own address", "T1590.002": "{a} copied the names of {b}",
     "T1207": "{a} posed as a domain controller to {b}", "T1685.005": "{a} cleared the log of {b}", "T1486": "{a} rewrote files of {b}",
-    "T1489": _STOPPED, "T1529": "{a} shut down {b}", "T1490": "{a} deleted backups of {b}", "T1498": _FLOODED, "T1499": _FLOODED,
+    "T1205": "{a} knocked at {b}", "T1489": _STOPPED, "T1529": "{a} shut down {b}", "T1490": "{a} sabotaged the recovery of {b}", "T1498": _FLOODED, "T1499": _FLOODED,
     "T1499.004": "{a} attacked {b}", "T1531": "{a} deleted an account at {b}", "T1565.001": "{a} changed {b}", "T1496": "{a} used {b} for itself",
     "T0843": "{a} loaded a program into {b}", "T0845": "{a} read the program of {b}", "T0858": "{a} switched the mode of {b}",
     "T0816": "{a} restarted {b}", "T0881": _STOPPED, "T0814": "{a} silenced {b}", "T0809": "{a} deleted something at {b}",
@@ -78,7 +78,7 @@ _SAID_BY_THE_VERB = frozenset({"Host asks a web service for its public address"}
 _TRIED = re.compile(r"\b(?:refused|failed|tried|in vain|attempt)\b", re.IGNORECASE)
 _NO_ANSWER = re.compile(r"\bno answer captured\b|\b\d+ unanswered\b")
 _DONE = re.compile(r"\baccepted\b|\bstarted as\b|\bdone\b|\banswered\b")
-_PROPER = frozenset("Defender Heartbleed Kerberos Meterpreter Modbus Niagara Sampled Telnet Tor Windows Zerologon".split())  # that begin a title
+_PROPER = frozenset("Defender Heartbleed Kerberos Meterpreter Modbus Niagara Sampled Sliver Telnet Tor Windows Zerologon".split())  # that begin a title
 # Of these a listener learns who, when and how much, not what.
 _SEALED = frozenset({
     "HTTPS", "HTTPS-Alt", "TLS", "QUIC", "SSH", "DoT", "DoQ", "LDAPS", "SMTPS", "IMAPS", "POP3S", "WinRM-HTTPS", "MQTT-TLS", "SIP-TLS", "OpenVPN",
@@ -115,12 +115,16 @@ class Story:
 class _Act:
     form: str
     actor: str
-    targets: tuple[str, ...]
-    rows: list[dict[str, Any]] = field(default_factory=list)
+    targets: dict[str, None]  # in order
+    rows: list[dict[str, Any]]
+    titles: set[str]
+    last: float  # when the last of them began
 
-    @property
-    def titles(self) -> set[str]:
-        return {str(row["summary"]) for row in self.rows}
+    def adds(self, other: "_Act") -> None:
+        self.rows += other.rows
+        self.titles |= other.titles
+        self.last = max(self.last, other.last)
+        self.targets.update(other.targets)
 
 
 def _form(row: dict[str, Any], actor: str, receivers: list[str]) -> str:
@@ -132,7 +136,7 @@ def _form(row: dict[str, Any], actor: str, receivers: list[str]) -> str:
         return "{a} took orders from {b}"
     if _TRIED.search(title):
         return "{a} tried at {b}"
-    if tag.startswith(FETCHES) and receivers and all(is_outside(host, actor) for host in receivers) and row.get("source") != "Commands":
+    if tag.startswith(FETCHES) and row.get("source") == "HTTP":
         return _FETCHED
     if (form := _BY_SOURCE.get(str(row.get("source")))) and not tag.startswith(("T1210", "T1557", "T1590")):
         return form
@@ -163,30 +167,31 @@ def _acts(rows: Iterable[dict[str, Any]]) -> list[_Act]:
     ordered = sorted(filter(_is_act, rows), key=lambda row: (
         row.get("ts") is None, row.get("ts") or 0.0, -severity_rank(row["severity"]), str(row["summary"])))
     by_target: list[_Act] = []
+    latest: dict[tuple, _Act] = {}  # of those alike; what isn't soon after the latest isn't soon after an earlier one
     for row in ordered:
         senders, receivers = _ends(row)
         actor = senders[0] if len(senders) == 1 else f"{len(senders):,} hosts" if senders else ""
-        act = _Act(_form(row, actor, receivers), actor, tuple(receivers), [row])
-        before = next((one for one in reversed(by_target) if (one.form, one.actor, one.targets) == (act.form, act.actor, act.targets)
-                       and _soon(one, act)), None)
-        if before is None:
-            by_target.append(act)
-        else:
-            before.rows.append(row)
+        act = _Act(_form(row, actor, receivers), actor, dict.fromkeys(receivers), [row], {str(row["summary"])}, row.get("ts") or 0.0)
+        _joined_to(latest, (act.form, actor, *receivers), act, by_target)
     acts: list[_Act] = []
+    latest = {}
     for act in by_target:
-        before = next((one for one in reversed(acts) if (one.form, one.actor, one.titles) == (act.form, act.actor, act.titles) and act.targets
-                       and _soon(one, act)), None)
-        if before is None:
-            acts.append(act)
+        if act.targets:
+            _joined_to(latest, (act.form, act.actor, frozenset(act.titles)), act, acts)
         else:
-            before.rows += act.rows
-            before.targets = tuple(dict.fromkeys(before.targets + act.targets))
+            acts.append(act)
     return acts
 
 
-def _soon(before: _Act, after: _Act) -> bool:
-    return (after.rows[0].get("ts") or 0.0) - max(row.get("ts") or 0.0 for row in before.rows) <= _BURST
+def _joined_to(latest: dict[tuple, _Act], key: tuple, act: _Act, acts: list[_Act]) -> None:
+    """Make an act a part of the one before that is like it, if it follows
+    within a few minutes, else one more of ``acts``."""
+    before = latest.get(key)
+    if before is not None and (act.rows[0].get("ts") or 0.0) - before.last <= _BURST:
+        before.adds(act)
+    else:
+        latest[key] = act
+        acts.append(act)
 
 
 def _inside(title: str) -> str:
@@ -211,7 +216,7 @@ class _Teller:
         self._told.add(address)
         return f"{address} ({about})"
 
-    def hosts(self, addresses: tuple[str, ...]) -> str:
+    def hosts(self, addresses: Collection[str]) -> str:
         if len(addresses) <= 2:
             return " and ".join(self.host(one) for one in addresses)
         return f"{len(addresses):,} hosts"
@@ -410,7 +415,7 @@ def _ending(
         total and sealed >= _MUCH_SEALED * total) else []
     closed += [f"{_share(part, whole)} of the {what}" for what, (part, whole) in unread.items() if whole and part >= _MUCH_SEALED * whole]
     if closed:
-        lines.append(f"Encrypted: {' and '.join(closed)}. Of it shows who, when and how much, not what.")
+        lines.append(f"Encrypted: {' and '.join(closed)}. Only who, when and how much can be seen of it.")
     return lines
 
 

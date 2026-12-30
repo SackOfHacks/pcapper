@@ -314,3 +314,27 @@ def test_the_realm_that_a_kdc_names_in_a_refusal(tmp_path) -> None:
     summary = _read(tmp_path, _asked([("c", as_req("bob", realm="NOT.HERE")), ("d", krb_error(60))]))
     assert dict(summary.realms) == {REALM.upper(): 1}
     assert not _read(tmp_path, _asked([("c", as_req("bob")), ("d", krb_error(6))]), name="own.pcap").realms  # it may only repeat what it was asked
+
+
+def _of_its_own(mark: int = 1, *, other: Optional[bytes] = None, service: str = "bob") -> list[tuple[str, bytes]]:
+    """A ticket of bob's for bob, sealed with the key of the one he shows."""
+    own = ticket(mark=mark)
+    return [("c", tgs_req(service, own, other=other or own)), ("d", tgs_rep("bob", ticket(service, mark=90)))]
+
+
+def test_the_hash_behind_a_certificate(tmp_path: Path) -> None:
+    """The ticket for oneself holds the account's NT hash, if it was opened with a certificate."""
+    by_certificate = [("c", as_req("bob", certificate=True)), ("d", as_rep("bob", ticket(mark=1)))]
+    summary = _read(tmp_path, _asked([*by_certificate, *_of_its_own()]))
+    row = _told(summary)["NT hash asked for with a certificate"]
+    assert (row["severity"], row["src"], row["dst"], row["attack"]) == ("high", CLIENT, KDC, "T1649") and "bob" in str(row["details"])
+    assert any("(user-to-user)" in got.service for got in summary.tickets)
+
+
+def test_a_ticket_for_oneself_after_a_password_or_an_unknown_logon(tmp_path: Path) -> None:
+    assert "NT hash asked for with a certificate" not in _told(_read(tmp_path, _asked([*_logon(mark=1), *_of_its_own()])))
+    assert "Account took a ticket for itself" not in _told(_read(tmp_path, _asked([*_logon(mark=1), *_of_its_own()]), name="password.pcap"))
+    alone = _told(_read(tmp_path, _asked(_of_its_own()), name="alone.pcap"))
+    assert alone["Account took a ticket for itself"]["severity"] == "warning"
+    remote = _of_its_own(other=ticket(mark=77))  # another one's ticket: what Remote Desktop does
+    assert not {"NT hash asked for with a certificate", "Account took a ticket for itself"} & _told(_read(tmp_path, _asked(remote), name="rdp.pcap")).keys()

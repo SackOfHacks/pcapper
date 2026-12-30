@@ -1035,10 +1035,15 @@ def safe_float(value: object | None) -> Optional[float]:
 # --- Canonical IP classification ---------------------------------------------
 # These replace ~35 near-duplicate per-module copies. "Public" means globally
 # routable per IANA (ipaddress.is_global), which correctly excludes RFC1918,
-# loopback, link-local, multicast, CGNAT (100.64/10), reserved, and
-# documentation ranges — some old per-module copies used a looser
-# "not private/loopback/multicast/link-local" test that misclassified CGNAT
-# and reserved space as public. lru_cache keeps per-packet calls cheap.
+# loopback, link-local, multicast, CGNAT (100.64/10) and reserved ranges — some
+# old per-module copies used a looser "not private/loopback/multicast/link-local"
+# test that misclassified CGNAT and reserved space as public. lru_cache keeps
+# per-packet calls cheap.
+#
+# The IPv4 addresses that RFC 5737 sets aside for documentation are the one
+# exception: no network has them, but in a capture that was made for a lesson,
+# or whose addresses were replaced before it was passed on, they are the hosts
+# of the internet. Nothing asks anybody about them (is_stand_in).
 
 
 @lru_cache(maxsize=100000)
@@ -1066,6 +1071,17 @@ def is_outside(address: str, seen_from: str) -> bool:
     return int(here) >> shared != int(there) >> shared
 
 
+_DOCUMENTATION = frozenset(int(ipaddress.IPv4Address(net)) >> 8 for net in ("192.0.2.0", "198.51.100.0", "203.0.113.0"))
+
+
+@lru_cache(maxsize=100000)
+def is_stand_in(value: str) -> bool:
+    """Whether an address is one of those for documentation, which stand for a
+    host of the internet."""
+    obj = ip_object(value)
+    return isinstance(obj, ipaddress.IPv4Address) and int(obj) >> 8 in _DOCUMENTATION
+
+
 @lru_cache(maxsize=100000)
 def is_public_ip(value: str) -> bool:
     # "Public" means a routable internet UNICAST peer. Python reports
@@ -1073,7 +1089,7 @@ def is_public_ip(value: str) -> bool:
     # solicited-node groups) as is_global=True, so multicast must be excluded or
     # benign IPv6 Neighbor Discovery / mDNS is mislabeled as public exposure.
     obj = ip_object(value)
-    return obj is not None and bool(obj.is_global) and not obj.is_multicast
+    return obj is not None and (bool(obj.is_global) or is_stand_in(value)) and not obj.is_multicast
 
 
 def gateway_macs(ip_mac_counts: dict) -> set[str]:
@@ -1094,7 +1110,7 @@ def gateway_macs(ip_mac_counts: dict) -> set[str]:
 
 def is_private_ip(value: str) -> bool:
     obj = ip_object(value)
-    return obj is not None and bool(obj.is_private)
+    return obj is not None and bool(obj.is_private) and not is_stand_in(value)
 
 
 def is_unicast_host_ip(value: str) -> bool:

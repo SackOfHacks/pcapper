@@ -22,7 +22,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .ndr import Ndr, sids_in, texts_in, variants_in
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rpc_names import WMI_INTERFACES, interface, operation
-from .rpc_wire import ANSWERED, NO_ANSWER, SMB_PORTS, Event, RpcBind, RpcCall, RpcReader, interface_id
+from .rpc_wire import ANSWERED, NO_ANSWER, SMB_PORTS, WBEM_SERVICES, Event, RpcBind, RpcCall, RpcReader, interface_id, is_wmi
 from .utils import (
     LATERAL_HOSTS,
     env_int,
@@ -48,7 +48,6 @@ _WMI_WHOLE = frozenset({"PutClass", "PutClassAsync", "PutInstance", "PutInstance
 _WMI_ROOM = 64 << 20  # bytes
 _LONGEST = 1 << 17  # bytes of one call; the parameters of some methods bring a class of 65 KB with them
 _WMI_CLASS = uuid.UUID("8bc3f05e-d86b-11d0-a075-00c04fb68820").bytes_le  # by which DCOM starts WMI
-IWBEMSERVICES_UUID = "9556dc99-828c-11cf-a37e-00aa003240c7"
 _COMMAND = 70  # characters of a command that are shown
 
 DRSUAPI_UUID = "e3514235-4b06-11d1-ab04-00c04fc2dcd2"
@@ -248,16 +247,6 @@ def _result(call: RpcCall, name: str) -> _Result:
     return _Result(code, f"refused ({_CODES.get(code, f'error 0x{code:x}' if code > 0xFFFF else f'error {code}')})" if refused else "accepted")
 
 
-def _is_wmi(call: RpcCall) -> bool:
-    """A call of IWbemServices by what it carries: a query with the name of its
-    language, or an object (MS-WMIO 2.2.1)."""
-    if call.sealed:
-        return False
-    if call.opnum in (20, 21, 22, 23):
-        return variants_in(call.request[:256])[:1] == ["WQL"]
-    return call.opnum in (8, 9, 14, 15, 24, 25) and b"\x78\x56\x34\x12" in call.request
-
-
 def _cut(text: str, most: int = _COMMAND) -> str:
     text = " ".join(text.split())
     return text if len(text) <= most else text[: most - 1] + "…"
@@ -340,7 +329,7 @@ class _Reading:
             self.call(event)
         else:
             waiting = self.unbound[(event.client, event.server, event.client_port, event.server_port, event.pipe)]
-            self._shorten(event, _is_wmi(event))
+            self._shorten(event, is_wmi(event))
             if len(waiting) < 1000:
                 waiting.append(event)
             else:
@@ -801,7 +790,8 @@ class _Reading:
         for act, told in self.told.values():
             if act is not None:
                 names = sorted({interface(one).name for one in told}, key=_unknown_last)
-                act.detail = f"the endpoint mapper told of {plural(len(told), 'interface')}" + (f": {some(names)}" if told else "")
+                act.detail = f"the endpoint mapper told of {plural(len(told), 'interface')}: {some(names)}" if told else \
+                    "what it was told is sealed" if act.outcome == "answered (sealed)" else "the endpoint mapper told of none" if act.outcome == "accepted" else ""
                 act.what = "Services listed" if len(told) >= _WHOLE_LIST else act.what
         for act in self.acts:
             if act.what == "Told to log on elsewhere":
@@ -823,8 +813,8 @@ class _Reading:
         elif all(call.request.startswith(b"\x05\0\x07\0") and call.request[8:12] == bytes(4) for call in calls):  # ORPCTHIS (MS-DCOM 2.2.13.3)
             name, purpose = OBJECT, UNBOUND
         for call in calls:
-            if name == OBJECT and _is_wmi(call):
-                call.interface = IWBEMSERVICES_UUID
+            if name == OBJECT and is_wmi(call):
+                call.interface = WBEM_SERVICES
                 self.call(call)
             elif uuid or name:
                 call.interface = uuid

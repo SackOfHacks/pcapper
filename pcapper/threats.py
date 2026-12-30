@@ -114,7 +114,8 @@ from .voip import analyze_voip
 from .vpn import analyze_vpn
 from .winrm import analyze_winrm
 from .wlan import analyze_wlan
-from .wmi import analyze_wmi
+from .vendor_hosts import TUNNEL_AGENT, TUNNEL_ASKED, TUNNEL_REACHED, tunnels_in
+from .wmi import analyze_wmi, tells_of
 from .yokogawa import analyze_yokogawa
 
 
@@ -393,10 +394,11 @@ def analyze_threats(
         # Plain texts are notes of an analysis, not findings.
         found = [told(name, record) for record in records if not isinstance(record, str) and not told_elsewhere(record)]
         rows += [row for row in found if name not in limited or row["summary"] in limited[name]]
-    # A command that a call of WMI carries is told there, with its account and result.
-    by_wmi = [(act.client, act.server, act.ts) for act in getattr(summaries.get("WMI"), "acts", ()) if act.starts and act.ts is not None]
-    rows = [row for row in rows if row["source"] != "Commands" or not any(
-        (row.get("src"), row.get("dst")) == (client, server) and abs((safe_float(row.get("ts")) or 0.0) - ts) < 0.1 for client, server, ts in by_wmi)]
+    by_wmi = [act for act in getattr(summaries.get("WMI"), "acts", ()) if act.starts]
+    rows = [row for row in rows if row["source"] != "Commands" or not tells_of(by_wmi, row)]
+    # That a name was looked up says no more where the connection to it is told of.
+    reached = {(row.get("src"), service) for row in rows if row["summary"] in (TUNNEL_REACHED, TUNNEL_AGENT) for service in tunnels_in(row)}
+    rows = [row for row in rows if row["summary"] != TUNNEL_ASKED or {(row.get("src"), service) for service in tunnels_in(row)} - reached]
     # A silent server asked on a schedule is told of as a beacon already.
     kept_up = {(row.get("src"), row.get("dst")) for row in rows if row["source"] == "Beacons"}
     rows = [row for row in rows if severity_rank(row["severity"]) > 0 and not (

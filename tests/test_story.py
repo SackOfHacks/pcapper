@@ -53,7 +53,7 @@ def test_there_is_a_verb_for_every_tactic_and_techniques_exist() -> None:
 
 def test_the_steps_stand_in_order_of_time_whatever_their_grade(traffic) -> None:
     told = _tell(traffic, _row("Regular check-ins with a public host", "T1071.001", ts=T0 + 60, severity="critical"),
-                 _row("Executable received from a public host", "T1105", OUTSIDE, HOST, ts=T0 + 10),
+                 _row("Executable received from a public host", "T1105", OUTSIDE, HOST, ts=T0 + 10, source="Files"),
                  _row("Port scan", "T1046", HOST, SERVER, ts=T0 + 90, severity="warning"))
     assert _said(told) == [
         f"{HOST} got a file from {OUTSIDE}: executable received from a public host", f"{HOST} called {OUTSIDE}: regular check-ins with a public host",
@@ -179,7 +179,7 @@ def test_the_gravest_finding_of_a_step_shows_its_proof(monkeypatch: pytest.Monke
 
 def test_what_cannot_be_read(traffic, tmp_path: Path) -> None:
     told = _tell(traffic, unread={"RPC calls": (193, 195), "SMB messages": (1, 100)})
-    assert told.ending[-1] == "Encrypted: 99% of the RPC calls. Of it shows who, when and how much, not what."
+    assert told.ending[-1] == "Encrypted: 99% of the RPC calls. Only who, when and how much can be seen of it."
     assert [story._share(part, 1_000) for part in (1_000, 999, 500)] == ["all", "99%", "50%"]
 
 
@@ -265,3 +265,25 @@ def test_several_captures_make_one_story_and_the_export_has_it(tmp_path: Path) -
     bundle = ExportBundle(path=tmp_path / "0.pcap", summaries={"overview": first})
     export_json(bundle, tmp_path / "out.json")
     assert "got a file from" in json.dumps(json.loads((tmp_path / "out.json").read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize("title, attack, source, said", [
+    ("Recovery disabling command over WMI", "T1490", "WMI", f"{HOST} sabotaged the recovery of {SERVER}: recovery disabling command over WMI"),
+    ("Magic packet for BPFDoor", "T1205.002", "Malware", f"{HOST} knocked at {SERVER}: magic packet for BPFDoor"),
+    ("Sliver pivot between two implants", "T1090.001", "Malware", f"{HOST} called {SERVER}: Sliver pivot between two implants"),
+    ("PowerShell fetched from a public host", "T1059.001", "HTTP", f"{HOST} fetched something from {SERVER}: PowerShell fetched from a public host"),
+])
+def test_how_an_act_is_told(traffic, title: str, attack: str, source: str, said: str) -> None:
+    assert _said(_tell(traffic, _row(title, attack, HOST, SERVER, source=source))) == [said]
+
+
+def test_who_obeys_takes_orders(traffic) -> None:
+    from pcapper.compromised import OBEYS
+
+    for title in OBEYS:
+        assert _said(_tell(traffic, _row(title, "T1090", HOST, OUTSIDE, source="SOCKS")))[0].startswith(f"{HOST} took orders from {OUTSIDE}: ")
+
+
+def test_a_quotation_is_cut_and_closed() -> None:
+    said = overview._brief('started as process 1: "' + "a" * 90 + '"')
+    assert said.count('"') == 2 and said.endswith('…"') and len(said) <= 71

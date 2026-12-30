@@ -4,7 +4,7 @@ what, the EtherTypes and every host."""
 
 from __future__ import annotations
 
-from ..protocols import NO_DATA, ProtocolStat, ProtocolSummary
+from ..protocols import NO_DATA, Conversation, ProtocolStat, ProtocolSummary
 from ..services import is_service_port
 from . import _style as st
 
@@ -33,7 +33,7 @@ _SHOWN_BY = {
     "DoT": "--encrypted-dns", "DoQ": "--encrypted-dns", "FTP": "--ftp", "FTP-Data": "--ftp", "HTTP": "--http", "HTTP-Alt": "--http",
     "HTTP-Proxy": "--http", "HTTPS": "--tls", "HTTPS-Alt": "--tls", "QUIC": "--quic", "ICMP": "--icmp", "ICMPv6": "--icmp",
     "Kerberos": "--kerberos", "LDAP": "--ldap", "LDAPS": "--tls", "LDAP-GC": "--ldap", "NetBIOS": "--netbios", "NetBIOS names": "--netbios",
-    "NetBIOS datagrams": "--netbios", "NFS": "--nfs", "NTP": "--ntp", "RDP": "--rdp", "RPC": "--rpc", "SIP": "--voip", "SIP-TLS": "--voip",
+    "NetBIOS datagrams": "--netbios", "NFS": "--nfs", "NTP": "--ntp", "RDP": "--rdp", "RPC": "--rpc", "WMI": "--wmi", "OPC Classic": "--opc-classic", "SIP": "--voip", "SIP-TLS": "--voip",
     "SMB": "--smb", "SMTP": "--email", "SMTP-Submission": "--email", "SMTPS": "--tls", "IMAP": "--email", "POP3": "--email", "IMAPS": "--tls",
     "POP3S": "--tls", "SNMP": "--snmp", "SNMP-Trap": "--snmp", "SSDP": "--ssdp", "SSH": "--ssh", "Syslog": "--syslog", "Telnet": "--telnet",
     "TFTP": "--files", "VNC": "--vnc", "WinRM": "--winrm", "WinRM-HTTPS": "--winrm", "OpenVPN": "--vpn", "WireGuard": "--vpn", "IKE": "--vpn",
@@ -49,6 +49,13 @@ _SHOWN_BY = {
     "GOOSE": "--goose", "SV": "--sv", "PTP": "--ptp", "PTP Event": "--ptp", "PTP General": "--ptp", "Triconex": "--safety",
     "Synchrophasor": "--synchrophasor", "PROFINET RT": "--profinet", "IEC 61850 GOOSE": "--goose", "IEC 61850 SV": "--sv",
     "TCP": "--tcp", f"TCP {NO_DATA}": "--tcp", "UDP": "--udp", f"UDP {NO_DATA}": "--udp", "TLS": "--tls",
+    "SOCKS": "--socks", "TeamViewer": "--teamviewer", "WinRM TLS": "--winrm", "LDAPS-GC": "--tls", "Kpasswd": "--kerberos",
+    "DHCPv6 client": "--dhcp", "IPP": "--http", "WS-Discovery": "--http", "Elasticsearch": "--http", "CouchDB": "--http", "HTTP proxy": "--http",
+    **dict.fromkeys(("IAX2", "MGCP Gateway", "MGCP Call Agent", "MEGACO/H.248 (text)", "MEGACO/H.248 (binary)", "Cisco SCCP/Skinny",
+                     "Cisco SCCP/Skinny (secure)", "H.323 Call Signalling (H.225)", "H.323 Gatekeeper RAS", "H.323 Gatekeeper Discovery (RAS)",
+                     "STUN/TURN over TLS"), "--voip"),
+    **dict.fromkeys(("VXLAN", "Geneve", "GTP", "Teredo", "AH", "IP-in-IP"), "--vpn"),
+    **dict.fromkeys(("Wi-Fi management", "Wi-Fi control", "Wi-Fi data", "Wi-Fi data, encrypted", "Wi-Fi extension", "EAPOL"), "--wlan"),
 }
 
 
@@ -74,9 +81,10 @@ def protocol_table(summary: ProtocolSummary, limit: int | None = st.DEFAULT_ROWS
     )
 
 
-def _server_ports(ports: set[int]) -> str:
+def _server_ports(talk: Conversation) -> str:
     """The server's ports; a client's change with every connection."""
-    known = sorted(port for port in ports if is_service_port(port)) or sorted(ports)[:1]
+    ports = talk.ports
+    known = sorted(talk.server_ports or {port for port in ports if is_service_port(port)}) or sorted(ports)[:1]
     rest = len(ports) - len(known)
     return (", ".join(map(str, known)) + (f" +{rest:,}" if rest else "")) or "-"
 
@@ -111,7 +119,7 @@ def render_protocols_summary(summary: ProtocolSummary) -> str:
         ["Host", "Peer", "Protocol", "Packets", "Sent", "Received", "Duration", "Ports"],
         [[talk.src, talk.dst, talk.protocol, st.count(talk.packets), st.size(talk.src_bytes), st.size(talk.dst_bytes),
           st.duration(talk.end_ts - talk.start_ts) if talk.start_ts is not None and talk.end_ts is not None else "-",
-          _server_ports(talk.ports)]
+          _server_ports(talk)]
          for talk in sorted(summary.conversations, key=lambda talk: (-talk.bytes, talk.src, talk.dst, talk.protocol))],
         align="lllrrrrl", max_rows=st.TOP_ROWS, tail=st.TOP_ROWS, widths=(None, None, None, None, None, None, None, 24), noun="conversation",
     ))
@@ -126,8 +134,12 @@ def render_protocols_summary(summary: ProtocolSummary) -> str:
           ", ".join(sorted(host.protocols)) or "-"]
          for host in sorted(summary.endpoints, key=lambda host: (-(host.bytes_sent + host.bytes_recv), host.address))],
         align="lrrrrl", max_rows=None), detail=True)
+    named: dict[str, str] = {}  # by the report: the most frequent protocol that it shows
+    for name, _count in summary.port_protocols:
+        if NO_DATA not in name and shown_by(name):
+            named.setdefault(shown_by(name), name)
     rep.chain(
-        *((shown_by(name), f"what the {name} traffic holds") for name, _count in summary.port_protocols[:3] if shown_by(name)),
+        *((flag, f"what the {name} traffic holds") for flag, name in list(named.items())[:3]),
         ("--ips", "every host, its role and what it serves"),
         ("--services", "the servers behind the protocols"),
     )

@@ -11,7 +11,7 @@ from .ot_ports import on_server_port
 from .transport import sender_serves
 from .process_values import ProcessValue, ValueWrite
 from .utils import cut_short, is_private_ip as _is_private_ip, plural, read_ber_length, some, transport_of
-from .utils import is_public_ip as _is_public_ip, is_unicast_host_ip
+from .utils import is_outside, is_public_ip as _is_public_ip, is_stand_in as _is_stand_in, is_unicast_host_ip
 from .utils import packet_length
 
 try:
@@ -62,13 +62,15 @@ def exposure_anomaly(protocol: str, flows: Iterable[tuple[str, str, int, float |
     from (client, server, packets, first time) rows. Between a private and a public
     address it is HIGH, exposure or remote access. With both ends public the
     capture cannot tell a device on the internet from a network numbered in
-    public space, as utilities and labs do: MEDIUM, to check."""
+    public space, as utilities and labs do: MEDIUM, to check. Hosts of one
+    network whose addresses are those for documentation are nothing to check."""
     crossing: list[tuple[str, str, int, float | None]] = []
     outside: list[tuple[str, str, int, float | None]] = []
     for flow in flows:
         public = [_is_public_ip(address) for address in flow[:2]]
         if all(public):
-            outside.append(flow)
+            if not _is_stand_in(flow[1]) or is_outside(flow[0], flow[1]):
+                outside.append(flow)
         elif any(public) and _is_private_ip(flow[0 if public[1] else 1]):
             crossing.append(flow)
     clients: Counter[str] = Counter()

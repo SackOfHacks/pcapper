@@ -15,6 +15,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Optional, Union
 
+from .ndr import variants_in
 from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, SmbMessage, SmbReader, smb1_blocks, smb1_logon, smb1_text, u16, u32, u64, utf16
 from .tcp_order import Directions, Messages
 from .utils import env_int, ntlm_names, set_add_cap
@@ -24,6 +25,7 @@ NOT_ASKED = "sent (no answer asked for)"
 BROKEN = "no answer: the connection broke"
 ANSWERED = "answered"
 SMB_PORTS = frozenset({139, 445})
+WBEM_SERVICES = "9556dc99-828c-11cf-a37e-00aa003240c7"  # the interface by which WMI is asked and told
 
 _REQUEST, _RESPONSE, _FAULT, _REJECT, _BIND, _BIND_ACK, _BIND_NAK, _ALTER, _ALTER_ACK, _AUTH3 = 0, 2, 3, 6, 11, 12, 13, 14, 15, 16
 _KINDS = frozenset({0, 2, 3, 11, 12, 13, 14, 15, 16, 17, 18, 19})
@@ -106,6 +108,16 @@ class RpcBind(NamedTuple):
 
 
 Event = Union[RpcCall, RpcBind]
+
+
+def is_wmi(call: RpcCall) -> bool:
+    """A call of IWbemServices by what it carries: a query with the name of its
+    language, or an object (MS-WMIO 2.2.1)."""
+    if call.sealed:
+        return False
+    if call.opnum in (20, 21, 22, 23):
+        return variants_in(call.request[:256])[:1] == ["WQL"]
+    return call.opnum in (8, 9, 14, 15, 24, 25) and b"\x78\x56\x34\x12" in call.request
 
 
 def interface_id(raw: bytes, big_endian: bool = False) -> str:

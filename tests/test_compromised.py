@@ -61,7 +61,14 @@ def _roles(*rows: dict[str, object]) -> dict[str, set[str]]:
     ("T0883", OUTSIDE, HOST, {}),
 ])
 def test_whom_a_finding_accuses(attack, src, dst, expected) -> None:
-    assert _roles(_row(attack, src, dst)) == expected
+    assert _roles(_row(attack, src, dst, source="Files" if attack == "T1105" else "HTTP")) == expected
+
+
+def test_a_program_that_fetches_is_named_by_the_http_report() -> None:
+    """There the host that asked comes first, in a report on files the one that sent."""
+    for client in (HOST, "200.57.7.10"):
+        assert _roles(_row("T1105", client, FAR)) == {client: {INFECTED}}
+        assert _roles(_row("T1105", FAR, client, source="Files")) == {client: {INFECTED}}
 
 
 def test_who_lends_an_address_to_somebody_in_between_is_innocent() -> None:
@@ -85,7 +92,7 @@ def test_an_attempt_that_was_refused_leaves_the_target_alone() -> None:
 
 def test_two_networks_in_public_numbers() -> None:
     assert _roles(_row("T1071.001", "200.57.7.10", FAR)) == {"200.57.7.10": {INFECTED}}
-    assert _roles(_row("T1105", FAR, "200.57.7.10")) == {"200.57.7.10": {INFECTED}}
+    assert _roles(_row("T1105", FAR, "200.57.7.10", source="Files")) == {"200.57.7.10": {INFECTED}}
     assert _roles(_row("T1210", "200.57.7.10", "200.57.7.11")) == {"200.57.7.10": {ATTACKER}, "200.57.7.11": {ATTACKED}}
 
 

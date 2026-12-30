@@ -113,11 +113,13 @@ class ModbusReader:
         self._most = most
         self._settled: list[Exchange] = []
         self.lone: list[tuple[Ends, Message]] = []
+        self.again: set[int] = set()  # those of them, by their place, that answer a request once more
+        self._answered: dict[Ends, tuple[int, int]] = {}  # the request that a connection's last answer was for
 
     def opened(self, client: Ends, asks: bool, seq: int) -> list[Said]:
         """A SYN: another connection on these ports, unless it was only sent
         or captured twice. ``asks`` when the client sent the packet."""
-        return self._read(self._streams.restart((client, asks))) if self._streams.opens((client, asks), seq) else []
+        return self._read(self._streams.renews((client, asks), seq) or [])
 
     @property
     def waiting(self) -> bool:
@@ -154,9 +156,13 @@ class ModbusReader:
     def _answer(self, client: Ends, message: Message) -> None:
         queue = self._waiting.get((client, message.transaction), [])
         number = next((n for n, one in enumerate(queue) if one.function == message.function), None)
+        asked = (message.transaction, message.function)
         if number is None:
+            if self._answered.get(client) == asked:
+                self.again.add(len(self.lone))
             self.lone.append((client, message))
             return
+        self._answered[client] = asked
         self._settled += queue[:number]
         exchange = queue[number]
         exchange.answer, exchange.answer_origin = message.data, message.origin

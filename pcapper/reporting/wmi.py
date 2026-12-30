@@ -22,7 +22,8 @@ def _beneath(act: WmiAct) -> str:
         f"packet {act.packet:,}", act.namespace, f"as {act.account}" if act.account else "", "over WinRM" if act.over == "WinRM" else ""])
     text = act.text if st.verbose() else shortened(act.text)
     decoded = f"decoded: {act.decoded if st.verbose() else shortened(act.decoded)}" if act.decoded else ""
-    lines = [" ".join(line.split()) for line in (text, decoded, *act.followed, about) if line]
+    serves = f"for the output of packet {act.serves:,}" if act.serves else ""
+    lines = [" ".join(line.split()) for line in (text, decoded, *act.followed, serves, about) if line]
     return "\n".join(lines if st.verbose() else (st.cut(line, st.LINE_WIDTH - 4) for line in lines))
 
 

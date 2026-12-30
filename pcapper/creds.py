@@ -31,6 +31,7 @@ from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
 from .services import COMMON_PORTS, ip_protocol_name
 from .sharedpass import side_by_side
+from .small_segments import WholeSegments
 from .utils import (
     extract_packet_endpoints,
     form_fields,
@@ -1226,7 +1227,7 @@ def analyze_creds(
     if max_hits is None:
         max_hits = MAX_STORED_HITS
 
-    total_packets = matches = dropped = 0
+    matches = dropped = 0
     hits: list[CredentialHit] = []
     errors: list[str] = []
     skipped_packets = 0
@@ -1317,9 +1318,9 @@ def analyze_creds(
     # Read from disk, records come lite: most packets of a large capture carry
     # no payload, and only those that do (or that the lite parser cannot read)
     # are worth dissecting.
-    for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        total_packets += 1
-        number = frame_number(pkt, total_packets)
+    segments = WholeSegments(iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True))
+    for pkt in segments:
+        number = frame_number(pkt, segments.position)
         try:
             ts = time_of(pkt)
             segment = transport_of(pkt)
@@ -1453,7 +1454,7 @@ def analyze_creds(
     # Requests and sessions count when they are over: back into the capture's order.
     hits.sort(key=lambda hit: hit.packet_number)
     return CredentialSummary(
-        path=path, total_packets=total_packets, matches=matches, hits=hits, truncated=bool(dropped), kind_counts=kind_counts,
+        path=path, total_packets=segments.count, matches=matches, hits=hits, truncated=bool(dropped), kind_counts=kind_counts,
         user_counts=user_counts, detections=findings_of(logins_of(hits)), errors=errors,
     )
 

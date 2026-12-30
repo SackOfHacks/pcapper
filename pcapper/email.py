@@ -12,9 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import html
-import io
 import re
-import zipfile
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from email.message import Message as MimeMessage
@@ -22,7 +20,7 @@ from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-from .file_types import EXECUTABLE_FILE_TYPES, SCRIPT_FILE_TYPES, detect_file_type_bytes, extension
+from .file_types import EXECUTABLE_FILE_TYPES, SCRIPT_FILE_TYPES, SCRIPT_NAMES, detect_file_type_bytes, extension, what_runs
 from .files import FileArtifact, _file_problems
 from .lite import UNSUPPORTED, LitePacket
 from .mail_files import Message, attachments, decoded_words, parsed
@@ -51,14 +49,8 @@ _FETCHED_RE = re.compile(r"(?i)\* (\d+) FETCH .*?\b(BODY\[(?:HEADER[^\]]*)?\](?:
 _ENVELOPE_RE = re.compile(r"<\s*(|[^<>\s]+\s*)>|(\S+)")
 _UNKNOWN_RE = re.compile(r"(?i)unknown|no such|not (?:exist|found)|n't exist|no mailbox|invalid (?:recipient|mailbox|user)|\b5\.1\.1\b")
 
-_SCRIPT_NAMES = frozenset(".js .jse .vbs .vbe .wsf .wsh .hta .scr .pif .lnk .ps1 .bat .cmd .jar .cpl".split())
-_PROGRAM_NAMES = frozenset(".exe .scr .pif .com .cpl .dll .msi".split())
-_VBA = "_VBA_PROJECT".encode("utf-16-le")  # the storage of an Office document's macros
-# What a OneNote section begins with, and each file that was put into it
-# (MS-ONESTORE 2.3.1 and 2.6.13: the object's number, a size, 12 bytes, the file).
+# What a OneNote section begins with (MS-ONESTORE 2.3.1).
 _ONENOTE = bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3")
-_ONENOTE_FILE = bytes.fromhex("e716e3bd65261145a4c48d4d0b7a9eac")
-_MOST_NOTED = 1_000  # files in one note that are looked at
 
 
 @dataclass
@@ -367,37 +359,6 @@ def _links(mime: MimeMessage) -> list[str]:
     return list(found)
 
 
-def _inside(name: str, content: bytes, kind: str) -> str:
-    """What an attachment holds that can run: a macro, a script put into a
-    note, or in an archive a program or a script, by its name there."""
-    if kind == "OLE2/Office":
-        return "a macro" if _VBA in content else ""
-    if kind == "OneNote":
-        at = content.find(_ONENOTE_FILE)
-        for _ in range(_MOST_NOTED):
-            if at < 0:
-                break
-            size = int.from_bytes(content[at + 16 : at + 24], "little")
-            inner = detect_file_type_bytes(content[at + 36 : at + 36 + min(size, 1 << 16)])
-            if inner in EXECUTABLE_FILE_TYPES | SCRIPT_FILE_TYPES | {"LNK"}:
-                return f"a {inner}"
-            at = content.find(_ONENOTE_FILE, at + 16)
-        return ""
-    if not content.startswith(b"PK\x03\x04"):
-        return ""
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            members = [entry for entry in archive.infolist()[:2000] if not entry.is_dir()]
-    except (zipfile.BadZipFile, ValueError, OSError, NotImplementedError):
-        return ""
-    if any(entry.filename.lower().endswith("vbaproject.bin") for entry in members):
-        return "a macro"
-    armed = next((entry for entry in members if extension(entry.filename) in _PROGRAM_NAMES | _SCRIPT_NAMES), None)
-    if armed is None or extension(name) in (".jar", ".xpi", ".apk"):
-        return ""
-    return armed.filename.rsplit("/", 1)[-1][-80:] + (" (behind a password)" if armed.flag_bits & 1 else "")
-
-
 def _read_into(mail: MailMessage, content: bytes, damaged: bool) -> None:
     mail.size_bytes = len(content)
     try:
@@ -416,7 +377,7 @@ def _read_into(mail: MailMessage, content: bytes, damaged: bool) -> None:
         for item in attachments(Message(0, len(content), content, mail.whole), damaged):
             kind = "OneNote" if item.content.startswith(_ONENOTE) else detect_file_type_bytes(item.content)
             mail.attachments.append(MailAttachment(
-                item.name, kind, len(item.content), hashlib.sha256(item.content).hexdigest(), item.whole, _inside(item.name, item.content, kind)))
+                item.name, kind, len(item.content), hashlib.sha256(item.content).hexdigest(), item.whole, what_runs(item.content, kind, item.name)))
     except Exception:  # noqa: BLE001 - a malformed message is listed with what could be read of it
         mail.whole = False
 
@@ -464,8 +425,8 @@ def _armed(item: MailAttachment) -> tuple[str, str]:
         return "Document with a macro sent by mail", "warning"
     if item.holds:
         return f"{'OneNote file with a script' if item.file_type == 'OneNote' else 'Archive with a program'} sent by mail", "high"
-    if item.file_type in SCRIPT_FILE_TYPES | {"LNK"} or ending in _SCRIPT_NAMES and item.file_type in ("TEXT", "HTML", "BINARY"):
-        return "Script sent by mail", "high" if ending in _SCRIPT_NAMES or item.file_type == "LNK" else "warning"
+    if item.file_type in SCRIPT_FILE_TYPES | {"LNK"} or ending in SCRIPT_NAMES and item.file_type in ("TEXT", "HTML", "BINARY"):
+        return "Script sent by mail", "high" if ending in SCRIPT_NAMES or item.file_type == "LNK" else "warning"
     return "", ""
 
 

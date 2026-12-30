@@ -267,3 +267,49 @@ def test_ot_commands_and_the_timeline_name_the_write_once(tmp_path: Path) -> Non
         ("Modbus", "Registers written", "register 5: 11, unit 1", "accepted")]
     events = [event for event in analyze_timeline(path, CLIENT, show_status=False).events if "register 5: 11" in event.detail]
     assert len(events) == 1
+
+
+def _only(side: str, packets: list) -> list:
+    """What a capture has that sees one direction."""
+    return [packet for packet in packets if (packet["IP"].src == DEVICE) == (side == "d")]
+
+
+def test_an_answer_alone_tells_of_the_write(tmp_path: Path) -> None:
+    summary = analyze_modbus(save(tmp_path, _only("d", talk((write(7, 50), write(7, 50))))), show_status=False)
+    row, = summary.writes
+    assert (row.write_count, row.accepted_count, dict(row.places), dict(row.values)) == (1, 1, {"holding register 7": 1}, {"50": 1})
+    assert [finding.title for finding in summary.anomalies] == ["Registers written over Modbus"] and summary.request_count == 0
+
+
+def test_a_refusal_alone_says_what_was_refused(tmp_path: Path) -> None:
+    refused = talk((write(7, 50), bytes([0x80 | WRITE_REGISTER, 1])), (words(READ, 0, 2), bytes([0x80 | READ, 2])))
+    summary = analyze_modbus(save(tmp_path, _only("d", refused)), show_status=False)
+    assert {finding.title: finding.description for finding in summary.anomalies} == {
+        "Registers written over Modbus refused": "request not captured, unit 1; refused (illegal function)",
+        "Modbus requests refused": "1 request refused: illegal data address"}
+
+
+def test_an_answer_to_nothing_is_told_with_what_it_says(tmp_path: Path) -> None:
+    """The capture has the connection from its first packet on, and no request in it."""
+    summary = analyze_modbus(save(tmp_path, tcp(502, [("d", adu(1, bytes([0x80 | WRITE_REGISTER, 1])))])), show_status=False)
+    assert [(finding.severity, finding.title, finding.src, finding.description) for finding in summary.anomalies] == [
+        ("LOW", "Modbus answers nobody asked for", DEVICE,
+         "1 of 1, although no request is missing from the capture: Write Single Register refused (illegal function)")]
+
+
+def test_the_first_segments_of_an_answer_in_the_wrong_order(tmp_path: Path) -> None:
+    """Its connection's SYN says which byte is the first."""
+    answer = adu(1, write(7, 50))
+    packets = tcp(502, [("c", adu(1, write(7, 50))), ("d", answer[:5]), ("d", answer[5:])])
+    packets[-1], packets[-2] = packets[-2], packets[-1]
+    packets[-1].time, packets[-2].time = packets[-2].time, packets[-1].time
+    row, = analyze_modbus(save(tmp_path, packets), show_status=False).writes
+    assert (row.write_count, row.accepted_count) == (1, 1)
+
+
+def test_a_device_that_answers_twice_did_it_once(tmp_path: Path) -> None:
+    """Busy, busy, done: one request."""
+    packets = tcp(502, [("c", adu(1, write(7, 50))), *[("d", adu(1, bytes([0x80 | WRITE_REGISTER, 6])))] * 3])
+    summary = analyze_modbus(save(tmp_path, packets), show_status=False)
+    row, = summary.writes
+    assert (row.write_count, row.refused_count, summary.lone_count) == (1, 1, 2)

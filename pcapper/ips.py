@@ -27,7 +27,9 @@ from .utils import (
     counter_inc,
     env_int,
     ip_object,
+    is_private_ip,
     is_public_ip,
+    is_stand_in,
     lateral_reach,
     limit_note,
     memoize_analysis,
@@ -235,9 +237,7 @@ def _is_unicast_host_address(addr: str) -> bool:
 def _is_internal_host_address(addr: str) -> bool:
     """An RFC1918-style unicast host (see :func:`_is_unicast_host_address`)."""
     ip = ip_object(addr)
-    if ip is None or not ip.is_private or ip.is_reserved:
-        return False
-    return _is_unicast_host_address(addr)
+    return ip is not None and is_private_ip(addr) and not ip.is_reserved and _is_unicast_host_address(addr)
 
 
 def host_role(summary: IpSummary, ip: str) -> str:
@@ -620,23 +620,18 @@ def _classify_ip(ip_text: str) -> list[str]:
         categories.append("loopback")
     if addr.is_link_local:
         categories.append("link_local")
-    if addr.is_private:
+    if is_private_ip(ip_text):
         categories.append("private")
     if addr.is_reserved:
         categories.append("reserved")
     if addr.is_unspecified:
         categories.append("unspecified")
-    if addr.is_global:
+    if addr.is_global or is_stand_in(ip_text):
         categories.append("public")
 
     if not categories:
         categories.append("unknown")
     return categories
-
-
-
-
-
 
 
 def _load_reputation_list(path_value: Optional[str]) -> dict[str, str]:
@@ -1233,7 +1228,7 @@ def analyze_ips(
     for endpoint in top_endpoints:
         if len(enriched) >= intel_limit:
             break
-        if not is_public_ip(endpoint.ip):
+        if not is_public_ip(endpoint.ip) or is_stand_in(endpoint.ip):
             continue
 
         geo_label, asn_label = _geoip_lookup(endpoint.ip, geo_reader, asn_reader)
@@ -1309,7 +1304,7 @@ def analyze_ips(
         public_ips = [
             e.ip
             for e in sorted(endpoint_rows, key=lambda e: e.bytes_total, reverse=True)
-            if is_public_ip(e.ip)
+            if is_public_ip(e.ip) and not is_stand_in(e.ip)
         ][:100]
         online, online_errors = _enrich_ips_online(public_ips)
         errors.extend(online_errors)

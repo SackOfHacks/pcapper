@@ -26,7 +26,7 @@ from .file_types import disguise
 from .files import _safe_decompress
 from .lookups import api_request, read_json, vt_attributes
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .vendor_hosts import is_vendor_domain, registered_domain
+from .vendor_hosts import is_vendor_domain, registered_domain, tunnel_finding, tunnel_service
 from .utils import (
     limit_note,
     counter_inc,
@@ -42,7 +42,7 @@ from .utils import (
     text_of,
     vt_api_key,
 )
-from .web_attacks import asks_own_address, attacks_in, client_of, scanner_of
+from .web_attacks import asks_own_address, attacks_in, client_of, opens_shares, scanner_of
 from .webrequests import MAX_REQUEST_BODY, Response, WebReader, _Answer, _Connection, _Request
 
 try:
@@ -684,6 +684,9 @@ def _proxy_findings(client: str, server: str, asked: _Asked, hosts: dict[str, Ht
         "evidence": [f"{quote}; {server} asked {some(went_to[site], 2) or 'it'} for the site itself" for site, quote in list(sites.items())[:8]]}
 
 
+_SHARE = "WebDAV"
+
+
 def _program_findings(client: str, seen: _Browser) -> Iterator[dict[str, object]]:
     said: list[str] = []
     quotes: dict[str, _Quote] = {}
@@ -703,6 +706,11 @@ def _program_findings(client: str, seen: _Browser) -> Iterator[dict[str, object]
             "warning", "Program poses as a browser", f"{client} {'; it '.join(said)}", kind="user_agent", src=client,
             dst=first.server, quotes=sorted(quotes.values(), key=lambda quote: quote.packet), attack="T1071.001",
             top_destinations=[(server, 1) for server in dict.fromkeys(quote.server for quote in quotes.values())][:5])
+    if _SHARE in seen.clients:
+        first = next(iter(seen.clients[_SHARE].values()))
+        yield _finding("warning", "Share on a public web server opened", f"Windows asked {_named(seen.clients[_SHARE])} as for a file share, by WebDAV: "
+                       f"what opens a path like \\\\{first.host}\\… or a shortcut to it does so; {first}",
+                       kind="user_agent", src=client, dst=first.server, quotes=seen.clients[_SHARE].values(), attack="T1105")
     techniques = {"PowerShell": "T1059.001", "certutil": "T1105", "BITS": "T1197"}
     for program, hosts in seen.clients.items():
         if program in techniques:
@@ -774,6 +782,29 @@ def _odd_form(body: str, headers: dict[str, str]) -> Optional[tuple[str, str]]:
     return None
 
 
+# What malware calls itself in the User-Agent, exactly so, in nothing else
+# (dslua.org on RedFlick's DNSObserver and WindowsUpdatesMonitor, 2026).
+_MALWARE_AGENTS = {"DNSObserver": "RedFlick", "WindowsUpdatesMonitor": "RedFlick"}
+_CODED_RE = re.compile(r"(?<=[=/])[A-Za-z0-9+/_-]{12,344}(?:=|%3[Dd]){0,2}(?=[&/?#.]|$)")
+# DOMAIN\COMPUTER\user or COMPUTER\user, as Windows writes them.
+_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,62}\\[\w.$-][\w .$-]{0,62}(?:\\[\w.$-][\w .$-]{0,62})?")
+
+
+def _identity_in(coded: str) -> str:
+    """Who works at a computer, where Base64 text in an address says so."""
+    plain = unquote(coded).rstrip("=").replace("-", "+").replace("_", "/")
+    try:
+        data = base64.b64decode(plain + "=" * (-len(plain) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return ""
+    if b"\\" not in data:
+        return ""
+    if data[1:2] == b"\x00":  # as PowerShell keeps text
+        data = data.decode("utf-16-le", "replace").encode()
+    text = text_of(data).strip("\x00\r\n ")
+    return text if _IDENTITY_RE.fullmatch(text) else ""
+
+
 class _Told:
     """What clients tell web servers outside about themselves, whether they
     tell several the same, and what they tell in an odd form."""
@@ -783,6 +814,9 @@ class _Told:
         self.listings: dict[str, dict[str, _Quote]] = {}  # client -> site -> request with the output of systeminfo
         self.posted: dict[tuple[str, int, int], dict[str, _Quote]] = {}  # client and the data -> site -> request
         self.odd: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and title -> site -> request
+        self.tunnels: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and service -> site -> request
+        self.identities: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and who works there -> site -> request
+        self.malware: dict[tuple[str, str], dict[str, _Quote]] = {}  # client and what malware calls itself -> site -> request
         self.said: dict[tuple[str, str], str] = {}  # client and title -> what the first of them is
 
     @staticmethod
@@ -801,6 +835,13 @@ class _Told:
             self._keep(self.words, (client, word), site, quote)
         if _SYSTEM_LISTING_RE.search(text):
             self._keep(self.listings, client, site, quote)
+        if service := tunnel_service(quote.host):
+            self._keep(self.tunnels, (client, service), quote.host, quote)
+        if (agent := headers.get("user-agent", "")) in _MALWARE_AGENTS:
+            self._keep(self.malware, (client, agent), site, quote)
+        for coded in _CODED_RE.findall(f"{quote.uri}&{body[:2048]}"):
+            if identity := _identity_in(coded):
+                self._keep(self.identities, (client, identity), site, quote)
         if quote.method != "POST" or len(body) < _ALIKE:
             return
         if "ocsp" not in headers.get("content-type", ""):
@@ -817,6 +858,20 @@ class _Told:
             left = {site: quote for site, quote in sites.items() if quote.packet not in listed}
             if left and word.lower() in names.get(client, ()) and (len(word) > 5 or not word.isalpha()):
                 yield self._finding("warning", "Computer name sent to a public web server", word, client, left, "T1071.001")
+        for (client, _service), sites in self.tunnels.items():
+            severity, title, text = tunnel_finding(sites, True, str(next(iter(sites.values()))))
+            yield _finding(severity, title, text, kind="told", src=client, dst=next(iter(sites.values())).server, quotes=sites.values(), attack="T1572")
+        by_malware: dict[str, set[str]] = {}
+        for (client, agent), sites in self.malware.items():
+            known = [identity for (who, identity), seen in self.identities.items() if who == client and seen.keys() & sites.keys()]
+            by_malware.setdefault(client, set()).update(known)
+            quotes = list(sites.values())
+            yield _finding("critical", f"{_MALWARE_AGENTS[agent]} malware asks for orders", f"it calls itself {agent}"
+                           + (f' and tells who it is, "{known[0]}" in Base64' if known else "") + f"; {_named(sites, 3)}: {quotes[0]}",
+                           kind="told", src=client, dst=quotes[0].server, quotes=quotes, attack="T1071.001")
+        for (client, identity), sites in self.identities.items():
+            if identity not in by_malware.get(client, ()):
+                yield self._finding("high", "Computer and user name sent in Base64", f'"{identity}"', client, sites, "T1132.001")
         alike: dict[str, dict[str, _Quote]] = {}
         messages: Counter[str] = Counter()
         sizes: dict[str, int] = {}
@@ -1044,7 +1099,8 @@ def analyze_http(
                 asked.scanners.setdefault(tool, quote)
             elif visitor:
                 pass
-            elif program:
+            elif program or opens_shares(agent):
+                program = program or _SHARE
                 if public and not is_vendor_domain(name):
                     browser.clients.setdefault(program, {}).setdefault(host or server, quote)
             elif system := _CRYPTO_API_RE.match(agent):

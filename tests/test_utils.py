@@ -13,6 +13,7 @@ from pcapper.utils import (
     detect_file_type_bytes,
     is_private_ip,
     is_public_ip,
+    is_stand_in,
     is_unicast_host_ip,
     shannon_entropy,
 )
@@ -24,11 +25,15 @@ class TestIsPublicIp:
         assert is_public_ip(value)
 
     @pytest.mark.parametrize("value", ["192.0.2.1", "198.51.100.1", "203.0.113.1"])
-    def test_rfc5737_documentation_ranges_are_not_public(self, value: str) -> None:
-        """TEST-NET-1/2/3 are reserved, so Python reports them as private. Worth
-        pinning because they are the obvious choice for a synthetic capture and
-        would quietly fail to exercise any internet-exposure path."""
-        assert not is_public_ip(value)
+    def test_rfc5737_documentation_ranges_stand_for_public_hosts(self, value: str) -> None:
+        """Python reports TEST-NET-1/2/3 as private. In a capture they are the
+        hosts of the internet: it was made for a lesson, or its addresses were
+        replaced before it was passed on. Nobody is asked about them."""
+        assert is_public_ip(value) and is_stand_in(value) and not is_private_ip(value) and is_unicast_host_ip(value)
+
+    def test_their_neighbours_and_ipv6_are_what_they_were(self) -> None:
+        assert not any(map(is_stand_in, ("192.0.3.1", "198.51.101.1", "8.8.8.8", "10.0.0.1", "2001:db8::1", "x", "")))
+        assert not is_public_ip("2001:db8::1") and is_private_ip("2001:db8::1")
 
     @pytest.mark.parametrize(
         "value",

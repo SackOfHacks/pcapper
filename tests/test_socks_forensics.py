@@ -174,3 +174,65 @@ def test_several_captures_and_packets_in_memory(tmp_path: Path) -> None:
     packets, meta = load_packets(capture, show_status=False)
     assert repr(analyze_socks(capture, show_status=False)) == repr(analyze_socks.__wrapped__(capture, show_status=False, packets=packets, meta=meta))
     assert ot_talk.CLIENT in render_socks_summary(both)
+
+
+# ---- EarthWorm
+
+
+def _worm(kind: int, number: int = 0) -> bytes:
+    return bytes([1, kind]) + number.to_bytes(4, "big")
+
+
+def _worm_talks(*, asks: int = 0x04D2, answers: int = 0x04D2, together: bool = False) -> list[list]:
+    """The agent in the network registers, is asked for a connection, makes it, and serves over it."""
+    first = tcp(8888, [("c", _worm(1)), ("d", _worm(2) + _worm(3, asks) if together else _worm(2)), *([] if together else [("d", _worm(3, asks))])], device=STRANGER)
+    begins = [("d", _worm(5, answers) + b"\5\2\0\1")] if together else [("d", _worm(5, answers)), ("d", b"\5\2\0\1")]
+    second = [("c", _worm(4, asks)), *begins, ("c", b"\5\0"), ("d", b"\5\1\0" + _address("10.0.0.50", 80)), ("c", b"\5\0\0" + _address("0.0.0.0", 0)),
+              ("d", b"GET / HTTP/1.1\r\nHost: 10.0.0.50\r\n\r\n"), ("c", b"HTTP/1.1 200 OK\r\n\r\n")]
+    return [first, tcp(8888, second, device=STRANGER, sport=41_000, at=T0 + 20)]
+
+
+@pytest.mark.parametrize("together", [False, True])
+def test_earthworm_with_what_it_served(tmp_path: Path, together: bool) -> None:
+    summary = run(tmp_path, *_worm_talks(together=together))
+    assert told(summary) == [("critical", socks.WORM, CLIENT, STRANGER, "T1090")]
+    worm, = summary.worms
+    assert (worm.agent, worm.server, worm.port, worm.registered, worm.asked_for, worm.tunnels, worm.packet) == (CLIENT, STRANGER, 8888, 1, 1, 1, 4)
+    row, = summary.connections
+    assert (row.server, row.client, row.target, row.carries, row.dialled_out) == (CLIENT, STRANGER, "10.0.0.50", "HTTP (10.0.0.50)", True)
+    assert "1 connection for its users: 10.0.0.50:80" in summary.detections[0]["details"] and socks.WORM in render_socks_summary(summary)
+
+
+def test_earthworm_that_waits_for_its_users(tmp_path: Path) -> None:
+    summary = run(tmp_path, _worm_talks()[0])
+    assert told(summary) == [("high", socks.WORM, CLIENT, STRANGER, "T1090")] and "no user came" in summary.detections[0]["details"]
+
+
+def test_an_answer_for_another_connection_proves_no_earthworm(tmp_path: Path) -> None:
+    summary = run(tmp_path, _worm_talks(answers=0x1337)[1])
+    assert summary.worms == [] and [title for _severity, title, *_ends in told(summary)] == ["Reverse SOCKS proxy"]
+    for talk in ([("c", _worm(1)), ("d", b"\1\1\0\0\0\0")], [("c", _worm(1, 7)), ("d", _worm(2))], [("c", _worm(1) + b"x"), ("d", _worm(2))]):
+        assert run(tmp_path, tcp(8888, talk, device=STRANGER), name="other.pcap").worms == []
+
+
+def test_services_and_protocols_name_socks_on_any_port(tmp_path: Path) -> None:
+    from pcapper.protocols import analyze_protocols
+    from pcapper.reporting.protocols import shown_by
+    from pcapper.services import analyze_services
+
+    path = save(tmp_path, *_worm_talks(), tcp(8080, [*OPEN, ask("www.example.com", 80), say()], sport=42_000))
+    names = {(asset.ip, asset.port): asset.service_name for asset in analyze_services(path, show_status=False).assets}
+    assert names == {(STRANGER, 8888): "SOCKS", (DEVICE, 8080): "SOCKS"} and shown_by("SOCKS") == "--socks"
+    assert {talk.protocol for talk in analyze_protocols(path, show_status=False).conversations} == {"SOCKS"}
+
+
+def test_many_earthworms_take_no_long_time(tmp_path: Path) -> None:
+    import time
+
+    worms = [socks.EarthWorm(f"10.0.{n >> 8}.{n & 255}", STRANGER, 8888, tunnels=1) for n in range(3_000)]
+    rows = [socks.SocksConnection(STRANGER, 8888, worm.agent, 40_000, "SOCKS5", dialled_out=True) for worm in worms]
+    began = time.process_time()
+    assert len(list(socks._worm_findings(worms, rows))) == 3_000
+    for _ in range(200):
+        socks._worm_messages(_worm(4, 7) * 10_000)
+    assert time.process_time() - began < 3

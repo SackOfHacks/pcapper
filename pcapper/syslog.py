@@ -15,7 +15,7 @@ from . import syslog_text
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .syslog_text import LEVELS, LogLine, Saying
-from .tcp_order import SEQ, Directions, Messages, Piece
+from .tcp_order import Directions, Messages, Piece
 from .utils import env_int, is_outside, is_valid_ip, memoize_analysis, plural, some, text_of, time_of, transport_of
 
 MAX_MESSAGES = env_int("PCAPPER_MAX_SYSLOG_MESSAGES", 5_000, minimum=100)
@@ -375,9 +375,8 @@ def analyze_syslog(path: Path, show_status: bool = True, packets: list[object] |
             key = (src, dst, sport, dport)
             if opens and dport not in _STREAMS:
                 begun.add((sport, dport))
-            if flags & 0x02 and streams.opens(key, seq):
-                told(streams.restart(key))
-                streams.begins(key, (seq + 1) % SEQ)
+            if flags & 0x02:
+                told(streams.renews(key, seq) or [])
             if data:
                 told(streams.feed(key, seq, data, lost, origin))
             if flags & 0x05:

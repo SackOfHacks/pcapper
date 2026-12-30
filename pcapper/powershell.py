@@ -28,7 +28,7 @@ _DOES = {
     "Download command": "downloads", "Invoke-Expression command": "runs text as code", "Base64 decoding command": "decodes Base64",
     "Encoded PowerShell command": "starts encoded PowerShell", "PowerShell command": "starts PowerShell",
     "Windows shell command": "starts the Windows shell", "Scheduled task command": "makes a scheduled task", "Run key command": "sets a Run key",
-    "Backup deletion command": "deletes backups", "Credential dumping command": "dumps credentials", "Service creation command": "makes a service",
+    "Backup deletion command": "deletes backups", "Recovery disabling command": "switches off recovery", "Credential dumping command": "dumps credentials", "Service creation command": "makes a service",
     "Event log clearing command": "clears event logs", "Account change command": "changes accounts", "Rundll32 command": "starts a DLL",
 }
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Optional
 
+from .implants import SEQUENCE, Shell, knock_finding, knocks
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .textscan import SuffixedRun
@@ -377,6 +378,8 @@ class _Reader:
         self.users: Counter[str] = Counter()
         self.files: set[str] = set()
         self.full: set[str] = set()
+        self.shells: dict[frozenset[str], Shell] = {}  # of BPFDoor, by the two hosts
+        self.knocks: dict[tuple[str, str], dict[str, object]] = {}
 
     def _row(self, rows: dict, key: object, what: str, **fields: object) -> dict[str, object]:
         row = rows.get(key)
@@ -395,6 +398,10 @@ class _Reader:
         size = len(data) + m.lost
         self.sizes[size] += 1
         self._look(m, data, size)
+        if name[2:] == SEQUENCE.to_bytes(2, "big") and (len(self.shells) < _MAX_ROWS or frozenset((client, server)) in self.shells):
+            self.shells.setdefault(frozenset((client, server)), Shell()).hears(m.src, m.dst, asks, m.code, data, number, ts)
+        if asks and (called := knocks(data, over_tcp=False)) and len(self.knocks) < _MAX_ROWS:
+            self.knocks.setdefault((m.src, m.dst), knock_finding(m.src, m.dst, "an ICMP echo request", called, ts, number))
         ident = struct.unpack("!H", name[:2])[0] if len(name) >= 2 else 0
         session = self._row(self.sessions, (client, server, ident), "echo sessions",
                             src=client, dst=server, id=ident, requests=0, replies=0, packets=0)
@@ -553,18 +560,23 @@ def _detections(read: _Reader) -> tuple[list[dict[str, object]], list[dict[str, 
     def add(severity: str, summary: str, details: str, **more: object) -> None:
         found.append({"severity": severity, "summary": summary, "details": details, "source": "ICMP", **more})
 
+    shells = {ends: shell for ends, shell in read.shells.items() if shell.is_proven}
+    found += [{**row, "source": "ICMP"} for row in (*(shell.finding() for shell in shells.values()), *read.knocks.values())]
     for (client, server), talk in read.talks.items():
+        by_bpfdoor = frozenset((client, server)) in shells
         tunnel = talk.foreign >= _MIN_FOREIGN or talk.packets_inside >= 2 or bool(talk.target)
         changing = talk.changing >= _MIN_CHANGING and 2 * talk.changing >= talk.requests
-        if not tunnel and not changing:
+        if not tunnel and not changing and not by_bpfdoor:
             continue
         carries = [part for part in (
-            talk.target, talk.opening, plural(talk.packets_inside, "IP packet") if talk.packets_inside >= 2 else "") if part]
+            "a shell of BPFDoor" if by_bpfdoor else "", talk.target, talk.opening, plural(talk.packets_inside, "IP packet") if talk.packets_inside >= 2 else "") if part]
         tunnels.append({
             "src": client, "dst": server, "requests": talk.requests, "replies": talk.replies, "foreign": talk.foreign,
             "changing": talk.changing, "bytes": talk.size, "carries": ", ".join(carries), "packet": talk.packet or None,
             "first_seen": talk.first, "last_seen": talk.last,
         })
+        if by_bpfdoor:
+            continue
         if tunnel:
             told = [f"{talk.foreign:,} of {plural(talk.replies, 'reply', 'replies')} hold data that no request sent"] if talk.foreign else []
             add("high", "ICMP tunnel", "; ".join(["carries " + ", ".join(carries)] * bool(carries) + told), src=client, dst=server,

@@ -69,19 +69,24 @@ def _body(client: str, service: str, etypes: Iterable[int], nonce: int, options:
             _field(3, _name(service)), _field(5, _clock(T0 + 36_000)), _field(7, number(nonce)), _field(8, seq(*map(number, etypes)))]
 
 
-def as_req(client: str, *, sealed_with: Optional[int] = None, etypes: Iterable[int] = WINDOWS, nonce: int = 1, service: str = KRBTGT, realm: str = REALM,
+def as_req(client: str, *, sealed_with: Optional[int] = None, certificate: bool = False, etypes: Iterable[int] = WINDOWS, nonce: int = 1, service: str = KRBTGT, realm: str = REALM,
            mark: int = 1, client_kind: int = 0) -> bytes:
     """A logon; ``sealed_with`` is the encryption of the timestamp that proves
     the password, without one it has no proof."""
     proofs = [(128, seq(_field(0, der(0x01, b"\xff"))))]
+    if certificate:
+        proofs.insert(0, (16, seq(_field(0, b"\0" * 200))))
     if sealed_with is not None:
         proofs.insert(0, (2, sealed(sealed_with, mark, 56 if sealed_with != RC4 else 52)))
     return _request(10, proofs, _body(client, service, etypes, nonce, realm=realm, client_kind=client_kind))
 
 
-def tgs_req(service: str, shown: bytes, *, etypes: Iterable[int] = WINDOWS, nonce: int = 2, options: int = 0x40810000, key: int = AES256, mark: int = 1) -> bytes:
-    """A request for a ticket, with the one shown that allows it."""
-    return _request(12, [(1, ap_req(shown, key, mark=mark))], _body("", service, etypes, nonce, options))
+def tgs_req(service: str, shown: bytes, *, etypes: Iterable[int] = WINDOWS, nonce: int = 2, options: int = 0x40810000, key: int = AES256, mark: int = 1,
+            other: bytes = b"") -> bytes:
+    """A request for a ticket, with the one shown that allows it; ``other`` is
+    the ticket whose key shall seal the new one (user-to-user)."""
+    body = _body("", service, etypes, nonce, options | (8 if other else 0))
+    return _request(12, [(1, ap_req(shown, key, mark=mark))], [*body, _field(11, seq(other))] if other else body)
 
 
 def _reply(kind: int, client: str, given: bytes, etype: int, realm: str, mark: int) -> bytes:

@@ -322,7 +322,7 @@ def disguise(name: str, file_type: str, content_type: str = "") -> Optional[str]
     claimed = _KIND_OF_EXTENSION.get(ext)
     if kind is None or claimed in ("program", "script") or ext in extensions_of(file_type):
         return None  # nothing hidden from who sees a program's name
-    if claimed and claimed != kind and not _alike(kind, claimed, file_type):
+    if claimed and claimed != kind and not _alike(kind, claimed, file_type, ext):
         return f"a {ext} name"
     if kind != "program":
         return None  # servers label the rest carelessly
@@ -332,9 +332,9 @@ def disguise(name: str, file_type: str, content_type: str = "") -> Optional[str]
     return None
 
 
-def _alike(kind: str, claimed: str, file_type: str) -> bool:
+def _alike(kind: str, claimed: str, file_type: str, ext: str) -> bool:
     if {kind, claimed} == {"document", "archive"}:
-        return True  # Office files are ZIP archives; a protected one is a compound file
+        return "PDF" not in (file_type, ext[1:].upper())  # Office files are ZIP archives; a protected one is a compound file
     if kind == "image" and claimed == "text":
         return True  # the counting pixel behind a script's address
     return file_type == "GZIP" and claimed in ("text", "image", "media file")  # compressed by the web server
@@ -404,8 +404,13 @@ def extension_for(content_type: str) -> Optional[str]:
 # What Windows starts on a double click, by its name.
 PROGRAM_NAMES = frozenset(".exe .scr .pif .com .cpl .dll .msi".split())
 SCRIPT_NAMES = frozenset(".js .jse .vbs .vbe .wsf .wsh .hta .scr .pif .lnk .ps1 .bat .cmd .jar .cpl".split())
+# Archives that are programs of a kind, or parts of some, as their names say.
+_PACKAGES = frozenset(".jar .war .ear .aar .apk .xpi .crx .nupkg .whl .egg .vsix .msix .appx .msixbundle .appxbundle .ipa".split())
 _VBA = "_VBA_PROJECT".encode("utf-16-le")  # the storage of an Office document's macros
+# What stands before each file that was put into a OneNote section (MS-ONESTORE
+# 2.6.13: the object's number, a size, 12 bytes, the file).
 _ONENOTE_FILE = bytes.fromhex("e716e3bd65261145a4c48d4d0b7a9eac")
+_MOST_NOTED = 1_000  # files in one note that are looked at
 
 
 def what_runs(content: bytes, kind: str, name: str = "") -> str:
@@ -415,9 +420,11 @@ def what_runs(content: bytes, kind: str, name: str = "") -> str:
         return "a macro"
     if kind == "OneNote":
         at = content.find(_ONENOTE_FILE)
-        while at >= 0:
+        for _ in range(_MOST_NOTED):
+            if at < 0:
+                break
             size = int.from_bytes(content[at + 16 : at + 24], "little")
-            inner = detect_file_type_bytes(content[at + 36 : at + 36 + min(size, 1 << 20)])
+            inner = detect_file_type_bytes(content[at + 36 : at + 36 + min(size, 1 << 16)])
             if inner in EXECUTABLE_FILE_TYPES | SCRIPT_FILE_TYPES | {"LNK"}:
                 return f"a {inner}"
             at = content.find(_ONENOTE_FILE, at + 16)
@@ -426,12 +433,46 @@ def what_runs(content: bytes, kind: str, name: str = "") -> str:
         return ""
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            members = [entry for entry in archive.infolist()[:2000] if not entry.is_dir()]
-    except (zipfile.BadZipFile, ValueError, OSError, NotImplementedError):
+            return _runs_in(archive, name)
+    except Exception:  # noqa: BLE001 - a damaged or hostile archive raises whatever its module does
         return ""
+
+
+IN_TRUTH, AMONG = "(a program in truth)", " among "
+_FEW_FILES = 5  # that are sent to somebody to open one of them; software has more
+_LOOKED_INTO = 50  # files of an archive whose first bytes are read
+
+
+def _runs_in(archive: zipfile.ZipFile, name: str) -> str:
+    members = [entry for entry in archive.infolist()[:2000] if not entry.is_dir()]
     if any(entry.filename.lower().endswith("vbaproject.bin") for entry in members):
         return "a macro"
-    armed = next((entry for entry in members if extension(entry.filename) in PROGRAM_NAMES | SCRIPT_NAMES), None)
-    if armed is None or extension(name) in (".jar", ".xpi", ".apk"):
+    if extension(name) in _PACKAGES:
         return ""
-    return armed.filename.rsplit("/", 1)[-1][-80:] + (" (behind a password)" if armed.flag_bits & 1 else "")
+    armed = next((entry for kinds in (PROGRAM_NAMES, SCRIPT_NAMES) for entry in members if extension(entry.filename) in kinds), None)
+    if armed is not None:
+        among = f"{AMONG}{len(members):,} files" if len(members) > _FEW_FILES else ""
+        return armed.filename.rsplit("/", 1)[-1][-80:] + (" (behind a password)" if armed.flag_bits & 1 else "") + among
+    for entry in members[:_LOOKED_INTO]:
+        if not entry.flag_bits & 1:
+            with archive.open(entry) as member:
+                if detect_file_type_bytes(member.read(64)) == "EXE/DLL":
+                    return f"{entry.filename.rsplit('/', 1)[-1][-80:]} {IN_TRUTH}"
+    return ""
+
+
+def program_flaw(data: bytes) -> str:
+    """Why Windows will not run a whole file that begins like a program of its
+    own, "" when nothing speaks against it."""
+    if data[:2] != b"MZ":
+        return ""
+    at = int.from_bytes(data[60:64], "little")
+    if data[at : at + 4] != b"PE\0\0":
+        return "" if data[at : at + 2] in (b"NE", b"LE", b"LX") else "without the header that Windows needs to run it"
+    first = at + 24 + int.from_bytes(data[at + 20 : at + 22], "little")
+    unit = min(max(int.from_bytes(data[at + 60 : at + 64], "little"), 512), 4096)  # sizes are rounded up to this
+    for section in range(first, first + 40 * int.from_bytes(data[at + 6 : at + 8], "little"), 40):
+        size, begin = (int.from_bytes(data[section + k : section + k + 4], "little") for k in (16, 20))
+        if size and begin and begin + size - len(data) >= unit:
+            return "damaged: its header names a part that it doesn't have"
+    return ""

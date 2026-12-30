@@ -6,11 +6,14 @@ say: the namespace that a client opens, the methods it calls with their
 parameters (:mod:`pcapper.wmi_objects`), what it writes and deletes, what it
 asks for and how much it is told. Of a sealed call there remain which operation
 it is, its size, and what follows: a client that reads a program's output over
-SMB has started one. Requests over WinRM come from :mod:`pcapper.winrm`,
-command lines that use WMI from :mod:`pcapper.command_lines`."""
+SMB has started one, and so has one that lets the registry hand it over.
+Requests over WinRM come from :mod:`pcapper.winrm`, command lines that use WMI,
+and what a command does, from :mod:`pcapper.command_lines`."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 import struct
 from bisect import bisect_right
@@ -21,7 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import UUID
 
-from .command_lines import CommandLine, analyze_command_lines, command_findings, decoded_command
+from .command_lines import CommandLine, analyze_command_lines, command_findings, commands_in, decoded_command
 from .ndr import texts_in, variants_in
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
@@ -42,6 +45,7 @@ from .utils import (
     is_private_ip,
     memoize_analysis,
     plural,
+    safe_float,
     some,
     whole_number,
 )
@@ -181,6 +185,19 @@ _OUTPUT = re.compile(r"\d?>>?\s*\"?([^\s\"&|<>]+)")  # where a command line send
 _WMIEXEC = re.compile(r"__\d{10}(?:\.\d{1,9})?")  # how wmiexec of Impacket names that file
 _CODE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 _BACK_TO_A_SHARE = re.compile(r">\s*\\\\127\.0\.0\.1\\", re.IGNORECASE)
+# How tools wrap a command whose output they want: that says nothing of what it does.
+_WRAPPED = re.compile(r"cmd(?:\.exe)?\s+/q\s+/c\s+(\S.*?)\s*\d?>>?\s*(?:\"[^\"<>|]+\"|[^\s\"&|<>]+)\s*(?:\d>&\d)?\s*", re.IGNORECASE | re.DOTALL)
+_LONGEST_WRAPPED = 8192
+# The way of NetExec and wmiexec-RegOut: files, a value of the registry, and what makes Base64 of the output.
+_FILE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|&*?,;()]+")
+_KEY_PATH = re.compile(r"\b(?:HKLM|HKCU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER):?\\+([^\s\"':]+)", re.IGNORECASE)
+_TO_BASE64 = re.compile(r"\bcertutil(?:\.exe)?[\"']?\s[^\r\n]{0,40}[-/]encodehex\b|\bToBase64String\b", re.IGNORECASE)
+_VALUE_READ = re.compile(r"Get\w+Value", re.IGNORECASE)
+_WHILE, _MOST_HELPERS = 600.0, 200  # seconds and calls that such an exchange takes at most
+# What commands_in() calls a command by the way it is started, which WMI is itself.
+_JUST_STARTED = frozenset({
+    "Impacket-style remote command", "WMI process creation command", "Windows shell command", "PowerShell command", "Encoded PowerShell command",
+    "Invoke-Expression command", "Base64 decoding command", "Unix shell command", "Rundll32 command"})
 _LOGON_PORTS = frozenset({53, 88, 135, 139, 389, 445, 464, 636, 3268, 3269})  # at a domain controller, for the client's logon
 
 
@@ -205,9 +222,11 @@ class WmiAct:
     row_count: Optional[int] = None  # of the answer; None: not known
     rows: list[str] = field(default_factory=list)  # the first of them
     starts: bool = False  # a program
+    serves: int = 0  # the packet of another command, whose output this one only hands on or clears away
     followed: list[str] = field(default_factory=list)  # what the two hosts did next
     # The parameters, for the judgement: they may hold passwords.
     values: dict[str, Any] = field(default_factory=dict, repr=False, metadata={"export": False})
+    results: dict[str, Any] = field(default_factory=dict, repr=False, metadata={"export": False})
 
 
 @dataclass
@@ -364,6 +383,7 @@ def _set_call(act: WmiAct, name: str, method: str, which: str, values: dict[str,
 
 def _set_result(act: WmiAct, values: dict[str, Any]) -> None:
     """What a method gave back."""
+    act.results = values
     code, number = (whole_number(str(values.get(name))) for name in ("ReturnValue", "ProcessId"))
     if code == 0:
         act.outcome = f"started as process {number}" if act.starts else "done"
@@ -589,6 +609,76 @@ def _follow(acts: list[WmiAct], smb: Any, tcp: Any) -> None:
                                     + (f", {outcome}" if outcome != "answered" else ""))
 
 
+def _names_in(act: WmiAct) -> set[str]:
+    """The files, but no programs, and the keys of the registry that a call names."""
+    text = f"{act.text}\n{act.decoded}"
+    if _class_of(act) == "stdregprov":
+        return {str(act.values.get("sSubKeyName") or "").lower()} - {""}
+    files = {name.lower().rstrip(".") for name in _FILE.findall(text)}
+    return {name for name in files if not name.endswith((".exe", ".dll"))} | {key.lower().rstrip("\\") for key in _KEY_PATH.findall(text)}
+
+
+def _read_text(value: str) -> str:
+    """The first line of what Base64 holds, else the text as it is."""
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        data = b""
+    text = data.decode("utf-16", errors="replace") if data[:2] == b"\xff\xfe" or data[1:8:2] == bytes(3) else data.decode("utf-8", errors="replace")
+    if not text or sum(letter.isprintable() or letter in "\r\n\t" for letter in text) < 0.9 * len(text):
+        text = value
+    return shortened(next((line for line in text.splitlines() if line.strip()), ""))
+
+
+def tells_of(acts: Iterable[WmiAct], row: dict[str, Any]) -> bool:
+    """Whether a finding about a command line on the wire is about one that a
+    call of WMI carries: that is told here, with its account and result."""
+    return any(act.starts and act.ts is not None and (row.get("src"), row.get("dst")) == (act.client, act.server)
+               and abs((safe_float(row.get("ts")) or 0.0) - act.ts) < 0.1 for act in acts)
+
+
+def _through_the_registry(acts: list[WmiAct]) -> None:
+    """NetExec opens no share to get at the output of a command: a second one
+    makes Base64 of the file that it was written to, a third puts that into a
+    value of the registry, which WMI hands over, and at last all of it is
+    deleted. That is one command with its output, not five things done."""
+    pairs: dict[tuple[str, str], list[WmiAct]] = defaultdict(list)
+    for act in acts:
+        pairs[(act.client, act.server)].append(act)
+    for told in pairs.values():
+        if not any(act.starts and _TO_BASE64.search(f"{act.text}\n{act.decoded}") for act in told):
+            continue
+        writes = [{name.lower() for name in _OUTPUT.findall(f"{act.text}\n{act.decoded}") if _FILE.fullmatch(name)} for act in told]
+        named = [_names_in(act) for act in told]
+        for at, act in enumerate(told):
+            written = writes[at]
+            if not act.starts or act.serves or not written or _fell_through(act):
+                continue
+            names, helpers = set(written), []
+            for next_at in range(at + 1, min(len(told), at + 1 + _MOST_HELPERS)):
+                other, own = told[next_at], named[next_at]
+                if (other.ts or 0.0) - (act.ts or 0.0) > _WHILE:
+                    break
+                if own & names and not other.serves and (other.starts or _class_of(other) == "stdregprov"):
+                    if written & writes[next_at]:
+                        break  # another command that writes there
+                    helpers.append(other)
+                    names |= own if other.starts else set()
+            made = next((one for one in helpers if one.starts and _TO_BASE64.search(f"{one.text}\n{one.decoded}")), None)
+            if made is None:
+                continue
+            for one in helpers:
+                one.serves = act.packet
+            read = [one for one in helpers if _VALUE_READ.match(one.what.partition(".")[2])]
+            output = "".join(str(one.results.get("sValue") or "") for one in read)
+            if output:
+                since = next(one.ts for one in read if one.results.get("sValue")) or 0.0
+                act.followed.append(f'its output "{_read_text(output)}" was read from the registry {format_duration(since - (act.ts or 0.0))} later, '
+                                    "as NetExec does")
+            else:
+                act.followed.append(f"its output was made into Base64 {format_duration((made.ts or 0.0) - (act.ts or 0.0))} later, as NetExec does")
+
+
 def _output_read(act: WmiAct, after: list[Any], written: set[str], logons: list[Any]) -> Iterator[str]:
     """The file that a command wrote its output to and the client then read. Of
     a sealed call: one that the client reads from an administrative share
@@ -634,7 +724,8 @@ def _pipes_used(act: WmiAct, after: list[Any]) -> Iterator[str]:
 def _judged(act: WmiAct) -> Optional[tuple[str, str, str]]:
     """(severity, title, technique) of what a call did."""
     if act.starts:
-        return "high", "Process started over WMI", "T1047"
+        does = next((one for one in commands_in(f"{act.text}\n{act.decoded}") if one.what not in _JUST_STARTED), None)
+        return ("high", f"{does.what} over WMI", does.attack) if does else ("high", "Process started over WMI", "T1047")
     if act.asks:
         return _judged_question(act)
     what = act.what.lower()
@@ -686,9 +777,12 @@ def _judged_method(name: str, method: str, act: WmiAct) -> Optional[tuple[str, s
 
 
 def _readable(act: WmiAct) -> str:
-    """The command, with what it decodes to in place of the code."""
+    """The command, without what is wrapped around it to get at its output, and
+    with what it decodes to in place of the code."""
     if not act.decoded:
-        return shortened(act.text)
+        wrapped = _WRAPPED.fullmatch(act.text.strip()) if act.starts and len(act.text) < _LONGEST_WRAPPED else None
+        bare = wrapped[1].strip() if wrapped else ""
+        return shortened(bare[1:-1] if bare[:1] == "(" and bare[-1:] == ")" else bare or act.text)
     return f"{shortened(_CODE.sub('…', act.text))} that is: {shortened(act.decoded)}"
 
 
@@ -706,6 +800,12 @@ def _shown(act: WmiAct, sizes: dict[int, tuple[int, int]]) -> str:
     return text + (", its output sent to a share, as Impacket's wmiexec does" if act.starts and _BACK_TO_A_SHARE.search(act.text) else "")
 
 
+def _served(act: WmiAct, acts: list[WmiAct]) -> Iterator[str]:
+    """The calls that only handed on the output of a command or cleared it away."""
+    if act.followed and (packets := [f"{one.packet:,}" for one in acts if one.serves == act.packet and one.client == act.client]):
+        yield f"for its output: packet{'s' if len(packets) > 1 else ''} {', '.join(packets)}"
+
+
 def _subscription(told: list[WmiAct]) -> str:
     """What runs, and upon what."""
     runs = next((act for act in told if act.what.lower().endswith("eventconsumer written") and act.text), None)
@@ -717,7 +817,7 @@ def _findings(sessions: list[WmiSession], acts: list[WmiAct], calls: Iterable[Rp
     sizes = {call.packet: (call.request_size, call.response_size) for call in calls if call.sealed}
     groups: dict[tuple[str, ...], list[WmiAct]] = {}
     for act in acts:
-        if judged := _judged(act):
+        if not act.serves and (judged := _judged(act)):
             severity, title, attack = judged
             way = act.outcome.split(" ")[0]
             if way in ("refused", "failed"):
@@ -733,7 +833,8 @@ def _findings(sessions: list[WmiSession], acts: list[WmiAct], calls: Iterable[Rp
             **({"attack": attack} if severity != "low" and attack else {}), "details": shown + (f"; as {account}" if account else ""),
             **({"from": "WinRM"} if over == "WinRM" and first.starts else {}),
             "evidence": [line for act in told[:100] for line in (
-                f"packet {act.packet:,}: {act.what}" + (f' "{shortened(act.text)}"' if act.text else "") + f", {act.outcome}", *act.followed)]}
+                f"packet {act.packet:,}: {act.what}" + (f' "{shortened(act.text)}"' if act.text else "") + f", {act.outcome}", *act.followed,
+                *_served(act, acts))]}
     direct = [row for row in sessions if row.over == "DCOM"]  # WinRM tells of its own
     for row in direct:
         ends = {"src": row.client, "dst": row.server, "ts": row.first_seen}
@@ -793,6 +894,7 @@ def analyze_wmi(
     sessions, acts = _over_winrm(winrm)
     sessions = sorted([*_joined(read.sessions), *sessions], key=lambda row: (row.first_seen or 0.0, row.client, row.server, row.account))
     acts = sorted([*read.acts, *acts], key=lambda act: act.packet)
+    _through_the_registry(acts)
     if any(_runs(act) for act in acts):
         _follow(acts, *(call_with_packet_view(analyze, path, **view) for analyze in (analyze_smb, analyze_tcp)))
     commands = [command for command in lines.commands if _USES_WMI.search(f"{command.text}\n{command.decoded}")]

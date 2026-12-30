@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import random
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -17,11 +18,12 @@ import pytest
 import rpc_talk as t
 import smb_talk
 
+from pcapper import wmi as wmi_module
 from pcapper.command_lines import analyze_command_lines
 from pcapper.reporting import render_wmi_summary
 from pcapper.threats import analyze_threats
 from pcapper.timeline import analyze_timeline
-from pcapper.wmi import WmiSummary, analyze_wmi
+from pcapper.wmi import WmiAct, WmiSummary, analyze_wmi
 from pcapper.wmi_objects import WmiObject, objects_in, packed_objects
 
 LOGIN, LOGIN_ID = "f309ad18-d86a-11d0-a075-00c04fb68820", "d4781cd6-e5d3-44df-ad94-930efe48a887"
@@ -155,7 +157,7 @@ def test_a_process_with_its_command_account_and_number(tmp_path: Path) -> None:
     computer = t.Rpc(LOGIN_ID, account="ann").call(3, THIS + t.optional("PC-7") + struct.pack("<II", 77, 0))
     summary = run(tmp_path, computer, login(), services().call(6, THIS + bstr("Win32_Process") + bytes(16), DONE).call(24, _SENT, _ANSWERED))
     assert told(summary) == [("high", "Process started over WMI", CLIENT, SERVER, "T1047")]
-    assert summary.detections[0]["details"] == 'started as process 5520: "cmd /Q /c ipconfig > C:\\__LegitFile 2>&1"; as LAB\\ann'
+    assert summary.detections[0]["details"] == 'started as process 5520: "ipconfig"; as LAB\\ann'  # what the tool wrapped around it says nothing
     read, did = summary.acts
     assert (read.what, read.text, read.asks, read.outcome) == ("read", "Win32_Process", True, "done")
     assert (did.what, did.outcome, did.namespace, did.account, did.asks) == ("Win32_Process.Create", "started as process 5520", "root\\cimv2",
@@ -529,3 +531,31 @@ def test_several_captures_together(tmp_path: Path) -> None:
     both = merge_generic_rollup_summaries([run(tmp_path, login(), services().call(24, _SENT, _ANSWERED), name=f"{name}.pcap") for name in "ab"])
     assert [row.call_count for row in both.sessions] == [4] and "2 captures" not in str(both.errors)
     assert "Process started over WMI" in render_wmi_summary(both)
+
+
+def test_output_that_comes_back_through_the_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NetExec's way: one command writes a file, a second makes text of it, a
+    third puts that into the registry, where WMI reads it. That is one command."""
+    monkeypatch.setattr(wmi_module, "_TO_BASE64", re.compile("made into text"))
+    begun = "Win32_Process.Create"
+
+    def act(packet: int, what: str, text: str, **more: object) -> WmiAct:
+        return WmiAct(CLIENT, SERVER, "LAB\\ann", what, text, packet=packet, ts=ot_talk.T0 + packet, starts=what == begun, **more)
+
+    acts = [act(1, begun, "cmd.exe /Q /c hostname 1> C:\\out.txt 2>&1"), act(2, begun, "made into text C:\\out.txt C:\\text.txt"),
+            act(3, begun, "put C:\\text.txt into HKLM\\SOFTWARE\\Made"),
+            act(4, "StdRegProv.GetStringValue", "", values={"sSubKeyName": "SOFTWARE\\Made"}, results={"sValue": "UEMtNw=="})]
+    wmi_module._through_the_registry(acts)
+    assert [one.serves for one in acts] == [0, 1, 1, 1]
+    assert acts[0].followed == ['its output "PC-7" was read from the registry 3.0 s later, as NetExec does'] and not acts[1].followed
+
+
+def test_many_commands_with_output_take_no_long_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    monkeypatch.setattr(wmi_module, "_TO_BASE64", re.compile("made into text"))
+    acts = [WmiAct(CLIENT, SERVER, "", "Win32_Process.Create", f"cmd.exe /Q /c hostname 1> C:\\a\\{n}.txt made into text", packet=n + 1, ts=ot_talk.T0 + n / 100,
+                   starts=True) for n in range(5_000)]
+    began = time.process_time()
+    wmi_module._through_the_registry(acts)
+    assert time.process_time() - began < 5

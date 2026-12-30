@@ -40,8 +40,8 @@ except Exception:  # pragma: no cover
 from . import http2_wire, mail_files
 from .command_lines import commands_in
 from .http2_wire import looks_like_http2 as _looks_like_http2
-from .file_types import EXECUTABLE_FILE_TYPES, NO_SIGNATURE, SCRIPT_FILE_TYPES
-from .file_types import decode_program, detect_file_type_bytes, disguise, extension, extension_for, extensions_of
+from .file_types import AMONG, EXECUTABLE_FILE_TYPES, IN_TRUTH, NO_SIGNATURE, PROGRAM_NAMES, SCRIPT_FILE_TYPES, SCRIPT_NAMES
+from .file_types import decode_program, detect_file_type_bytes, disguise, extension, extension_for, extensions_of, program_flaw, what_runs
 from .ftp_control import CONTROL_PORTS as FTP_CONTROL_PORTS, DATA_PORT as FTP_DATA_PORT, DataConnections, FtpSessions
 from .ftp_control import speaker as ftp_speaker
 from .hidden_text import Hidden, hidden_in
@@ -50,7 +50,6 @@ from .openvpn import iter_openvpn_tcp_control_payloads, openvpn_tcp_control_opco
 from .ot_file_transfers import OtFileTransfer, datagram_matters, extract_ot_file_transfers
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import merge_records
-from .vendor_hosts import is_software_update_host
 from .smb import PROGRAM_EXTS, is_disk_admin_share
 from .smb_transfers import SmbTransfer, join_channels, read_transfers
 from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, u32
@@ -69,6 +68,8 @@ from .utils import (
     transport_of,
     whole_number,
 )
+from .vendor_hosts import anybodys_site, is_software_update_host
+from .web_attacks import client_of, opens_shares
 
 # A direction of a TCP connection as tcp_order.FlowTable names it: source,
 # destination, their ports, and which of the connections on these ports it is.
@@ -106,6 +107,10 @@ class FileArtifact:
     encoding: str = ""  # what hides a program: a XOR key, Base64
     decoded_sha256: str = ""  # of the program itself, as others know it
     ts: Optional[float] = None  # of its first packet
+    attached: bool = False  # the server labelled it as something to save, and no page asked for it as a part of itself
+    fetched_by: str = ""  # the program that asked for it, where its name says something
+    runs: str = ""  # what it holds that can run: a macro, or a program in an archive by its name
+    flaw: str = ""  # why a program doesn't run as it is
     code: List[Tuple[str, str]] = field(default_factory=list)  # what the lines of a script do, and how each begins
     hides: List[Hidden] = field(default_factory=list)  # what stands in its text behind an encoding
 
@@ -120,6 +125,9 @@ class FileArtifact:
             self.code = _code_of(self.payload)
         if self.payload and not self.encoding and not self.hides:
             self.hides = hidden_in(self.payload)
+        if self.payload and not is_partial_artifact(self):
+            self.runs = what_runs(self.payload, self.file_type, self.filename)
+            self.flaw = program_flaw(self.payload) if self.file_type == "EXE/DLL" else ""
 
 
 _MOST_CODE, _CODE_WIDTH = 20, 70  # lines, and characters of each
@@ -799,6 +807,9 @@ def _http_requests(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "segment": unquote(path.rsplit("/", 1)[-1]),
             "hostname": (host[1:].split("]", 1)[0] if host.startswith("[") else host.split(":", 1)[0]) or None,
             "method": message["method"],
+            "client": message["headers"].get("user-agent", ""),
+            # A page's own parts are asked for with its address, and as what they are, not as another page.
+            "is_part": "referer" in message["headers"] and "text/html" not in message["headers"].get("accept", ""),
         })
     return requests
 
@@ -895,7 +906,9 @@ def _http_downloads(message: Dict[str, Any], request: Dict[str, Any], packet: in
             return []
         name = str(request.get("segment") or "")
     name = _with_extension(name or f"http_{packet}", content_type, file_type)
-    return [_http_file(flow, packet, name, body, _http_body_note(message, body), request, content_type, False)]
+    found = _http_file(flow, packet, name, body, _http_body_note(message, body), request, content_type, False)
+    found.attached = "attachment" in headers.get("content-disposition", "").lower() and not request.get("is_part")
+    return [found]
 
 
 def _http_uploads(
@@ -934,6 +947,7 @@ def _http_file(
         protocol=protocol, src_ip=flow[0], dst_ip=flow[1], src_port=flow[2], dst_port=flow[3], filename=name,
         size_bytes=len(content), packet_index=packet, note=note, file_type=detect_file_type_bytes(content),
         payload=content, hostname=request.get("hostname"), content_type=content_type, to_server=to_server,
+        fetched_by="" if to_server else AS_SHARE if opens_shares(request.get("client", "")) else client_of(request.get("client", "")) or "",
     )
 
 
@@ -990,6 +1004,7 @@ def _reassemble_http_ranges(artifacts: List[FileArtifact]) -> List[FileArtifact]
             note=f"HTTP 206 ranges reassembled ({plural(len(ranges), 'range')}, {plural(total, 'byte')})",
             file_type=detect_file_type_bytes(content), payload=content, hostname=first.hostname,
             content_type=first.content_type, to_server=first.to_server,
+            fetched_by=first.fetched_by, attached=first.attached,
         )
     return [kept for index, item in enumerate(artifacts) if (kept := joined.get(index, item)) is not None]
 
@@ -1521,9 +1536,11 @@ _MALWARE_NAMES = (
     "qakbot", "qbot", "icedid", "njrat", "darkcomet", "remcos", "agenttesla",
 )
 # What runs when a user opens it, or a downloader does.
-_SCRIPTS = frozenset(".ps1 .psm1 .vbs .vbe .jse .wsf .wsh .hta .bat .cmd .sh .py .jar .scr .sct .iqy .lnk".split())
+_SCRIPTS = frozenset(".ps1 .psm1 .vbs .vbe .jse .wsf .wsh .hta .bat .cmd .sh .py .jar .scr .sct .iqy .lnk .url .library-ms .msc .chm".split())
 _WINDOWS_SCRIPTS = frozenset(("PowerShell script", "VBScript", "Batch file", "Script component"))
-_SCRIPT_KINDS = {".jar": "Java archive", ".hta": "HTML application", ".iqy": "Excel web query"}
+_SCRIPT_KINDS = {".jar": "Java archive", ".hta": "HTML application", ".iqy": "Excel web query", ".url": "Internet shortcut",
+                 ".library-ms": "Windows library, which can lead to a share", ".msc": "management console file", ".chm": "compiled help file"}
+_RUN_BY_NAME = SCRIPT_NAMES - {".cpl"}  # nobody hands these out in an archive but to have them opened
 _MACRO_DOCUMENTS = frozenset(".docm .dotm .xlsm .xltm .xlsb .xlam .pptm .potm .ppsm .ppam".split())
 _LURES = {"OLE2/Office": "legacy Office document, which may hold macros", "LNK": "Windows shortcut"}
 _ARCHIVES = frozenset(("ZIP/Office", "RAR", "7Z", "CAB", "GZIP", "BZ2", "XZ", "TAR"))
@@ -1544,6 +1561,8 @@ _FIRMWARE_NAME_RE = re.compile(r"(?i)(?:^|[^a-z])(?:firmware|fw|bootloader)(?![a
 _DISGUISED, _RECEIVED = "Executable disguised as another file type", "Executable received from a public host"
 _MOVED, _SENT = "Executable moved between internal hosts", "Executable sent to a public host"
 _STAGED = "Executable pulled over HTTP from an internal IP-addressed server"
+_FROM_SHARE, AS_SHARE = "Program opened from a WebDAV share", "Windows as from a share"
+_PACKED = "Archive with a program from a public host"
 _LIKE_WINDOWS, _LIKE_MALWARE = (
     "Executable named after a Windows system program", "File named like known malware")
 _ENCODED = "Executable hidden by encoding"
@@ -1554,7 +1573,7 @@ SCRIPT_RECEIVED = "Script or macro received from a public host"
 _STAGED_SCRIPT = "Script pulled over HTTP from an internal IP-addressed server"
 _UPDATE = "Software update downloaded"
 MALWARE_FINDINGS = frozenset((_DISGUISED, _ENCODED, UNREADABLE_PROGRAM, _RECEIVED, _MOVED, _SENT, _STAGED, _LIKE_WINDOWS,
-                              _LIKE_MALWARE, _DISGUISED_FILE, HIDDEN_SCRIPT, SCRIPT_RECEIVED, _STAGED_SCRIPT, _UPDATE))
+                              _LIKE_MALWARE, _DISGUISED_FILE, HIDDEN_SCRIPT, SCRIPT_RECEIVED, _STAGED_SCRIPT, _UPDATE, _FROM_SHARE, _PACKED))
 _IMAGE_EXTENSIONS = frozenset((".bin", ".img", ".rom", ".pkg", ".upg", ".zip", ".gz", ".tar", ".tgz"))
 _OT_PROTOCOLS = frozenset(("DNP3", "MMS", "S7", "CIP", "BACnet"))
 
@@ -1575,11 +1594,9 @@ def judge_program(item: FileArtifact) -> Tuple[str, str]:
     nothing does)."""
     how = item.encoding or disguise(item.filename, item.file_type, item.content_type or "")
     outside = from_the_internet(item)
-    if how:
-        return ("critical" if outside else "high"), how
-    if is_software_update_host(str(item.hostname or "")):
+    if not how and is_software_update_host(str(item.hostname or "")):
         return "info", ""
-    return ("high" if outside else "warning"), ""
+    return ("warning", "high", "critical")[bool(how) + outside], how or ""
 
 
 def _known_malware_name(name: str) -> Optional[str]:
@@ -1597,7 +1614,9 @@ def _is_ip_literal(value: Optional[str]) -> bool:
 
 def _file_text(item: FileArtifact, remark: str) -> str:
     """A file as a finding names it: what it is and how it went."""
-    about = [remark, item.protocol, item.hostname or "", "part of it" if is_partial_artifact(item) else ""]
+    service = anybodys_site(item.hostname or "")
+    about = [remark, item.protocol, (item.hostname or "") + (f", a free name of {service}" if service else ""),
+             f"fetched by {item.fetched_by}" if item.fetched_by else "", "part of it" if is_partial_artifact(item) else ""]
     return f"{item.filename} ({', '.join(part for part in about if part)})"
 
 
@@ -1615,15 +1634,18 @@ def hash_text(item: FileArtifact) -> str:
 def _program_problem(item: FileArtifact) -> Tuple[str, str, str, str]:
     """(severity, title, technique, remark, check) of a program."""
     severity, how = judge_program(item)
-    kind = f"{item.file_type} program"
+    flaw = f", {item.flaw}" if item.flaw else ""
+    kind = f"{item.file_type} program{flaw}"
     if item.encoding:
         return severity, _ENCODED, "T1027.013", f"EXE/DLL program, {how}"
     if how:
-        return severity, _DISGUISED, "T1036.008", f"{kind} under {how}"
+        return severity, _DISGUISED, "T1036.008", f"{item.file_type} program under {how}{flaw}"
     if severity == "info":
         return severity, _UPDATE, "", kind
     if item.filename.lower().rsplit(".", 1)[0] in _WINDOWS_PROGRAMS:
         return severity, _LIKE_WINDOWS, "T1036.005", kind
+    if item.fetched_by == AS_SHARE:
+        return severity, _FROM_SHARE, "T1105" if from_the_internet(item) else "T1570", kind
     if from_the_internet(item):
         return severity, _RECEIVED, "T1105", kind
     if is_public_ip(item.dst_ip):
@@ -1667,21 +1689,39 @@ def _file_problems(artifacts: List[FileArtifact]) -> Iterator[Tuple[FileArtifact
             yield item, ("warning", UNREADABLE_PROGRAM, "T1027.013", f"{item.content_type} label on data of no known type")
         elif from_the_internet(item) and (hiding := _hiding(item, ext)):
             yield item, ("high", HIDDEN_SCRIPT, "T1036.008", f"{kind} under {hiding}")
+        elif kind == "ZIP/Office" and from_the_internet(item) and _brings_a_program(item):
+            hiding = disguise(item.filename, kind)
+            grave = hiding or anybodys_site(item.hostname or "") or item.runs.endswith(IN_TRUTH) or _name_inside(item) in _RUN_BY_NAME and AMONG not in item.runs
+            yield item, ("high" if grave else "warning", _PACKED, "T1105", f"ZIP archive with {item.runs}" + (f", under {hiding}" if hiding else ""))
         elif disguise(item.filename, kind) and from_the_internet(item):
             yield item, ("warning", _DISGUISED_FILE, "T1036.008",
                          f"{kind} under {disguise(item.filename, kind)}")
         elif from_the_internet(item) and (
-                kind in _LURES or kind in SCRIPT_FILE_TYPES or kind == "ZIP/Office" and ext in _MACRO_DOCUMENTS
-                or ext in _SCRIPTS and kind in NO_SIGNATURE | {"ZIP/Office", "HTML"}):
-            what = _LURES.get(kind) or (kind if kind in SCRIPT_FILE_TYPES else _SCRIPT_KINDS.get(ext)) or (
+                kind in _LURES or kind in SCRIPT_FILE_TYPES or item.runs == "a macro" or kind == "ZIP/Office" and ext in _MACRO_DOCUMENTS
+                or (ext in _SCRIPTS or ext == ".js" and item.attached) and kind in NO_SIGNATURE | {"ZIP/Office", "HTML"}):
+            what = "Office document with macros" if item.runs == "a macro" else _LURES.get(kind) or (kind if kind in SCRIPT_FILE_TYPES else _SCRIPT_KINDS.get(ext)) or (
                 "Office document with macros" if ext in _MACRO_DOCUMENTS else f"{ext} script")
-            yield item, ("warning", SCRIPT_RECEIVED, "T1105", what)
+            grave = anybodys_site(item.hostname or "") or item.fetched_by == AS_SHARE
+            yield item, ("high" if grave else "warning", SCRIPT_RECEIVED, "T1105", what)
         elif _staged(item):
             yield item, ("warning", _STAGED_SCRIPT, "T1570", kind)
         elif item.protocol not in _OT_PROTOCOLS and (what := _engineering_file(item, ext)):
             leaves = is_public_ip(item.dst_ip) and not is_public_ip(item.src_ip)
             yield item, ("high" if leaves else "warning", "PLC project or firmware file transferred", "T0882" if leaves else "",
                          what)
+
+
+def _name_inside(item: FileArtifact) -> str:
+    """The extension of what an archive holds that can run."""
+    return extension(item.runs.partition(AMONG)[0].partition(" (")[0])
+
+
+def _brings_a_program(item: FileArtifact) -> bool:
+    """Whether an archive holds a program, or as one of a few files a script:
+    the software of websites comes in archives with many."""
+    if item.runs in ("", "a macro") or is_software_update_host(item.hostname or ""):
+        return False
+    return AMONG not in item.runs or _name_inside(item) in PROGRAM_NAMES
 
 
 def _hiding(item: FileArtifact, ext: str) -> str:

@@ -4,7 +4,12 @@ network on.
 
 A connection is known by its handshake (SOCKS4, 4a and 5, RFC 1928 and 1929) on
 any port, never by the port alone: what the client asks must be answered by the
-other side in the form that the version has."""
+other side in the form that the version has.
+
+EarthWorm hands a network on through a connection of its own, over which its
+server asks for a new one for each user (NCSC, "Pygmy Goat", 2024): messages of
+six bytes, 1, what it is, and the number of the user's connection. In what
+follows it is a proxy that dialled out."""
 
 from __future__ import annotations
 
@@ -95,10 +100,44 @@ class SocksSummary:
     path: Path
     connections: list[SocksConnection] = field(default_factory=list)
     logons: list[SocksLogon] = field(default_factory=list)
+    worms: list[EarthWorm] = field(default_factory=list)
     detections: list[dict[str, object]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
+
+
+@dataclass
+class EarthWorm:
+    """The agent of EarthWorm in a network, and the server that it serves."""
+
+    agent: str
+    server: str
+    port: int
+    registered: int = 0  # connections over which it takes orders
+    asked_for: int = 0  # users' connections that the server ordered
+    tunnels: int = 0  # that were made
+    packet: int = 0
+    first_seen: Optional[float] = None
+    last_seen: Optional[float] = None
+
+
+WORM = "Reverse SOCKS proxy of EarthWorm"
+_REGISTERS, _WELCOME, _ORDERS, _OPENS, _OPENED = range(1, 6)
+_WORM_BEGINS = (b"\1\1", b"\1\4")  # what the agent says first on a connection
+_MOST_WORM_MESSAGES = 100  # in one segment
+
+
+def _worm_messages(payload: bytes) -> list[tuple[int, bytes]]:
+    """EarthWorm's messages at the start of a payload: what each is, and the
+    number of the connection."""
+    found: list[tuple[int, bytes]] = []
+    for at in range(0, min(len(payload) - 5, 6 * _MOST_WORM_MESSAGES), 6):
+        kind, number = payload[at + 1], payload[at + 2 : at + 6]
+        if payload[at] != 1 or not _REGISTERS <= kind <= _OPENED or kind <= _WELCOME and any(number):
+            break
+        found.append((kind, number))
+    return found
 
 
 class _Head(InOrder):
@@ -245,8 +284,33 @@ class _Reader:
         self.logons: list[SocksLogon] = []
         self.ports: set[tuple[int, int]] = set()  # of the connections being read
         self.left_out = 0
+        self.worms: dict[tuple[str, str, int], EarthWorm] = {}
+        self._said: dict[tuple, tuple[int, bytes, int, Optional[float]]] = {}  # direction -> what EarthWorm's agent said there
         self._accepted: set[tuple] = set()  # directions that answered a SYN
         self._streams = Directions(_Head, most=2 * _MOST_CONNECTIONS)
+
+    def _worm(self, key: tuple, back: tuple, payload: bytes, packet: int, ts: Optional[float]) -> int:
+        """Follow EarthWorm; how many bytes of ``payload`` are its own."""
+        messages = _worm_messages(payload)
+        if not messages:
+            return 0
+        kind, number = messages[0]
+        if kind in (_REGISTERS, _OPENS) and len(payload) == 6:
+            if len(self._said) < _MOST_CONNECTIONS:
+                self._said[key] = (kind, number, packet, ts)
+                self.ports |= {(key[1], key[3]), (key[3], key[1])}
+            return 6
+        asked = self._said.get(back)
+        if asked is None or (asked[0], kind) not in ((_REGISTERS, _WELCOME), (_REGISTERS, _ORDERS), (_OPENS, _OPENED)):
+            return 0
+        if kind == _OPENED and number != asked[1]:  # the answer names the connection that it is for
+            return 0
+        worm = self.worms.setdefault((back[0], key[0], key[1]), EarthWorm(back[0], key[0], key[1], packet=asked[2], first_seen=asked[3]))
+        worm.registered += kind == _WELCOME
+        worm.asked_for += sum(one == _ORDERS for one, _number in messages)
+        worm.tunnels += kind == _OPENED
+        worm.last_seen = ts if worm.last_seen is None or ts is None else max(worm.last_seen, ts)
+        return 6 * len(messages)
 
     def feed(self, found: tuple, ack: int, packet: int, ts: Optional[float]) -> None:
         _tcp, src, dst, sport, dport, seq, flags, payload, lost = found
@@ -259,6 +323,10 @@ class _Reader:
             self._streams.acknowledged(back, ack)
         if not payload and not lost:
             return
+        if key not in self.talks and payload[:1] == b"\1" and (own := self._worm(key, back, payload, packet, ts)):
+            payload, seq = payload[own:], seq + own
+            if not payload:
+                return
         if key not in self.talks:
             if not _asks(payload):
                 return
@@ -324,6 +392,25 @@ def _targets(rows: list[SocksConnection]) -> str:
     return some(dict.fromkeys(f"{row.target}:{row.target_port}" for row in rows if row.target), 3) or "no target captured"
 
 
+def _worm_findings(worms: list[EarthWorm], connections: list[SocksConnection]) -> Iterator[dict[str, object]]:
+    served: dict[tuple[str, str, int], list[SocksConnection]] = {}
+    for row in connections:
+        if row.dialled_out:
+            served.setdefault((row.server, row.client, row.client_port), []).append(row)
+    for worm in worms:
+        through = served.get((worm.agent, worm.server, worm.port), [])
+        granted = [row for row in through if row.outcome == "granted"]
+        done = f"{plural(len(through), 'connection')} for its users: {_targets(granted or through)}" if through else (
+            f"{plural(worm.tunnels, 'connection')} for its users" if worm.tunnels else "no user came while the capture ran")
+        yield {
+            "severity": "critical" if through or worm.tunnels else "high", "summary": WORM, "attack": "T1090", "src": worm.agent, "dst": worm.server,
+            "ts": worm.first_seen, "packet": worm.packet,
+            "details": f"called {worm.server}:{worm.port} and hands the network on as its SOCKS proxy; {done}",
+            "evidence": [f"packet {worm.packet:,}: EarthWorm's own greeting, answered by the server"]
+                        + [f"packet {row.packet:,}: {row.target or '-'}:{row.target_port}, {row.outcome}" + (f", {row.carries}" if row.carries else "")
+                           for row in through[:200]]}
+
+
 def _findings(connections: list[SocksConnection]) -> Iterator[dict[str, object]]:
     pairs: dict[tuple[str, str, bool], list[SocksConnection]] = {}
     for row in connections:
@@ -387,7 +474,8 @@ def analyze_socks(
                 l4 = pkt.lite_ports()
                 # Besides the connections that are read, an answered SYN and what begins like a greeting matter.
                 if l4 is None or l4 is not UNSUPPORTED and (not l4[0] or (l4[1], l4[2]) not in ports and l4[4] & 0x12 != 0x12
-                                                            and pkt.original[l4[7] : l4[7] + 1] not in (b"\4", b"\5")):
+                                                            and pkt.original[l4[7] : l4[7] + 1] not in (b"\4", b"\5")
+                                                            and pkt.original[l4[7] : l4[7] + 2] not in _WORM_BEGINS):
                     continue
             found = transport_of(pkt)
             if found is not None and found[0]:
@@ -400,5 +488,8 @@ def analyze_socks(
     summary.connections, summary.logons = read.connections, read.logons
     summary.first_seen = min((row.first_seen for row in read.connections if row.first_seen is not None), default=None)
     summary.last_seen = max((row.last_seen for row in read.connections if row.last_seen is not None), default=None)
-    summary.detections = list(_findings(read.connections))
+    summary.worms = list(read.worms.values())
+    told = {(worm.agent, worm.server) for worm in summary.worms}
+    summary.detections = [*_worm_findings(summary.worms, read.connections), *_findings(
+        [row for row in read.connections if not row.dialled_out or (row.server, row.client) not in told])]
     return summary

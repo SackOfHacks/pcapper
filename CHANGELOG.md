@@ -6,9 +6,11 @@ Every change adds its entry under **Unreleased**. A release adds its `## X.Y.Z â
 
 ## Unreleased
 
+## 4.0.0 â€” 2026-12-30
+
 ### Every report rebuilt on what the packets prove
 
-Every report was read against the packets it speaks of: its counts compared with tshark's, message by message where tshark reads the protocol, its findings traced back to the bytes, its parsers fed with damaged input. More than 2,000 captures went through each of them. Most reports were rewritten. What came out of it:
+Every report was read against the packets it speaks of: its counts compared with tshark's, message by message where tshark reads the protocol, its findings traced back to the bytes, its parsers fed with damaged input. More than 2,000 captures went through each of them, and the 268 of [Pb-22/Network_Detections](https://github.com/Pb-22/Network_Detections), which say what should be found in them and what shouldn't. Most reports were rewritten. What came out of it:
 
 - **A finding is something that happened**, not a word that matched or a number that looked high. It names who did it, to whom, when, the proof and the outcome: accepted, refused, or no answer captured. What was refused is graded lower. A weakness nobody used has no ATT&CK technique.
 - **Each thing is told once**, by the report that can prove it. `--threats`, `--mitre`, `--compromised`, `--hostdetails` and `--timeline` pass it on in the same words.
@@ -23,6 +25,11 @@ Every report was read against the packets it speaks of: its counts compared with
 - **What was done to controllers.** Programs downloaded over CIP, S7, UMAS, OPC UA or BACnet, for how long the controller stood, devices reset to factory settings, clocks set, forced points, network settings changed over PROFINET or CIP, PMU data turned off by a host that doesn't receive it. Each with the device's answer.
 - **Logins** in a form whose body comes in its own packet, in a link that spans packets, or sent as JSON.
 - **A pivot into the plant**: traffic to controllers that begins after a remote session came in. The rule existed and could never fire.
+- **Tools and implants, by what they say to each other**: tunnels of iodine and dnscat2 and the malware CAV3RN in DNS; BPFDoor, by the packet that wakes it and by its shell over ICMP, with the orders and what they printed; two implants of Sliver that join as a pivot; EarthWorm's reverse proxy; RedFlick; WinRM clients of evil-winrm's and Metasploit's kind, whatever they call themselves.
+- **Tunnel services** such as trycloudflare.com, ngrok and Microsoft's dev tunnels, in DNS, TLS, QUIC and HTTP: a host that visits one, and one whose program keeps a tunnel open for strangers. A script from there, or from free space for pages (pages.dev, github.io and others), is HIGH.
+- **A program in an archive** from a public host, also under the name of a document, and **a program opened from a WebDAV share**, as malware has Windows do it. JavaScript that a server sends to be saved.
+- **Data cut into small segments** to get past a sensor: logons, tokens, command lines and names were looked for in single packets.
+- **The NT hash behind a certificate** (Certipy, Rubeus): an account that takes a Kerberos ticket for itself after a logon with a certificate. **Computer and user name sent in Base64.** **Recovery switched off** before files are encrypted (T1490).
 
 #### What was wrong
 
@@ -33,6 +40,11 @@ Every report was read against the packets it speaks of: its counts compared with
 - **Ports and codes taken for protocols.** S7 and MMS share port 102 and each report claimed all of it. From 0x4B up a CIP service code means something else on every object, so a Forward_Close was a "Read_Modify_Write_Tag". An S7 diagnostic read was graded as a write.
 - **Answers of controllers to old Windows stations** (client ports below 32768) were dropped, and with them whether a command was accepted.
 - **Errors that never reached `--threats`**: an analysis that failed left no trace there. Now it is named.
+- **`--protocols` and `--services` didn't say WMI.** It travels as calls of RPC, on a port that a server picks anew, so the tables had "TCP" and "RPC". WMI and OPC Classic are now named by their calls, SOCKS by its handshake, with the report that shows them. Wi-Fi frames were listed under the name of the last element in them ("802.11 Rates"); now they are management, control or data, and point to `--wlan`.
+- **Lines that a script only echoes or has as a remark** counted as commands that were run.
+- **The first segments of a connection in the wrong order** cost their content. The SYN says which byte is the first.
+- **A capture of one direction** hid what was done: the answers of a Modbus device alone tell of a write and of a refusal, but the report said "nothing was written".
+- **Addresses for documentation** (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) counted as internal. In captures made for a lesson, or with replaced addresses, they are the hosts of the internet.
 
 #### New
 

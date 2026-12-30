@@ -309,3 +309,16 @@ def test_packets_held_in_memory_give_the_same_summary(tmp_path) -> None:
     from_disk = _analyze(tmp_path, [_beacon(0, POINT, extra=_rsn(2), signal=-40), *_join(1), *_handshake(2)])
     path = tmp_path / "air.pcap"
     assert analyze_wlan(path, show_status=False, packets=list(rdpcap(str(path)))) == from_disk
+
+
+def test_the_protocol_table_names_the_frames_and_points_here(tmp_path) -> None:
+    """Not by the element that comes last in them."""
+    from pcapper.protocols import analyze_protocols
+    from pcapper.reporting import render_protocols_summary
+
+    frames = [_beacon(1, POINT), _data(2, b"\1\2\3\4" * 9, sealed=True), *_handshake(3)]
+    path = tmp_path / "air.pcap"
+    wrpcap(str(path), frames)
+    summary = analyze_protocols(path, show_status=False)
+    assert dict(summary.port_protocols) == {"Wi-Fi management": 1, "Wi-Fi data, encrypted": 1, "EAPOL": 4}
+    assert "--wlan" in render_protocols_summary(summary)

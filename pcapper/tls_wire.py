@@ -411,6 +411,7 @@ class OtherTalk:
     last: Optional[float] = None
     sent: int = 0  # by the client: bytes of data, repeated ones once
     received: int = 0
+    heard: int = 0  # of what it received, before the client began
     tunnel: bool = False  # TLS came later: through a proxy, or after a STARTTLS
     ends: Dict[bool, int] = field(default_factory=dict)  # by "from the client": the next byte's number
 
@@ -698,7 +699,9 @@ class TlsSessions:
         if talk is None or not data:
             return
         if from_client and not talk.opening and seq == talk.start:
-            talk.opening, talk.packet = data[:512], packet
+            talk.opening, talk.packet, talk.heard = data[:512], packet, talk.received
+        elif from_client and len(talk.opening) < 512 and talk.received == talk.heard and seq == (talk.start + len(talk.opening)) % SEQ:
+            talk.opening += data[: 512 - len(talk.opening)]  # it came in pieces
         end = (seq + len(data) + lost) % SEQ
         fresh = (end - talk.ends.get(from_client, seq)) % SEQ
         if fresh < SEQ // 2:

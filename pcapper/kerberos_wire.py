@@ -230,17 +230,23 @@ class _Fields:
 
     def ticket(self, number: int) -> Optional["Ticket"]:
         item = self.items.get(number)
-        if item is None:
-            return None
-        inner = _Fields(self.data, _inside(self.data, item, 0x61))
-        if inner.number(0) != 5:
-            raise Damaged("ticket")
-        return Ticket(inner.text(1), inner.name(2), inner.sealed(3))
+        return None if item is None else _ticket(self.data, _inside(self.data, item, 0x61))
+
+    def tickets(self, number: int) -> tuple["Ticket", ...]:
+        listed = self._read(number, 0x30)
+        return () if listed is None else tuple(_ticket(self.data, item) for item in _elements(self.data, listed) if item.tag == 0x61)
 
     def listed(self, number: int) -> dict[int, bytes]:
         """The kinds of pre-authentication data, each with its first value."""
         item = self.items.get(number)
         return {} if item is None else _pa_data(self.data, _inside(self.data, item, 0x30))
+
+
+def _ticket(data: bytes, holder: _Element) -> "Ticket":
+    fields = _Fields(data, holder)
+    if fields.number(0) != 5:
+        raise Damaged("ticket")
+    return Ticket(fields.text(1), fields.name(2), fields.sealed(3))
 
 
 def _integer(data: bytes, item: _Element) -> int:
@@ -298,6 +304,7 @@ class Message:
     # shows the ticket-granting one), or what the KDC hands out.
     ticket: Optional[Ticket] = None
     shown_with: Optional[Sealed] = None  # the authenticator that proves the ticket to be the client's own
+    others: tuple[Ticket, ...] = ()  # user-to-user: the ticket of whom the new one is for, whose key seals it
     sealed: Optional[Sealed] = None  # a reply's part for the client: under its password in an AS-REP
     offered: tuple[int, ...] = ()  # encryption types, the client's favourite first
     options: frozenset[int] = frozenset()
@@ -384,6 +391,7 @@ def _read_request(message: Message, fields: _Fields) -> None:
         message.options, message.client, message.service = inner.bits(0), inner.name(1), inner.name(3)
         message.realm = message.service_realm = inner.text(2)
         message.till, message.number, message.offered = inner.time(5), inner.number(7), inner.numbers(8)
+        message.others = inner.tickets(11)
     data = fields.listed(3)
     message.pre_authentication = tuple(data)
     shown = read_message(data.get(PA_TGS_REQ, b""))

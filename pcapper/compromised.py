@@ -28,12 +28,14 @@ from .attack import tactics, technique
 from .coloring import severity_rank
 from .creds import analyze_creds, logins_of
 from .findings import host_of
+from .implants import SHELL
 from .ips import analyze_ips
 from .kerberos import analyze_kerberos
 from .meterpreter import SESSION
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
 from .rollup import rollup_path
+from .socks import WORM
 from .threats import analyze_threats, sources
 from .utils import fan_out, is_outside, is_public_ip, is_unicast_host_ip, memoize_analysis, safe_float
 from .verdict_summary import OPENINGS
@@ -48,7 +50,7 @@ _BREAKS_IN = frozenset({"TA0001", "TA0004", "TA0008"})  # of these; the others b
 # What leaves something running there; the rest changes the host, or takes something from it.
 _RUNS_THERE = frozenset({"T1105", "T1027", "T1036", "T1037", "T1053", "T1140", "T1218", "T1505", "T1543", "T1546", "T1547"})
 _ASKS_ITSELF = frozenset({"T1189", "T1016"})  # the victim calls the server: a drive-by, a program that asks for its own address
-FETCHES = ("T1059", "T1105", "T1197")  # techniques of a program that gets something, where a host inside does it to one outside
+FETCHES = ("T1059", "T1105", "T1197")  # techniques of a program that gets something, where the HTTP report names it
 _BY_NAME = ("T1071.004", "T1568")  # through lookups of names
 _CREDENTIAL_ACCESS = "TA0006"
 _SHA256_RE = re.compile(r"\b(decoded )?sha256 ([0-9a-f]{64})\b")  # behind a file's name and a colon
@@ -106,7 +108,7 @@ DOER_UNKNOWN = frozenset({"Forged segment in a connection", "Two different answe
 
 
 # The first host serves the second one, which gives the orders.
-OBEYS = frozenset({SESSION, "Reverse SOCKS proxy", "Reverse HTTP proxy"})
+OBEYS = frozenset({SESSION, SHELL, WORM, "Reverse SOCKS proxy", "Reverse HTTP proxy"})
 
 
 @dataclass(frozen=True)
@@ -172,8 +174,8 @@ def _accused(
     """What a finding makes of the hosts that it names: {address: role}."""
     outside = {host for host in senders if (all(is_outside(host, other) for other in receivers) if receivers else is_public_ip(host))}
     beyond = {host for host in receivers if (all(is_outside(host, other) for other in senders) if senders else is_public_ip(host))}
-    # PowerShell or certutil that asks a host outside fetches something for the host that it runs on.
-    fetches = tid.startswith(FETCHES) and source != "Commands" and bool(set(senders) - outside) and set(receivers) == beyond != set()
+    # PowerShell or certutil that asks a web server fetches something for the host that it runs on.
+    fetches = tid.startswith(FETCHES) and source == "HTTP"
     asks_itself = tid.split(".")[0] in _ASKS_ITSELF or fetches
     if in_plant and rank < _CRITICAL and not (outside and set(receivers) - beyond):
         return {host: "" for host in senders if host not in outside}

@@ -46,6 +46,8 @@ Findings ───────────────────────�
 - Times are UTC. Packet numbers are those of Wireshark, also when only a part of the capture is read.
 - The *client* is the end that opened the connection or asked, the *server* or *device* the end that answers, whichever way a packet
   travels.
+- *Public* are the addresses of the internet, and those set aside for documentation (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), which stand
+  for them in captures made for a lesson or with replaced addresses. No online service is asked about the latter.
 
 | Grade | When |
 | --- | --- |
@@ -233,7 +235,8 @@ a finding it says so, and that this doesn't prove that nothing happened.
 **`--threats`** has the findings of all reports, worst first; within a grade, what touches a domain controller comes first.
 
 **`--malware`** knows a session of Metasploit's Meterpreter by the header of its packets, over TCP or HTTP and also when the capture begins in the middle: key,
-length and kind have to fit. Who sends the answers is the controlled computer. The content is encrypted.
+length and kind have to fit. Who sends the answers is the controlled computer. The content is encrypted. Two implants of Sliver that join as a pivot are known by
+the signed keys they greet each other with, BPFDoor by the packet that wakes it.
 
 **`--compromised`** calls a host compromised when one HIGH finding or two different MEDIUM ones accuse it, each showing an attacker's technique. It
 tells hosts apart that are *infected*, that were *attacked*, and that *attack*. A password in clear text or an open service accuses nobody.
@@ -261,11 +264,13 @@ lines that hashcat reads, where the capture holds all of it. HTTP/2 in clear tex
 (GitHub, GitLab, Slack, Discord, Telegram, Stripe, SendGrid, npm, AWS) are known by their form. Secrets are shown; `--redact` masks them.
 
 **`--files`** names a file by its bytes, not by its name: a program called `.jpg`, one encoded in Base64 or XOR, or a script without an extension is a
-finding.
+finding. It looks into ZIP archives for programs and scripts, and says when a program is damaged, so that Windows doesn't run it as it is; malware has a loader for that.
+What comes from a tunnel service or from free space for pages, where anybody gets a name within a minute, weighs more.
 
 **`--http`** looks at what a program tells web servers outside: the computer's own name, the output of `systeminfo`, the same data to one website after
 another, raw bytes or a single field of hex digits where a browser sends a form. Malware does that, and now and then a careless program: MEDIUM means look at it.
 A host that gets web requests back over a connection which it opened itself, and then makes them, serves somebody outside as a proxy.
+"Share on a public web server opened" is Windows itself, by WebDAV: somebody opened a path like `\\host@80\folder`, or a shortcut to it.
 
 **`--http`, `--tls`, `--hostnames`** read messages over as many packets as they take. JA3 and JA4 are fingerprints of client programs, not proof of
 one.
@@ -291,7 +296,14 @@ controller stood.
 **`--safety`** reads TriStation as Triconex tools speak it, and knows the code of the TRITON malware by its instructions.
 
 
-**`--dns`, `--dnsqueries`** answer who asked whom for what, and what came back. Findings of `--dns`: data tunnelled through names and answers,
+**`--icmp`** tells a tunnel by answers that hold what no request sent. The shell of the backdoor BPFDoor it reads: the orders are in clear, what they printed is
+under a key that is known.
+
+**`--socks`** knows a proxy by its handshake, on any port. One that called its user itself hands its network on, as a hacked computer does. EarthWorm has a
+greeting of its own for that, so it is named even when nobody used it while the capture ran.
+
+**`--dns`, `--dnsqueries`** answer who asked whom for what, and what came back. Findings of `--dns`: data tunnelled through names and answers (iodine and
+dnscat2 by their protocol, however little goes through),
 domains made up by an algorithm, fast flux, script code in TXT records, forged answers, hosts that pose as any name over LLMNR or mDNS, zone
 transfers with their outcome, other protocols on port 53. `--dnsqueries` lists each lookup once with its count and the address it led to; `-v`
 lists every query with packet number, ID and the wait. `no response` means that none was captured, `(no query)` that the question is not in the capture.
@@ -325,6 +337,8 @@ those in TLS are only counted.
 readable`. `--telnet` and `--vnc` list what was typed, except for passwords.
 
 **`--winrm`, `--powershell`** show sessions, scripts and commands, as far as they weren't sealed. An administrator's sealed session is no finding.
+The order of the headers shows whose client it is: Windows' own, or a library that evil-winrm, Metasploit or Python programs use. Ansible is a Python program, too;
+one that calls itself Windows' client is a finding.
 
 **`--wmi`** reads the calls of WMI over DCOM, and requests for WMI objects over WinRM where they are in clear. Windows seals most calls today. Of a sealed one
 there remain the operation, its size and the account, and what the two hosts do next: a client that reads a file from an administrative share, which it never
@@ -341,6 +355,9 @@ only their number and size, and the report says so.
 capture has the segment twice. A cycle counts as interrupted after more than three missed ones, as a PROFINET watchdog counts.
 
 **`--routing`** calls a role taken over only when the router that had it was still there. A standby that steps in is no finding.
+
+**`--protocols`** names a connection by its server's port, unless its messages prove another protocol. WMI and OPC Classic are made up of RPC calls and have no
+port of their own: they are named by the calls, and stand under RPC in "What is carried in what".
 
 **`--services`** lists only what answered, by what it speaks: a port 443 whose server begins with something else is `not HTTPS`. A service "answers the internet" when a
 public client got an answer from a server of your network.

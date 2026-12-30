@@ -61,7 +61,9 @@ def render_winrm_summary(summary: WinrmSummary, verbose: bool = False) -> str:
     ))
     rep.section("Session details", st.table(
         ["Client", "Server", "Account", "Program", "Connections", "Sent", "Received", "Last"],
-        [[row.client, row.server, row.account or "-", row.program or "-", st.count(row.connection_count), st.size(row.client_bytes),
+        [[row.client, row.server, row.account or "-",
+          st.join([row.program, f"written as {row.library} does" if row.library and row.library != "Windows" else ""], ", ") or "-",
+          st.count(row.connection_count), st.size(row.client_bytes),
           st.size(row.server_bytes), st.ts(row.last_seen)] for row in summary.sessions],
         align="llllrrrl", max_rows=None,
     ), detail=True)

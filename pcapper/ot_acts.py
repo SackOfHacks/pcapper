@@ -438,8 +438,8 @@ class OtReader:
     def opened(self, talk: Talk, asks: bool, seq: int) -> None:
         """A SYN: another connection on these ports, unless it was only sent
         or captured twice."""
-        if self._streams.opens((talk, asks), seq):
-            self._read(self._streams.restart((talk, asks)))
+        if (left := self._streams.renews((talk, asks), seq)) is not None:
+            self._read(left)
             self.gap(talk, asks)
             if asks:
                 self.begins(talk)

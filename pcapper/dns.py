@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 from . import dns_wire as wire
-from .dns_lookups import GROUPS, Lookups, Said
+from .dns_lookups import GROUPS, IODINE_RAW, Lookups, Said
+from .dns_tunnels import CAV3RN, IODINE, OPENED, REFUSED, Tunnel, Tunnels
 from .file_types import NO_SIGNATURE, SCRIPT_FILE_TYPES, decode_program, detect_file_type_bytes, is_text, script_type
 from .lookups import api_request, read_json, vt_attributes
 from .pcap_cache import PcapMeta, frame_number, iter_packets
@@ -40,7 +41,8 @@ from .utils import (
     vt_api_key,
 )
 from .utils import format_bytes_as_mb as size_of
-from .vendor_hosts import PUBLIC_RESOLVERS, dynamic_dns_provider, is_cdn_domain, is_vendor_domain, registered_domain, tor_gateway
+from .vendor_hosts import (PUBLIC_RESOLVERS, TUNNEL_ASKED, dynamic_dns_provider, is_cdn_domain, is_vendor_domain, registered_domain,
+                           tor_gateway, tunnel_service)
 
 MAX_LOOKUPS = env_int("PCAPPER_MAX_DNS_QUERY_RECORDS", 200_000, minimum=1)  # that --dnsqueries lists
 MAX_NAMES = env_int("PCAPPER_MAX_DNS_UNIQUE", 200_000, minimum=1)  # and domains, that are kept
@@ -437,6 +439,7 @@ class _Traffic(Lookups):
     def __init__(self) -> None:
         super().__init__(MAX_LOOKUPS)
         self.tunnels: set[tuple[str, str]] = set()  # (client, domain)
+        self.known = Tunnels()  # by the tools' own protocols
         self.sum = DnsSummary(Path())
         self.servers: dict[str, NameServer] = {}
         self.clients: dict[str, DnsClient] = {}
@@ -518,6 +521,9 @@ class _Traffic(Lookups):
         if 53 not in (sport, dport):
             return
         client, server = (src, dst) if dport == 53 else (dst, src)
+        if data[:3] == IODINE_RAW and not tcp:
+            self.known.raw(client, server, data, src == client, ts, packet)
+            return
         other = self.strangers.get((client, server, tcp))
         if other is None:
             if len(self.strangers) >= MAX_NAMES:
@@ -548,6 +554,7 @@ class _Traffic(Lookups):
                 local.responders[said.src] += 1
             _seen(local, ts)
             return
+        self.known.lookup(row, said)
         message = said.message if said else None
         missing = message is not None and message.result == wire.NO_SUCH_NAME
         refused = message is not None and message.result not in (wire.NO_ERROR, wire.NO_SUCH_NAME)
@@ -611,7 +618,7 @@ class _Traffic(Lookups):
             self.existing[client].setdefault(held, addresses[0])
         last = name.rsplit(".", 1)[-1]
         why = "onion" if last == "onion" else "gateway" if tor_gateway(name) else "outside" if last in _OUTSIDE else \
-            "dynamic" if dynamic_dns_provider(name) else ""
+            "dynamic" if dynamic_dns_provider(name) else "tunnel" if tunnel_service(name) else ""
         if why:
             hit = self.telling.setdefault((why, client, name), _Name(name, ts, row["packet"]))
             hit.servers[row["server"]] += 1
@@ -749,17 +756,61 @@ def _asked_for_nothing_else(read: _Traffic, talk: _Talk) -> bool:
                for server in talk.servers)
 
 
+def _told_of(tunnel: Tunnel) -> tuple[str, str, str]:
+    """(severity, title, text) of a tunnel whose tool is known."""
+    moved = f"({size_of(tunnel.up)} out, {size_of(tunnel.down)} in)"
+    names = f"{plural(tunnel.lookups, 'lookup')} ({' and '.join(kind for kind, _n in tunnel.kinds.most_common(2))}) under {tunnel.domain}"
+    if tunnel.tool == CAV3RN:
+        way = Tunnels.channel(tunnel.asked.get("m", ""))
+        wants = some([what for which, what in (
+            ("m", "which way its orders come" + (f" ({tunnel.asked.get('m')}: through {way})" if way else "")),
+            ("q", "whether its Apps Script is still in use"), ("p", "for the number of the new one")) if which in tunnel.asked], 3)
+        text = f"client {tunnel.called} asks {tunnel.domain} {wants}" + ("" if tunnel.state == OPENED else "; no answer")
+        return "high" if tunnel.state == OPENED else "warning", "CAV3RN malware asks for its channel", text
+    if tunnel.tool == IODINE:
+        given = f"; the server {tunnel.addresses[0]} gave the client the address {tunnel.addresses[1]}" if tunnel.addresses[0] else ""
+        past = f"{plural(tunnel.raw_packets, 'message')} straight to port 53, not as DNS" if tunnel.raw_packets else ""
+        if tunnel.state == REFUSED:
+            return "warning", "DNS tunnel refused (iodine)", f"{names}: its server refuses the client, {tunnel.why}"
+        if tunnel.up or tunnel.down:
+            by = f"{names}, then {past}" if past and tunnel.domain else past or names
+            return "high", "Data tunnelled through DNS (iodine)", f"IP packets {moved} by {by}{given}"
+        if tunnel.state == OPENED:
+            return "warning", "DNS tunnel opened (iodine)", f"{names}{given}; no packet went through"
+        return "warning", "DNS tunnel tried (iodine)", f"{names}: no server of iodine answered"
+    session = f"{'an encrypted session' if tunnel.is_encrypted else 'a session'}" if tunnel.sessions == 1 else f"{tunnel.sessions:,} sessions"
+    called = f' called "{tunnel.called}"' if tunnel.called else ""
+    if tunnel.state != OPENED:
+        return "warning", "DNS tunnel tried (dnscat2)", f"{names}: no answer belongs to the session of the client"
+    where = names if tunnel.domain else f"{plural(tunnel.lookups, 'lookup')} without a domain"
+    return "high", "Data tunnelled through DNS (dnscat2)", f"{session}{called} {moved} in {where}"
+
+
+def _by_known_tools(read: _Traffic) -> Iterable[tuple[Tunnel, dict[str, object]]]:
+    for tunnel in read.known.found():
+        severity, title, text = _told_of(tunnel)
+        server = tunnel.servers.most_common(1)[0][0] if tunnel.servers else ""
+        evidence = [f"such as {tunnel.sample[:200]}"] if tunnel.sample else []
+        yield tunnel, _finding(severity, title, text, tunnel.client, server, tunnel.ts, tunnel.packet, "T1071.004", evidence, tunnel.servers)
+
+
 def _tunnels(read: _Traffic) -> tuple[list[dict[str, object]], set[tuple[str, str]]]:
     """Domains whose names or answers carry data; and which servers of which
     clients that explains."""
     out, told = [], set()
+    for tunnel, finding in _by_known_tools(read):
+        out.append(finding)
+        read.tunnels.add((tunnel.client, registered_domain(tunnel.domain)))
+        told.update((tunnel.client, one) for one in tunnel.servers)
+    known = set(read.tunnels)
     for (client, domain), talk in read.talks.items():
-        if domain in _REPUTATION or is_cdn_domain(domain) and not _asked_for_nothing_else(read, talk):
+        if (client, domain) in known or domain in _REPUTATION or is_cdn_domain(domain) and not _asked_for_nothing_else(read, talk):
             continue
         names = len(talk.names)
         pieces = [piece for piece in talk.pieces.values() if piece]
         coded = [piece for piece in pieces if _CODED.fullmatch(piece) or not is_text(piece)]
-        up = names >= 10 and talk.coded >= 0.8 * names and talk.letters >= 250
+        # Of what is asked for, nothing but tunnels wants NULL records, or the type without a name that iodine takes.
+        up = names >= 10 and talk.coded >= 0.8 * names and talk.letters >= 250 or talk.kinds["NULL"] + talk.kinds["TYPE65399"] >= 10
         down = len(coded) >= 5 and len(coded) >= 0.8 * len(pieces) and sum(map(len, coded)) >= 1000
         if not (up or down):
             continue
@@ -814,7 +865,9 @@ def _made_up(read: _Traffic) -> tuple[list[dict[str, object]], set[str]]:
 def _fluxes(read: _Traffic) -> list[dict[str, object]]:
     out = []
     for client in dict.fromkeys(client for client, _name in read.flux):
-        found = {name: row for (one, name), row in read.flux.items() if one == client}
+        found = {name: row for (one, name), row in read.flux.items() if one == client and (client, registered_domain(name)) not in read.tunnels}
+        if not found:
+            continue
         name, (addresses, fresh, said) = max(found.items(), key=lambda item: len(item[1][0]))
         networks = len({address.split(".")[0] for address in addresses})
         text = f"{name} leads to {len(addresses)} addresses in {networks} networks far apart, valid for {format_duration(fresh)}"
@@ -832,6 +885,7 @@ def _telling_names(read: _Traffic, made_up: set[str]) -> list[dict[str, object]]
         "gateway": ("Tor gateway looked up", "T1090.003", "a website that leads to a Tor hidden service"),
         "outside": ("Name outside the public DNS looked up", "T1568", ""),
         "dynamic": ("Dynamic DNS name looked up", "T1568", "a provider where anybody gets a name for any address"),
+        "tunnel": (TUNNEL_ASKED, "T1572", ""),
     }
     out = []
     for why, (title, attack, meaning) in kinds.items():
@@ -843,6 +897,9 @@ def _telling_names(read: _Traffic, made_up: set[str]) -> list[dict[str, object]]
             servers = sum((hit.servers for hit in hits), Counter())
             if why == "outside":
                 meaning = f"only servers of {' and '.join(sorted({_OUTSIDE[hit.name.rsplit('.', 1)[-1]] for hit in hits}))} know such names"
+            elif why == "tunnel":
+                services = sorted({tunnel_service(hit.name) for hit in hits})
+                meaning = f"{some(services)} {'gives' if len(services) == 1 else 'give'} a host behind a firewall a name on the internet"
             text = f"{some([_short(hit.name) + (f' ({next(iter(hit.addresses))})' if hit.addresses else '') for hit in hits], 3)}: {meaning}"
             if not any(hit.addresses for hit in hits):
                 text += "; it doesn't exist" if all(hit.missing for hit in hits) else "; no address came back"

@@ -180,6 +180,8 @@ class _Issued:
     client: str
     service: wire.Principal
     forwarded: bool  # to be given to a server that acts for the client
+    proof: str = ""  # by which the client got it, if that was the logon
+    ts: Optional[float] = None
 
 
 @dataclass
@@ -292,6 +294,7 @@ class _Reader:
         self.failed: Dict[str, Dict[str, Tuple[str, Counter[str], _Origin, str]]] = defaultdict(dict)  # client -> account: why refused
         self.no_aes: Dict[Tuple[str, str], Tuple[str, str, _Origin]] = {}  # (KDC, account): who it knows by RC4 or DES only
         self.outside: Dict[Tuple[str, str], List] = {}
+        self.to_itself: List[Tuple[str, str, str, _Origin, Optional[_Issued]]] = []  # tickets of an account for that account
 
     # --- packets -------------------------------------------------------------------
     def feed(self, segment: tuple, origin: _Origin) -> None:
@@ -301,8 +304,7 @@ class _Reader:
         streams = self.streams[port]
         if is_tcp:
             if flags & 0x02:
-                if streams.opens(key, seq):
-                    self._read(port, streams.restart(key))
+                self._read(port, streams.renews(key, seq) or [])
             elif data:
                 self._read(port, streams.feed(key, seq, data, lost, origin))
         elif data:
@@ -380,9 +382,12 @@ class _Reader:
         if ticket is None or ticket.sealed is None:
             return
         self.realms[ticket.realm.upper()] += 1
-        forwarded = asked.request is not None and wire.FORWARDED in asked.request.options
+        request = asked.request
+        forwarded = request is not None and wire.FORWARDED in request.options
         if ticket.mark:
-            self.issued.setdefault(ticket.mark, _Issued(self._account(reply.client, reply.realm, asked.kdc), asked.client, ticket.service, forwarded))
+            self.issued.setdefault(ticket.mark, _Issued(
+                self._account(reply.client, reply.realm, asked.kdc), asked.client, ticket.service, forwarded,
+                request.proof if request is not None and request.kind == AS_REQ else "", asked.origin.ts))
         if ticket.service.parts[:1] == ("krbtgt",):
             self.sealed_with[(ticket.realm.upper(), str(ticket.service).upper())][ticket.sealed.etype] += 1
 
@@ -456,7 +461,8 @@ class _Reader:
         account = holder.account if holder else named
         behalf = named if named and named.lower() != account.lower() else request.for_user if request is not None else ""
         asked_for = granted.service if granted else request.service if request is not None else wire.Principal(0, ())
-        service = service_name(asked_for)
+        to_a_user = request is not None and wire.TO_A_USER in request.options
+        service = service_name(asked_for) + (" (user-to-user)" if to_a_user else "")
         etype = granted.ticket.sealed.etype if granted and granted.ticket and granted.ticket.sealed else None
         row = self.tickets.setdefault((account.lower(), asked.client, asked.kdc, service.lower(), etype, behalf.lower()),
                                       ServiceTicket(account, asked.client, asked.kdc, service, etype_name(etype), behalf))
@@ -467,7 +473,10 @@ class _Reader:
             if holder is None and shown.sealed is not None and shown.service.parts[:1] == ("krbtgt",):
                 self.strange.append(((shown.realm.upper(), str(shown.service).upper()), shown.sealed.etype, asked.client, asked.kdc, asked.origin))
         # A ticket for another user (user-to-user) is sealed with a random key.
-        to_a_user = request is not None and wire.TO_A_USER in request.options
+        if to_a_user and granted is not None and shown is not None and request is not None:
+            itself = str(asked_for).partition("@")[0].lower() == local_name(account).lower() != ""
+            if itself and shown.mark and [one.mark for one in request.others] == [shown.mark]:
+                self.to_itself.append((account, asked.client, asked.kdc, asked.origin, holder))
         if granted is None or etype is None or to_a_user or not _run_by_people(granted.service, etype):
             return
         offered = request.offered if request is not None else ()
@@ -726,6 +735,31 @@ def _moved(read: _Reader) -> Iterable[Dict[str, object]]:
                            + (", which goes on using it" if later else ""), "T1550.003", [f"packet {origin.packet:,}" for origin in fresh[:8]])
 
 
+def _hash_by_certificate(read: _Reader) -> Iterable[Dict[str, object]]:
+    """Who logs on with a certificate gets the account's NT hash as well, for
+    the sake of services that know no Kerberos: it stands in the ticket's PAC,
+    under the key of the logon (MS-PAC 2.6, MS-PKCA 3.1.5.2.1.4). A ticket that
+    the account asks for itself, sealed with a key that it has, lets it read
+    that: no program needs one but those that want the hash. With a password
+    the hash is known anyway."""
+    told = set()
+    for account, client, kdc, origin, holder in read.to_itself:
+        proof = holder.proof if holder else ""
+        if proof in ("password", "armoured") or (account.lower(), client, bool(proof)) in told:
+            continue
+        told.add((account.lower(), client, bool(proof)))
+        name = local_name(account)
+        since = f"{format_duration(origin.ts - holder.ts)} later " if holder and holder.ts is not None and origin.ts is not None else ""
+        if proof == "certificate":
+            yield _finding("high", "NT hash asked for with a certificate", client, kdc, origin,
+                           f"{name} logged on with a certificate and {since}took a ticket for itself (user-to-user), from which it can read the "
+                           "account's NT hash: Certipy, Rubeus and PKINITtools do that", "T1649", [f"packet {origin.packet:,}: {account}"])
+        else:
+            yield _finding("warning", "Account took a ticket for itself", client, kdc, origin,
+                           f"{name}, by user-to-user: after a logon with a certificate its NT hash can be read from that. How it logged on, the "
+                           "capture lacks", "T1649", [f"packet {origin.packet:,}: {account}"])
+
+
 def _forged(read: _Reader) -> Iterable[Dict[str, object]]:
     """A ticket-granting ticket under another encryption than the KDCs of the
     realm use for theirs: made by somebody who has the realm's key."""
@@ -788,7 +822,8 @@ def _findings(read: _Reader) -> List[Dict[str, object]]:
     names = list(_tried_names(read, guessers))
     guessers.update(str(item["src"]) for item in names)
     return [
-        *guessed, *_unproven(read), *_roasted(read), *_moved(read), *_forged(read), *_downgraded(read), *names, *_others(read),
+        *guessed, *_unproven(read), *_roasted(read), *_moved(read), *_forged(read), *_hash_by_certificate(read), *_downgraded(read), *names,
+        *_others(read),
         *_refused(read, guessers),
     ]
 

@@ -6,6 +6,7 @@ big, and what a name belongs to."""
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from functools import lru_cache
 
 # Registered domains of CDNs, cloud front doors and global traffic managers.
@@ -152,6 +153,83 @@ def registered_domain(name: str) -> str:
 def tor_gateway(name: str) -> bool:
     """Whether ``name`` leads to a Tor hidden service through a website."""
     return bool(_TOR_GATEWAY.search(name))
+
+
+def _under(name: str, domains: dict[str, str], skip: int = 0) -> str:
+    """What ``domains`` say of the one that a name belongs to; ``skip`` labels
+    stand in front of it at least."""
+    labels = name.strip(".").lower().split(".")
+    if labels[0] in ("www", "docs", "blog", "status", "dashboard"):  # the service's own pages
+        return ""
+    return next((domains[end] for end in (".".join(labels[i:]) for i in range(skip, len(labels) - 1)) if end in domains), "")
+
+
+TUNNEL_REACHED, TUNNEL_AGENT, TUNNEL_ASKED = "Tunnel service reached", "Tunnel agent calls its service", "Tunnel service looked up"
+# Services that give a host behind a firewall a name on the internet, by the
+# domains that their program or their visitors ask for: the project "Living Off
+# The Tunnels" (lottunnels.github.io) and the Public Suffix List, as of 2026.
+_TUNNELS = {
+    **dict.fromkeys(("trycloudflare.com", "cfargotunnel.com", "cftunnel.com", "argotunnel.com"), "Cloudflare Tunnel"),
+    **dict.fromkeys(("ngrok-agent.com", "ngrok-cname.com", "ngrok.io", "ngrok.app", "ngrok.dev", "ngrok.pizza", "ngrok.pro", "ngrok-free.app",
+                     "ngrok-free.dev"), "ngrok"),
+    **dict.fromkeys(("devtunnels.ms", "tunnels.api.visualstudio.com"), "Microsoft dev tunnels"),
+    **dict.fromkeys(("loca.lt", "localtunnel.me"), "localtunnel"), **dict.fromkeys(("localhost.run", "lhr.life"), "localhost.run"),
+    **dict.fromkeys(("localto.net", "localtonet.com"), "LocaltoNet"), **dict.fromkeys(("localxpose.io", "loclx.io"), "LocalXpose"),
+    **dict.fromkeys(("pagekite.me", "pagekite.net"), "PageKite"), **dict.fromkeys(("pinggy.io", "pinggy.link"), "Pinggy"),
+    **dict.fromkeys(("playit.gg", "ply.gg", "playit.plus"), "playit.gg"), **dict.fromkeys(("portmap.io", "portmap.host"), "Portmap.io"),
+    **dict.fromkeys(("packetriot.net", "pktriot.net"), "Packetriot"), **dict.fromkeys(("telebit.io", "telebit.app", "telebit.cloud"), "Telebit"),
+    **dict.fromkeys(("cpolar.cn", "cpolar.top"), "cpolar"), **dict.fromkeys(("btunnel.in", "btunnel.co.in"), "BTunnel"),
+    "serveo.net": "Serveo", "bore.pub": "bore", "tunnelmole.net": "Tunnelmole", "tunnelto.dev": "tunnelto", "zrok.io": "zrok", "jprq.io": "jprq",
+    "loophole.site": "Loophole", "natappfree.cc": "NATAPP", "opentunnel.xyz": "OpenTunnel", "sharedwithexpose.com": "Expose",
+    "staqlab-tunnel.com": "StaqLab Tunnel", "pitunnel.com": "PiTunnel", "gsocket.io": "Global Socket", "sshx.io": "sshx", "tmate.io": "tmate",
+    "upterm.dev": "upterm", "ssh-j.com": "SSH-J",
+}
+# Where anybody puts pages and files under a name of his own, for nothing: from
+# the same list.
+_FREE_SITES = {
+    "pages.dev": "Cloudflare Pages", "workers.dev": "Cloudflare Workers", "r2.dev": "Cloudflare R2", "github.io": "GitHub Pages",
+    "githubusercontent.com": "GitHub", "gitlab.io": "GitLab Pages", "netlify.app": "Netlify", "vercel.app": "Vercel", "web.app": "Firebase",
+    "firebaseapp.com": "Firebase", "herokuapp.com": "Heroku", "onrender.com": "Render", "repl.co": "Replit", "replit.app": "Replit",
+    "replit.dev": "Replit", "surge.sh": "Surge", "deno.dev": "Deno", "fly.dev": "Fly.io", "up.railway.app": "Railway", "webflow.io": "Webflow",
+    "bitbucket.io": "Bitbucket", "pythonanywhere.com": "PythonAnywhere", "blogspot.com": "Blogger", "wixsite.com": "Wix",
+    "azurewebsites.net": "Azure", "azurestaticapps.net": "Azure", "hf.space": "Hugging Face",
+}
+
+
+# What only the program asks for that keeps such a tunnel open.
+_NGROK_AGENT = re.compile(r"^(?:tunnel|connect)\.(?:[a-z]{2}\.)?ngrok\.com$")
+_AGENT = re.compile(rf"(?:^|\.)(?:argotunnel\.com|cftunnel\.com|ngrok-agent\.com|tunnels\.api\.visualstudio\.com)$|{_NGROK_AGENT.pattern}")
+
+
+@lru_cache(maxsize=65536)
+def tunnel_service(name: str) -> str:
+    """The service through which ``name`` leads to a host behind a firewall, ""
+    for any other name."""
+    return _under(name, _TUNNELS) or ("ngrok" if _NGROK_AGENT.match(name.lower()) else "")
+
+
+def tunnel_finding(names: Iterable[str], reached: bool, amount: str) -> tuple[str, str, str]:
+    """(severity, title, text) of a host that asked for names of one tunnel
+    service. The agent of a tunnel keeps a connection to its service, through
+    which strangers come in; anybody else visits a host behind such a tunnel."""
+    asked = list(dict.fromkeys(names))
+    service = tunnel_service(asked[0])
+    shown = ", ".join(asked[:3]) + (f" +{len(asked) - 3:,}" if len(asked) > 3 else "")
+    if any(_AGENT.search(name.lower()) for name in asked):
+        return ("high" if reached else "warning"), TUNNEL_AGENT, f"{service} brings the visitors of a public name to this host: {shown}; {amount}"
+    return ("warning" if reached else "low"), TUNNEL_REACHED, f"{shown}, by which {service} leads to a host behind a firewall; {amount}"
+
+
+def tunnels_in(row: dict[str, object]) -> set[str]:
+    """The tunnel services that a finding names."""
+    details = str(row.get("details") or "")
+    return {service for service in {*_TUNNELS.values()} if service in details}
+
+
+def anybodys_site(name: str) -> str:
+    """The service at which anybody gets a name like this one within a minute:
+    a tunnel, or free space for pages and files. "" for any other name."""
+    return tunnel_service(name) or _under(name, _FREE_SITES, 1)
 
 
 # Services that ATT&CK names for data left with them (T1567.002, .003 and .004,

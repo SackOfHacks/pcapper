@@ -2,8 +2,9 @@
 much of it, and which hosts speak it with each other.
 
 A protocol above TCP or UDP is named by the server's port, unless its messages
-proved another one (:mod:`pcapper.confirmed_services`). Packets inside a tunnel
-count for the hosts and the protocol inside. What is wrong with any of it is
+proved another one (:mod:`pcapper.confirmed_services`); what is made up of calls
+of RPC, as WMI is, goes by its own name. Packets inside a tunnel count for the
+hosts and the protocol inside. What is wrong with any of it is
 told by the reports on the protocols themselves."""
 
 from __future__ import annotations
@@ -22,6 +23,12 @@ try:
     from scapy.packet import NoPayload, Padding, Raw
 except ImportError:
     IP = TCP = UDP = IPerror = IPerror6 = IPv6 = ARP = Dot1AD = Dot1Q = Dot3 = Ether = NoPayload = Padding = Raw = None
+
+try:
+    from scapy.layers.dot11 import Dot11
+    from scapy.layers.eap import EAPOL
+except ImportError:
+    Dot11 = EAPOL = None
 
 try:
     from scapy.config import conf  # type: ignore
@@ -45,7 +52,7 @@ except Exception:  # pragma: no cover - older scapy: Ethernet records only
     conf = CookedLinuxV2 = None  # type: ignore
     _LINK_LAYERS = {}
 
-from .confirmed_services import confirmed_tcp_endpoints, moved_ports
+from .confirmed_services import confirmed_tcp_endpoints, moved_ports, protocols_within_rpc
 from .lite import _ETHER_NEXT, _VLAN_NEXT, UNSUPPORTED, WLAN_LINKTYPES, LitePacket, _ether_next, _vlan_next
 from .pcap_cache import PcapMeta, iter_packets
 from .rollup import merge_undirected, merge_window, rollup_path
@@ -87,6 +94,7 @@ class Conversation:
     ports: set[int]
     src_bytes: int = 0
     dst_bytes: int = 0
+    server_ports: set[int] = field(default_factory=set)  # those of them that a TCP connection was opened to
 
 
 @dataclass
@@ -235,6 +243,13 @@ def _dissected(pkt) -> tuple:  # type: ignore[no-untyped-def]
         has_data = ports is None or bool(transport_payload(transport))
         return (*_nesting(tuple(classes), carried), net.src, net.dst, ports, has_data)
     tags, path = _nesting(tuple(classes), "")
+    air = next((at for at, cls in enumerate(classes) if Dot11 is not None and issubclass(cls, Dot11)), None)
+    if air is not None and classes[-1] is not ARP:
+        frame, sealed = pkt.getlayer(classes[air]), False
+        if frame.type == 2:
+            sealed = bool(int(frame.FCfield) & 0x40)
+        name = "EAPOL" if EAPOL in classes else ("Wi-Fi management", "Wi-Fi control", "Wi-Fi data", "Wi-Fi extension")[int(frame.type)]
+        return tags, (*(_layer_name(cls) for cls in classes[:air]), name + (", encrypted" if sealed else "")), "", "", None, True
     if classes and classes[-1] is ARP:
         src, _mac, dst, _other = arp_ends(layer if type(layer) is ARP else pkt.getlayer(ARP))
         # An address that is only asked for may belong to nobody.
@@ -444,15 +459,21 @@ def analyze_protocols(
     # Asked for after the loop: inside a shared pass, a dependency taken first
     # would move this analysis to a read round of its own.
     proven = confirmed_tcp_endpoints(path, packets=packets, meta=meta)
+    called = protocols_within_rpc(path, packets=packets, meta=meta)
     together: dict[tuple, Conversation] = {}
     for key, (src, dst, name, ports, count, size, src_bytes, first, last, nodes, has_data, opened) in talks.items():
+        within = ""
         if len(key) == 2:
             if opened:
                 name = port_name(opened, True) or "TCP"
             name = (proven.get(key[0]) or proven.get(key[1]) or moved.get((True, key[0][1])) or moved.get((True, key[1][1]))
                     or name) if has_data else f"TCP {NO_DATA}"
+            if within := called.get(key, ""):
+                name = within
         named[name] += count
         for node, node_packets, node_bytes in nodes.values():
+            if within:
+                node = node.inside("RPC", node_packets, node_bytes)
             if node.name != name:
                 node.inside(name, node_packets, node_bytes)
         pair = (src, dst, name) if src < dst else (dst, src, name)
@@ -466,6 +487,8 @@ def analyze_protocols(
         row.packets += count
         row.bytes += size
         row.ports |= ports
+        if opened:
+            row.server_ports.add(opened)
         ahead, back = (src_bytes, size - src_bytes) if src == row.src else (size - src_bytes, src_bytes)
         row.src_bytes += ahead
         row.dst_bytes += back
