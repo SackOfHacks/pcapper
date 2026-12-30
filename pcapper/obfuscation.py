@@ -45,6 +45,7 @@ class HiddenCode:
     size_bytes: int
     sha256: str
     address: str = ""  # the first in it
+    proxy: str = ""  # which of the two only passed it on
 
 
 @dataclass
@@ -115,12 +116,13 @@ def _widen(row: OddTraffic, talk: DataTalk) -> None:
 
 
 def _hidden_findings(rows: list[HiddenCode]) -> list[dict[str, object]]:
-    """One for each pair of hosts: the gravest thing names it."""
-    groups: dict[tuple[str, str], list[HiddenCode]] = defaultdict(list)
+    """One for each pair of hosts, and each site behind a proxy: the gravest
+    thing names it."""
+    groups: dict[tuple[str, str, str], list[HiddenCode]] = defaultdict(list)
     for row in rows:
-        groups[row.src, row.dst].append(row)
+        groups[row.src, row.dst, row.host if row.proxy else ""].append(row)
     out: list[dict[str, object]] = []
-    for (src, dst), group in groups.items():
+    for (src, dst, _site), group in groups.items():
         first = min(group, key=lambda row: (not row.runs, _KINDS.index(row.kind), row.packet))
         pieces = list(dict.fromkeys(f"{row.what} as {row.encoding}" for row in [first, *group] if row.filename == first.filename))
         files = len({row.filename for row in group})
@@ -134,6 +136,7 @@ def _hidden_findings(rows: list[HiddenCode]) -> list[dict[str, object]]:
             "ts": first.ts, "packet": first.packet, "attack": "T1027.013",
             "evidence": [f"{row.filename}, packet {row.packet:,}: {row.what}, {size_of(row.size_bytes)} as {row.encoding}, sha256 {row.sha256}"
                          + (f", {row.address[:100]}" if row.address else "") for row in group[:20]],
+            **({"proxy": first.proxy} if first.proxy else {}),
         })
     return out
 
@@ -181,7 +184,8 @@ def analyze_obfuscation(
     for item in files.artifacts:
         summary.hidden += [
             HiddenCode(item.packet_index, item.ts, item.src_ip, item.dst_ip, item.hostname or "", item.filename, one.kind, one.what, one.runs, one.encoding,
-                       one.size_bytes, one.sha256, one.address) for one in item.hides
+                       one.size_bytes, one.sha256, one.address, (item.dst_ip if item.to_server else item.src_ip) if item.proxied else "")
+            for one in item.hides
         ]
     summary.hidden.sort(key=lambda row: row.packet)
 

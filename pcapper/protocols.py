@@ -18,11 +18,11 @@ from typing import Optional
 
 try:
     from scapy.layers.inet import IP, TCP, UDP, IPerror
-    from scapy.layers.inet6 import IPerror6, IPv6
+    from scapy.layers.inet6 import IPerror6, IPv6, IPv6ExtHdrFragment
     from scapy.layers.l2 import ARP, Dot1AD, Dot1Q, Dot3, Ether
     from scapy.packet import NoPayload, Padding, Raw
 except ImportError:
-    IP = TCP = UDP = IPerror = IPerror6 = IPv6 = ARP = Dot1AD = Dot1Q = Dot3 = Ether = NoPayload = Padding = Raw = None
+    IP = TCP = UDP = IPerror = IPerror6 = IPv6 = IPv6ExtHdrFragment = ARP = Dot1AD = Dot1Q = Dot3 = Ether = NoPayload = Padding = Raw = None
 
 try:
     from scapy.layers.dot11 import Dot11
@@ -52,13 +52,16 @@ except Exception:  # pragma: no cover - older scapy: Ethernet records only
     conf = CookedLinuxV2 = None  # type: ignore
     _LINK_LAYERS = {}
 
-from .confirmed_services import confirmed_tcp_endpoints, moved_ports, protocols_within_rpc
-from .lite import _ETHER_NEXT, _VLAN_NEXT, UNSUPPORTED, WLAN_LINKTYPES, LitePacket, _ether_next, _vlan_next
+from .confirmed_services import confirmed_tcp_endpoints, moved_ports, name_servers_elsewhere, protocols_within_rpc
+from .dns_wire import may_be_dns
+from .link_types import TAKEN_KEY
+from .lite import _ETHER_NEXT, _VLAN_NEXT, UNSUPPORTED, WLAN_LINKTYPES, LitePacket, _ether_next, _vlan_next, frame_bytes
 from .pcap_cache import PcapMeta, iter_packets
+from .port_heuristics import fit_of
 from .rollup import merge_undirected, merge_window, rollup_path
-from .services import ETHERTYPE_PROTOCOLS, ethertype_name, ip_protocol_name, port_name
+from .services import ETHERTYPE_PROTOCOLS, datagram_name, ethertype_name, ip_protocol_name, length_frame_name, link_name, port_name, seldom_name
 from .transport import sender_serves
-from .utils import arp_ends, env_int, memoize_analysis, packet_length, plural, time_of, transport_payload
+from .utils import arp_ends, env_int, innermost, memoize_analysis, packet_length, plural, time_of, transport_of, transport_payload
 from .wlan import frame_shape
 
 
@@ -187,6 +190,7 @@ def merge_protocols_summaries(summaries: Iterable[ProtocolSummary]) -> ProtocolS
     return merged
 
 
+_LIKE_DNS = "UDP, like DNS"  # until its answers tell whether it is
 NO_DATA = "without data"  # connections tried, refused or only kept open; empty datagrams
 _TAGS = frozenset({"802.1Q", "802.1AD"})
 _NAMES = {"IP": "IPv4", "cooked linux": "Linux cooked", "Spanning Tree Protocol": "STP"}
@@ -220,6 +224,13 @@ def _nesting(classes: tuple, carried: str) -> tuple[tuple[str, ...], tuple[str, 
     return tuple(dict.fromkeys(name for name in names if name in _TAGS)), tuple(path) or ("Undecoded",)
 
 
+def _type_of(frame) -> int:  # type: ignore[no-untyped-def]
+    """The EtherType of what a frame carries, behind its tags."""
+    while type(frame.payload) in (Dot1Q, Dot1AD):
+        frame = frame.payload
+    return int(frame.type or 0)
+
+
 def _dissected(pkt) -> tuple:  # type: ignore[no-untyped-def]
     """``(tags, path, src, dst, (is_tcp, sport, dport, TCP flags) or None, has
     data)`` of a packet only scapy can read."""
@@ -233,16 +244,22 @@ def _dissected(pkt) -> tuple:  # type: ignore[no-untyped-def]
         classes.append(cls)
         if cls is IP or cls is IPv6:
             net, transport = layer, None
+        elif cls is ARP:
+            net = None  # in a tunnel, too, it is what counts
         elif transport is None and net is not None and cls in (TCP, UDP):
             transport = layer
         layer = layer.payload
-    if net is not None:
+    inside = innermost(pkt)
+    if net is not None and inside.net is not None:
         ports = (type(transport) is TCP, int(transport.sport), int(transport.dport),
                  int(transport.flags) if type(transport) is TCP else 0) if transport is not None else None
-        carried = ("TCP" if ports[0] else "UDP") if ports else _carried(net)
+        carried = ("TCP" if ports[0] else "UDP") if ports else carried_in(net)
         has_data = ports is None or bool(transport_payload(transport))
         return (*_nesting(tuple(classes), carried), net.src, net.dst, ports, has_data)
     tags, path = _nesting(tuple(classes), "")
+    if inside.ether is not None and inside.net is None and inside.ether is not pkt:  # a frame of another protocol in a tunnel
+        frame = inside.ether
+        return tags, (*filter(None, path), ethertype_name(_type_of(frame))), str(frame.src), str(frame.dst), None, True
     air = next((at for at, cls in enumerate(classes) if Dot11 is not None and issubclass(cls, Dot11)), None)
     if air is not None and classes[-1] is not ARP:
         frame, sealed = pkt.getlayer(classes[air]), False
@@ -252,13 +269,19 @@ def _dissected(pkt) -> tuple:  # type: ignore[no-untyped-def]
         return tags, (*(_layer_name(cls) for cls in classes[:air]), name + (", encrypted" if sealed else "")), "", "", None, True
     if classes and classes[-1] is ARP:
         src, _mac, dst, _other = arp_ends(layer if type(layer) is ARP else pkt.getlayer(ARP))
+        path = (*(name for name in path if name and name != "ARP"), "ARP")
         # An address that is only asked for may belong to nobody.
         return tags, path, "" if src == "0.0.0.0" else src, "" if pkt.getlayer(ARP).op == 1 else dst, None, True
+    if len(classes) == 1 and classes[0] in (CookedLinux, CookedLinuxV2) and pkt.proto >= 0x600:
+        return tags, ("CDP" if pkt.proto == 0x2000 else "OSI" if pkt.proto == 0xFEFE else ethertype_name(int(pkt.proto)),), "", "", None, True
     if classes and classes[0] in (Ether, Dot3):
         if classes[0] is Ether and len(classes) == 1 + sum(_layer_name(cls) in _TAGS for cls in classes):
             tagged = [cls for cls in classes if cls is not Ether]
             number = pkt.getlayer(tagged[-1]).type if tagged else pkt.type
-            path = (*path, ethertype_name(int(number)))
+            behind = 14 + 4 * len(tagged)
+            path = (*path, ethertype_name(int(number)) if number >= 0x600 else length_frame_name(frame_bytes(pkt)[0][behind:]))
+        elif classes[0] is Dot3 and path[-1] != (name := length_frame_name(frame_bytes(pkt)[0][14:])):
+            path = (*path, name)
         return tags, path, str(pkt.src), str(pkt.dst), None, True
     return tags, path, "", "", None, True
 
@@ -275,16 +298,18 @@ def _in_the_air(pkt: LitePacket, known: dict[tuple, tuple]) -> tuple:
     return found
 
 
-def _carried(net) -> str:  # type: ignore[no-untyped-def]
-    """What an IP header says it carries. IPv6 names it in the last of its
-    extension headers."""
+def carried_in(net) -> str:  # type: ignore[no-untyped-def]
+    """What an IP header says it carries, "TCP fragments" for parts of it. IPv6
+    names it in the last of its extension headers."""
     number = net.proto if type(net) is IP else net.nh
+    part = type(net) is IP and bool(net.frag or int(net.flags) & 1)
     layer = net.payload
     # Asked of the header's own fields: scapy looks an attribute up in what the
     # layer carries too, and an ICMPv6 error carries another packet's header.
     while type(net) is IPv6 and any(field.name == "nh" for field in layer.fields_desc):
+        part = part or type(layer) is IPv6ExtHdrFragment and bool(layer.offset or layer.m)
         number, layer = layer.nh, layer.payload
-    return ip_protocol_name(int(number))
+    return ip_protocol_name(int(number)) + (" fragments" if part else "")
 
 
 def _lite_layer_chain(record: LitePacket, whole: bool = True) -> Optional[tuple]:
@@ -364,7 +389,7 @@ def analyze_protocols(
     # protocol than its port says, or never come), any other talk by its hosts
     # and name: [src, dst, name, ports, packets, bytes, src bytes, first, last,
     # {node: [node, packets, bytes]}, whether data was sent, the port that was
-    # opened]
+    # opened, whether that is what the port of a plant protocol is for]
     talks: dict[tuple, list] = {}
     connections = left_out = 0
     known: dict[tuple, tuple] = {}  # Wi-Fi frames by their shape
@@ -391,13 +416,19 @@ def analyze_protocols(
             if type(pkt) is LitePacket and pkt.linktype in WLAN_LINKTYPES:
                 found = _in_the_air(pkt, known)
             else:
+                link = link_name(frame_bytes(pkt)[1])
                 pkt = pkt.materialize() if type(pkt) is LitePacket else pkt
                 found = _dissected(pkt)
+                if link and not found[2] and not found[3]:
+                    found = (found[0], (link,), *found[2:])
             tags, layers, src, dst, ports, has_data = found
             frame_type = int(pkt.type) if type(pkt) is Ether else None
         if frame_type is not None and frame_type in ETHERTYPE_PROTOCOLS:
             ethertypes[ETHERTYPE_PROTOCOLS[frame_type]] += 1
 
+        taken = pkt.taken if type(pkt) is LitePacket else pkt.__dict__.get(TAKEN_KEY)
+        if taken is not None and taken.tag:
+            tags = (*tags, taken.tag)
         root.packets += 1
         root.bytes += size
         node = root.inside(layers[0], 1, size)
@@ -411,6 +442,9 @@ def analyze_protocols(
             name = port_name(sport if sender_serves(sport, dport) else dport, bool(is_tcp)) or name
             if not is_tcp:
                 name = moved.get((False, sport)) or moved.get((False, dport)) or (name if has_data else f"UDP {NO_DATA}")
+                if name == "UDP":
+                    data, at = (pkt.original, l4[7]) if chain is not None else ((sent[7], 0) if (sent := transport_of(pkt)) else (b"", 0))
+                    name = datagram_name(data, at) or seldom_name(sport, dport, False) or (_LIKE_DNS if may_be_dns(data, at) else name)
 
         if src:
             sender = endpoints.get(src) or endpoints.setdefault(src, Endpoint(src))
@@ -437,7 +471,9 @@ def analyze_protocols(
                 left_out += 1
         talk = talks.get(key)
         if talk is None:
-            talk = talks[key] = [src, dst, name, set(), 0, 0, 0, ts, ts, {}, False, 0]
+            talk = talks[key] = [src, dst, name, set(), 0, 0, 0, ts, ts, {}, False, 0, fit_of(bool(is_tcp), dport, sport) if ports is not None else None]
+        if talk[12] is not None and has_data and not talk[12].fits and (sent := transport_of(pkt)):
+            talk[12].see(sent[7], len(sent[7]) + sent[8], src)
         if ports is not None:
             talk[3].update((sport, dport))
         talk[4] += 1
@@ -460,16 +496,26 @@ def analyze_protocols(
     # would move this analysis to a read round of its own.
     proven = confirmed_tcp_endpoints(path, packets=packets, meta=meta)
     called = protocols_within_rpc(path, packets=packets, meta=meta)
+    name_servers = name_servers_elsewhere(path, packets=packets, meta=meta)
     together: dict[tuple, Conversation] = {}
-    for key, (src, dst, name, ports, count, size, src_bytes, first, last, nodes, has_data, opened) in talks.items():
+    for key, (src, dst, name, ports, count, size, src_bytes, first, last, nodes, has_data, opened, fit) in talks.items():
         within = ""
+        another = fit is not None and fit.is_another  # a plant protocol by its port, and not by what it says
         if len(key) == 2:
             if opened:
-                name = port_name(opened, True) or "TCP"
+                name = port_name(opened, True) or seldom_name(0, opened, True) or "TCP"
+            if another:
+                name = fit.otherwise or "TCP"
+            elif name == "TCP":
+                name = seldom_name(key[0][1], key[1][1], True) or seldom_name(key[1][1], key[0][1], True) or name
             name = (proven.get(key[0]) or proven.get(key[1]) or moved.get((True, key[0][1])) or moved.get((True, key[1][1]))
                     or name) if has_data else f"TCP {NO_DATA}"
             if within := called.get(key, ""):
                 name = within
+        elif another:
+            name = "UDP"
+        elif name == _LIKE_DNS:
+            name = "DNS" if any((end, port) in name_servers for end in (src, dst) for port in ports) else "UDP"
         named[name] += count
         for node, node_packets, node_bytes in nodes.values():
             if within:

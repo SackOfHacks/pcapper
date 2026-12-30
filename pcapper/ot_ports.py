@@ -40,6 +40,7 @@ OT_PORT_PROTOCOLS: dict[int, str] = {
     5007: "MELSEC",
     5094: "HART-IP",
     5313: "Yokogawa Vnet/IP",
+    5413: "SuiteLink",  # AVEVA (Wonderware) between its servers and stations
     55565: "Honeywell CDA",
     5683: "CoAP",
     5684: "CoAP",
@@ -87,6 +88,13 @@ OT_PORT_PROTOCOLS: dict[int, str] = {
     5560: "MELSEC",
     5562: "MELSEC",
 }
+
+# Those that a protocol uses on one transport alone. The same number on the
+# other one belongs to somebody else: a client of 1743 is no CODESYS.
+OT_CONNECTIONS_ONLY = frozenset({
+    789, 1200, 1217, 1911, 1962, 2004, 2221, 2404, 2455, 4911, 5413, 5562, *range(11740, 11744), 18245, 20547, 41100, 48898, 55565,
+})
+OT_DATAGRAMS_ONLY = frozenset({1502, *range(1740, 1744), 2005, 3819, 5095, 5313, 5560, 18246, 34378, 34379, 34380, 47808, 48899})
 
 # Registry ports whose protocol is not specific to OT networks. PTP (IEEE
 # 1588) also times data-centre, trading, broadcast and telecom networks and

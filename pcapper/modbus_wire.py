@@ -36,10 +36,12 @@ DIAGNOSTICS = {
     18: "Return Bus Character Overrun Count", 20: "Clear Overrun Counter and Flag",
 }
 _INTERFACES = {13: "CANopen General Reference", 14: "Read Device Identification"}  # of function 43
+NO_REASON = -1  # an exception that ends before its code
 _ACCEPTED = 5  # "accepted the request and is processing it", sent as an exception
 EXCEPTIONS = {
     1: "illegal function", 2: "illegal data address", 3: "illegal data value", 4: "device failure", 5: "acknowledge", 6: "device busy",
     8: "memory parity error", 10: "gateway path unavailable", 11: "no answer behind the gateway",
+    NO_REASON: "no reason given",
 }
 _IDENTITY = {0: "vendor", 1: "product code", 2: "revision", 3: "vendor URL", 4: "product", 5: "model", 6: "application"}
 
@@ -57,12 +59,19 @@ class Message:
         self.data = raw[8:]
         self.origin = origin
 
+    @property
+    def error(self) -> Optional[int]:
+        """The exception code of a refusal, None of any other message."""
+        return (self.data[0] if self.data else NO_REASON) if self.refused else None
+
 
 def frame_size(data: bytes) -> Optional[int]:
     """The length of the message that bytes open with, 0 for none, None when
     more of them are needed."""
-    if len(data) < 8:
+    if len(data) < 6:
         return None
+    if len(data) < 8:
+        return None if data[2:4] == b"\x00\x00" and 2 <= int.from_bytes(data[4:6], "big") <= _LONGEST else 0
     size = int.from_bytes(data[4:6], "big")
     return 6 + size if data[2:4] == b"\x00\x00" and 2 <= size <= _LONGEST and data[7] & 0x7F else 0
 
@@ -88,6 +97,21 @@ class Exchange:
         return "" if self.error in (None, _ACCEPTED) else EXCEPTIONS.get(self.error or 0, f"exception {self.error}")
 
 
+    @property
+    def confirms_other(self) -> bool:
+        """Whether the answer to a write names another place, number or value
+        than the request did: it has to repeat them."""
+        size = _REPEATED.get(self.function)
+        return size is not None and self.refusal == "" and self.error is None and len(self.data) >= size and self.answer[:size] != self.data[:size]  # type: ignore[index]
+
+    @property
+    def oversized(self) -> bool:
+        """Whether the request is longer than the specification allows."""
+        return self.function != UMAS and len(self.data) > _MOST_DATA
+
+
+_REPEATED = {5: 4, 6: 4, 15: 4, 16: 4, 22: 6}  # bytes of a write that its answer repeats
+_MOST_DATA = 252  # behind the function code
 Ends = tuple[str, int, str, int]  # a client with its port and a device with its port
 
 
@@ -144,6 +168,9 @@ class ModbusReader:
                 heard.append(Said(client, asks, data, origin))
                 continue
             message = Message(data or b"", origin)
+            if asks and message.refused:  # only a device refuses
+                heard.append(Said(client, asks, data, origin))
+                continue
             heard.append(Said(client, asks, message, origin))
             if not asks:
                 self._answer(client, message)
@@ -166,7 +193,7 @@ class ModbusReader:
         self._settled += queue[:number]
         exchange = queue[number]
         exchange.answer, exchange.answer_origin = message.data, message.origin
-        exchange.error = (message.data[0] if message.data else 0) if message.refused else None
+        exchange.error = message.error
         self._settled.append(exchange)
         del queue[:number + 1]
         if not queue:

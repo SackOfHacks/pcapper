@@ -3,7 +3,8 @@ stations confirmed it."""
 
 from __future__ import annotations
 
-from ot_talk import CLIENT, DEVICE, asked, done, iec104, save, tcp, told
+import pytest
+from ot_talk import CLIENT, DEVICE, T0, asked, done, iec104, save, tcp, told
 
 from pcapper.iec104 import analyze_iec104
 from pcapper.reporting import render_iec104_summary
@@ -111,3 +112,30 @@ def test_the_report_and_the_threats(tmp_path) -> None:
     for piece in ("IEC-104", "Points switched over IEC-104", "Point switched", "station 3 point 7: ON", "--ot-commands"):
         assert piece in text
     assert [row["summary"] for row in analyze_threats(path, show_status=False).detections if row["source"] == "IEC-104"] == ["Points switched over IEC-104"]
+
+
+def _switched(count: int, every: float = 1.0, value: bytes = OFF, first: int = 1258, at: float = T0) -> list:
+    """One point after the other, each once, as Industroyer2 did it."""
+    packets = []
+    for number in range(count):
+        packets += tcp(2404, _ordered(46, (first + number, value)), at=at + number * every, opened=False, first=1_000 + 100 * number)
+    return packets
+
+
+@pytest.mark.parametrize("count, every, title", [
+    (8, 4.0, "Points switched one after another over IEC-104"), (16, 3.8, "Points switched one after another over IEC-104"),
+    (7, 4.0, "Points switched over IEC-104"), (16, 8.0, "Points switched over IEC-104"), (20, 8.0, "Many points switched over IEC-104"),
+])
+def test_points_at_the_pace_of_a_program(tmp_path, count, every, title) -> None:
+    analysis = analyze_iec104(save(tmp_path, _switched(count, every)), show_status=False)
+    (finding,) = analysis.anomalies
+    assert finding.title == title and finding.attack == {True: "T0806", False: finding.attack}["one after" in title]
+    assert finding.severity == ("MEDIUM" if title == "Points switched over IEC-104" else "HIGH")
+
+
+def test_what_is_no_such_row(tmp_path) -> None:
+    here_and_there = [part for number in range(12) for part in _switched(1, value=ON if number % 2 else OFF, first=50 + number, at=T0 + 4 * number)]
+    again = [part for number in range(12) for part in _switched(1, first=50 + number % 4, at=T0 + 4 * number)]
+    for number, packets in enumerate((here_and_there, again)):
+        analysis = analyze_iec104(save(tmp_path, packets, name=f"{number}.pcap"), show_status=False)
+        assert [row.title for row in analysis.anomalies] == ["Points switched over IEC-104"]

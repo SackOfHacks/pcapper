@@ -180,9 +180,20 @@ class Reading:
         self.errors: List[str] = []
 
 
+_TRUSTING = frozenset({513, 514})  # rlogin and rsh: their clients show by a port below 1024 that root lets them
+
+
+def _goes_home(sport: int, dport: int, home: Iterable[int]) -> bool:
+    """Whether a segment belongs to a server on one of these ports."""
+    if on_server_port(sport, dport, home):
+        return True
+    ends = {sport, dport} & _TRUSTING
+    return len(ends) == 1 and ends <= frozenset(home) and 512 <= min(sport, dport) and max(sport, dport) < 1024
+
+
 def _serves(sport: int, dport: int, home: Iterable[int]) -> bool:
     """Whether the sender is the server, by the ports alone."""
-    if on_server_port(sport, dport, home):
+    if _goes_home(sport, dport, home):
         return dport not in home
     told = sender_serves(sport, dport)
     return sport < dport if told is None else told
@@ -260,7 +271,7 @@ def read_talks(
                         reading.inside.setdefault(back if back in reading.inside else key, []).append((key, data[:64], origin))
                     continue
                 dialled = key if key in knocks else back if back in knocks else None
-                at_home = dialled[3] in home if dialled else on_server_port(sport, dport, home)
+                at_home = dialled[3] in home if dialled else _goes_home(sport, dport, home)
                 if not at_home and not opens(data, sport, dport):
                     known[key] = known[back] = None
                     knocks.pop(key, None)

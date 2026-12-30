@@ -100,6 +100,8 @@ def _ip(data: bytes, at: int, depth: int = 0) -> Optional[IpPacket]:
             protocol, body = data[body], body + 8 + 8 * data[body + 1]
     else:
         return None
+    if protocol == 51 and body + 12 <= end:  # signed by IPsec, and to be read all the same
+        protocol, body = data[body], body + 8 + 4 * data[body + 1]
     if protocol == 47 and body + 4 <= end:  # GRE
         flags = data[body]
         inside = body + 4 + 4 * (bool(flags & 0xC0) + bool(flags & 0x20) + bool(flags & 0x10) + bool(data[body + 1] & 0x80))
@@ -140,6 +142,9 @@ def innermost(data: bytes, linktype: int) -> Optional[IpPacket]:
 
 def isis_of(data: bytes, linktype: int) -> tuple[str, bytes]:
     """(the sender's MAC address, the message) of a frame that carries IS-IS, ("", b"") of every other."""
+    if linktype == 113 and data[14:16] == b"\xfe\xfe":  # over a serial line, with or without a byte in front
+        body = data[16 if data[16:17] == b"\x83" else 17 :]
+        return ("", body) if body[:1] == b"\x83" and len(body) > 7 else ("", b"")
     if linktype != 1 or len(data) < 25:
         return "", b""
     kind, at = _u16(data, 12), 14

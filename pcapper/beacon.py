@@ -23,18 +23,22 @@ from .openvpn import is_openvpn_tcp_control
 from .ot_ports import OT_PORT_PROTOCOLS, PTP_PORTS
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
-from .services import port_name
+from .services import port_name, seldom_name
 from .vendor_hosts import is_vendor_address, is_vendor_domain, registered_domain
 from .tls_wire import first_hello
 from .utils import (
+    REQUEST_TARGET,
+    asked_of_a_proxy,
     env_int,
     format_duration,
     is_outside,
+    is_public_name,
     is_unicast_host_ip,
     is_valid_ip,
     limit_note,
     memoize_analysis,
     plural,
+    site_answered,
     some,
     time_of,
     transport_of,
@@ -69,36 +73,44 @@ _BY_DESIGN = {
 # Where the port table has no name for them: a broadcast is not for a host.
 _DISCOVERY = {68: "DHCP", 137: "NetBIOS", 138: "NetBIOS", 1900: "SSDP", 3702: "WS-Discovery", 5355: "LLMNR"}
 
-_REQUEST_RE = re.compile(rb"([A-Z]{3,10}) (\S{1,4000}) HTTP/1\.[01]?\r?\n")
+_REQUEST_RE = re.compile(rf"([A-Z_]{{3,12}}) ({REQUEST_TARGET}) HTTP/1\.[01]?\r?\n".encode())
 _HOST_RE = re.compile(rb"\nHost:[ \t]*([^\s]{0,255})", re.IGNORECASE)
 _SYN, _RST, _ACK = 0x02, 0x04, 0x10
 
 
-class Request(NamedTuple):
+Site = tuple[str, int]  # that a proxy is asked for: the host, by name or address, and its port
+
+
+class Request:
     """The client speaks up: a connection's first data, or more after a pause."""
 
-    ts: float
-    packet: int
-    what: Optional[str]  # None: as the connection's first
-    name: Optional[str]
+    __slots__ = ("ts", "packet", "what", "name", "site", "sent", "received", "in_vain")
+
+    def __init__(self, ts: float, packet: int, what: Optional[str], name: Optional[str], site: Optional[Site] = None, received: int = 0) -> None:
+        self.ts, self.packet = ts, packet
+        self.what, self.name = what, name  # None: as the connection's first
+        self.site = site
+        self.sent, self.received = 0, received  # bytes, until the next request
+        self.in_vain = False  # the proxy answered, and not the site
 
 
 class _Connection:
     """A TCP connection, or the datagrams one host sends to a port of another."""
 
-    __slots__ = ("start", "packet", "seq", "next", "answered", "refused", "sent", "received", "requests", "what", "name", "hello")
+    __slots__ = ("start", "packet", "seq", "next", "answered", "refused", "greeting", "requests", "what", "name", "hello", "tunnel")
 
     def __init__(self, start: float, packet: int, seq: Optional[int]) -> None:
         self.start, self.packet, self.seq = start, packet, seq
         self.next: Optional[int] = None  # the sequence number of the client's next new byte
         self.answered = self.refused = False
-        self.sent = self.received = 0
+        self.greeting = 0  # bytes that the server sent before it was asked
         self.requests: list[Request] = []
         self.what = ""
         # The server's name, as the client gives it: "" when it gives none
         # where it could have, None when that is not known.
         self.name: Optional[str] = None
         self.hello: Optional[bytes] = None  # the start of a ClientHello whose rest is still to come
+        self.tunnel = False  # a proxy was to connect it to a site
 
 
 class _Lookups:
@@ -150,6 +162,10 @@ class Beacon:
     received: int
     packets: list[int]
     timeline: list[int]
+    # Through a proxy, which the server is then, with its port: the host that it
+    # was asked for, by name or address. The port and the names are that one's.
+    through: str = ""
+    site: str = ""
 
     @property
     def service(self) -> str:
@@ -189,7 +205,7 @@ def _host_name(value: str) -> str:
 
 
 def _http_request(payload: bytes) -> Optional[tuple[str, Optional[str]]]:
-    """``("HTTP GET /page", host name)`` of a request."""
+    """``("HTTP GET /page", host name)`` of a request, also of one to a proxy."""
     found = _REQUEST_RE.match(payload)
     if found is None:
         return None
@@ -248,12 +264,15 @@ class _Traffic:
         self.flows[key].append(conn)
         return conn
 
-    def _request(self, conn: _Connection, ts: float, number: int, what: Optional[str] = None, name: Optional[str] = None) -> None:
-        if what is None and conn.requests and ts - conn.requests[-1].ts < 1.0:
-            return  # more of the same
-        self.requests += 1
-        if self.requests <= MAX_REQUESTS:
-            conn.requests.append(Request(ts, number, what, name))
+    def _request(self, conn: _Connection, ts: float, number: int, size: int, what: Optional[str] = None, name: Optional[str] = None,
+                 site: Optional[Site] = None) -> None:
+        if what is not None or not conn.requests or ts - conn.requests[-1].ts >= 1.0:  # else more of the same
+            self.requests += 1
+            if self.requests <= MAX_REQUESTS:
+                conn.requests.append(Request(ts, number, what, name, site or (conn.requests[0].site if conn.tunnel and conn.requests else None),
+                                             0 if conn.requests else conn.greeting))
+        if conn.requests:
+            conn.requests[-1].sent += size
 
     def tcp(self, segment: tuple, ts: float, number: int) -> None:
         _tcp, src, dst, sport, dport, seq, flags, payload, lost = segment
@@ -278,22 +297,34 @@ class _Traffic:
         if not asks:
             conn.refused = conn.refused or bool(flags & _RST and not conn.answered)
             conn.answered = conn.answered or bool(size or flags & _SYN)
-            conn.received += size
+            self._heard(conn, size)
+            if payload[:7] == b"HTTP/1." and conn.requests and conn.requests[-1].site and payload[9:12].isdigit():
+                conn.requests[-1].in_vain = not site_answered(conn.what == "HTTP CONNECT", int(payload[9:12]))
         elif size and (conn.next is None or not (seq - conn.next) & 0x80000000):  # not sent before, nor a keep-alive
             conn.next = (seq + size) & 0xFFFFFFFF
-            conn.sent += size
             self._spoken(conn, dport, payload, lost, ts, number)
+
+    @staticmethod
+    def _heard(conn: _Connection, size: int) -> None:
+        if conn.requests:
+            conn.requests[-1].received += size
+        else:
+            conn.greeting += size
 
     def _spoken(self, conn: _Connection, port: int, payload: bytes, lost: int, ts: float, number: int) -> None:
         request = _http_request(payload)
+        size = len(payload) + lost
         if request:
             if not conn.requests:
                 conn.what, conn.name = request
-            self._request(conn, ts, number, *request)
+                conn.tunnel = conn.what == "HTTP CONNECT"
+            self._request(conn, ts, number, size, *request, asked_of_a_proxy(payload))
             return
-        if not conn.requests:
+        if not conn.requests or conn.what == "HTTP CONNECT":
+            for asked in conn.requests:  # a proxy, which has connected it: what counts is what goes through
+                port, asked.what = asked.site[1] if asked.site else port, None
             conn.what = _opening(payload, port)
-            if conn.what == "TLS" and payload[:1] == b"\x16" and not lost:
+            if conn.what == "TLS" and payload[:1] == b"\x16" and not lost and not conn.name:
                 conn.hello = b""
         if conn.hello is not None:
             conn.hello += payload
@@ -302,7 +333,7 @@ class _Traffic:
                 conn.name = hello.name
             if hello is not None or lost or not unfinished:
                 conn.hello = None
-        self._request(conn, ts, number)
+        self._request(conn, ts, number, size)
 
     def _datagrams(self, src: str, dst: str, proto: str, sport: int, dport: int, ts: float,
                    number: int) -> tuple[Optional[_Connection], bool]:
@@ -321,22 +352,21 @@ class _Traffic:
         size = len(payload) + lost
         if not asks:
             conn.answered = True
-            conn.received += size
+            self._heard(conn, size)
             return
         if not conn.requests:
             quic = len(payload) > 6 and payload[0] & 0xC0 == 0xC0 and payload[1:5] != b"\0\0\0\0" and dport in _TLS_PORTS
             usual = None if dport in _WEB_PORTS else port_name(dport, False) or _DISCOVERY.get(dport)
             conn.what = "QUIC" if quic else "data that isn't DNS" if dport == 53 else usual or "datagrams"
-        conn.sent += size
-        self._request(conn, ts, number)
+        self._request(conn, ts, number, size)
 
     def ping(self, message: object, ts: float, number: int) -> None:
         kind = (message.version, message.type)  # type: ignore[attr-defined]
         if kind in ((4, 8), (6, 128)):
             conn, _asks = self._datagrams(message.src, message.dst, "ICMP", 0, 0, ts, number)  # type: ignore[attr-defined]
             if conn is not None:
-                conn.what, conn.sent = "echo request", conn.sent + len(message.body)  # type: ignore[attr-defined]
-                self._request(conn, ts, number)
+                conn.what = "echo request"
+                self._request(conn, ts, number, len(message.body))  # type: ignore[attr-defined]
         elif kind in ((4, 0), (6, 129)):
             for conn in self.flows.get((message.dst, message.src, "ICMP", 0), ()):  # type: ignore[attr-defined]
                 conn.answered = True
@@ -446,17 +476,20 @@ class _Seen(NamedTuple):
     browsing: bool  # several pages every time
     answered: bool
     whole: bool  # connections seen from their start
+    site: str = ""  # that the server, a proxy, was asked for
 
 
 def _judge(seen: _Seen) -> _Grade:
-    """The one scale for traffic on a schedule."""
+    """The one scale for traffic on a schedule. What a proxy is asked for
+    counts, and not where the proxy is."""
     port, what = seen.port, seen.what
     if seen.proto == "ICMP":
         return _expected("ping")
-    if seen.client == seen.server or seen.server in ("127.0.0.1", "::1"):
+    if not seen.site and (seen.client == seen.server or seen.server in ("127.0.0.1", "::1")):
         return _expected("inside one host")
     web = what.startswith(("HTTP", "TLS"))
-    outwards, inwards = is_outside(seen.server, seen.client), is_outside(seen.client, seen.server)
+    inwards = is_outside(seen.client, seen.server)
+    outwards = is_public_name(seen.site) and not inwards if seen.site else is_outside(seen.server, seen.client)
     if port in OT_PORTS and not web and what != "SSH":
         spoken = OT_PORT_PROTOCOLS[port]
         if outwards or inwards:
@@ -482,7 +515,7 @@ def _judge(seen: _Seen) -> _Grade:
     if port in _ADMIN_PORTS and seen.reopened:
         return _Grade("warning", "Regular sessions on an administration port",
                       (f"people keep no schedule: a script opens these {_ADMIN_PORTS[port]} sessions",), "T1021")
-    if web or port_name(port, True) or what in ("DCE/RPC", "SMB", "SSH"):
+    if web or port_name(port, True) or seldom_name(0, port, True) or what in ("DCE/RPC", "SMB", "SSH"):
         return _expected("service inside the network")
     return _Grade("warning", "Regular check-ins on an unusual port", (f"TCP/{port} isn't a usual service port",), "T1571")
 
@@ -491,7 +524,7 @@ def _judge_outwards(seen: _Seen) -> _Grade:
     port, what, tcp = seen.port, seen.what, seen.proto == "TCP"
     if port == 123 and not tcp and not seen.answered:  # a plant without the internet: its devices go on asking
         return _Grade("low", "Time server on the internet asked in vain")
-    if port in _WEB_PORTS and (all(is_vendor_domain(name) for name in seen.names) if seen.names else is_vendor_address(seen.server)):
+    if port in _WEB_PORTS and (all(is_vendor_domain(name) for name in seen.names) if seen.names else is_vendor_address(seen.site or seen.server)):
         return _expected("software vendor or cloud service")
     product = _management_product(what)
     if product and seen.answered:
@@ -515,7 +548,7 @@ def _judge_outwards(seen: _Seen) -> _Grade:
     attack = ("T1571" if odd else "T1071.001" if port in _WEB_PORTS or what.startswith(("HTTP", "TLS"))
               else "T1071.003" if port in (25, 465, 587) else "T1071.004" if port == 53 else "T1095")
     if tcp and not seen.answered:
-        if not seen.names:
+        if not seen.names and not seen.site:
             reasons.append("no name was looked up for the address")
         return _Grade("high" if reasons else "warning", "Regular attempts to reach a public host", tuple(reasons), attack)
     spoken = next((name for name in ("HTTP", "TLS", "QUIC") if what.startswith(name)), "")
@@ -557,7 +590,8 @@ def _summary_of(whats: Counter[str]) -> str:
 def _rows(server: str, connections: Iterable[_Connection]) -> list[_Row]:
     """Each request with its connection. One that no request came through is a
     check-in too: the client tried."""
-    return [(server, conn, request) for conn in connections for request in conn.requests or [Request(conn.start, conn.packet, None, None)]]
+    return [(server, conn, request) for conn in connections
+            for request in conn.requests or [Request(conn.start, conn.packet, None, None, received=conn.greeting)]]
 
 
 def _name_of(row: _Row) -> Optional[str]:
@@ -578,14 +612,16 @@ def _schedule(proto: str, rows: list[_Row]) -> Optional[Cadence]:
     return found
 
 
-def _beacon(client: str, proto: str, port: int, rows: list[_Row], schedule: Cadence, looked_up: dict[str, dict[str, None]]) -> Beacon:
+def _beacon(client: str, proto: str, port: int, rows: list[_Row], schedule: Cadence, looked_up: dict[str, dict[str, None]],
+            through: str = "", site: str = "") -> Beacon:
     servers = Counter(server for server, _conn, _request in rows)
     connections = list({id(conn): conn for _server, conn, _request in rows}.values())
     given = Counter(name for name in map(_name_of, rows) if name is not None)
     names = [name for name, _n in given.most_common() if name]
-    if not names:
+    if not names and not site:
         names = list(dict.fromkeys(name for server in servers for name in looked_up.get(server, ())))
-    answered = sum(conn.answered for conn in connections)
+    reached = {id(conn) for _server, conn, request in rows if not request.in_vain}
+    answered = sum(conn.answered and id(conn) in reached for conn in connections)
     what = _summary_of(Counter(request.what or conn.what for _server, conn, request in rows))
     if not what:
         what = "refused" if any(conn.refused for conn in connections) else "no answer" if not answered else "no data"
@@ -593,7 +629,7 @@ def _beacon(client: str, proto: str, port: int, rows: list[_Row], schedule: Cade
     server = servers.most_common(1)[0][0]
     grade = _judge(_Seen(client, server, proto, port, what, names, any(given) if given else None, reopened,
                          what.endswith("pages") and len(rows) >= 3 * schedule.count, bool(answered),
-                         any(conn.seq is not None for conn in connections)))
+                         any(conn.seq is not None for conn in connections), site))
     events = [(conn.start, conn.packet) for conn in connections] if reopened else [(request.ts, request.packet) for *_, request in rows]
     events.sort()
     return Beacon(
@@ -602,38 +638,45 @@ def _beacon(client: str, proto: str, port: int, rows: list[_Row], schedule: Cade
         reasons=list(grade.reasons), expected=grade.expected, attack=grade.attack, interval=schedule.interval, jitter=schedule.jitter,
         regular=schedule.regular, intervals=schedule.intervals, count=schedule.count, span=schedule.span, first_seen=events[0][0],
         last_seen=events[-1][0], connections=len(connections) if proto == "TCP" else 0, answered=answered,
-        sent=sum(conn.sent for conn in connections) // schedule.count, received=sum(conn.received for conn in connections) // schedule.count,
-        packets=[number for _ts, number in events[:_MAX_PACKETS]], timeline=_timeline([ts for ts, _number in events]),
+        sent=sum(request.sent for *_, request in rows) // schedule.count, received=sum(request.received for *_, request in rows) // schedule.count,
+        packets=[number for _ts, number in events[:_MAX_PACKETS]], timeline=_timeline([ts for ts, _number in events]), through=through, site=site,
     )
 
 
 def _of_connections(traffic: _Traffic) -> list[Beacon]:
-    """The beacons of each client, by the name it gives the server first: a
-    name can stand for many addresses, and an address for many names, a
-    proxy's for all."""
+    """The beacons of each client, by what it asks a proxy for and by the name
+    it gives the server first: a name can stand for many addresses, and an
+    address for many names, a proxy's for all."""
     beacons: list[Beacon] = []
     used: set[int] = set()
 
-    def look(groups: dict[tuple[str, str, int, str], list[_Row]]) -> None:
-        for (client, proto, port, _which), rows in groups.items():
+    def look(groups: dict[tuple, list[_Row]]) -> None:
+        for (client, proto, port, _which, *through), rows in groups.items():
             rows = [row for row in rows if id(row[2]) not in used]
             schedule = _schedule(proto, rows)
             if schedule:
                 used.update(id(request) for *_, request in rows)
-                beacons.append(_beacon(client, proto, port, rows, schedule, traffic.names))
+                beacons.append(_beacon(client, proto, port, rows, schedule, traffic.names, *through))
 
-    by_name, by_server, by_lookup = defaultdict(list), defaultdict(list), defaultdict(list)
+    by_site, by_name, by_server, by_lookup = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
     for (client, server, proto, port), connections in traffic.flows.items():
         rows = by_server[client, proto, port, server] = _rows(server, connections)
+        may_be_proxy = proto == "TCP" and not is_outside(server, client)  # one outside is a public host itself
         for row in rows:
-            name = _name_of(row)
-            if name:
+            name, site = _name_of(row), row[2].site
+            if site and may_be_proxy and site[0] != server and site[0] not in traffic.names.get(server, ()):
+                by_site[client, proto, site[1], server, f"{server}:{port}", site[0]].append(row)
+            elif name:
                 by_name[client, proto, port, name].append(row)
         for name in traffic.names.get(server, ()):
             by_lookup[client, proto, port, name] += rows
-    for groups in (by_name, by_server, by_lookup):
+    for groups in (by_site, by_name, by_server, by_lookup):
         look(groups)
-    return beacons
+    # A capture point that sees both sides of the proxy.
+    errands = {(one.server, name) for one in beacons for name in (one.site, *one.names) if one.through}
+    return [replace(one, severity="info", title="", reasons=[], attack="", expected="asked of it as a proxy")
+            if errands and not one.through and errands.intersection((one.client, name) for name in (one.server, *one.names)) else one
+            for one in beacons]
 
 
 _ROOMY_TYPES = {5: "CNAME", 10: "NULL", 15: "MX", 16: "TXT"}  # record types that a tunnel's answers fit in
@@ -757,8 +800,8 @@ def _lower_pages(beacons: list[Beacon]) -> list[Beacon]:
 
 
 def _evidence(beacon: Beacon) -> str:
-    name = f" {beacon.names[0]}" if beacon.names else ""
-    where = f"{beacon.server}{f':{beacon.port}' if beacon.port and beacon.proto != 'DNS' else ''}"
+    name = f" {beacon.names[0] if beacon.names else beacon.site}".rstrip()
+    where = beacon.through or f"{beacon.server}{f':{beacon.port}' if beacon.port and beacon.proto != 'DNS' else ''}"
     found = f", packets {', '.join(map(str, beacon.packets[:5]))}" if beacon.packets else ""
     return (f"{beacon.client} -> {where}{name}: every {seconds(beacon.interval)}, {beacon.regular} of {beacon.intervals} "
             f"intervals within {max(beacon.jitter, 0.01):.0%}{found}")
@@ -772,11 +815,12 @@ def _protocol(beacon: Beacon) -> str:
 def _finding(group: list[Beacon]) -> dict[str, object]:
     group = sorted(group, key=lambda b: (-b.count, b.first_seen))
     lead = group[0]
-    names = list(dict.fromkeys(name for beacon in group for name in beacon.names[:1])) if len(group) > 1 else lead.names
+    names = list(dict.fromkeys(name for beacon in group for name in beacon.names[:1] or [beacon.site] if name)) if len(group) > 1 else (
+        lead.names or [lead.site] * bool(lead.site))
     if lead.proto == "DNS":
         about = (f"{plural(len(names), 'name')}: " if len(names) > 1 else "") + some(names)
     else:
-        about = f"{lead.what} on {lead.service}" + (f", {some(names)}" if names else "")
+        about = f"{lead.what} on {lead.service}" + (f", {some(names)}" if names else "") + (f", through the proxy {lead.through}" if lead.through else "")
     fewest = min(b.count for b in group)
     times = f"{lead.count:,} times" if fewest == lead.count else f"{fewest:,} to {lead.count:,} times"
     detail = (f"every {seconds(lead.interval)}, {times}{' each' * (len(group) > 1)} in {format_duration(max(b.span for b in group))}: {about}")
@@ -795,6 +839,8 @@ def _finding(group: list[Beacon]) -> dict[str, object]:
         finding["top_destinations"] = asked.most_common(12)
     if lead.attack:
         finding["attack"] = lead.attack
+    if lead.through:
+        finding["proxy"] = lead.server  # which only passed it on
     return finding
 
 
@@ -852,7 +898,7 @@ def merge_beacon_summaries(summaries: Sequence[BeaconSummary]) -> BeaconSummary:
     merged: dict[tuple, Beacon] = {}
     for summary in summaries:
         for new in summary.beacons:
-            key = (new.client, new.names[0] if new.names else new.server, new.proto, new.port, new.basis)
+            key = (new.client, new.names[0] if new.names else new.site or new.server, new.through, new.proto, new.port, new.basis)
             old = merged.get(key)
             if old is None:
                 merged[key] = new

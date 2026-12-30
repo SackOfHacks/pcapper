@@ -78,7 +78,7 @@ def findings(talks: Iterable[DataTalk]) -> Iterator[dict[str, object]]:
             "ts": min((talk.first for talk in seen if talk.first is not None), default=None), "packet": min(talk.packet for talk in seen),
             "details": f"{client} joined {server} on TCP/{port}: "
                        + ("each sent the other its age key, signed with minisign" if both else "it sent its age key, signed with minisign")
-                       + f"; then encrypted, {size_of(sent)} out, {size_of(received)} in",
+                       + f", and encrypted the rest; {size_of(sent)} out, {size_of(received)} in",
             "evidence": [f"packet {talk.packet:,}: the greeting has the form of Sliver's PivotHello" for talk in seen[:8]]
                         + ([f"{plural(len(seen), 'connection')} in all"] if len(seen) > 1 else [])}
 

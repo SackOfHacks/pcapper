@@ -15,6 +15,7 @@ from typing import Iterable, NamedTuple, Optional
 from .ipmac import mac_manufacturer
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import frame_number, iter_packets
+from .tunnels import innermost_frame
 from .utils import format_duration, memoize_analysis, plural, shannon_entropy, time_of, transport_of
 
 _V4_PORTS = frozenset((67, 68, 4011))  # 4011: a PXE boot server
@@ -463,9 +464,10 @@ def _read_v6(data: bytes, src: str, dst: str, src_mac: str, ts: Optional[float],
 
 
 def _source_mac(pkt: object) -> str:
+    frame, linktype = innermost_frame(pkt)
+    if linktype == 1:
+        return _mac(frame[6:12])
     if type(pkt) is LitePacket:
-        if pkt.linktype == 1:
-            return _mac(pkt.original[6:12])
         pkt = pkt.materialize()
     return str(getattr(pkt, "src", "") or "").lower() if hasattr(pkt, "src") and ":" in str(getattr(pkt, "src", "")) else ""
 

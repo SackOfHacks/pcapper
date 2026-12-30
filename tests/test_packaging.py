@@ -82,9 +82,11 @@ class TestVersionHasOneSource:
         docs = [REPO_ROOT / "README.md", REPO_ROOT / "SECURITY.md", PYPROJECT,
                 *sorted((REPO_ROOT / "docs").glob("**/*.md")),
                 *sorted((REPO_ROOT / ".github").glob("**/*.yml"))]
+        # "pytest-cov>=4.1.0": what is asked of another package may be the same number
+        others = re.compile(r"\b(?!pcapper\b)[\w.-]+ *(?:[<>=~!]=|[<>]) *[\d.]+")
         copies = [str(path.relative_to(REPO_ROOT)) for path in docs
                   if path.is_file() and re.search(rf"(?<![\d.]){re.escape(version)}(?![\d.])",
-                                                  path.read_text(encoding="utf-8"))]
+                                                  others.sub("", path.read_text(encoding="utf-8")))]
         assert copies == [], f"the version {version} is copied into {copies}; name it only in pcapper/__init__.py"
 
     def test_the_changelog_names_this_release_below_unreleased(self) -> None:

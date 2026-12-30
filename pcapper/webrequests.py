@@ -19,9 +19,11 @@ from .reassembly import SEQ_MODULO, relative_seq
 from .rollup import rollup_path
 from .vendor_hosts import is_vendor_domain
 from .utils import (
+    REQUEST_TARGET,
     env_int,
     form_fields,
     is_public_ip,
+    is_public_name,
     lines_of,
     memoize_analysis,
     network_egress_allowed,
@@ -40,14 +42,17 @@ MAX_WEB_REQUESTS = env_int("PCAPPER_MAX_WEB_REQUESTS", 50000, minimum=1)
 _MAX_UNANSWERED = 256
 
 
-# HTTP's own methods and WebDAV's (RFC 4918, 3253, 5323).
+# Those that Microsoft made up: uploads by BITS, SCCM's clients, Outlook's RPC
+# over HTTP; then HTTP's own methods and WebDAV's (RFC 4918, 3253, 5323).
+_MADE_UP = ("BITS_POST", "CCM_POST", "RPC_IN_DATA", "RPC_OUT_DATA")
 HTTP_METHODS = (
+    *_MADE_UP,
     "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT",
     "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT", "SEARCH",
 )
 # The first line of a request (method, target, version) or answer (code, reason).
 _MESSAGE_RE = re.compile(
-    rf"({'|'.join(HTTP_METHODS)})\s+([^\s]+)\s+HTTP/(\d(?:\.\d+)?)"
+    rf"({'|'.join(HTTP_METHODS)})\s+({REQUEST_TARGET})\s+HTTP/(\d(?:\.\d+)?)"
     r"|HTTP/\d(?:\.\d+)?\s+(\d{3})(?:[ \t]+([^\r\n]*))?",
     re.IGNORECASE | re.ASCII,  # to Latin-1, byte 0xA0 is white space: "/voil\xc3\xa0" would end there
 )
@@ -118,7 +123,8 @@ def marks_of(
     agent = str(headers.get("user-agent", "") or "")
     tool, program = scanner_of(agent), client_of(agent)
     name = (host or dst_ip).strip().lower()
-    outside = is_public_ip(str(dst_ip).strip()) and not is_vendor_domain(name)
+    through = "://" in uri[:9] and is_public_name(_host_name(name))  # asked of a proxy
+    outside = (is_public_ip(str(dst_ip).strip()) or through) and not is_vendor_domain(name)
     if tool:
         found.append((SCANNER, f"sent by the scanner {tool}"))
     fields = list(params)
@@ -221,13 +227,13 @@ _MAX_JUMP = 1 << 26
 _BODY_START = 2048
 
 # The first line of a message as nearly every client and server writes it.
-_MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n", re.ASCII)
+_MESSAGE_START_RE = re.compile(rf"HTTP/1\.[01] \d{{3}}[ \r]|[A-Z_]{{3,16}} {REQUEST_TARGET} HTTP/1\.[01]\r?\n", re.ASCII)
 _ASKING_RE = re.compile(rf"(?:{'|'.join(HTTP_METHODS)}) \S", re.ASCII)
 _HEADER_END_RE = re.compile(r"\r?\n\r?\n")
 # The line before each chunk of a body, with the end of the chunk before it.
 _CHUNK_RE = re.compile(r"(?:\r?\n)?([0-9A-Fa-f]{1,15})[ \t]*(?:;[^\r\n]{0,1024})?\r?\n")
 _MAX_CHUNK_LINE = 1100
-_FIRST_WORDS = (*HTTP_METHODS, "HTTP/")
+_FIRST_WORDS = (*(word for word in HTTP_METHODS if word not in _MADE_UP), "HTTP/")
 _FIRST_LETTERS = frozenset(word[0] for word in _FIRST_WORDS)
 
 _Stamp = tuple[int, Optional[float]]  # packet number, time
@@ -239,6 +245,8 @@ def _open_line(text: str, start: int) -> int:
     begin = max(text.rfind("\n", start) + 1, start)
     word = text[begin : begin + 8].upper()
     if word and word[0] in _FIRST_LETTERS and any(word.startswith(first[: len(word)]) for first in _FIRST_WORDS):
+        return begin
+    if len(word) > 4 and any(word.startswith(first[: len(word)]) for first in _MADE_UP):  # "b" alone more likely ends a body
         return begin
     return len(text)
 

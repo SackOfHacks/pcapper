@@ -20,7 +20,9 @@ PORTS = {25: "SMTP", 587: "SMTP", 2525: "SMTP", 110: "POP3", 143: "IMAP"}
 _REPLY = re.compile(r"\d{3}(?:[ -]|$)")
 _SMTP_OPENS = re.compile(r"(?i)(?:EHLO|HELO|LHLO) \S|MAIL FROM:")
 _POP3_OPENS = re.compile(r"(?i)(?:USER|APOP) \S|(?:CAPA|STLS|AUTH(?: \S+)?)$")
-_IMAP_OPENS = re.compile(r"(?i)[A-Z0-9.]{1,20} (?:LOGIN|AUTHENTICATE|SELECT|EXAMINE) \S|[A-Z0-9.]{1,20} (?:CAPABILITY|STARTTLS|NAMESPACE)$")
+_IMAP_OPENS = re.compile(
+    r"(?i)[A-Z0-9.]{1,20} (?:LOGIN|AUTHENTICATE|SELECT|EXAMINE|UID (?:FETCH|STORE|SEARCH|COPY|MOVE)) \S|[A-Z0-9.]{1,20} (?:CAPABILITY|STARTTLS|NAMESPACE)$")
+_IMAP_ANSWERS = re.compile(r"\* (?:\d{1,10} (?:(?:EXISTS|RECENT|EXPUNGE)$|FETCH \()|(?:FLAGS|LIST) \(|CAPABILITY IMAP4|PREAUTH )")  # of a session under way, too
 _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"|(\S+)')
 _LITERAL = re.compile(r"\{(\d{1,12})\+?\}$")
 _SMTP_COMMAND = re.compile(r"(?i)(?:MAIL FROM:|RCPT TO:|(?:HELO|EHLO|LHLO|BDAT|AUTH|VRFY|EXPN) \S|(?:DATA|RSET|QUIT|NOOP|STARTTLS|HELP)\b.{0,20}$)")
@@ -65,7 +67,7 @@ def speaks(line: str) -> tuple[str, str]:
         return ("SMTP" if "smtp" in line.lower() else "", "server")
     if line.startswith("+OK"):
         return "POP3", "server"
-    if line.startswith("* OK"):
+    if line.startswith("* OK") or line.startswith("* ") and _IMAP_ANSWERS.match(line):
         return "IMAP", "server"
     for protocol, opens in (("SMTP", _SMTP_OPENS), ("IMAP", _IMAP_OPENS)):
         if opens.match(line):
@@ -279,6 +281,7 @@ class MailSessions:
         self._sessions: List[MailSession] = []
         self._lines = Directions(lambda: _MailLines(lambda data: speaks(_text(data[:512].split(b"\n", 1)[0]))[1]))
         self._known: dict[tuple, Optional[MailSession]] = {}  # each direction's session; None: no mail
+        self._through: set[tuple] = set()  # directions of connections that asked a web proxy for a way through
 
     def feed(self, src: str, dst: str, sport: int, dport: int, seq: int, data: bytes, *, lost: int = 0,
              flags: int = 0, packet: int = 0, ts: Optional[float] = None, ack: int = 0) -> Optional[MailSession]:
@@ -296,6 +299,12 @@ class MailSessions:
         if not data and not lost:
             return self._known.get(key)
         if key not in self._known:
+            if data[:8] == b"CONNECT " and len(self._through) < self._most:
+                self._through.add(key)
+                self._through.add(back)
+                return None
+            if key in self._through and data[:7] == b"HTTP/1.":  # the proxy's answer: what comes next may be mail
+                return None
             self._known[key] = self._known[back] = self._open(data, *key)
         session = self._known[key]
         if session is None or session.encrypted:

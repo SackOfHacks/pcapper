@@ -84,3 +84,13 @@ def test_ordinary_tls_and_quic_are_no_tunnels(tmp_path) -> None:
     tls = IP(src=CLIENT, dst=SERVER) / TCP(sport=50000, dport=443) / Raw(b"\x16\x03\x03\x00\x02\x01\x00")
     quic = _udp(CLIENT, SERVER, 50000, 443, b"\xc0\x00\x00\x00\x01\x00\x00")
     assert _read(tmp_path, tls, quic).vpn_packets == 0
+
+
+def test_a_sealed_reset_of_openvpn_and_its_counters() -> None:
+    """From 2.6 on the counter of the first message has a mark in front; a build before it had another."""
+    from pcapper.openvpn import client_reset
+
+    def reset(counter: int) -> bytes:
+        return bytes((10 << 3,)) + b"session!" + counter.to_bytes(4, "big") + (1_650_000_000).to_bytes(4, "big") + bytes(340)
+
+    assert [client_reset(reset(counter), 357) for counter in (1, 0x0F000001, 0x0A010001, 0x0B000001, 0x0A0F0001, 0)] == [True, True, True, False, False, False]

@@ -25,17 +25,22 @@ from . import ads, authproto, bsap, c1222, cred_sources, dlms, rocplus
 from .cip_names import TAG_WRITES
 from .cip_wire import requests_in
 from .ftp_control import FtpSessions
-from .lite import WLAN_LINKTYPES, LitePacket, frame_bytes
+from .lite import WLAN_LINKTYPES, LitePacket
 from .mail_logins import MailLogin, MailSessions
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
 from .services import COMMON_PORTS, ip_protocol_name
 from .sharedpass import side_by_side
 from .small_segments import WholeSegments
+from .tunnels import innermost_frame
 from .utils import (
+    REQUEST_TARGET,
+    asked_of_a_proxy,
     extract_packet_endpoints,
     form_fields,
+    innermost,
     is_public_ip,
+    is_public_name,
     lines_of,
     memoize_analysis,
     plural,
@@ -133,7 +138,7 @@ _SNMP_PORTS = {161, 162}
 _CIP_PORT = 44818
 # Web pages, Telnet screens, SIP's ";user=phone" and RADIUS' audit-session-id.
 _READ_ELSEWHERE = {80, 8000, 8008, 8080, 8081, 8443, 8888, 23, 2323, 5060, 5061, 1645, 1646, 1812, 1813}
-_HTTP_START_RE = re.compile(r"HTTP/\d|[A-Z]{3,10} \S+ HTTP/\d", re.ASCII)  # to Latin-1, byte 0xA0 is white space
+_HTTP_START_RE = re.compile(rf"HTTP/\d|[A-Z_]{{3,12}} {REQUEST_TARGET} HTTP/\d", re.ASCII)  # to Latin-1, byte 0xA0 is white space
 OT_USERNAME_NOISE = {
     "factorytalk",
     "service",
@@ -247,6 +252,7 @@ class CredentialHit:
     # reply said (UDP, a capture that ends first, a protocol without one).
     outcome: str = ""
     count: int = 1  # how often it was sent, where a protocol sends it with every message
+    site: str = ""  # that it was for, where the server is a proxy
 
 
 @dataclass(frozen=True)
@@ -338,11 +344,9 @@ def _other_payload(pkt: object) -> tuple[str, bytes]:
 
 def _ip_protocol_name(pkt: object) -> str:
     """What carries a packet that is neither TCP nor UDP: "ICMP", "GRE" ..."""
-    for layer in ("IP", "IPv6"):
-        ip = pkt.getlayer(layer)  # type: ignore[attr-defined]
-        if ip is not None:
-            number = int(getattr(ip, "proto", getattr(ip, "nh", 0)) or 0)
-            return ip_protocol_name(number)
+    ip = innermost(pkt).net
+    if type(ip).__name__ in ("IP", "IPv6"):
+        return ip_protocol_name(int(getattr(ip, "proto", getattr(ip, "nh", 0)) or 0))
     return "non-IP frame"
 
 
@@ -965,6 +969,12 @@ class Login:
     # How the server answered -> how often: "ok", "failed", "HTTP <code>", or
     # empty when no reply said.
     outcomes: Counter[str] = field(default_factory=Counter)
+    site: str = ""  # that it was for, where the server is a proxy
+
+    @property
+    def place(self) -> str:
+        """Who was to take it."""
+        return self.site or self.server
 
     @property
     def accepted(self) -> bool:
@@ -986,7 +996,7 @@ def logins_of(hits: Iterable[CredentialHit]) -> list[Login]:
         user, secret = (hit.username or "").strip(), (hit.secret or "").strip()
         material = credential_material(hit)
         flow = (hit.src_ip, hit.src_port, hit.dst_ip, hit.dst_port)
-        ends = (hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port)
+        ends = (hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port, hit.site)
         if material == "account name":
             if user:
                 named[flow] = user
@@ -997,7 +1007,8 @@ def logins_of(hits: Iterable[CredentialHit]) -> list[Login]:
         key = ("" if material == "session token" else user, secret if material != "offline-guessable" else "", material, *ends)
         login = found.get(key)
         if login is None:
-            login = found[key] = Login(user, secret, material, hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port, hit.kind, hit.evidence, first=hit.ts)
+            login = found[key] = Login(user, secret, material, hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port, hit.kind, hit.evidence, first=hit.ts,
+                                       site=hit.site)
         login.account = login.account or user
         login.count += hit.count
         login.outcomes[hit.outcome] += hit.count
@@ -1008,7 +1019,7 @@ def logins_of(hits: Iterable[CredentialHit]) -> list[Login]:
         if (user, hit.src_ip, hit.dst_ip) not in known:
             found[(user, "", "account name", *_ends)] = Login(
                 user, "", "account name", hit.protocol, hit.src_ip, hit.dst_ip, hit.dst_port, hit.kind, hit.evidence,
-                hit.count, {hit.packet_number} - {0}, hit.ts, Counter({hit.outcome: hit.count}))
+                hit.count, {hit.packet_number} - {0}, hit.ts, Counter({hit.outcome: hit.count}), hit.site)
     return list(found.values())
 
 
@@ -1072,7 +1083,8 @@ def _judge(login: Login) -> Optional[tuple[str, str, str]]:
     """(severity, title, technique) of what a login gives away."""
     if login.kind == RECOVERED:
         return "high", "Output of a password recovery tool", "T1555 Credentials from Password Stores"
-    public = is_public_ip(login.server) + is_public_ip(login.client)
+    outside = is_public_name(login.place)
+    public = outside + is_public_ip(login.client)
     ntlm = login.kind.startswith(("NetNTLM", "NTLM"))
     if login.material == "cleartext" and login.protocol == "SNMP":
         return "warning" if login.accepted else "low", "SNMP community in clear text", _SNIFFED
@@ -1093,7 +1105,7 @@ def _judge(login: Login) -> Optional[tuple[str, str, str]]:
     if login.material == "offline-guessable":
         if login.kind == "Password Hash Dump Line":
             return "high", "Password hashes of a dump in clear text", "T1003 OS Credential Dumping"
-        if ntlm and is_public_ip(login.server) and not is_public_ip(login.client):
+        if ntlm and outside and not is_public_ip(login.client):
             return "high", "NTLM logon sent to a public host", "T1187 Forced Authentication"
         if login.kind == "NetNTLMv1 Hash" and not login.refused:
             return "warning", "NTLMv1 logon gives the password hash away", _SNIFFED
@@ -1118,6 +1130,7 @@ def _finding(severity: str, title: str, attack: str, logins: list[Login], detail
         "src": logins[0].client, "dst": logins[0].server,
         "ts": min((login.first for login in logins if login.first is not None), default=None),
         "evidence": [f"{login.client} -> {login.server}{f':{login.port}' if login.port else ''} {login.account or '-'} by {login.kind}"
+                     + (f" for {login.site}" if login.site else "")
                      + (f", packet {min(login.packets):,}" if login.packets else "") for login in logins[:12]],
     }
     if len(clients) > 1:
@@ -1126,6 +1139,8 @@ def _finding(severity: str, title: str, attack: str, logins: list[Login], detail
         item["top_destinations"] = servers.most_common(5)
     if attack and severity != "low":
         item["attack"] = attack
+    if any(login.site for login in logins):
+        item["proxy"] = logins[0].server
     owners = {_TOLD_ELSEWHERE.get(login.protocol) for login in logins}
     if len(owners) == 1 and None not in owners:
         item["from"] = owners.pop()
@@ -1141,7 +1156,7 @@ def findings_of(logins: Iterable[Login]) -> list[dict[str, object]]:
     tried: dict[tuple[str, str, str], list[Login]] = defaultdict(list)
     for login in logins:
         if login.material == "cleartext":
-            tried[(login.protocol, login.client, login.server)].append(login)
+            tried[(login.protocol, login.client, login.place)].append(login)
     for (protocol, _client, _server), tries in tried.items():
         refused = [login for login in tries if login.refused]
         open_ones = [login for login in tries if not login.accepted]
@@ -1176,7 +1191,7 @@ def findings_of(logins: Iterable[Login]) -> list[dict[str, object]]:
     for (severity, title, attack, protocol, _client), group in given.items():
         names = [login.account for login in group if login.account]
         text = f"{_listed(names)} by {protocol}" if names else f"by {protocol}"
-        servers = {login.server for login in group}
+        servers = {login.place for login in group}
         if group[0].material == "session token" and not names:
             text = f"{_listed(token_name(login) for login in group)} by {protocol}"
         elif protocol == "SNMP" and not names:
@@ -1197,7 +1212,7 @@ def findings_of(logins: Iterable[Login]) -> list[dict[str, object]]:
         if login.material == "cleartext" and not login.refused and not shared and login.protocol not in _TOLD_ELSEWHERE and len(login.secret) >= 4:
             doors[login.secret].append(login)
     for group in doors.values():
-        servers = {login.server for login in group}
+        servers = {login.place for login in group}
         if len(servers) >= _REUSED:
             found.append(_finding("warning", "One password used on several servers", "T1078 Valid Accounts", group,
                                   f"{_listed(login.account or '(no account)' for login in group)} on {_listed(sorted(servers))}"))
@@ -1239,7 +1254,7 @@ def analyze_creds(
     def _record(
         kind: str, user: Optional[str], secret: Optional[str], evidence: str, *, packet_number: int, ts: Optional[float],
         src_ip: str, dst_ip: str, src_port: Optional[int], dst_port: Optional[int], protocol: str, outcome: str = "",
-        repeats: bool = False,
+        repeats: bool = False, site: str = "",
     ) -> Optional[int]:
         """Take down a hit; returns its index, None once there are too many.
         With ``repeats`` the same one between the same hosts is counted, not
@@ -1249,7 +1264,7 @@ def analyze_creds(
         kind_counts[kind] += 1
         if user:
             user_counts[user] += 1
-        key = (kind, user, secret, src_ip, dst_ip, dst_port, outcome)
+        key = (kind, user, secret, src_ip, dst_ip, dst_port, outcome, site)
         if repeats:
             index = sent_before.get(key)
             if index is not None:
@@ -1258,7 +1273,7 @@ def analyze_creds(
         if len(hits) >= max_hits:  # type: ignore[operator]
             dropped += 1
             return None
-        hits.append(CredentialHit(packet_number, ts, src_ip, dst_ip, src_port, dst_port, protocol, kind, user, secret, evidence, outcome))
+        hits.append(CredentialHit(packet_number, ts, src_ip, dst_ip, src_port, dst_port, protocol, kind, user, secret, evidence, outcome, site=site))
         if repeats:
             sent_before[key] = len(hits) - 1
         return len(hits) - 1
@@ -1270,7 +1285,7 @@ def analyze_creds(
     def _scan_frame(pkt: object, packet_number: int) -> None:
         """A frame without TCP/UDP: wake the analyzers whose traffic it is
         (OSPF, VRRP, IS-IS, 802.11) and read PPP/EAP logins in it."""
-        raw, linktype = frame_bytes(pkt)
+        raw, linktype = innermost_frame(pkt)
         if not raw:
             return
         for source in list(pending_sources):
@@ -1298,12 +1313,15 @@ def analyze_creds(
         code = answer.code if answer is not None else None
         (src_ip, src_port), (dst_ip, dst_port) = request.source, request.target
         site = (src_ip, dst_ip, str(request.message["host"]))
+        asked = asked_of_a_proxy(f"{request.message['method']} {request.message['uri']} ".encode("latin-1", "replace"))
+        there = asked[0] if asked and asked[0] != dst_ip else ""
         found = _request_logins(request)
         for kind, user, secret, evidence in _distinct(found):
             _record(
                 kind, user, secret, evidence, packet_number=request.stamp[0], ts=request.stamp[1], src_ip=src_ip, dst_ip=dst_ip,
                 src_port=src_port, dst_port=dst_port, protocol="HTTP", repeats=True,
                 outcome=_web_outcome(kind, code, site in challenged) if secret else "",
+                site="" if evidence.startswith("Proxy-") else there,  # else the proxy itself wants it
             )
         if answer is None:
             return
@@ -1430,15 +1448,19 @@ def analyze_creds(
                     outcome=_RESULTS[entry.accepted],
                 )
 
+    from .r_services import SERVICES
+
     telnet, sourced, failures = _read_elsewhere(path, fired_sources, packets, meta)
     errors += failures
     for typed in telnet:
         if typed.account or typed.secret:
+            service = SERVICES.get(typed.server_port, "Telnet")
             _record(
-                "Telnet Login", typed.account or None, typed.secret or None,
+                f"{service} Login", typed.account or None, typed.secret or None,
+                "sent with the command" if typed.about == "rexec" else
                 "typed at the password prompt" + (f" of {typed.about}" if typed.about else "") if typed.secret else "typed at the account prompt",
                 packet_number=typed.packet, ts=typed.ts, src_ip=typed.client, dst_ip=typed.server, src_port=typed.client_port,
-                dst_port=typed.server_port, protocol="Telnet", outcome=_RESULTS[typed.accepted],
+                dst_port=typed.server_port, protocol=service, outcome=_RESULTS[typed.accepted],
             )
     sourced_seen: set[tuple[object, ...]] = set()
     for item in sourced:

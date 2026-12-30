@@ -35,6 +35,7 @@ from .utils import (
     memoize_analysis,
     plural,
     safe_read_text,
+    site_answered,
     some,
     time_of,
     transport_of,
@@ -289,18 +290,23 @@ class _Watch:
         return known
 
     def packet(self, pkt: object, number: int) -> None:
-        src, dst = extract_packet_endpoints(pkt, include_arp=False)
+        src, dst = extract_packet_endpoints(pkt, include_arp=False, outermost=True)
         if not src or not dst:
             return
-        found = None
-        if not (self.of_address(src) or self.of_address(dst)):
-            if type(pkt) is LitePacket and type(pkt.lite_ports()) is tuple:
-                return
-            found = transport_of(pkt)  # another packet may travel inside
-            if found is None or not (self.of_address(found[1]) or self.of_address(found[2])):
-                return
-            src, dst = found[1], found[2]
-        found = found or transport_of(pkt)
+        listed = bool(self.of_address(src) or self.of_address(dst))
+        if not listed and type(pkt) is LitePacket and type(pkt.lite_ports()) is tuple:
+            return
+        inside = extract_packet_endpoints(pkt, include_arp=False)
+        if inside == (src, dst):
+            if listed:
+                self._between(src, dst, transport_of(pkt), pkt, number)
+            return
+        if listed:  # the ends of a tunnel, whose ports are none of theirs
+            self._between(src, dst, None, pkt, number)
+        if inside[0] and inside[1] and (self.of_address(inside[0]) or self.of_address(inside[1])):
+            self._between(*inside, transport_of(pkt), pkt, number)
+
+    def _between(self, src: str, dst: str, found: Optional[tuple], pkt: object, number: int) -> None:
         sport = dport = 0
         speaks = True  # what came is an answer, not a refusal
         syn = False
@@ -388,6 +394,12 @@ class _Watch:
         path = urlsplit(uri) if "://" in uri[:10] else None
         answered = request.answer is not None
         packet, ts = request.stamp
+        connects = request.message["method"] == "CONNECT"
+        if path or connects:  # a proxy goes there
+            answered = answered and site_answered(connects, request.answer.code or 0)  # type: ignore[union-attr]
+            for item in self.of_address(host) if is_valid_ip(host) and host != request.target[0] else ():
+                self.add(item, "contacted", request.source[0], request.target[0], request.target[1], packet, ts, "request",
+                         seen_as="" if item.kind == ADDRESS else host, answered=answered)
         item = self.of_name(host)
         if item is not None:
             self.add(item, "contacted", request.source[0], request.target[0], request.target[1], packet, ts, "request",

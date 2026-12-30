@@ -41,10 +41,16 @@ def size_stats(sizes: Counter[int]) -> dict[str, float]:
             "p50": at(0.5), "p95": at(0.95), "count": float(total)}
 
 
+_NFS = 2049  # its clients take a port below 1024, which only root may: that isn't a service
+_TLS_SERVICES = frozenset({636, 853, 989, 990, 992, 993, 995})
+
+
 def sender_serves(sport: int, dport: int) -> Optional[bool]:
     """Whether the sender is the server, by the ports alone: a known service
     against any other port, then a registered port against one that a client was
     given. None when the ports do not tell."""
+    if (sport == _NFS or dport == _NFS) and 512 <= (other := sport + dport - _NFS) < 1024 and other not in _TLS_SERVICES:
+        return sport == _NFS
     for serves in (COMMON_PORTS.__contains__, is_service_port, lambda port: port < 49152):
         if serves(sport) != serves(dport):
             return serves(sport)

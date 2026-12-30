@@ -39,6 +39,7 @@ class TlsConversation:
     server_port: int
     sni: str
     protocol: str  # "TLS", "DTLS" or "OpenVPN"
+    asked: str = ""  # "host:port" that the server, a proxy, was to connect to
     session_count: int = 0
     established_count: int = 0  # both sides sent data
     packets: int = 0
@@ -60,6 +61,7 @@ class TlsServer:
     server_ip: str
     server_port: int
     protocol: str
+    asked: str = ""  # as above
     session_count: int = 0
     established_count: int = 0
     client_bytes: int = 0
@@ -150,7 +152,7 @@ class TlsSummary:
 
 def _names_of(sessions: Iterable[TlsSession], most: int = 3) -> str:
     """The servers of some sessions, by name where the client gave one."""
-    names = Counter(session.name or f"{session.server}:{session.server_port}" for session in sessions)
+    names = Counter(session.wanted or "{}:{}".format(*session.place) for session in sessions)
     rest = len(names) - most
     return ", ".join(name for name, _n in names.most_common(most)) + (f" and {rest:,} more" if rest > 0 else "")
 
@@ -183,9 +185,10 @@ def _heartbleed(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
     for session in sessions:
         found = _leaked(session) if session.heartbeats else None
         if found:
-            groups.setdefault((found[0].from_client, session.client, session.server, session.server_port), []).append((session, *found))
+            groups.setdefault((found[0].from_client, session.client, session.place), []).append((session, *found))
     out = []
-    for (by_client, client, server, port), group in groups.items():
+    for (by_client, client, (_place, port)), group in groups.items():
+        server, outside = group[0][0].server, is_public_ip(client) or group[0][0].public
         _session, first, _back = group[0]
         back = sum(size for _session, _beat, size in group)
         text = f"port {port}: a heartbeat asks for more than it brought; " + (
@@ -194,7 +197,7 @@ def _heartbleed(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
         item = session_finding(
             "critical" if back else "high", "Heartbleed answered (CVE-2014-0160)" if back else "Heartbleed attack (CVE-2014-0160)", text,
             [session for session, _beat, _size in group], [f"heartbeat in packet {first.packet:,}: {claim}"],
-            "T1190" if is_public_ip(client) or is_public_ip(server) else "T1210", first.ts)
+            "T1190" if outside else "T1210", first.ts)
         out.append(item if by_client else {**item, "src": server, "dst": client})
     return out
 
@@ -230,8 +233,8 @@ def _off_tls(others: Sequence[OtherTalk]) -> List[Dict[str, object]]:
 def _gateways(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
     groups: Dict[tuple, List[TlsSession]] = {}
     for session in sessions:
-        if tor_gateway(session.name):
-            groups.setdefault((session.client, session.name), []).append(session)
+        if tor_gateway(session.wanted):
+            groups.setdefault((session.client, session.wanted), []).append(session)
     out = []
     for (_client, name), group in groups.items():
         reached = any(session.established for session in group)
@@ -244,13 +247,13 @@ def _gateways(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
 def _tunnels(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
     groups: Dict[tuple, List[TlsSession]] = {}
     for session in sessions:
-        if session.name and is_public_ip(session.server) and (service := tunnel_service(session.name)):
+        if session.wanted and session.public and (service := tunnel_service(session.wanted)):
             groups.setdefault((session.client, service), []).append(session)
     out = []
     for (_client, service), group in groups.items():
         reached = any(session.established for session in group)
         amount = f"{plural(len(group), 'connection')}, {_volume(sum(s.sent for s in group), sum(s.received for s in group))}" if reached else             f"none of {plural(len(group), 'connection')} completed"
-        severity, title, text = tunnel_finding((session.name for session in group), reached, amount)
+        severity, title, text = tunnel_finding((session.wanted for session in group), reached, amount)
         out.append(session_finding(severity, title, text, group, _evidence(group), "T1572"))
     return out
 
@@ -285,15 +288,15 @@ def _scans(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
     groups: Dict[tuple, List[TlsSession]] = {}
     for session in sessions:
         if session.hello:
-            groups.setdefault((session.client, session.server, session.server_port), []).append(session)
+            groups.setdefault((session.client, session.place), []).append(session)
     out = []
-    for (client, server, port), group in groups.items():
+    for (client, (_place, port)), group in groups.items():
         kinds = {(session.hello.version, session.hello.suites) for session in group if session.hello}
         if len(kinds) < _SCAN_HELLOS:
             continue
         text = (f"{len(kinds):,} different hellos on port {port} in {plural(len(group), 'connection')}, "
                 f"{sum(1 for session in group if session.refusal):,} refused: its versions and ciphers listed, or its fingerprint taken")
-        outside = is_public_ip(client) or is_public_ip(server)
+        outside = is_public_ip(client) or group[0].public
         out.append(session_finding("warning", "TLS scan of a server", text, group, _evidence(group),
                                    "T1595.002" if outside else "T1046"))
     return out
@@ -305,7 +308,7 @@ def _downgrades(sessions: Sequence[TlsSession]) -> List[Dict[str, object]]:
     groups: Dict[tuple, List[TlsSession]] = {}
     for session in sessions:
         if session.hello and session.answer and session.answer.downgraded and session.hello.version == 0x0304:
-            groups.setdefault((session.client, session.server, session.server_port), []).append(session)
+            groups.setdefault((session.client, session.place), []).append(session)
     return [
         session_finding("warning", "TLS 1.3 downgraded on the way",
                         f"the client offered TLS 1.3, which the server speaks, yet they agreed on {group[0].version}; "
@@ -380,8 +383,9 @@ def _add(summary: TlsSummary, sessions: Sequence[TlsSession]) -> None:
     for session in sessions:
         hello, answer, name = session.hello, session.answer, session.name
         ends = (session.server, session.server_port, session.protocol)
-        row = conversations.setdefault((session.client, name, *ends), TlsConversation(session.client, *ends[:2], name, ends[2]))
-        server = servers.setdefault(ends, TlsServer(*ends))
+        asked = "{}:{}".format(*session.asked) if session.asked else ""
+        row = conversations.setdefault((session.client, name, asked, *ends), TlsConversation(session.client, *ends[:2], name, ends[2], asked))
+        server = servers.setdefault((asked, *ends), TlsServer(*ends, asked))
         chosen = answer.alpn if answer else ""
         if not chosen and hello and hello.alpn and answer and answer.version in (0x0304, 0xFEFC):
             chosen = hello.alpn[0]
@@ -399,7 +403,7 @@ def _add(summary: TlsSummary, sessions: Sequence[TlsSession]) -> None:
         row.packets += session.packets
         server.clients[session.client] += 1
         summary.client_counts[session.client] += 1
-        summary.server_counts[session.server] += 1
+        summary.server_counts[session.asked[0] if session.asked else session.server] += 1
         if name:
             server.names[name] += 1
             summary.sni_counts[name] += 1
@@ -497,14 +501,16 @@ def analyze_tls(
 
     def fits(talk: Union[TlsSession, OtherTalk]) -> bool:
         ends = (talk.client, talk.server)
-        if (address and address not in ends) or (port_filter and port_filter not in (talk.client_port, talk.server_port)):
+        asked = "" if isinstance(talk, OtherTalk) or not talk.asked else "{}:{}".format(*talk.asked)
+        if (address and address not in (*ends, asked.rpartition(":")[0])) or (
+                port_filter and f"{port_filter}" not in (f"{talk.client_port}", f"{talk.server_port}", asked.rpartition(":")[2])):
             return False
         if isinstance(talk, OtherTalk):
             return not host and (not words or words in " ".join((*ends, talk.opening.decode("latin-1").lower())))
-        if host and host not in talk.name and host not in ends:
+        if host and host not in talk.name and host not in asked and host not in ends:
             return False
         hello, own = talk.hello, certificate_names(talk.chain[0]) if talk.chain else ()
-        told = (*ends, f"{talk.server_port}", talk.name, talk.version, _suite(talk), *own,
+        told = (*ends, f"{talk.server_port}", talk.name, asked, talk.version, _suite(talk), *own,
                 *((hello.ja3, hello.ja4, *hello.alpn) if hello else ()))
         return not words or words in " ".join(told).lower()
 

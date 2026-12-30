@@ -6,9 +6,9 @@ and the alerts; --certificates holds the certificates themselves."""
 from __future__ import annotations
 
 from collections import Counter
-from typing import Dict, List
+from typing import Dict, List, Union
 
-from ..tls import TlsSummary
+from ..tls import TlsConversation, TlsServer, TlsSummary
 from ..tls_names import BROKEN_VERSIONS, OLD_VERSIONS
 from . import _style as st
 from ._common import _redact_in_text
@@ -20,9 +20,13 @@ def _versions(versions: Counter[str]) -> str:
     return st.caution(text) if (BROKEN_VERSIONS | OLD_VERSIONS) & set(versions) else text
 
 
-def _inside(protocol: str) -> str:
+def _inside(row: Union[TlsConversation, TlsServer]) -> str:
     """What carries the handshake where it is not TCP itself."""
-    return {"DTLS": "UDP", "OpenVPN": "OpenVPN"}.get(protocol, "-")
+    return f"proxy {row.server_ip}" if row.asked else {"DTLS": "UDP", "OpenVPN": "OpenVPN"}.get(row.protocol, "-")
+
+
+def _server(row: Union[TlsConversation, TlsServer]) -> str:
+    return row.asked or f"{row.server_ip}:{row.server_port}"
 
 
 def _name(names: Counter[str]) -> str:
@@ -33,7 +37,7 @@ def _clients(summary: TlsSummary) -> List[List[object]]:
     rows: Dict[str, Dict[str, Counter[str]]] = {}
     for one in summary.conversations:
         row = rows.setdefault(one.client_ip, {key: Counter() for key in ("names", "servers", "ja4", "volume")})
-        row["servers"][one.server_ip] += one.session_count
+        row["servers"][one.asked or one.server_ip] += one.session_count
         row["ja4"].update(one.ja4)
         row["volume"].update({"out": one.client_bytes, "in": one.server_bytes, "nameless": 0 if one.sni else one.session_count})
         if one.sni:
@@ -69,7 +73,7 @@ def render_tls_summary(summary: TlsSummary) -> str:
     several = len(summary.client_counts) > 1
     rep.section("Servers", st.ranked(
         ["Server", "Inside", "Name", "Sessions", "Clients", "Version", "Sent", "Received", "Issued by"],
-        [[f"{row.server_ip}:{row.server_port}", _inside(row.protocol), _name(row.names),
+        [[_server(row), _inside(row), _name(row.names),
           st.count(row.session_count), st.count(len(row.clients)) if several else "-", _versions(row.versions), st.size(row.client_bytes),
           st.size(row.server_bytes), st.caution("itself") if "itself" in row.issuers else _redact_in_text(st.several(row.issuers))]
          for row in summary.servers],
@@ -107,7 +111,7 @@ def render_tls_summary(summary: TlsSummary) -> str:
     rep.section("Conversations", st.table(
         ["Client", "Server", "Inside", "Name", "Sessions", "With data", "Packets", "Sent", "Received", "First", "Last", "Version", "Cipher", "ALPN",
          "Issued by", "JA4", "JA3", "JA4S"],
-        [[row.client_ip, f"{row.server_ip}:{row.server_port}", _inside(row.protocol), _redact_in_text(row.sni) or "-", st.count(row.session_count), st.count(row.established_count), st.count(row.packets),
+        [[row.client_ip, _server(row), _inside(row), _redact_in_text(row.sni) or "-", st.count(row.session_count), st.count(row.established_count), st.count(row.packets),
           st.size(row.client_bytes), st.size(row.server_bytes), st.ts(row.first_seen), st.ts(row.last_seen),
           *(st.top(counter, None) or "-" for counter in (row.versions, row.ciphers, row.alpn, row.issuers, row.ja4, row.ja3, row.ja4s))]
          for row in summary.conversations],

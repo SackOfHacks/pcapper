@@ -7,12 +7,14 @@ classes, attributes, methods and results are those of tshark's dissector."""
 
 from __future__ import annotations
 
+import re
 import struct
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from .bsap import ccitt_checksum
 from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
 from .mms_wire import ASSOCIATION_REFUSALS, tlvs
 from .ot_acts import SENT, Act, Exchanges, Identities, Password, Tally, Talk
@@ -114,6 +116,66 @@ def parse_dlms(payload: bytes) -> Optional[Frame]:
     return Frame(payload[3], payload[5], bytes(payload[8:]))
 
 
+# ---- the serial framing, HDLC (IEC 62056-46), which gateways pass on over TCP ----
+
+_FLAG, _TO_METER, _FROM_METER = 0x7E, b"\xe6\xe6\x00", b"\xe6\xe7\x00"
+_CONNECTS, _DISCONNECTS, _CONFIRMS, _NOT_CONNECTED, _REJECTS = 0x83, 0x43, 0x63, 0x0F, 0x87  # without the bit that asks for an answer
+
+
+class Hdlc(NamedTuple):
+    destination: int  # the client's number, or the logical device of the meter
+    source: int
+    control: int
+    content: bytes
+    goes_on: bool  # in the next frame
+
+    @property
+    def is_data(self) -> bool:
+        return not self.control & 1
+
+
+def _address(data: bytes, at: int) -> tuple[int, int]:
+    """(number, where it ends): one byte, or two or four of which the first
+    half names the logical device."""
+    value = size = 0
+    while size < 4:
+        byte = data[at + size]
+        value, size = value << 7 | byte >> 1, size + 1
+        if byte & 1:
+            break
+    return value >> {2: 7, 4: 14}.get(size, 0), at + size
+
+
+def hdlc_size(data: bytes) -> Optional[int]:
+    """Bytes of the frame that data begins with, 0 for none, None if more is needed to tell."""
+    if data[:1] != b"\x7e":
+        return 0
+    if len(data) < 3:
+        return None
+    size = int.from_bytes(data[1:3], "big") & 0x7FF
+    return size + 2 if data[1] >> 4 == 0xA and size >= 7 else 0
+
+
+def read_hdlc(data: bytes) -> Optional[Hdlc]:
+    """One whole frame whose checksum is right."""
+    if not data or hdlc_size(data) != len(data) or data[-1] != _FLAG or ccitt_checksum(data[1:-3]) ^ 0xFFFF != int.from_bytes(data[-3:-1], "little"):
+        return None
+    try:
+        destination, at = _address(data, 3)
+        source, at = _address(data, at)
+        return Hdlc(destination, source, data[at], bytes(data[at + 3 : -3]), bool(data[1] & 8))
+    except IndexError:
+        return None
+
+
+def _behind_hdlc(frame: Optional[Hdlc], content: bytes = b"") -> Optional[Frame]:
+    """The message in a frame, or in the ``content`` of several."""
+    content = content or (frame.content if frame is not None else b"")
+    if frame is None or content[:3] not in (_TO_METER, _FROM_METER) or content[3:4] == b"" or content[3] not in _TAGS:
+        return None
+    return Frame(frame.source, frame.destination, content[3:])
+
+
 class Association(NamedTuple):
     mechanism: int  # 0 is none
     secret: str  # sent in the clear
@@ -128,7 +190,7 @@ def _association(apdu: bytes) -> Association:
 
 def credentials(payload: bytes) -> list[tuple[str, Optional[str], Optional[str], str]]:
     """For ``--creds``: the password of low-level security."""
-    said = parse_dlms(payload)
+    said = parse_dlms(payload) or _behind_hdlc(read_hdlc(payload))
     secret = _association(said.apdu).secret if said is not None and said.apdu[0] == _OPEN else ""
     return [("DLMS LLS Password", None, secret, f"LLS password {secret!r}")] if secret else []
 
@@ -168,8 +230,11 @@ class _Reader(Exchanges):
         self.known = Identities()
         self.clear: dict[str, tuple[Tally, Counter[str]]] = {}
         self.sealed: Counter[tuple[str, str]] = Counter()
+        self.pieces: dict[tuple[Talk, bool], bytes] = {}  # of a message in several frames, by who sends it
 
     def size(self, data: bytes) -> Optional[int]:
+        if data[:1] == b"\x7e":
+            return hdlc_size(data)
         if not b"\0\1".startswith(bytes(data[:2])):
             return 0
         if len(data) < 9:
@@ -178,15 +243,48 @@ class _Reader(Exchanges):
         return size if not data[2] and not data[4] and data[8] in _TAGS and 9 <= size <= _LONGEST else 0
 
     def role(self, payload: bytes) -> Optional[bool]:
+        if payload[:1] == b"\x7e":
+            frame = read_hdlc(payload[: hdlc_size(payload) or 0])
+            if frame is None:
+                return None
+            if frame.is_data:
+                return {_TO_METER: True, _FROM_METER: False}.get(frame.content[:3])
+            kind = frame.control & 0xEF
+            return True if kind in (_CONNECTS, _DISCONNECTS) else False if kind in (_CONFIRMS, _NOT_CONNECTED, _REJECTS) else None
         tag = payload[8] if self.size(payload) else 0
         if tag in _SEALED:
             return _SEALED[tag][1]
         return True if tag in (_OPEN, _CLOSE, *_REQUESTS) else False if tag in _TAGS else None
 
     def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
+        if raw[:1] == b"\x7e":
+            return self._framed(read_hdlc(raw), talk, asks, origin)
         said = parse_dlms(raw)
-        if said is None:
+        return ["Damaged message"] if said is None else self._said(said, talk, asks, origin)
+
+    def _framed(self, frame: Optional[Hdlc], talk: Talk, asks: bool, origin: Any) -> list[str]:
+        """What a frame of HDLC carries: one message may take several."""
+        if frame is None:
             return ["Damaged message"]
+        if frame.is_data:
+            content = self.pieces.pop((talk, asks), b"") + frame.content
+            if frame.goes_on:
+                if len(content) < _LONGEST and len(self.pieces) < 10_000:
+                    self.pieces[talk, asks] = content
+                return ["HDLC segment"]
+            said = _behind_hdlc(frame, content)
+            return ["Damaged message"] if said is None else self._said(said, talk, asks, origin)
+        kind = frame.control & 0xEF
+        if kind in (_CONNECTS, _DISCONNECTS):
+            name = "Connect (HDLC)" if kind == _CONNECTS else "Disconnect (HDLC)"
+            self.asked(talk, "link", name, "setup", origin)
+            return [name]
+        if kind in (_CONFIRMS, _NOT_CONNECTED, _REJECTS):
+            self.answered(talk, "link", {_NOT_CONNECTED: "not connected", _REJECTS: "frame rejected"}.get(kind, ""))
+            return ["Connect or disconnect (answer)"]
+        return ["HDLC flow control"]
+
+    def _said(self, said: Frame, talk: Talk, asks: bool, origin: Any) -> list[str]:
         tag, apdu = said.apdu[0], said.apdu
         ends = (said.source, said.destination) if asks else (said.destination, said.source)
         if tag == _OPEN:
@@ -264,8 +362,9 @@ class _Reader(Exchanges):
         target = waiting.about if waiting is not None else None
         if name == "Get" and isinstance(target, Target) and apdu[1:2] == b"\1" and apdu[3:4] == b"\0":
             text, value = _value(apdu[4:])
-            if target.code == _NAME_OBJECT:
-                self.known.learn(talk.server, "name", text.strip('"'), talk.client, origin)
+            if target.code == _NAME_OBJECT:  # the maker's three letters, then what he likes
+                said = re.match(rb"[A-Za-z]{3}[ -~]*", apdu[6:])
+                self.known.learn(talk.server, "name", said.group().decode("ascii") if said else text.strip('"'), talk.client, origin)
             elif value is not None and target.kind in (3, 4) and target.index == 2:
                 self.values.saw((talk.server, str(target)), value, origin[1])
         return f"{name} (answer)"

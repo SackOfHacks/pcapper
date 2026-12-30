@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import UUID
 
-from .command_lines import CommandLine, analyze_command_lines, command_findings, commands_in, decoded_command
+from .command_lines import CommandLine, analyze_command_lines, besides, command_findings, commands_in, decoded_command
 from .ndr import texts_in, variants_in
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
@@ -786,6 +786,13 @@ def _readable(act: WmiAct) -> str:
     return f"{shortened(_CODE.sub('…', act.text))} that is: {shortened(act.decoded)}"
 
 
+def _besides(act: WmiAct) -> tuple[str, list[tuple[str, str]]]:
+    """What a command does besides what its finding is named after."""
+    judged = _judged(act) if act.starts else None
+    line = f"{act.text}\n{act.decoded}"
+    return besides(line, judged[1].removesuffix(" over WMI"), judged[2]) if judged else ("", [])
+
+
 def _shown(act: WmiAct, sizes: dict[int, tuple[int, int]]) -> str:
     """One call as a finding tells it."""
     if act.sealed:
@@ -794,7 +801,7 @@ def _shown(act: WmiAct, sizes: dict[int, tuple[int, int]]) -> str:
         text += f"answered with {back:,} bytes, as Win32_Process.Create is" if back == _PROCESS_ANSWER else act.outcome
         return text + (f"; {act.followed[0]}" if act.starts and act.followed else "")
     text = f"{act.outcome}" + (f", {plural(act.row_count, 'row')}" if act.asks and act.row_count else "")
-    text += f': "{_readable(act)}"' if act.text else f": {act.what}"
+    text += f'{_besides(act)[0]}: "{_readable(act)}"' if act.text else f": {act.what}"
     if act.followed:
         return f"{text}; {act.followed[0]}"
     return text + (", its output sent to a share, as Impacket's wmiexec does" if act.starts and _BACK_TO_A_SHARE.search(act.text) else "")
@@ -822,7 +829,9 @@ def _findings(sessions: list[WmiSession], acts: list[WmiAct], calls: Iterable[Rp
             way = act.outcome.split(" ")[0]
             if way in ("refused", "failed"):
                 severity, title = _LOWER[severity], f"{title}, {way}"
-            groups.setdefault((severity, title, attack, act.client, act.server, act.account, act.over), []).append(act)
+            also = [(severity, f"{what} over WMI" + (f", {way}" if way in ("refused", "failed") else ""), technique) for what, technique in _besides(act)[1]]
+            for one in ((severity, title, attack), *also):
+                groups.setdefault((*one, act.client, act.server, act.account, act.over), []).append(act)
     for (severity, title, attack, client, server, account, over), told in groups.items():
         first, shown = told[0], ""
         if title.startswith(_SUBSCRIPTION):

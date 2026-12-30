@@ -33,12 +33,12 @@ def render_goose_summary(summary: GooseSummary, verbose: bool = False) -> str:
         align="lrllrl", noun="change", keep=("Control block",), below={"Publisher": ()},
     ))
     rep.section("Published", st.table(
-        ["Control block", "Publisher", "Group", "APPID", "Mark", "Messages", "Missing", "Every", "State", "First", "Last"],
-        [[row.control_block, row.publisher, row.group, row.app_id, row.marks or "-", st.count(row.frames), st.count(row.missing_count) if row.missing_count else "-",
+        ["Control block", "Publisher", "Group", "APPID", "Mark", "Messages", "Copies", "Missing", "Every", "State", "First", "Last"],
+        [[row.control_block, row.publisher, row.group, row.app_id, row.marks or "-", st.count(row.frames), st.count(row.copy_count) if row.copy_count else "-", st.count(row.missing_count) if row.missing_count else "-",
           st.duration(((row.last_seen or 0.0) - (row.first_seen or 0.0)) / (row.frames - 1)) if row.frames > 1 else "-",
           st.count(row.max_state) if row.min_state == row.max_state else f"{st.count(row.min_state)} to {st.count(row.max_state)}",
           st.ts(row.first_seen), st.ts(row.last_seen)] for row in rows],
-        align="lllllrrrrll", noun="control block", spare=("Mark", "Missing"), keep=("Control block",), below={"First": (), "Last": ()},
+        align="lllllrrrrrll", noun="control block", spare=("Mark", "Copies", "Missing"), keep=("Control block",), below={"First": (), "Last": ()},
     ))
     rep.section("Routed", st.table(
         ["Publisher", "Group", "Port", "Messages", "Signed", "Encrypted", "Sampled values", "Key IDs"],

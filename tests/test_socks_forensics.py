@@ -236,3 +236,12 @@ def test_many_earthworms_take_no_long_time(tmp_path: Path) -> None:
     for _ in range(200):
         socks._worm_messages(_worm(4, 7) * 10_000)
     assert time.process_time() - began < 3
+
+
+def test_earthworm_without_its_handshakes_is_no_open_proxy(tmp_path: Path) -> None:
+    """Its own words show who called whom: the server on the internet is not
+    the client of a proxy that waits here."""
+    talks = [[packet for packet in talk if "S" not in packet["TCP"].flags] for talk in _worm_talks()]
+    summary = run(tmp_path, *talks)
+    assert [row["summary"] for row in summary.detections] == ["Reverse SOCKS proxy of EarthWorm"]
+    assert all(row.dialled_out for row in summary.connections)

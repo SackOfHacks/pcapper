@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 from . import dns_wire as wire
-from .dns_lookups import GROUPS, IODINE_RAW, Lookups, Said
+from .dns_lookups import GROUPS, IODINE_RAW, Elsewhere, Lookups, Said
 from .dns_tunnels import CAV3RN, IODINE, OPENED, REFUSED, Tunnel, Tunnels
 from .file_types import NO_SIGNATURE, SCRIPT_FILE_TYPES, decode_program, detect_file_type_bytes, is_text, script_type
 from .lookups import api_request, read_json, vt_attributes
@@ -329,6 +329,7 @@ class DnsReading:
     errors: list[str]
     summary: DnsSummary
     tunnels: frozenset[tuple[str, str]] = frozenset()  # (client, domain)
+    elsewhere: dict[tuple[str, int], int] = field(default_factory=dict)  # name servers on ports of their own, with the number of their clients
 
 
 # The letter pairs that words are made of; 83 of the 676 there are, so that
@@ -518,11 +519,14 @@ class _Traffic(Lookups):
             self.sum.zones.append(work)
 
     def stranger(self, data: bytes, src: str, dst: str, sport: int, dport: int, tcp: bool, packet: int, ts: Optional[float]) -> None:
-        if 53 not in (sport, dport):
+        moved = (dst, dport) in self.elsewhere or (src, sport) in self.elsewhere
+        if 53 not in (sport, dport) and not moved:
             return
-        client, server = (src, dst) if dport == 53 else (dst, src)
+        client, server = (src, dst) if dport == 53 or (dst, dport) in self.elsewhere else (dst, src)
         if data[:3] == IODINE_RAW and not tcp:
             self.known.raw(client, server, data, src == client, ts, packet)
+            return
+        if moved:
             return
         other = self.strangers.get((client, server, tcp))
         if other is None:
@@ -760,6 +764,7 @@ def _told_of(tunnel: Tunnel) -> tuple[str, str, str]:
     """(severity, title, text) of a tunnel whose tool is known."""
     moved = f"({size_of(tunnel.up)} out, {size_of(tunnel.down)} in)"
     names = f"{plural(tunnel.lookups, 'lookup')} ({' and '.join(kind for kind, _n in tunnel.kinds.most_common(2))}) under {tunnel.domain}"
+    names += f" on port {tunnel.port}" if tunnel.port != 53 else ""
     if tunnel.tool == CAV3RN:
         way = Tunnels.channel(tunnel.asked.get("m", ""))
         wants = some([what for which, what in (
@@ -769,7 +774,7 @@ def _told_of(tunnel: Tunnel) -> tuple[str, str, str]:
         return "high" if tunnel.state == OPENED else "warning", "CAV3RN malware asks for its channel", text
     if tunnel.tool == IODINE:
         given = f"; the server {tunnel.addresses[0]} gave the client the address {tunnel.addresses[1]}" if tunnel.addresses[0] else ""
-        past = f"{plural(tunnel.raw_packets, 'message')} straight to port 53, not as DNS" if tunnel.raw_packets else ""
+        past = f"{plural(tunnel.raw_packets, 'message')} straight to port {tunnel.port}, not as DNS" if tunnel.raw_packets else ""
         if tunnel.state == REFUSED:
             return "warning", "DNS tunnel refused (iodine)", f"{names}: its server refuses the client, {tunnel.why}"
         if tunnel.up or tunnel.down:
@@ -998,6 +1003,26 @@ def _zones(read: _Traffic) -> list[dict[str, object]]:
     return out
 
 
+def _elsewhere(read: _Traffic, told: set[tuple[str, str]]) -> list[dict[str, object]]:
+    """Name servers on ports of their own, unless a tunnel through them is
+    told; those that the same host asks together."""
+    asked: dict[tuple[str, bool], list[tuple[Elsewhere, str, int, int]]] = {}
+    for (server, port), place in read.elsewhere.items():
+        left = [client for client, _n in place.clients.most_common() if (client, server) not in told]
+        if left:
+            asked.setdefault((left[0], is_outside(server, left[0])), []).append((place, server, port, len(left)))
+    out = []
+    for (client, outside), places in asked.items():
+        first, server, port, clients = min(places, key=lambda one: one[0].packet)
+        ports = some([str(one) for one in dict.fromkeys(there[2] for there in places)], 3)
+        text = f"UDP port {ports}" + (f", {plural(clients, 'client')}" if clients > 1 and len(places) == 1 else "")
+        text += f", {plural(len(places), 'server')}" if len(places) > 1 else ""
+        others = Counter({there[1]: sum(there[0].clients.values()) for there in places})
+        out.append(_finding("warning" if outside else "low", "DNS on an unusual port", text + (": lookups go past the rules for port 53" if outside else ""),
+                            client, server, first.ts, first.packet, "T1571" if outside else "", others=others))
+    return out
+
+
 def _strange(read: _Traffic) -> list[dict[str, object]]:
     out = []
     for (client, server, tcp), other in read.strangers.items():
@@ -1034,7 +1059,7 @@ def _findings(read: _Traffic) -> list[dict[str, object]]:
     generated, made_up = _made_up(read)
     return [
         *tunnels, *_scripts(read), *generated, *_fluxes(read), *_impostors(read), *_forged(read), *_overlong(read), *_zones(read),
-        *_past_the_resolver(read, explained), *_strange(read), *_telling_names(read, made_up), *_blocklists(read),
+        *_past_the_resolver(read, explained), *_strange(read), *_elsewhere(read, explained), *_telling_names(read, made_up), *_blocklists(read),
     ]
 
 
@@ -1062,7 +1087,8 @@ def analyze_dns_traffic(path: Path, show_status: bool = True, packets: Optional[
         errors.append(f"More than {MAX_NAMES:,} different names or domains: the others are counted, but not listed or judged (PCAPPER_MAX_DNS_UNIQUE).")
     summary = traffic.result(total)
     summary.path, summary.errors = path, errors
-    return DnsReading(total, traffic.rows, traffic.unlisted, errors, summary, frozenset(traffic.tunnels))
+    return DnsReading(total, traffic.rows, traffic.unlisted, errors, summary, frozenset(traffic.tunnels),
+                      {place: len(row.clients) for place, row in traffic.elsewhere.items()})
 
 
 def _reputation(summary: DnsSummary) -> list[dict[str, object]]:

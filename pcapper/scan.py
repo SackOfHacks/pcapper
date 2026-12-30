@@ -25,10 +25,11 @@ from .arp import analyze_arp
 from .icmp import analyze_icmp
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .services import _OT_SERVICE_PORTS, answers_a_client, is_service_port
+from .services import _OT_SERVICE_PORTS, answers_a_client, is_service_port, port_name, seldom_name
 from .utils import (
     env_int,
     format_duration,
+    innermost,
     ip_object,
     is_public_ip,
     is_unicast_host_ip,
@@ -118,11 +119,12 @@ def _header(pkt: object) -> Optional[bytes]:
         l3 = pkt.headers()[1]
         if l3 is None or l3 is UNSUPPORTED or l3[0] != 4:
             return None
-        data = bytes(pkt.original[l3[1] - 12 : l3[1] + 72])
-    elif TCP is not None and pkt.haslayer(TCP) and pkt.haslayer(IP):  # type: ignore[attr-defined]
-        data = bytes(pkt[IP])[:100]  # type: ignore[index]
+        data = bytes(innermost(pkt.materialize()).net)[:100] if pkt.may_be_tunnel() else bytes(pkt.original[l3[1] - 12 : l3[1] + 72])
     else:
-        return None
+        _ether, net, transport = innermost(pkt)
+        if type(net) is not IP or type(transport) is not TCP:
+            return None
+        data = bytes(net)[:100]
     return data if len(data) >= 40 and data[0] == 0x45 and data[9] == 6 else None
 
 
@@ -339,13 +341,17 @@ def _finding(scan: Scan) -> dict[str, object]:
     outbound = away and not is_public_ip(scan.source)
     learned = sorted({port for ports in scan.found.values() for port in ports})
     learned_ot = [port for port in learned if port in _OT_SERVICE_PORTS]
+    tcp = not scan.method.startswith("UDP")
     title, attack = scan.kind, "T1046" if scan.kind != "Host sweep" else "T1018"
     if scan.ot_ports and 2 * len(scan.ot_ports) >= scan.ports:
         severity, title, attack = "high", "Scan for OT services", "T0846"
     elif scan.hosts > 1 and set(scan.tried_ports) <= set(_PEER_TO_PEER):
         severity, title, attack = "low", "Peer-to-peer program looks for peers", ""
+    elif outbound and scan.hosts > 1 and 5 * scan.opened >= 2 * scan.hosts and not any(port_name(port, tcp) for port in scan.tried_ports):
+        severity, title, attack = "low", "Peer-to-peer program looks for peers", ""  # so many are there because others named them
     elif outbound and scan.hosts > 1:
-        severity, title, attack = "high", "Many public addresses tried in vain", ""
+        known = all(seldom_name(0, port, tcp) for port in scan.tried_ports)  # a router's own protocol, not a bot's port
+        severity, title, attack = "low" if known else "high", "Many public addresses tried in vain", ""
     elif inbound:
         severity = "high" if learned_ot else "warning" if learned else "low"
         title += " from the internet"
@@ -355,7 +361,7 @@ def _finding(scan: Scan) -> dict[str, object]:
     many = severity == "high" and outbound and not attack
     what = f"port{'s' if scan.ports > 1 else ''} {some(scan.tried_ports, 6)}" if scan.ports <= _SWEPT_TOGETHER else f"{scan.ports:,} ports"
     if title.startswith("Peer-to-peer"):
-        what += f" ({_PEER_TO_PEER[scan.tried_ports[0]]})"
+        what += f" ({name})" if (name := _PEER_TO_PEER.get(scan.tried_ports[0])) else ""
     if scan.hosts > 1:
         what += f" on {scan.hosts:,} " + ("addresses that no DNS answer gave" if many else "hosts")
     results = [f"{scan.opened:,} open" + (f" ({some(learned_ot or learned, 6)})" if scan.ports > 1 else "")] if scan.opened else []

@@ -26,6 +26,7 @@ RGOOSE_PORT = 102  # over UDP
 _VLAN = (b"\x81\x00", b"\x88\xa8", b"\x91\x00")
 _COPY = 0.05  # seconds in which the same message once more is a copy: seen on two paths, or captured twice
 _LOST = 100  # states that a capture may lack, but for a publisher that nobody heard for long
+_MANY = 10  # copies of each message
 _FLOOD, _FLOOD_RATE = 1_000, 100  # messages, and messages a second: more than the quickest repetition of a state lasts
 _HABIT = 3  # changes of value without a new state: a data set of measured values, which are not told as states
 _MOST_CHANGES = env_int("PCAPPER_MAX_GOOSE_CHANGES", 20_000, minimum=1)
@@ -165,6 +166,7 @@ class GoosePublisher:
     first_seen: Optional[float] = None
     last_seen: Optional[float] = None
     values: list[str] = field(default_factory=list)  # the last ones
+    copy_count: int = 0  # messages that came once more within a moment, which ``frames`` leaves out
 
 
 @dataclass
@@ -229,6 +231,9 @@ class _Line:
         self.reverted: list[_Seen] = []
         self.kept: list[_Seen] = []
         self.twins: list[_Seen] = []
+        self.copies, self.copied = 0, seen.ts  # messages that came once more within a moment; when the last did
+        self.leap: Optional[tuple[_Seen, _Seen, int, int]] = None  # the message before one that skipped numbers, that one, what was missing until then, and
+        self.strays: list[_Seen] = []  # ... how many went on from the former: then it wasn't the publisher's
         self.span: tuple[Optional[float], Optional[float]] = (seen.ts, seen.ts)
 
     def _note(self, seen: _Seen) -> None:
@@ -249,7 +254,7 @@ class _Line:
             if known[0] != said.data:
                 return "twin" if said.number == last.number else ""
             soon = seen.ts is None or known[1] is None or abs(seen.ts - known[1]) <= _COPY
-            return "copy" if soon or said.number == last.number and self.frames == 1 else ""
+            return "copy" if soon or said.number == last.number and (self.frames == 1 or self.twins) else ""
         silent = seen.ts is not None and self.last.ts is not None and seen.ts - self.last.ts > max(last.ttl, 0.001)
         if said.state > last.state and (said.number <= 1 and said.state - last.state <= _LOST or silent):
             return "change"
@@ -261,6 +266,8 @@ class _Line:
 
     def add(self, seen: _Seen, how: str) -> None:
         if how == "copy":
+            self.copies, self.copied = self.copies + 1, seen.ts if seen.ts is not None else self.copied
+            self._note(seen)  # the next one within a moment of this one is another
             return
         said, last = seen.said, self.last.said
         self.frames += 1
@@ -271,16 +278,31 @@ class _Line:
         if how == "late":
             self.missing -= self.missing > 0
             self._note(seen)
+            self._goes_on(seen)
             return
         if how == "change":
             self.before = self.last, self.frames - 1, len(self.changes)
             self.changes.append((seen, _changed(last.data, said.data)))
             self.pending, self.begins = None, said.number
         else:
+            self.leap = (self.last, seen, self.missing, 0) if said.number > last.number + 1 else None
             self.missing += said.number - last.number - 1
             self._inside(seen, last.data)
         self._note(seen)
         self.last = seen
+
+    def _goes_on(self, seen: _Seen) -> None:
+        """A message with a number far ahead has the devices ignore those of
+        the publisher, which goes on with its own."""
+        if self.leap is None:
+            return
+        before, leaping, missing, count = self.leap
+        if seen.said.number != before.said.number + 1 + count:
+            return
+        self.leap = before, leaping, missing, count + 1
+        if count:  # the second in a row
+            self.strays.append(leaping)
+            self.last, self.missing, self.pending, self.leap = seen, missing, None, None
 
     def _inside(self, seen: _Seen, old: bytes) -> None:
         """Values must not change without a new state. A publisher that sends
@@ -305,6 +327,11 @@ class _Line:
     @property
     def flood(self) -> bool:
         return self.frames >= _FLOOD and self.frames >= _FLOOD_RATE * self.seconds
+
+    @property
+    def flood_of_copies(self) -> bool:
+        """More than a mirror port or a second path makes."""
+        return self.copies >= _FLOOD and self.copies >= _MANY * self.frames and self.copies >= _FLOOD_RATE * ((self.copied or 0.0) - (self.span[0] or 0.0))
 
     def steps(self) -> list[str]:
         """The first message and the changes, as evidence."""
@@ -468,7 +495,8 @@ class _Reader:
             name or "(no name)", publisher, stream.group, f"0x{app_id:04X}", last.said.dataset, marks, sum(line.frames for line in stream.lines),
             sum(len(line.changes) for line in lines), sum(line.missing for line in lines), min(states), max(states),
             min((line.span[0] for line in stream.lines if line.span[0] is not None), default=None),
-            max((line.span[1] for line in stream.lines if line.span[1] is not None), default=None), entries(last.said.data)[:64]))
+            max((line.span[1] for line in stream.lines if line.span[1] is not None), default=None), entries(last.said.data)[:64],
+            sum(line.copies for line in stream.lines)))
         for line in lines:
             self.out.changes += [GooseChange(seen.ts, seen.packet, publisher, name, str(seen.said.state), what) for seen, what in line.changes]
 
@@ -487,6 +515,9 @@ class _Reader:
         for line in [line for line in ordered if line.flood]:
             self.note("HIGH", "GOOSE flood", f"{name}: {plural(line.frames, 'message')} within {format_duration(line.seconds)}"
                       + (f", {besides}" if line in strange else ""), publisher, group, [line.first], "T0814", line.steps())
+        for line in [line for line in ordered if line.flood_of_copies]:
+            self.note("HIGH", "GOOSE flood", f"{name}: {line.copies + line.frames:,} times the same {plural(line.frames, 'message').removeprefix('1 ')} within "
+                      f"{format_duration((line.copied or 0.0) - (line.span[0] or 0.0))}", publisher, group, [line.first], "T0814", line.steps())
         strange = [line for line in strange if not line.flood]
         if strange:
             states = list(dict.fromkeys(f"{seen.said.state:,}" for line in strange for seen in (line.first, line.last)))
@@ -511,9 +542,16 @@ class _Reader:
 
     def _inside(self, name: str, publisher: str, group: str, line: _Line) -> None:
         """What is wrong within a state."""
-        if line.twins:
+        if len(line.twins) >= _HABIT and 2 * len(line.twins) > line.frames:  # nobody else's messages, then
+            self.note("LOW", "GOOSE messages not numbered", f"{name}: {len(line.twins):,} of {plural(line.frames, 'message')} have the number of the one before, "
+                      "though the values are others: none can be told from a forged one", "", publisher, line.twins)
+        elif line.twins:
             self.note("HIGH", "GOOSE messages forged", f"{name}: {plural(len(line.twins), 'number')} used twice, with other values the second time",
                       publisher, group, line.twins, "T1692.002")
+        if line.strays:
+            numbers = some(list(dict.fromkeys(f"{seen.said.number:,}" for seen in line.strays)))
+            self.note("HIGH", "GOOSE messages forged", f"{name}: {plural(len(line.strays), 'message')} with number {numbers} in state "
+                      f"{line.strays[0].said.state:,}, while the publisher went on with its own", publisher, group, line.strays, "T1692.002")
         kept = line.kept + ([line.pending[0]] if line.pending is not None and line.pending[0] is not line.last else [])
         if len(kept) >= _HABIT:
             return

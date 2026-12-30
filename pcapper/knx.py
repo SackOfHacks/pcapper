@@ -38,9 +38,15 @@ _ANSWERED_BY = {0x0201: 0x0202, 0x0203: 0x0204, 0x0205: 0x0206, 0x0207: 0x0208, 
                 0x0953: 0x0954}
 _ASKS = {answer: request for request, answer in _ANSWERED_BY.items()}
 _SECURE, _ROUTING, _RESET, _TUNNEL, _MANAGE = 0x0950, 0x0530, 0x0743, 0x0420, 0x0310
+_CONNECT, _DISCONNECT, _DISCONNECTED = 0x0205, 0x0209, 0x020A
+_CROWDED, _HASTE = "no more connections", 5.0  # requests a second: a client that waits for its turn asks less often
 _ERRORS = {
-    0x21: "unknown connection", 0x22: "connection type not supported", 0x23: "connection option not supported", 0x24: "no more connections",
+    0x21: "unknown connection", 0x22: "connection type not supported", 0x23: "connection option not supported", 0x24: _CROWDED,
     0x26: "data connection error", 0x27: "KNX connection error", 0x29: "tunnelling layer not supported",
+}
+_PROPERTY_ERRORS = {  # of cEMI
+    0: "no reason given", 1: "out of range", 2: "above the range", 3: "below the range", 4: "memory error", 5: "read only", 6: "illegal command",
+    7: "no such property", 8: "wrong type", 9: "no such index", 10: "not to be written now",
 }
 _ORDERS, _TO_BUS, _FROM_BUS, _CONFIRMS = frozenset({0x11, 0x10, 0xF6, 0xFC, 0xF1, 0xF8, 0xF9}), 0x11, 0x29, 0x2E  # message codes (cEMI)
 _FAMILIES = {  # the upper four of the ten bits that say what a telegram is for
@@ -102,7 +108,8 @@ def _telegram(data: bytes) -> Telegram:
     if code in (0xF6, 0xF5, 0xFC, 0xFB) and len(data) >= 7:  # a property of the interface itself
         name = f"property {data[4]} of object type {int.from_bytes(data[1:3], 'big')}"
         return Telegram(code, "M_PropWrite" if code in (0xF6, 0xF5) else "M_PropRead", destination=name,
-                        failed=f"error {data[7] if len(data) > 7 else 0}" if code in (0xF5, 0xFB) and data[5] >> 4 == 0 else "")
+                        failed=_PROPERTY_ERRORS.get(reason := data[7] if len(data) > 7 else 0, f"error {reason}")
+                        if code in (0xF5, 0xFB) and data[5] >> 4 == 0 else "")
     if code in (0xF1, 0xF0):
         return Telegram(code, "M_Reset")
     if code not in (_TO_BUS, _FROM_BUS, _CONFIRMS):
@@ -169,6 +176,8 @@ class _Reader(Exchanges):
         self.questions: dict[tuple[str, str], tuple[Tally, dict[str, None], set[str]]] = {}  # ... read, and which of them somebody answered for
         self.called: dict[tuple[str, str], tuple[Tally, dict[str, None], set[str]]] = {}  # the devices that a client called
         self.looked = Lookers()
+        self.crowded: dict[tuple[str, str], Tally] = {}  # connections that the interface had none left for
+        self.properties: dict[tuple[str, str], Tally] = {}  # of the device itself, asked for one by one
         self.damaged: dict[tuple[str, str], Tally] = {}
         self.sealed: Counter[tuple[str, str]] = Counter()
 
@@ -185,6 +194,8 @@ class _Reader(Exchanges):
             return None
         if said.service in (_TUNNEL, _MANAGE) and said.telegram is not None:
             return said.telegram.code in _ORDERS
+        if said.service in (_DISCONNECT, _DISCONNECTED):  # either end may: the ports tell
+            return None
         return True if said.service in (*_ANSWERED_BY, _RESET, _ROUTING) else False if said.service in _ASKS else None
 
     def message(self, raw: bytes, talk: Talk, asks: bool, origin: Any) -> Iterable[str]:
@@ -202,10 +213,14 @@ class _Reader(Exchanges):
                 self.answered(talk, number, _ERRORS.get(body[3], f"error 0x{body[3]:02X}"))
         elif service == _RESET:
             self.done(talk, said.name, "control", origin, _RESTARTED, "the interface itself")
-        elif service in _ANSWERED_BY:
+        elif asks != (service in _ANSWERED_BY):
+            pass  # the interface ends a connection itself
+        elif asks:
             self.asked(talk, service, said.name, "read" if service in (0x0201, 0x0203, 0x020B, 0x0740) else "setup", origin)
             if service in (0x0201, 0x0203, 0x020B):
                 self.looked.ask(talk, origin)
+            elif service in (_CONNECT, _DISCONNECT):  # a scan tries that, too: work is what goes through the connection
+                self.looked.besides[talk.client] = "it used none of the connections that it opened"
             else:
                 self.looked.busy.add(talk.client)
         elif service in _ASKS:
@@ -318,6 +333,10 @@ class _Reader(Exchanges):
 
     def _settle(self, talk: Talk, request: Any, refusal: Optional[str]) -> None:
         super()._settle(talk, request, refusal)
+        if refusal == _CROWDED:
+            self.crowded.setdefault(talk.pair, Tally()).add(request.origin, refusal)
+        if request.name == "M_PropRead":
+            self.properties.setdefault(talk.pair, Tally()).add(request.origin, refusal)
         if isinstance(request.about, Telegram) and request.about.number is not None and not refusal:
             self.values.wrote((talk.server, request.about.destination), request.about.number, talk.client, request.origin)
 
@@ -331,6 +350,16 @@ class _Reader(Exchanges):
             if tally.asked >= _FLOOD and seconds > 0 and tally.asked / seconds >= _FAST and len(groups) >= _FLOOD:
                 self._note(pair, tally, "HIGH", "Many group addresses written over KNXnet/IP",
                            f"{len(groups):,} of them, {tally.asked / seconds:,.0f} telegrams a second", "T0806")
+        for pair, tally in self.crowded.items():
+            seconds = max((tally.last or 0.0) - (tally.first or 0.0), 1.0)
+            if tally.asked >= _FLOOD and tally.asked / seconds >= _HASTE:
+                self._note(pair, tally, "HIGH", "KNX interface flooded with connections",
+                           f"{tally.asked:,} asked for in vain, {tally.asked / seconds:,.0f} a second: it has none left for anybody else", "T0814")
+        for pair, tally in self.properties.items():
+            no = sum(tally.refused.values())
+            if no >= _FLOOD and 2 * no > tally.asked:
+                self._note(pair, tally, "MEDIUM", "KNX device searched for its properties",
+                           f"{tally.asked:,} asked for, {no:,} refused: {some(tally.refused, 2)}", "T0888")
         for pair, (tally, groups, answered) in self.questions.items():
             silent = [group for group in groups if group not in answered]
             if len(silent) >= _FLOOD and 2 * len(silent) > len(groups):

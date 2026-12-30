@@ -110,7 +110,7 @@ class _Reader:
         self.dropped = 0
 
     def frame(self, pkt: object, ts: Optional[float]) -> None:
-        data, head = head_of(pkt)
+        data, head = head_of(pkt, inside=True)
         size = packet_wirelen(pkt)
         if head.version:
             src, dst = ip_ends(data, head)

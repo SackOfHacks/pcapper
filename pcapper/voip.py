@@ -361,6 +361,16 @@ class _Pair:
     packet: int = 0
 
 
+def _is_ber(payload: bytes) -> bool:
+    """Whether it is one whole sequence of ASN.1."""
+    if payload[:1] != b"\x30" or len(payload) < 4:
+        return False
+    size, more = payload[1], payload[1] & 0x7F
+    if size == 0x80:
+        return payload[-2:] == b"\0\0"
+    return 2 + size == len(payload) if size < 0x80 else more < 4 and 2 + more + int.from_bytes(payload[2 : 2 + more], "big") == len(payload)
+
+
 class _Reader:
     def __init__(self, keep_audio: bool) -> None:
         self.keep_audio = keep_audio
@@ -707,6 +717,10 @@ class _Reader:
         elif IAX2_PORT in ports and self.iax2(payload, src, dst, packet, ts) or ports & (MGCP_PORTS | MEGACO_PORTS) and self.gateway(
                 text_of(payload[:4096]), src, dst, ports, ts):
             return
+        elif ports & MEGACO_PORTS and _is_ber(payload):  # H.248 in its other form
+            self.seen("MEGACO/H.248", ts)
+            self.host(src, "MEGACO/H.248")
+            self.left_out["binary"] += 1
         elif ports & H225_RAS_PORTS:
             ends = (min(src, dst), max(src, dst))
             if told := parse_ras(payload, known=ends in self.spoken):
@@ -999,6 +1013,8 @@ def analyze_voip(
     for name, noun, most, variable in _LIMITS:
         if read.left_out[name]:
             summary.errors.append(f"{plural(read.left_out[name], noun)} beyond the first {most:,} {name} not read ({variable}).")
+    if read.left_out["binary"]:
+        summary.errors.append(f"{plural(read.left_out['binary'], 'MEGACO message')} in binary form (ASN.1): counted, their content not read.")
     if read.left_out["sound"]:
         summary.errors.append(f"The sound is cut at {plural(MAX_AUDIO_BYTES, 'byte')} in all (PCAPPER_VOIP_MAX_AUDIO_BYTES).")
     summary.protocols, summary.credentials, summary.texts, summary.phone_configs = read.protocols, read.credentials, read.texts, read.configs

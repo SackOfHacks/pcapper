@@ -823,10 +823,10 @@ class _Reading:
                 self._count(call, UNBOUND, "", f"operation {call.opnum}", _result(call, ""))
 
     def _tried_by_number(self, client: str, server: str, numbers: dict[int, RpcCall]) -> None:
-        best = start = last = -1
-        length = 0
+        best = start = length = 0
+        last: Optional[int] = None
         for number in sorted(numbers):
-            start = number if number != last + 1 else start
+            start = start if last is not None and number == last + 1 else number
             last = number
             if number - start + 1 > length:
                 best, length = start, number - start + 1

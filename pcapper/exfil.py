@@ -74,6 +74,7 @@ class SentFile:
     file_type: str
     size_bytes: int
     sha256: str
+    site: str = ""  # that the server, a proxy, was asked for
 
 
 @dataclass
@@ -127,9 +128,14 @@ def _rows(talks: Iterable[DataTalk], asked: dict[tuple, str], names: dict[str, l
     return rows
 
 
+def _through_a_proxy(row: DataFlow) -> bool:
+    """One of the network: the name is that of the site it was asked for."""
+    return row.protocol == "HTTP through a proxy" and not is_outside(row.server, row.client)
+
+
 def _leaves(row: DataFlow) -> bool:
     """To a server outside, or through the network's proxy to one."""
-    if row.protocol == "HTTP through a proxy" and not is_outside(row.server, row.client):
+    if _through_a_proxy(row):
         host = row.name.partition(":")[0]
         return is_outside(host, row.client) if _is_address(row.name) else vt_lookup_candidate(host)
     return is_outside(row.server, row.client)
@@ -140,8 +146,8 @@ def _sent_files(artifacts: Iterable[FileArtifact]) -> list[SentFile]:
     hands out as a server is meant for others."""
     return [
         SentFile(item.packet_index, item.ts, item.src_ip, item.dst_ip, item.protocol, item.filename, item.file_type, int(item.size_bytes or 0),
-                 hash_text(item) if item.sha256 else "")
-        for item in artifacts if item.to_server and is_outside(item.dst_ip, item.src_ip)
+                 hash_text(item) if item.sha256 else "", (item.hostname or "") if item.proxied and not is_outside(item.dst_ip, item.src_ip) else "")
+        for item in artifacts if item.to_server and (item.proxied or is_outside(item.dst_ip, item.src_ip))
     ]
 
 
@@ -173,7 +179,7 @@ class _Judge:
         self.files: dict[tuple[str, str], list[SentFile]] = defaultdict(list)
         for item in summary.files:
             if _kept(item):
-                self.files[item.client, item.server].append(item)
+                self.files[item.client, item.site or item.server].append(item)
         self.posts: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for post in posts:
             self.posts[str(post["src"]), str(post["dst"])].append(post)
@@ -218,6 +224,10 @@ class _Judge:
             return nothing
         return "low", "Upload to a server without a name", technique, "no name known for the server"
 
+    @staticmethod
+    def _place(row: DataFlow) -> str:
+        return row.name.partition(":")[0] if _through_a_proxy(row) else row.server
+
     def upload(self, group: list[DataFlow]) -> None:
         talks = [talk for row in group for talk in self.members[id(row)]]
         severity, title, technique, remark = self.grade(group, talks)
@@ -225,7 +235,7 @@ class _Judge:
             return
         top = group[0]
         sent, back = sum(row.client_bytes for row in group), sum(row.server_bytes for row in group)
-        files = [item for row in group for item in self.files.pop((row.client, row.server), ())]
+        files = [item for row in group for item in self.files.pop((row.client, self._place(row)), ())]
         if files and severity == "low":
             severity = "warning"
         begins, ends = ([ts for ts in times if ts is not None] for times in zip(*((row.first_seen, row.last_seen) for row in group)))
@@ -233,7 +243,8 @@ class _Judge:
         details = (f"{size_of(sent)} over {top.protocol}" + (f" to {top.name}" if top.name else "") + (f" in {format_duration(seconds)}" if seconds else "")
                    + f", {size_of(back) if back else 'nothing'} back, {sent / max(1, self.summary.sent_by[top.client]):.0%} of all it sends out")
         details += (f"; with {_list(files)}" if files else "") + (f"; {remark}" if remark else "")
-        posts = sorted((post for row in group for post in self.posts.get((row.client, row.server), ()) if top.protocol.startswith("HTTP")),
+        posts = sorted((post for row in group for post in self.posts.get((row.client, row.server), ()) if top.protocol.startswith("HTTP")
+                        and (not _through_a_proxy(row) or str(post["host"]).partition(":")[0] == self._place(row))),
                        key=lambda post: -int(post["bytes"]))
         item: dict[str, object] = {
             "severity": severity, "summary": title, "details": details, "src": top.client, "dst": top.server, "ts": min(begins, default=None),
@@ -257,25 +268,28 @@ class _Judge:
             item["top_destinations"] = servers.most_common(10)
         if top.protocol == _FTP:
             item["from"] = "FTP"  # which knows the names of the files
+        if _through_a_proxy(top):
+            item["proxy"] = top.server
         self.found.append(item)
 
     def left_over(self) -> None:
         """Files in what was too little, or too ordinary, to count by its size.
         What goes out by mail is one finding for each host that sends it."""
-        names = {row.server: row.name for row in reversed(self.summary.outbound) if row.name}
+        names = {self._place(row): row.name for row in reversed(self.summary.outbound) if row.name}
         groups: dict[tuple[str, str, bool], list[SentFile]] = defaultdict(list)
         for (client, server), files in self.files.items():
             for item in files:
                 groups[client, "" if _is_mail(item) else server, _is_mail(item)].append(item)
         for (client, server, mailed), files in groups.items():
-            if is_vendor_domain(names.get(server, "")):
+            if is_vendor_domain(names.get(server, "")) or is_vendor_domain(files[0].site):
                 continue
             first, to = min(files, key=lambda item: item.packet), Counter(item.server for item in files)
+            name = first.site or names.get(first.server)
             ways = some(dict.fromkeys(item.protocol for item in files))
             count = f"{plural(len(files), 'file')}, {size_of(sum(item.size_bytes for item in files))}: " if len(files) > 1 else ""
             item: dict[str, object] = {
                 "severity": "low" if mailed else "warning", "summary": "Files sent out by mail" if mailed else "Files sent to a public server",
-                "details": f"{count}{_list(files)} over {ways}" + (f" to {names.get(first.server)}" if names.get(first.server) and len(to) == 1 else ""),
+                "details": f"{count}{_list(files)} over {ways}" + (f" to {name}" if name and len(to) == 1 else "") + (", through a proxy" if first.site else ""),
                 "src": client, "dst": first.server, "ts": first.ts, "packet": first.packet, "evidence": list(map(_proof, files[:20])),
             }
             if len(to) > 1:
@@ -285,6 +299,8 @@ class _Judge:
                 item["attack"] = "T1048.003"
             if ways == "FTP":
                 item["from"] = "FTP"
+            if first.site:
+                item["proxy"] = first.server
             self.found.append(item)
 
     def together(self) -> list[dict[str, object]]:

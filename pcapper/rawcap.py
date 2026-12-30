@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from .capture_parts import capture_parts
+from .ip_fragments import of_records
+from .link_types import ETHERNET, LINKS, TAGGED, VLAN, Taken, turned
 from .lite import LitePacket, refresh_bindings
 from .utils import PCAP_MODIFIED_MAGIC_BYTES
 
@@ -148,7 +150,29 @@ def _is_gzip(path: str) -> bool:
         return False
 
 
-class _ClassicReader:
+def _taken_out(data: bytes, linktype: int, wirelen: int) -> tuple[bytes, int, int, Optional[Taken]]:
+    """A record in the form that every report reads (:mod:`.link_types`)."""
+    found = turned(data, linktype, wirelen)
+    return (data, linktype, wirelen, None) if found is None else (*found[:3], Taken(found.tag, len(data)))
+
+
+class _Whole:
+    """A reader whose fragmented datagrams come whole (:mod:`ip_fragments`)."""
+
+    _joiner = None
+
+    @property
+    def busy(self) -> bool:
+        """Whether it has read further than what it handed out, so that nobody
+        else can go on from where the file stands."""
+        return self._joiner is not None and self._joiner.busy
+
+    def records(self, end: Optional[int]) -> Iterator[LitePacket]:
+        self._joiner = of_records()
+        yield from self._joiner.join(self._records(end))
+
+
+class _ClassicReader(_Whole):
     """The record loop of ``pcap_cache.ClassicPcapReader`` (and
     ModifiedPcapReader) without the dissection."""
 
@@ -173,13 +197,14 @@ class _ClassicReader:
             self.record = 16
         self.interfaces = None
 
-    def records(self, end: Optional[int]) -> Iterator[LitePacket]:
+    def _records(self, end: Optional[int]) -> Iterator[LitePacket]:
         read = self.f.read
         tell = self.f.tell
         record = self.record
         unpack = struct.Struct(self.endian + "IIII").unpack_from
         linktype, kind = self.linktype, self.kind
         largest = largest_record(linktype)
+        ethernet, has_head = linktype == ETHERNET, linktype in LINKS
         while True:
             try:
                 if end is not None and tell() >= end:
@@ -195,6 +220,11 @@ class _ClassicReader:
                 return
             if frac >= 0x80000000:  # negative: whoever shifted the times took away more than there was
                 frac -= 0x100000000
+            if has_head or ethernet and ((behind := data[12:14]) in TAGGED or behind == VLAN and data[16:18] in TAGGED):
+                found = turned(data, linktype, wirelen)
+                if found is not None:
+                    yield LitePacket(found.data, found.linktype, (kind, sec, frac), found.wirelen, taken=Taken(found.tag, len(data)))
+                    continue
             yield LitePacket(data, linktype, (kind, sec, frac), wirelen)
 
 
@@ -232,8 +262,14 @@ class Sections:
         self.interfaces: list = []
         self.process_information: list = []
 
+    def _read_block_idb(self, block, size):  # type: ignore[no-untyped-def]
+        super()._read_block_idb(block, size)  # type: ignore[misc]
+        linktype, most, options = self.interfaces[-1]
+        if not most:  # no limit; scapy would leave nothing of a Simple Packet Block
+            self.interfaces[-1] = (linktype, _WHOLE, options)
 
-class _PcapNgReader:
+
+class _PcapNgReader(_Whole):
     """scapy's RawPcapNgReader, block by block, so a window can stop exactly
     at its end offset and skip none of the state blocks inside it."""
 
@@ -259,7 +295,7 @@ class _PcapNgReader:
             except _READ_ERRORS:
                 return
 
-    def records(self, end: Optional[int]) -> Iterator[LitePacket]:
+    def _records(self, end: Optional[int]) -> Iterator[LitePacket]:
         """scapy's ``_read_block`` loop, with the common block -- an Enhanced
         Packet Block without options -- decoded inline. Section headers,
         interface/process/secret blocks and option-carrying EPBs go to
@@ -329,14 +365,18 @@ class _PcapNgReader:
                 linktype, _snaplen, options = interfaces[intid]
             except (*_READ_ERRORS, struct.error):
                 return
+            data, taken = body[20 : 20 + caplen], None
+            if linktype == ETHERNET and ((behind := data[12:14]) in TAGGED or behind == VLAN and data[16:18] in TAGGED) or linktype in LINKS:
+                data, linktype, wirelen, taken = _taken_out(data, linktype, wirelen)
             yield LitePacket(
-                body[20 : 20 + caplen],
+                data,
                 linktype,
                 ("ng", (tshigh << 32) + tslow, options["tsresol"]),
                 wirelen,
                 pcapng=True,
                 process_information={},
                 sniffed_on=ifnames[intid],
+                taken=taken,
             )
 
     @staticmethod
@@ -346,16 +386,18 @@ class _PcapNgReader:
         else:
             tspec = ("none",)
         ifname = md.ifname
+        data, linktype, wirelen, taken = _taken_out(data, md.linktype, md.wirelen)
         return LitePacket(
             data,
-            md.linktype,
+            linktype,
             tspec,
-            md.wirelen,
+            wirelen,
             pcapng=True,
             comments=md.comments,
             direction=md.direction,
             process_information=md.process_information.copy(),
             sniffed_on=ifname.decode("utf-8", "backslashreplace") if ifname is not None else None,
+            taken=taken,
         )
 
 

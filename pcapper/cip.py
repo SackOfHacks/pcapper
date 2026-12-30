@@ -535,7 +535,7 @@ class _Study:
         elif kind == "write":
             tally, targets, said = self.settings.setdefault((pair, _about(cls, rockwell)), (Tally(), Counter(), Counter()))
             tally.add(x.origin, refusal)
-            name = _object(x.path, rockwell) + (f" ({names.service_name(service, cls, rockwell)})" if service not in names.SETS else "")
+            name = (_object(x.path, rockwell) or "an object whose path is damaged") + (f" ({names.service_name(service, cls, rockwell)})" if service not in names.SETS else "")
             if name in targets or len(targets) < 1000:
                 targets[name] += 1
             words = _setting(service, x.path, x.data)

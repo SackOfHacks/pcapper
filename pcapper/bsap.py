@@ -71,7 +71,7 @@ _ADDRESS = Act("MEDIUM", "Node address changed over BSAP", "Address changed", "T
 _FLOW_ACTS = {0x0101: _RESTARTED, 0x0281: _CLOCK, 0x0400: _ADDRESS}
 
 
-def _checksum(data: bytes) -> int:
+def ccitt_checksum(data: bytes) -> int:
     """The CCITT's, reflected and from 0xFFFF on."""
     crc = 0xFFFF
     for byte in data:
@@ -109,7 +109,7 @@ def _serial(data: bytes) -> Optional[tuple[int, bytes]]:
             body.append(0x10)
             at = end + 2
             continue
-        if data[end + 1] != 3 or not body or len(data) >= end + 4 and _checksum(bytes(body) + b"\3") != _word(data, end + 2):
+        if data[end + 1] != 3 or not body or len(data) >= end + 4 and ccitt_checksum(bytes(body) + b"\3") != _word(data, end + 2):
             return 0, b""
         return (end + 4, bytes(body[data[1] == 1 :])) if len(data) >= end + 4 else None
 

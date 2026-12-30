@@ -9,7 +9,8 @@ being DNS goes to :meth:`Lookups.stranger`."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Optional
 
 from . import dns_wire as wire
@@ -26,6 +27,9 @@ _MOST_WAITING = 100_000  # queries whose answers are waited for, by where they w
 _MOST_ALIKE = 256  # with one number from one port: some clients number every query 0
 _MOST_ANSWERS = 20  # that a row lists
 _SOON = 5.0  # seconds in which a host answers over mDNS
+_SWAPPED = 0.05  # and by which a capture may show an answer before its question: two network cards, or two queues of one
+_MOST_ELSEWHERE = 5000  # questions on ports of no protocol that wait for an answer
+_ALIKE_PORTS = frozenset({137, 138})  # NetBIOS writes its messages like DNS
 
 
 class Said(NamedTuple):
@@ -53,6 +57,15 @@ class Said(NamedTuple):
     @property
     def server(self) -> str:
         return self.src if self.message.answers else self.dst
+
+
+@dataclass
+class Elsewhere:
+    """A name server on a port of its own, which its messages prove."""
+
+    packet: int
+    ts: Optional[float]
+    clients: Counter[str] = field(default_factory=Counter)  # with the number of messages
 
 
 class _Asked:
@@ -120,6 +133,11 @@ class Lookups:
         self._streams = Directions(lambda: _Stream(_size))
         self._asked: OrderedDict[tuple, list[_Asked]] = OrderedDict()
         self._called: dict[tuple[str, int], list[_Asked]] = {}  # over mDNS: by name and type
+        self._early: OrderedDict[tuple, tuple[Said, list[dict[str, Any]]]] = OrderedDict()  # answers without a question, by its key
+        self.elsewhere: dict[tuple[str, int], Elsewhere] = {}
+        self._elsewhere_ports: set[int] = set()
+        self._perhaps: OrderedDict[tuple[str, int], dict[tuple, Said]] = OrderedDict()  # what looks like a message to or from one
+        self._perhaps_count = 0
 
     # what the subclass does with it
 
@@ -140,15 +158,18 @@ class Lookups:
     def feed(self, pkt: object, packet: int) -> None:
         if type(pkt) is LitePacket:
             l4 = pkt.lite_ports()
-            if l4 is None or (l4 is not UNSUPPORTED and l4[1] not in PORTS and l4[2] not in PORTS):
+            if l4 is None or (l4 is not UNSUPPORTED and l4[1] not in PORTS and l4[2] not in PORTS
+                              and (l4[0] or not wire.may_be_dns(pkt.original, l4[7]) and self._elsewhere_ports.isdisjoint((l4[1], l4[2])))):
                 return
         segment = transport_of(pkt)
         if segment is None:
             return
         tcp, src, dst, sport, dport, seq, flags, data, lost = segment
-        if sport not in PORTS and dport not in PORTS:
-            return
         ts = time_of(pkt)
+        if sport not in PORTS and dport not in PORTS:
+            if not tcp and data:
+                self._on_another_port(data, src, dst, sport, dport, packet, ts)
+            return
         if not tcp:
             if data:
                 self._message(data, src, dst, sport, dport, False, packet, ts)
@@ -158,6 +179,31 @@ class Lookups:
             self._pieces(self._streams.renews(key, seq) or [])
         elif data:
             self._pieces(self._streams.feed(key, seq, data, lost, (packet, ts)))
+
+    def _on_another_port(self, data: bytes, src: str, dst: str, sport: int, dport: int, packet: int, ts: Optional[float]) -> None:
+        """A lookup with its answer proves a name server on a port of its own;
+        from then on all that goes there is read."""
+        if (dst, dport) in self.elsewhere or (src, sport) in self.elsewhere:
+            self._message(data, src, dst, sport, dport, False, packet, ts)
+            return
+        message = wire.alone(data) if _ALIKE_PORTS.isdisjoint((sport, dport)) else None
+        if message is None:
+            return
+        said = Said(message, src, dst, sport, dport, False, len(data), packet, ts)
+        client, server = ((dst, dport), (src, sport)) if message.answers else ((src, sport), (dst, dport))
+        waiting = self._perhaps.setdefault(server, {})
+        other = waiting.get((client, message.number, not message.answers))
+        if other is None or other.message.questions != message.questions:
+            self._perhaps_count += (client, message.number, message.answers) not in waiting
+            waiting[client, message.number, message.answers] = said
+            while self._perhaps_count > _MOST_ELSEWHERE:
+                self._perhaps_count -= len(self._perhaps.popitem(last=False)[1])
+            return
+        self._perhaps_count -= len(self._perhaps.pop(server))
+        self.elsewhere[server] = Elsewhere(min(other.packet, packet), other.ts)
+        self._elsewhere_ports.add(server[1])
+        for one in (*waiting.values(), said):
+            self._take(one)
 
     def finish(self) -> None:
         self._pieces(self._streams.finish())
@@ -175,10 +221,17 @@ class Lookups:
         message = wire.read(data[2:] if tcp else data) if data[:3] != IODINE_RAW else None
         if message is None or not _is_dns(message):
             # Scanners send from port 53, too, to pass firewalls.
-            if not is_service_port(sport if dport in PORTS else dport):
+            if (dst, dport) in self.elsewhere or (src, sport) in self.elsewhere or not is_service_port(sport if dport in PORTS else dport):
                 self.stranger(data, src, dst, sport, dport, tcp, packet, ts)
             return
-        said = Said(message, src, dst, sport, dport, tcp, len(data) - 2 * tcp, packet, ts)
+        self._take(Said(message, src, dst, sport, dport, tcp, len(data) - 2 * tcp, packet, ts))
+
+    def _take(self, said: Said) -> None:
+        message = said.message
+        if self.elsewhere:
+            place = self.elsewhere.get((said.src, said.sport) if message.answers else (said.dst, said.dport))
+            if place is not None:
+                place.clients[said.client] += 1
         self.heard(said)
         if message.operation == wire.QUERY:
             if not message.answers:
@@ -227,7 +280,15 @@ class Lookups:
                 for one in self._asked.popitem(last=False)[1]:
                     self._give_up(one)
         asked.sent += 1
-        asked.rows += [self._row(said, name, kind) for name, kind in questions]
+        early = self._early.pop(key, None) if self._early else None
+        if early is None or early[0].message.questions != questions or None in (said.ts, early[0].ts) \
+                or not 0 <= said.ts - early[0].ts <= _SWAPPED:  # type: ignore[operator]
+            asked.rows += [self._row(said, name, kind) for name, kind in questions]
+            return
+        for row in early[1]:  # the capture shows the answer first: it has its rows already
+            row.update(ts=said.ts, packet=said.packet)
+        asked.rows += early[1]
+        self._reply(early[0])
 
     def _reply(self, said: Said) -> None:
         questions, number = said.message.questions, said.message.number
@@ -240,9 +301,14 @@ class Lookups:
         if asked is None:
             if said.protocol != "mDNS" or not self._hear(said):
                 first = questions or tuple((record.name, record.kind) for record in said.message.records[:1])
+                rows: list[dict[str, Any]] = []
+                self._early[(said.dst, said.dport, said.src, said.sport, said.tcp, number)] = (said, rows)
+                if len(self._early) > 1000:
+                    self._early.popitem(last=False)
                 for name, kind in first:
                     row = self._row(said, name, kind)
                     row.update(status="response only", rcode=wire.result_name(said.message.result), answers=self._answers(said))
+                    rows.append(row)
             return
         asked.replies += 1
         if asked.first is None:

@@ -48,6 +48,9 @@ Findings ───────────────────────�
   travels.
 - *Public* are the addresses of the internet, and those set aside for documentation (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), which stand
   for them in captures made for a lesson or with replaced addresses. No online service is asked about the latter.
+- **Behind a web proxy** every connection ends at the proxy, inside the network. What a client is up to is judged by the site that it asks the proxy for, in clear HTTP and
+  behind `CONNECT`: check-ins, certificates, files, passwords, uploads. The finding goes from the client to the proxy and names the site; the proxy itself, which only
+  passes things on, isn't held responsible for them.
 
 | Grade | When |
 | --- | --- |
@@ -149,7 +152,7 @@ flags can be combined, and the capture is read once for all of them.
 | `--syslog` | Syslog: devices, their messages by severity and program, logons they report. |
 | `--tcp` | TCP: who connects to whom on which port, refused and unanswered connections. |
 | `--teamviewer` | TeamViewer: hosts that run it, its servers, sessions. |
-| `--telnet` | Telnet: sessions with logon and outcome, commands typed, banners. |
+| `--telnet` | Telnet, rlogin, rsh and rexec: sessions with logon and outcome, commands typed, banners. |
 | `--threats` | The findings of all reports in one list, worst first. |
 | `--timeline` | What one host did and what was done to it, in time order, with the findings that name it (needs -ip). |
 | `--tls` | TLS: server names, versions, ciphers, fingerprints, sessions refused (also --tlsm; filters: -ip, -name, -port, -search). |
@@ -170,7 +173,7 @@ flags can be combined, and the capture is read once for all of them.
 | Flag | What it shows |
 | --- | --- |
 | `--ads` | Beckhoff TwinCAT (ADS/AMS): devices, values read and written, state changes, routes added. |
-| `--bacnet` | BACnet (building automation): devices, values written, devices restarted or silenced, programs and files. |
+| `--bacnet` | BACnet (building automation) over IP, Ethernet, MS/TP and ARCNET: devices, values written, devices restarted or silenced, programs and files. |
 | `--bsap` | BSAP (Bristol, Emerson): signals read and written, programs loaded, with the answers. |
 | `--c1222` | ANSI C12.22 smart meters: logons, tables read and written, procedures run, with the meter's answer. |
 | `--cip` | CIP (Rockwell and others): tags written, programs loaded, mode changes and restarts, with the controller's answer. |
@@ -180,7 +183,7 @@ flags can be combined, and the capture is read once for all of them.
 | `--crimson` | Red Lion Crimson V3: devices with their model, who asked for it, and who sent them data. |
 | `--csp` | Allen-Bradley CSP (AB/Ethernet, TCP 2222): who talks to whom; its messages are not public. |
 | `--df1` | Allen-Bradley DF1 frames: PCCC commands to older controllers. |
-| `--dlms` | DLMS/COSEM smart meters: associations, objects read and written, supply disconnected, firmware, with the meter's answer. |
+| `--dlms` | DLMS/COSEM smart meters, also behind a gateway for their serial framing (HDLC): associations, objects read and written, supply disconnected, firmware, with the meter's answer. |
 | `--dnp3` | DNP3: commands to outstations with their answer, restarts, files, clocks, reports turned off. |
 | `--enip` | EtherNet/IP: devices and what they say they are, sessions, connections, I/O data. |
 | `--ethercat` | EtherCAT: the slaves, what their master had them do (states, settings, files), and whether they took it. |
@@ -192,12 +195,12 @@ flags can be combined, and the capture is read once for all of them.
 | `--iccp` | ICCP/TASE.2 between control centres: commands to each other's points, tags, transfer sets, what each end says it is. |
 | `--iec101-103` | IEC 60870-5-101/103 over IP: commands, setpoints and clock settings, by station. |
 | `--iec104` | IEC 60870-5-104: commands and setpoints with the station's answer, interrogations, resets. |
-| `--knx` | KNXnet/IP (building automation): group addresses with their values and who wrote them, devices programmed or restarted, scans of the bus. |
+| `--knx` | KNXnet/IP (building automation): group addresses with their values and who wrote them, devices programmed or restarted, scans of the bus and of devices, floods. |
 | `--lldp` | LLDP, CDP and PROFINET DCP: devices with name, model, address and the port they are at. |
 | `--lontalk` | LonTalk over IP (building automation): network variables and which nodes update them, nodes programmed or restarted. |
 | `--melsec` | Mitsubishi MELSEC (MC protocol, MELSOFT): devices read and written, controllers started and stopped. |
 | `--mms` | MMS, spoken by IEC 61850 substations: commands, settings and files with the device's answer, its reports, what it says it is. |
-| `--modbus` | Modbus/TCP: registers and coils read and written by unit, with the answer; ranges polled, response times. |
+| `--modbus` | Modbus over TCP and UDP: registers and coils read and written by unit, with the answer; ranges polled, response times. |
 | `--modicon` | Schneider UMAS (Modbus function 0x5A): programs, start and stop, reservations, values written. |
 | `--mqtt` | MQTT: clients with their accounts, topics with who published and who received them, Sparkplug commands, what the broker refused. |
 | `--niagara` | Niagara Fox (building automation): who speaks to which station, what each station is, what was changed. |
@@ -265,7 +268,8 @@ lines that hashcat reads, where the capture holds all of it. HTTP/2 in clear tex
 
 **`--files`** names a file by its bytes, not by its name: a program called `.jpg`, one encoded in Base64 or XOR, or a script without an extension is a
 finding. It looks into ZIP archives for programs and scripts, and says when a program is damaged, so that Windows doesn't run it as it is; malware has a loader for that.
-What comes from a tunnel service or from free space for pages, where anybody gets a name within a minute, weighs more.
+What comes from a tunnel service or from free space for pages, where anybody gets a name within a minute, weighs more. What a proxy of the network
+fetched counts as coming from the site that it was asked for.
 
 **`--http`** looks at what a program tells web servers outside: the computer's own name, the output of `systeminfo`, the same data to one website after
 another, raw bytes or a single field of hex digits where a browser sends a form. Malware does that, and now and then a careless program: MEDIUM means look at it.
@@ -305,7 +309,7 @@ greeting of its own for that, so it is named even when nobody used it while the 
 **`--dns`, `--dnsqueries`** answer who asked whom for what, and what came back. Findings of `--dns`: data tunnelled through names and answers (iodine and
 dnscat2 by their protocol, however little goes through),
 domains made up by an algorithm, fast flux, script code in TXT records, forged answers, hosts that pose as any name over LLMNR or mDNS, zone
-transfers with their outcome, other protocols on port 53. `--dnsqueries` lists each lookup once with its count and the address it led to; `-v`
+transfers with their outcome, other protocols on port 53, name servers on another port (over UDP, once a question and its answer prove one). `--dnsqueries` lists each lookup once with its count and the address it led to; `-v`
 lists every query with packet number, ID and the wait. `no response` means that none was captured, `(no query)` that the question is not in the capture.
 
 **`--encrypted-dns`** knows a resolver by the application the client names, by port 853, or by its public name or address. A private server under an
@@ -356,7 +360,7 @@ capture has the segment twice. A cycle counts as interrupted after more than thr
 
 **`--routing`** calls a role taken over only when the router that had it was still there. A standby that steps in is no finding.
 
-**`--protocols`** names a connection by its server's port, unless its messages prove another protocol. WMI and OPC Classic are made up of RPC calls and have no
+**`--protocols`** names a connection by its server's port, unless its messages prove another protocol. On a port that other software uses as well, such as UDP 443, UDP 20000 or TCP 4000, the content has to fit. WMI and OPC Classic are made up of RPC calls and have no
 port of their own: they are named by the calls, and stand under RPC in "What is carried in what".
 
 **`--services`** lists only what answered, by what it speaks: a port 443 whose server begins with something else is `not HTTPS`. A service "answers the internet" when a
@@ -899,8 +903,14 @@ $env:PCAPPER_MAX_TCP_FLOWS = 500000; pcapper big.pcap --tcp                 # Po
 - **What wasn't captured.** "No answer captured" is not "no answer". A capture that starts late lacks the start of connections, and a snaplen
   cuts packets short; pcapper counts such packets and says so. A damaged file is read up to the damage, and the summary, `--overview`, `--threats` and `--pcapmeta` say
   from which packet on the rest is lost.
-- **Traffic in some wrappers.** VLAN tags, PPPoE, MPLS, IP in IP, GRE, ERSPAN, VXLAN and Geneve are opened, GTP, Teredo and Frame Relay
-  are not. A datagram that IP cut into fragments is read as far as its first fragment.
+- **Traffic in some wrappers.** VLAN tags, the tags of rings (HSR, FRER), MACsec that only signs, PPPoE, MPLS, IP in IP, Ethernet in IP, GRE, ERSPAN, VXLAN, Geneve,
+  GTP-U, Teredo, L2TPv3 and IPsec's authentication header are opened; so are the records of taps that keep the preamble, netANALYZER, Cisco HDLC, Frame Relay, pflog, enc, NFLOG and pktap. Token Ring, FDDI,
+  most of ATM, and Wi-Fi inside CAPWAP or a sniffer's own transport are not. Of a tunnel or a mirrored network every report tells of the hosts inside, `--vpn` of the tunnel itself, `--sizes` and `--qos` of the
+  packets as they crossed the wire; `--ioc` holds the list against both.
+- **Where a proxy went.** Between a client and its proxy the capture has the site's name, or the address that was asked for, not the server that the name led to. What goes
+  through a SOCKS proxy only `--socks` follows to its target; the other reports take that proxy for the server.
+- **What is missing of a datagram in fragments.** IP's fragments are put together, inside a tunnel too, and the one that completes the datagram stands for all
+  of it, as in Wireshark. If a fragment is missing, the datagram is read as far as its first fragment.
 - **Protocols without a public description.** For some plant protocols only the ends of the conversation are shown; their report says so.
 - **Intent.** A program download can be maintenance or sabotage. pcapper says who did it, when, to which device and what came back.
 

@@ -12,6 +12,7 @@ from typing import Optional
 from . import implants, meterpreter
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
+from .port_heuristics import fit_of
 from .services import is_service_port, port_name
 from .tcp_order import SEQ
 from .tls_wire import spoken_by
@@ -37,7 +38,7 @@ class DataTalk:
 
     __slots__ = ("client", "client_port", "server", "port", "tcp", "sent", "received", "sent_packets", "received_packets", "packet", "first", "last",
                  "start", "answered", "says", "host", "opening", "reply", "ends", "ports", "longest", "_run", "source",
-                 "steady", "obeys", "greeted", "knock", "_head", "_head_at")
+                 "steady", "obeys", "greeted", "knock", "fit", "_head", "_head_at")
 
     def __init__(self, client: str, client_port: int, server: str, port: int, tcp: bool, start: Optional[int] = None, answered: bool = False) -> None:
         self.client, self.client_port, self.server, self.port, self.tcp = client, client_port, server, port, tcp
@@ -57,6 +58,7 @@ class DataTalk:
         self.obeys: Optional[bool] = None  # in a session of Meterpreter: whether the client is the controlled side
         self.greeted = 0  # as an implant of Sliver does: 1 by the client, 2 by the server, 3 by both
         self.knock = ""  # the address that a magic packet for BPFDoor names
+        self.fit = fit_of(tcp, port)  # on the port of a plant protocol: whether it is that
         self._head, self._head_at = b"", 0  # what the client says first, as long as it comes in small pieces
 
     def __repr__(self) -> str:
@@ -89,6 +91,8 @@ class DataTalk:
                 self.says = meterpreter.NAME
                 if answer or self.obeys is None:
                     self.obeys = by_client if answer else not by_client
+        if self.fit is not None:
+            self.fit.see(data, size, by_client)
         fresh = size if not self.tcp or not seq else self._fresh(by_client, seq, size)
         if by_client:
             self.sent += fresh
@@ -219,6 +223,8 @@ def service_of(talk: DataTalk) -> str:
         home, name = _USUAL[says]
         return name if port == home or not home else f"{'TLS' if says == 'TLS' else name} on port {port}"
     service = (port_name(port, talk.tcp) if is_service_port(port) else "") or ""
+    if talk.fit is not None and talk.fit.is_another:
+        service = ""
     if service and (says == "a text protocol" or not (talk.tcp and says == "unknown" and port in WEB_PORTS)):
         return service
     if says not in ("", "unknown"):

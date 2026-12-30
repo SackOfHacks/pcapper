@@ -34,7 +34,7 @@ class OtAnalyzerSpec:
 OT_EXTRA: tuple[OtAnalyzerSpec, ...] = (
     OtAnalyzerSpec(
         "knx", "--knx", "KNXnet/IP", "KNXNET/IP ANALYSIS",
-        "KNXnet/IP (building automation): group addresses with their values and who wrote them, devices programmed or restarted, scans of the bus.",
+        "KNXnet/IP (building automation): group addresses with their values and who wrote them, devices programmed or restarted, scans of the bus and of devices, floods.",
         (3671,), ("knx", "knxnet", "knxip", "eib"), "knx", "analyze_knx",
     ),
     OtAnalyzerSpec(
@@ -54,7 +54,7 @@ OT_EXTRA: tuple[OtAnalyzerSpec, ...] = (
     ),
     OtAnalyzerSpec(
         "dlms", "--dlms", "DLMS/COSEM", "DLMS/COSEM ANALYSIS",
-        "DLMS/COSEM smart meters: associations, objects read and written, supply disconnected, firmware, with the meter's answer.",
+        "DLMS/COSEM smart meters, also behind a gateway for their serial framing (HDLC): associations, objects read and written, supply disconnected, firmware, with the meter's answer.",
         (4059,), ("dlms", "cosem"), "dlms", "analyze_dlms",
     ),
     OtAnalyzerSpec(

@@ -65,7 +65,7 @@ def test_the_interface_itself(tmp_path) -> None:
     said = [("c", knx_tunnel(b"\xf6" + write + b"\1", service=0x0310)), ("d", knx_tunnel(b"\xf5" + write[:4] + b"\0\1\7", service=0x0310)),
             ("c", knx(0x0743, bytes(8)))]
     analysis = _read(tmp_path, *said)
-    assert done(analysis) == [("Device programmed", "property 53 of object type 11: written", "refused (error 7)"),
+    assert done(analysis) == [("Device programmed", "property 53 of object type 11: written", "refused (no such property)"),
                               ("Device restarted", "the interface itself", "sent (no answer asked for)")]
 
 
@@ -115,3 +115,40 @@ def test_another_port_and_many(tmp_path, monkeypatch) -> None:
     assert [(row.group, row.write_count) for row in merged.groups] == [(f"1/2/{n}", 2) for n in range(4)]
     monkeypatch.setattr(module, "_MOST", 1)
     assert "PCAPPER_MAX_KNX_GROUPS" in _read(tmp_path, *said, name="many.pcap").errors[0]
+
+
+def test_a_scan_that_opens_connections_too(tmp_path) -> None:
+    """What it asks for tells: it goes through none of the connections that it opened."""
+    look = [("c", knx(0x0203, bytes(8))), ("d", knx(0x0204, b"\x36\1\2\0\x11\x01\0\0" + bytes(16) + b"Router".ljust(30, b"\0")))]
+    connect = [("c", knx(0x0205, bytes(20))), ("d", knx(0x0206, b"\1\0" + bytes(12))), ("c", knx(0x0209, b"\1\0" + bytes(8))), ("d", knx(0x020A, b"\1\0"))]
+    analysis = _read(tmp_path, *look, *connect)
+    assert told(analysis) == [("MEDIUM", "KNX devices identified", CLIENT, DEVICE)]
+    assert "it used none of the connections that it opened" in analysis.anomalies[0].description
+
+
+def test_an_interface_that_ends_the_connection_itself(tmp_path) -> None:
+    said = [("c", knx(0x0205, bytes(20))), ("d", knx(0x0206, b"\1\0" + bytes(12))), *_ask(READ, "1/1/1"), ("d", knx(0x0209, b"\1\0" + bytes(8))),
+            ("c", knx(0x020A, b"\1\0"))]
+    analysis = _read(tmp_path, *said)
+    assert dict(analysis.client_ips) == {CLIENT: len(said)} and dict(analysis.server_ips) == {DEVICE: len(said)}
+    assert set(asked(analysis)) == {"CONNECT_REQUEST", "GroupValueRead"} and not analysis.anomalies
+
+
+def test_an_interface_without_a_connection_for_anybody_else(tmp_path) -> None:
+    refused = [("c", knx(0x0205, bytes(20))), ("d", knx(0x0206, b"\0\x24"))]
+    analysis = _read(tmp_path, *refused * 100, every=0.01)
+    assert told(analysis) == [("HIGH", "KNX interface flooded with connections", CLIENT, DEVICE)] and analysis.anomalies[0].attack == "T0814"
+    assert analysis.anomalies[0].description == "100 asked for in vain, 51 a second: it has none left for anybody else"
+    assert not _read(tmp_path, *refused * 100, every=5.0, name="patient.pcap").anomalies
+
+
+def test_a_device_searched_for_its_properties(tmp_path) -> None:
+    def said(number: int, answer: bytes) -> list[tuple[str, bytes]]:
+        place = bytes((0, 0, 1, number))
+        return [("c", knx_tunnel(b"\xfc" + place + b"\x10\1", number, service=0x0310)), ("d", knx_tunnel(b"\xfb" + place + answer, number, service=0x0310))]
+
+    searched = [part for number in range(100) for part in said(number, b"\0\0\7" if number % 10 else b"\x10\1\x2a")]
+    analysis = _read(tmp_path, *searched)
+    assert told(analysis) == [("MEDIUM", "KNX device searched for its properties", CLIENT, DEVICE)] and analysis.anomalies[0].attack == "T0888"
+    assert analysis.anomalies[0].description == "100 asked for, 90 refused: no such property"
+    assert not _read(tmp_path, *[part for number in range(100) for part in said(number, b"\x10\1\x2a")], name="read.pcap").anomalies

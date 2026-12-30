@@ -101,6 +101,30 @@ def read_name(message: bytes, at: int) -> Tuple[str, int]:
     return _name(message, at)
 
 
+_IODINE = 65399  # a private type that its tunnels ask for
+
+
+def may_be_dns(data: bytes, at: int = 0) -> bool:
+    """Whether bytes from ``at`` on open like a lookup or its answer: a look at
+    the header that costs next to nothing."""
+    return (data[at + 4 : at + 6] == b"\0\1" and len(data) >= at + 17 and not data[at + 2] & 0x78 and not data[at + 3] & 0x40
+            and not data[at + 6] | data[at + 8] | data[at + 10])
+
+
+def alone(data: bytes) -> Optional[Message]:
+    """The lookup or answer that a datagram holds whichever port it goes to:
+    one question of the internet's class and of a type that exists, and every
+    record in full. Bytes of another protocol don't read like that."""
+    message = read(data) if may_be_dns(data) else None
+    if message is None or not message.whole or len(message.questions) != 1:
+        return None
+    name, kind = message.questions[0]
+    end = 12 + len(message.first_name) + 2 if message.first_name else 13
+    if not name or kind not in _TYPES and kind != _IODINE or data[end + 2 : end + 4] not in (b"\0\1", b"\0\xff"):
+        return None
+    return message if message.answers or all(record.section == 3 for record in message.records) else None
+
+
 def read(message: bytes) -> Optional[Message]:
     """The message, with the records up to where it was cut; None if it is none."""
     if len(message) < 12:

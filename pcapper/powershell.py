@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
-from .command_lines import CommandLine, analyze_command_lines, command_findings
+from .command_lines import DOES, CommandLine, analyze_command_lines, command_findings
 from .files import FileArtifact, _Findings, _judge, analyze_files, is_partial_artifact
 from .pcap_cache import PcapMeta
 from .progress import run_with_busy_status
@@ -23,14 +23,6 @@ _SCRIPT = "PowerShell script"
 # is set or asked for something, a .NET class.
 _POWERSHELL_RE = re.compile(
     r"\b(?:powershell|pwsh)\b|\b(?:iex|iwr|irm|invoke-\w+|start-bitstransfer)\b|\$\w+\s*=[^=]|\$\w+\.\w+\(|\[[\w.]+\]::", re.IGNORECASE)
-# What a line of a script does, by the name of the rule that found it.
-_DOES = {
-    "Download command": "downloads", "Invoke-Expression command": "runs text as code", "Base64 decoding command": "decodes Base64",
-    "Encoded PowerShell command": "starts encoded PowerShell", "PowerShell command": "starts PowerShell",
-    "Windows shell command": "starts the Windows shell", "Scheduled task command": "makes a scheduled task", "Run key command": "sets a Run key",
-    "Backup deletion command": "deletes backups", "Recovery disabling command": "switches off recovery", "Credential dumping command": "dumps credentials", "Service creation command": "makes a service",
-    "Event log clearing command": "clears event logs", "Account change command": "changes accounts", "Rundll32 command": "starts a DLL",
-}
 
 
 @dataclass
@@ -76,7 +68,7 @@ def _script(item: FileArtifact) -> PowershellScript:
     return PowershellScript(
         item.filename, item.src_ip, item.dst_ip, item.protocol, item.hostname or "", item.size_bytes or 0, item.sha256 or "",
         not is_partial_artifact(item),
-        item.packet_index, item.ts, list(dict.fromkeys(_DOES.get(what, what.lower()) for what, _line in item.code)),
+        item.packet_index, item.ts, list(dict.fromkeys(DOES.get(what, what.lower()) for what, _line in item.code)),
         [line for _what, line in item.code])
 
 

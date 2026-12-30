@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Callable, Generator, Iterable
 
 from .ot_ports import on_server_port
 from .transport import sender_serves
+from .tunnels import innermost_frame, payload_of_type
 from .process_values import ProcessValue, ValueWrite
-from .utils import cut_short, is_private_ip as _is_private_ip, plural, read_ber_length, some, transport_of
+from .utils import cut_short, innermost, is_private_ip as _is_private_ip, plural, read_ber_length, some, transport_of
 from .utils import is_outside, is_public_ip as _is_public_ip, is_stand_in as _is_stand_in, is_unicast_host_ip
 from .utils import packet_length
 
@@ -21,7 +22,7 @@ try:
 except ImportError:  # pragma: no cover - scapy optional at runtime
     TCP = UDP = IP = Raw = Ether = Padding = None
 
-from .lite import UNSUPPORTED, LitePacket
+from .lite import UNSUPPORTED, LitePacket, bytes_of
 from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
 from .utils import extract_packet_endpoints, tcp_ack_of, time_of
 
@@ -86,7 +87,7 @@ def exposure_anomaly(protocol: str, flows: Iterable[tuple[str, str, int, float |
                               next(iter(clients)) if len(clients) == 1 else "", next(iter(servers)) if len(servers) == 1 else "", first,
                               attack="T0883", top_sources=clients.most_common(), top_destinations=servers.most_common())
     if crossing:
-        public_hosts = [address for address in [*clients, *servers] if _is_public_ip(address)]
+        public_hosts = [address for address in dict.fromkeys([*clients, *servers]) if _is_public_ip(address)]
         found.severity, found.title = "HIGH", f"{protocol} exposure to a public IP"
         found.description = f"{plural(len(public_hosts), 'public address')}: {some(public_hosts)}"
     return found
@@ -452,15 +453,11 @@ _MISSING = object()
 
 
 def _scapy_transport_record(pkt: object) -> list | None:
-    getlayer = pkt.getlayer  # type: ignore[attr-defined]
-    transport = getlayer(TCP) if TCP is not None else None
-    is_tcp = transport is not None
-    if transport is None:
-        transport = getlayer(UDP) if UDP is not None else None
+    transport = innermost(pkt).transport
     if transport is None:
         return None
     return [
-        is_tcp,
+        type(transport) is TCP,
         int(getattr(transport, "sport", 0) or 0),
         int(getattr(transport, "dport", 0) or 0),
         transport,
@@ -470,8 +467,8 @@ def _scapy_transport_record(pkt: object) -> list | None:
 
 
 def _transport_record(pkt: object, cache: dict | None = None) -> list | None:
-    """``[is_tcp, sport, dport, layer, payload, endpoints]`` of the first TCP
-    (else UDP) layer, kept on the packet so the ~40 port analyzers of a
+    """``[is_tcp, sport, dport, layer, payload, endpoints]`` of the TCP or UDP
+    layer that counts (:func:`.utils.innermost`), kept on the packet so the ~40 port analyzers of a
     --threats/--overview run classify each packet once. ``layer`` is the scapy
     transport layer, or None for a lite packet (its payload is exact, or None
     until :func:`_record_payload` asks scapy). ``cache`` is accepted for old
@@ -506,7 +503,7 @@ def _record_payload(pkt: object, record: list) -> bytes:
             if whole is not None:
                 payload = whole[0]
             else:
-                layer = pkt.materialize().getlayer(TCP if record[0] else UDP)  # type: ignore[attr-defined]
+                layer = innermost(pkt.materialize()).transport  # type: ignore[attr-defined]
         if payload is None:
             payload = _strip_padding(layer.payload) if layer is not None else b""
         record[4] = payload
@@ -526,7 +523,7 @@ def _record_endpoints(pkt: object, record: list) -> tuple[str, str]:
 
 
 def _tcp_seq_flags(pkt: object) -> tuple[int, int] | None:
-    """(sequence number, flags) of the first TCP layer, or None."""
+    """(sequence number, flags) of the TCP layer that counts, or None."""
     if type(pkt) is LitePacket:
         lite = pkt.lite_ports()
         if lite is not UNSUPPORTED:
@@ -534,8 +531,8 @@ def _tcp_seq_flags(pkt: object) -> tuple[int, int] | None:
                 return None
             return lite[3], lite[4]
         pkt = pkt.materialize()
-    tcp = pkt.getlayer(TCP) if TCP is not None else None  # type: ignore[attr-defined]
-    if tcp is None:
+    tcp = innermost(pkt).transport
+    if type(tcp) is not TCP:
         return None
     return int(getattr(tcp, "seq", 0)), int(getattr(tcp, "flags", 0))
 
@@ -644,9 +641,13 @@ def _match_ethertype(pkt: object, ethertype: int) -> _Matched | None:
         inner_type = int(getattr(payload_layer, "type", 0) or 0)
         payload_layer = getattr(payload_layer, "payload", None)
     if inner_type != ethertype:
-        return None
-    # What the frame holds, whatever scapy makes of it (the same as from a light record).
-    payload = getattr(payload_layer, "original", b"") or _strip_padding(payload_layer)
+        frame, _linktype = innermost_frame(pkt)
+        mirrored = payload_of_type(frame, ethertype) if frame != bytes_of(pkt) else None
+        if mirrored is None:
+            return None
+        src, dst, payload = mirrored
+    else:  # what the frame holds, whatever scapy makes of it (the same as from a light record)
+        payload = getattr(payload_layer, "original", b"") or _strip_padding(payload_layer)
     return _Matched(
         src=src, dst=dst, sport=0, dport=0, payload=payload,
         is_request=False, is_response=False, session_key=f"{src} -> {dst}",
@@ -758,7 +759,9 @@ def _industrial_steps(
             pkt_len = packet_length(pkt)
             analysis.total_bytes += pkt_len
             ts = time_of(pkt)
-            if start_time is None or last_time is None:
+            if ts is None:
+                pass  # a simple packet block has no time
+            elif start_time is None or last_time is None:
                 start_time = last_time = ts
             elif ts < start_time:
                 start_time = ts
@@ -822,7 +825,9 @@ def _industrial_steps(
             if flow is not None:
                 flow.packets += 1
                 flow.bytes += pkt_len
-                flow.first_seen, flow.last_seen = min(flow.first_seen, ts), max(flow.last_seen, ts)
+                if ts is not None:
+                    flow.first_seen = ts if flow.first_seen is None else min(flow.first_seen, ts)
+                    flow.last_seen = ts if flow.last_seen is None else max(flow.last_seen, ts)
 
             if reader is None:
                 commands = list(command_parser(match.payload)) if command_parser else []

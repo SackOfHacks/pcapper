@@ -27,6 +27,7 @@ from __future__ import annotations
 import struct
 from collections import Counter
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Callable
 
@@ -51,7 +52,7 @@ MAX_PACKETS = 50_000
 MAX_PORTS = 1024
 CANDIDATES_PER_TRANSPORT = 12
 
-_Probe = Callable[[bytes, int], bool]
+_Probe = Callable[[bytes, int], "bool | None"]
 
 
 def _u16be(data: bytes, pos: int) -> int:
@@ -368,9 +369,9 @@ def _c1222_frame(data: bytes, length: int) -> bool:
 def _dlms_frame(data: bytes, length: int) -> bool:
     if length > len(data):
         return False
-    from .dlms import parse_dlms
+    from .dlms import hdlc_size, parse_dlms, read_hdlc
 
-    return parse_dlms(data) is not None
+    return parse_dlms(data) is not None or read_hdlc(data[: hdlc_size(data) or 0]) is not None
 
 
 # --- TriStation (Triconex safety controllers) ----------------------------------
@@ -421,13 +422,130 @@ PROBES: tuple[ProtocolProbe, ...] = (
     ProtocolProbe("hart", "HART-IP", ("tcp", "udp"), frozenset({5094}), _hartip_frame, _hartip_frame),
     ProtocolProbe("rocplus", "ROC Plus", ("tcp", "udp"), frozenset({4000}), _roc_frame, _roc_frame),
     ProtocolProbe("c1222", "ANSI C12.22", ("tcp", "udp"), frozenset({1153}), _c1222_frame, _c1222_frame),
-    ProtocolProbe("dlms", "DLMS/COSEM wrapper", ("tcp", "udp"), frozenset({4059}), _dlms_frame, _dlms_frame),
+    ProtocolProbe("dlms", "DLMS/COSEM", ("tcp", "udp"), frozenset({4059}), _dlms_frame, _dlms_frame),
     ProtocolProbe("safety", "TriStation (Triconex)", ("udp",), frozenset({1500, 1502}), _tristation_frame, _tristation_hit),
     ProtocolProbe("niagara", "Niagara Fox", ("tcp",), niagara.NIAGARA_PORTS, _fox_frame, _fox_frame),
     # The GOOSE analyzer finds R-GOOSE on any UDP port by itself; the probe
     # exists so --overview knows to run it. UDP 102 is R-GOOSE's own port.
     ProtocolProbe("goose", "IEC 61850-90-5 R-GOOSE", ("udp",), frozenset(), _rgoose_frame, _rgoose_hit),
 )
+
+
+# --- What travels on the port of a protocol that others use, too ---------------
+
+
+def _cut_by(module: str) -> _Probe:
+    """Whether data opens with a message as the reader of that protocol cuts them."""
+
+    def frame(data: bytes, _length: int) -> bool:
+        return bool(import_module(f".{module}", __package__)._Reader.size(None, data))
+
+    return frame
+
+
+def _codesys_v2_frame(data: bytes, _length: int) -> bool:
+    from .codesys_wire import V2_MAGIC
+
+    return data[:2] == V2_MAGIC
+
+
+def _codesys_datagram(data: bytes, _length: int) -> bool:
+    from .codesys_wire import datagram
+
+    return datagram(data) is not None
+
+
+def _codesys_gateway(data: bytes, length: int) -> "bool | None":
+    """How the gateway frames its messages isn't public; they aren't text."""
+    return False if length >= 4 and all(9 <= byte < 0x7F for byte in data[:64]) else None
+
+
+def _pmu_frame(data: bytes, _length: int) -> bool:
+    from .synchrophasor import frame_size
+
+    return bool(frame_size(data))
+
+
+def _dtls_frame(data: bytes, length: int) -> bool:
+    return length >= 13 and 20 <= data[0] <= 26 and data[1] == 0xFE
+
+
+def _ads_datagram(data: bytes, _length: int) -> bool:
+    return data[:4] == b"\x71\x14\x66\x03" or data[:4] == b"\x03\x66\x14\x71"
+
+
+def _syslog_frame(data: bytes, _length: int) -> bool:
+    """A message with its level in front, or with its length before that (RFC 6587)."""
+    head = data[:12].lstrip(b"0123456789 ")
+    return head[:1] == b"<" and head[1:2].isdigit()
+
+
+def _quic_frame(data: bytes, _length: int) -> "bool | None":
+    """The first packets of a connection name its version. Of later ones only
+    a bit is certain, which other protocols may have set, too."""
+    from .quic_wire import google_version, is_version, version_name
+
+    if data[0] & 0x80:
+        version = int.from_bytes(data[1:5], "big")
+        return is_version(version) or not version or version_name(version)[:6] == "Google"  # 0: the server's list of those it knows
+    return bool(google_version(data)) or (None if data[0] & 0x40 else False)
+
+
+# Ports that other software uses as well. What doesn't fit on those of Modbus
+# or S7, or on DNP3's for connections, is rather a damaged message, and meant
+# for the controller.
+_SHARED = ("rocplus", "melsec", "xgt", "safety", "niagara", "fins", "c1222", "dlms", "codesys", "knx", "hart")
+_AT_HOME: dict[tuple[bool, int], tuple[_Probe, ...]] = {
+    **{(transport == "tcp", port): (probe.frame,) for probe in PROBES if probe.step in _SHARED for transport in probe.transports for port in probe.default_ports},
+    **dict.fromkeys(((True, 1200), (True, 2455)), (_codesys_v2_frame, _codesys_frame)),
+    **dict.fromkeys(((False, port) for port in range(1740, 1744)), (_codesys_datagram,)),
+    **dict.fromkeys(((tcp, port) for tcp in (True, False) for port in (4712, 4713)), (_pmu_frame,)),
+    **dict.fromkeys(((True, 1962), (True, 41100)), (_cut_by("pcworx"),)),
+    (True, 514): (_syslog_frame,), (True, 1217): (_codesys_gateway,), (False, 20000): (_dnp3_frame,), (True, 789): (_cut_by("crimson"),), (True, 20547): (_cut_by("prconos"),),
+    (True, 18245): (_cut_by("srtp"),), (False, 1628): (_cut_by("lontalk"),), (False, 1629): (_cut_by("lontalk"),), (False, 5683): (_cut_by("coap"),),
+    (False, 5684): (_dtls_frame,), (True, 48898): (_ads_frame,), (False, 48899): (_ads_datagram,), (False, 443): (_quic_frame,),
+}
+_OTHERWISE = {(True, 514): "rsh"}  # who else uses the port
+_MISFITS = 3  # messages of a connection that aren't its port's protocol, until that is no longer believed
+
+
+class Fit:
+    """Whether what goes over the port of a plant protocol is that protocol:
+    others use such ports, too."""
+
+    __slots__ = ("frames", "otherwise", "fits", "misses", "_before")
+
+    def __init__(self, frames: tuple[_Probe, ...], otherwise: str = "") -> None:
+        self.frames, self.otherwise, self.fits, self.misses = frames, otherwise, False, 0
+        self._before: dict[object, bytes] = {}  # by sender: a piece that may be the beginning of what comes next
+
+    def see(self, data: bytes, length: int, sender: object = None) -> None:
+        if self.fits or self.misses > 40:
+            return
+        before, unsure = self._before.get(sender, b""), False
+        for piece, size in ((data, length), (before + data, len(before) + length)) if before else ((data, length),):
+            for frame in self.frames:
+                try:
+                    verdict = frame(piece, size)
+                except (IndexError, struct.error):
+                    continue
+                if verdict:
+                    self.fits = True
+                    return
+                unsure |= verdict is None
+        self._before[sender] = bytes(data[:64]) if len(data) < 64 else b""
+        self.misses += not unsure
+
+    @property
+    def is_another(self) -> bool:
+        return not self.fits and self.misses >= _MISFITS
+
+
+def fit_of(tcp: bool, *ports: int) -> "Fit | None":
+    """To be shown the messages of a connection with one of these ports; None
+    where no check knows the protocol, or none has the port."""
+    place = next(((tcp, port) for port in ports if (tcp, port) in _AT_HOME), None)
+    return Fit(_AT_HOME[place], _OTHERWISE.get(place, "")) if place else None
 
 
 @dataclass(frozen=True)

@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from . import profinet_wire
-from .lite import LitePacket, frame_bytes
+from .lite import LitePacket
 from .pcap_cache import PassStats, PcapMeta, iter_packets
+from .tunnels import innermost_frame
 from .utils import memoize_analysis, plural, text_of, time_of
 
 LLDP, CDP, DCP = "LLDP", "CDP", "DCP"
@@ -22,6 +23,7 @@ LLDP, CDP, DCP = "LLDP", "CDP", "DCP"
 CDP_MAC = bytes.fromhex("01000ccccccc")
 CDP_SNAP = bytes.fromhex("aaaa0300000c2000")
 _TAGS = {b"\x81\x00", b"\x88\xa8"}
+_CDP_TYPE = b"\x20\x00"  # as Cisco's HDLC and SNAP number it
 _KINDS = {b"\x88\xcc": LLDP, b"\x88\x92": DCP}
 CDP_CAPABILITIES = (
     (0x01, "router"), (0x02, "bridge"), (0x04, "source-route bridge"), (0x08, "switch"),
@@ -257,9 +259,19 @@ def announcement(frame: bytes) -> Optional[Announcement]:
     return None
 
 
+def _over_a_line(data: bytes, linktype: int) -> Optional[Announcement]:
+    """CDP on a serial line: its message behind a type, no address in front."""
+    if linktype == 113 and data[14:16] == _CDP_TYPE:
+        return _cdp(data[16:])
+    at = 2 if data[:2] == b"\xff\x03" else 0
+    return _cdp(data[at + 2 :]) if linktype in (9, 50) and data[at : at + 2] == b"\x02\x07" else None
+
+
 def _may_announce(record: LitePacket) -> bool:
     data = record.original
-    return record.linktype == 1 and (data[12:14] in _KINDS or data[12:14] in _TAGS or data[:6] == CDP_MAC)
+    if record.linktype in (9, 50, 113) and (b"\x02\x07" in data[:4] or data[14:16] == _CDP_TYPE):
+        return True
+    return record.linktype == 1 and (data[12:14] in _KINDS or data[12:14] in _TAGS or data[:6] == CDP_MAC) or record.frame_inside() is not None
 
 
 def _flood(names: dict[str, tuple[float, str]]) -> Optional[dict[str, object]]:
@@ -292,13 +304,13 @@ def analyze_lldp_dcp(
     stats = PassStats()
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True, prefilter=_may_announce, stats=stats):
         summary.total_packets += 1
-        frame, linktype = frame_bytes(pkt)
-        said = announcement(frame) if linktype == 1 else None
+        frame, linktype = innermost_frame(pkt)
+        said = announcement(frame) if linktype == 1 else _over_a_line(frame, linktype)
         if said is None:
             continue
         ts = time_of(pkt)
         counts[said.protocol] += 1
-        key = (said.protocol, said.name, said.port, _mac(frame[6:12]))
+        key = (said.protocol, said.name, said.port, _mac(frame[6:12]) if linktype == 1 else "")
         row = rows.get(key)
         if row is None:
             if len(rows) >= _MOST:

@@ -415,3 +415,13 @@ def test_the_report_names_what_was_done(tmp_path) -> None:
     packets, meta = load_packets(path, show_status=False)
     assert packets and analyze_rpc(path, show_status=False, packets=list(rdpcap(str(path))), meta=meta) == summary
     assert "no DCE/RPC traffic" in render_rpc_summary(_analyze(tmp_path, ot_talk.tcp(80, [("c", b"GET / HTTP/1.1\r\n\r\n")]), name="web.pcap"))
+
+
+def test_account_numbers_from_zero_on(tmp_path) -> None:
+    """Impacket's lookupsid.py starts there; the report stopped at that."""
+    calls = t.Rpc(t.LSARPC)
+    for number in range(40):
+        calls.call(15, t.handle(1) + struct.pack("<III", 1, 2, 1) + t.sid(number), bytes(40) + t.OK)
+    summary = _analyze(tmp_path, calls.tcp())
+    assert _found(summary) == [("warning", "Accounts looked up by number over RPC", "T1087.002")] and not summary.errors
+    assert _details(summary) == "40 numbers one after another, 0 to 39"
