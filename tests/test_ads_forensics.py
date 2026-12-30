@@ -10,7 +10,7 @@ import pytest
 from pcapper.ads import analyze_ads, credentials, parse_udp
 from pcapper.ot_extra import BY_STEP
 from pcapper.reporting import render_ot_extra_summary
-from tests.ot_talk import CLIENT, DEVICE, asked, done, save, tcp, told, udp
+from ot_talk import CLIENT, DEVICE, asked, done, save, tcp, told, udp
 
 PC, PLC = bytes([10, 0, 0, 5, 1, 1]), bytes([5, 1, 2, 3, 1, 1])
 INFO, READ, WRITE, STATE, CONTROL, NOTIFY, NOTIFICATION, READWRITE = 1, 2, 3, 4, 5, 6, 8, 9
