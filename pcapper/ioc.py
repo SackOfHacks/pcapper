@@ -27,7 +27,16 @@ from .payloads import QUOTING, Line, Payloads, TextLines
 from .quic import analyze_quic
 from .tls_wire import analyze_tls_sessions
 from .utils import (
-    display_safe, env_int, extract_packet_endpoints, fan_out, is_valid_ip, memoize_analysis, plural, safe_float, safe_read_text, some,
+    display_safe,
+    env_int,
+    extract_packet_endpoints,
+    fan_out,
+    is_valid_ip,
+    memoize_analysis,
+    plural,
+    safe_read_text,
+    some,
+    time_of,
     transport_of,
 )
 from .webrequests import WebReader, _Request
@@ -301,7 +310,7 @@ class _Watch:
         else:
             message = icmp_message(pkt)
             speaks = message is None or (message.version, message.type) not in QUOTING
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         for ours, theirs, our_port, their_port, sent in ((src, dst, sport, dport, True), (dst, src, dport, sport, False)):
             for item in self.of_address(theirs):
                 if not item.port or item.port == their_port:

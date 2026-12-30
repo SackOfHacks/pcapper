@@ -20,7 +20,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
 from .tls_wire import analyze_tls_sessions
 from .transport import sender_serves
-from .utils import env_int, format_bytes_as_mb, is_public_ip, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import env_int, format_bytes_as_mb, is_public_ip, memoize_analysis, plural, some, time_of, transport_of
 
 TEAMVIEWER_PORT = 5938
 _COMMAND, _DATA = b"\x17\x24", b"\x11\x30"
@@ -260,7 +260,7 @@ def analyze_teamviewer(path: Path, show_status: bool = True, packets: list[objec
                         continue
             found = transport_of(pkt)
             if found is not None:
-                read.feed(found[0], found[1], found[2], found[3], found[4], found[7], safe_float(getattr(pkt, "time", None)))
+                read.feed(found[0], found[1], found[2], found[3], found[4], found[7], time_of(pkt))
         for tls in analyze_tls_sessions(path, show_status=False, packets=packets, meta=meta).sessions:
             if tls.name and _SERVERS.match(tls.name):
                 row = read.session(tls.client, tls.server, tls.server_port, "TLS", tls.name)

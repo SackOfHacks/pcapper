@@ -21,7 +21,7 @@ from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .quic import analyze_quic
 from .tls_wire import analyze_tls_sessions
 from .utils import format_bytes_as_mb as size_of
-from .utils import is_public_ip, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import is_public_ip, memoize_analysis, plural, some, time_of, transport_of
 from .vendor_hosts import PUBLIC_RESOLVERS
 
 _REQUEST = re.compile(rb"(?:GET|POST) (?P<path>/[^\s?]*)(?P<query>\?\S*)? HTTP/1\.[01]\r\n")
@@ -148,7 +148,7 @@ def analyze_encrypted_dns(
                 continue
         segment = transport_of(pkt)
         if segment is not None and segment[0] and is_dns_request(segment[7]):
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             found.add(segment[1], segment[2], segment[4], "HTTP", "", len(segment[7]), 0, True, frame_number(pkt, summary.total_packets), ts, ts)
 
     view = {"show_status": False, "packets": packets, "meta": meta}

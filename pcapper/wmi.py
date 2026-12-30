@@ -43,6 +43,7 @@ from .utils import (
     memoize_analysis,
     plural,
     some,
+    whole_number,
 )
 from .winrm import WinrmSummary, WmiRequest, analyze_winrm, shortened
 from .wmi_objects import ClassPart, WmiObject, objects_in, packed_objects
@@ -50,7 +51,8 @@ from .wmi_objects import ClassPart, WmiObject, objects_in, packed_objects
 _USES_WMI = re.compile(
     r"\bwmic(?:\.exe)?[ \t]|\b(?:Get|Invoke|Set|Remove|Register)-(?:Wmi|Cim)[A-Z][a-z]+|\bwinmgmts:|\[wmi(?:class|searcher)?\]", re.IGNORECASE)
 _PATH = re.compile(r"(?:[^:\"]*:)?([A-Za-z_]\w*)(?:[.=](.*))?", re.DOTALL)  # \\HOST\root\cimv2:Win32_Service.Name="Spooler"
-_KEY = re.compile(r'(?:(\w+)=)?"((?:[^"\\]|\\.)*)"|(\w+)=(\d+)')
+# The last form takes a text that never ends as a whole, instead of trying each quotation mark in it.
+_KEY = re.compile(r'(?:\b(\w{1,128})=)?"((?:[^"\\]|\\.)*)"|\b(\w{1,128})=(\d+)|"(?:[^"\\]|\\.)*')
 _ASKED_CLASS = re.compile(r"\bISA\s+[\"'](\w+)|\bfrom\s+(\w+)|\bOF\s*\{(?:[^}:\"']*:)?(\w+)", re.IGNORECASE)
 _ONE_NAMED = re.compile(r"\bwhere\b.*\b(?:name|sid)\s*=", re.IGNORECASE | re.DOTALL)
 _ASKING = re.compile(r"(?:Get|Enum|Check|Is|Find|Ping)[A-Z]|Interrogate")  # methods that change nothing
@@ -290,7 +292,7 @@ def _object_named(path: str) -> tuple[str, str]:
     found = _PATH.match(path)
     if found is None:
         return "", ""
-    keys = _KEY.findall(found[2] or "")
+    keys = [key for key in _KEY.findall(found[2] or "") if any(key)]
     named = next((value for key, value, _key, _number in keys if key.lower() == "name" and value), "")
     return found[1], named or ", ".join(value or number for _name, value, _key, number in keys)
 
@@ -313,8 +315,8 @@ def _listed(values: dict[str, Any], most: int = 12) -> str:
 
 def _registry(values: dict[str, Any]) -> str:
     """The key, its value and what is written there."""
-    hive = values.get("hDefKey")
-    text = f"{_HIVES.get(int(hive), 'a hive')}\\" if str(hive).isdigit() else "HKLM\\"
+    hive = whole_number(str(values.get("hDefKey")))
+    text = f"{_HIVES.get(hive, 'a hive')}\\" if hive is not None else "HKLM\\"
     text += str(values.get("sSubKeyName") or "")
     if values.get("sValueName") is not None:
         text += f": {values['sValueName'] or '(default)'}"
@@ -362,7 +364,7 @@ def _set_call(act: WmiAct, name: str, method: str, which: str, values: dict[str,
 
 def _set_result(act: WmiAct, values: dict[str, Any]) -> None:
     """What a method gave back."""
-    code, number = (int(value) if str(value).isdigit() else None for value in (values.get("ReturnValue"), values.get("ProcessId")))
+    code, number = (whole_number(str(values.get(name))) for name in ("ReturnValue", "ProcessId"))
     if code == 0:
         act.outcome = f"started as process {number}" if act.starts else "done"
     elif code is not None:
@@ -445,7 +447,7 @@ class _Reader:
         row.sealed_count += call.sealed
         row.refused_count += outcome.startswith("refused")
         row.answered_count += call.answered_ts is not None and not outcome.startswith("refused")
-        if (space := self._space(call)) and space not in row.namespaces:
+        if (space := self._space(call)) and space not in row.namespaces and len(row.namespaces) < 100:
             row.namespaces.append(space)
         for ts in (call.ts, call.answered_ts):
             if ts is not None:

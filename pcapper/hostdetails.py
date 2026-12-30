@@ -1392,14 +1392,12 @@ def analyze_hostdetails(
             if isinstance(value, int) and value == port:
                 return True
             if isinstance(value, str):
-                text = value.strip()
-                if text.isdigit() and int(text) == port:
+                if value.strip() == str(port):
                     return True
         ports_blob = str(row.get("ports", "") or "")
         if ports_blob:
             for token in ports_blob.split(","):
-                token = token.strip()
-                if token.isdigit() and int(token) == port:
+                if token.strip() == str(port):
                     return True
         return False
 

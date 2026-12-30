@@ -87,7 +87,7 @@ def test_packet_cache_reloads_capture_modified_at_same_path(
             modified_ns=stat_result.st_mtime_ns,
         )
 
-    monkeypatch.setattr(pcap_cache, "load_packets", fake_load)
+    monkeypatch.setattr(pcap_cache, "load_records", fake_load)
 
     first_packets, _ = pcap_cache.get_cached_packets(capture, show_status=False)
     initial_stat = capture.stat()

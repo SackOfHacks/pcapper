@@ -31,8 +31,10 @@ from .lite import LitePacket, refresh_bindings
 from .utils import PCAP_MODIFIED_MAGIC_BYTES
 
 try:
+    from scapy.error import Scapy_Exception
     from scapy.utils import PcapReader_metaclass, RawPcapNgReader
 except Exception:  # pragma: no cover - scapy missing
+    Scapy_Exception = ValueError  # type: ignore[assignment, misc]
     PcapReader_metaclass = None  # type: ignore[assignment]
     RawPcapNgReader = None  # type: ignore[assignment]
 
@@ -48,6 +50,7 @@ _PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 # the next one starts.
 _LARGEST_RECORDS = {231: 1 << 27, 249: 1 << 27, 279: 1 << 25}
 _LARGEST_RECORD = 262_144
+_LARGEST_BLOCK = 1 << 26  # of a pcapng; a damaged one may claim 4 GB
 _WHOLE = 1 << 30  # scapy cuts a packet at 65,535 bytes unless told; one of Linux's loopback has 65,549
 _READ_ERRORS = (OSError, OverflowError, EOFError, zlib.error)
 _PACKET_BLOCKS = (2, 3, 6)  # PB (obsolete), SPB, EPB
@@ -195,6 +198,41 @@ class _ClassicReader:
             yield LitePacket(data, linktype, (kind, sec, frac), wirelen)
 
 
+class _Limited:
+    """The file, for scapy's readers of a pcapng: they ask for as many bytes as
+    a block claims to have, and a compressed file may well inflate to them."""
+
+    def __init__(self, file) -> None:  # type: ignore[no-untyped-def]
+        self._file = file
+
+    def read(self, size: int = -1) -> bytes:
+        if size > _LARGEST_BLOCK:
+            raise EOFError("a block has an impossible length")
+        return self._file.read(size)
+
+    def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
+        return getattr(self._file, name)
+
+
+class Sections:
+    """For scapy's readers of a pcapng: a capture may have several sections (two
+    files joined into one), and each numbers its interfaces and processes from
+    0 on. scapy counts on (2.8.0), which gave the packets of the second section
+    the link type and the clock of the first. A section that is cut short ends
+    the capture there, not the analysis."""
+
+    def __init__(self, filename, fdesc=None, magic=None) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(filename, _Limited(fdesc), magic)  # type: ignore[call-arg]
+
+    def _read_block_shb(self) -> None:
+        try:
+            super()._read_block_shb()  # type: ignore[misc]
+        except Scapy_Exception as exc:
+            raise EOFError(str(exc)) from exc
+        self.interfaces: list = []
+        self.process_information: list = []
+
+
 class _PcapNgReader:
     """scapy's RawPcapNgReader, block by block, so a window can stop exactly
     at its end offset and skip none of the state blocks inside it."""
@@ -202,7 +240,7 @@ class _PcapNgReader:
     def __init__(self, path: str, fdesc, magic: bytes) -> None:  # type: ignore[no-untyped-def]
         # Built the way PcapReader_metaclass.__call__ builds it (the class
         # itself only accepts a filename).
-        reader = object.__new__(RawPcapNgReader)  # type: ignore[arg-type]
+        reader = object.__new__(type("RawSections", (Sections, RawPcapNgReader), {}))
         reader.__init__(path, fdesc, magic)  # type: ignore[misc]
         self.reader = reader
         self.f = fdesc
@@ -230,8 +268,8 @@ class _PcapNgReader:
         reader = self.reader
         f = self.f
         read, tell, seek = f.read, f.tell, f.seek
+        known: Optional[list] = None  # the section's interfaces, and their names
         ifnames: list = []
-        iface_count = -1
         endian = reader.endian
         head_unpack = struct.Struct(endian + "II").unpack
         epb_unpack = struct.Struct(endian + "5I").unpack_from
@@ -253,7 +291,7 @@ class _PcapNgReader:
                         tail_unpack = struct.Struct(endian + "I").unpack
                     continue
                 btype, blen = head_unpack(head)
-                if blen < 12:
+                if not 12 <= blen <= _LARGEST_BLOCK:
                     return
                 body_len = blen - 12
                 body = read(body_len)
@@ -283,16 +321,11 @@ class _PcapNgReader:
                 interfaces = reader.interfaces
                 if not reader._check_interface_id(intid):
                     continue
-                if iface_count != len(interfaces):
-                    iface_count = len(interfaces)
-                    ifnames = [
-                        (opts.get("name") if isinstance(opts, dict) else None)
-                        for _lt, _snap, opts in interfaces
-                    ]
-                    ifnames = [
-                        name.decode("utf-8", "backslashreplace") if name is not None else None
-                        for name in ifnames
-                    ]
+                if interfaces is not known:
+                    known, ifnames = interfaces, []
+                if len(ifnames) != len(interfaces):
+                    names = [opts.get("name") if isinstance(opts, dict) else None for _lt, _snap, opts in interfaces[len(ifnames):]]
+                    ifnames += [name.decode("utf-8", "backslashreplace") if name is not None else None for name in names]
                 linktype, _snaplen, options = interfaces[intid]
             except (*_READ_ERRORS, struct.error):
                 return
@@ -690,7 +723,10 @@ def _gzip_head(path: str, want: int) -> tuple[bytes, int, bool]:
             if not chunk:
                 break
             fed += len(chunk)
-            out += inflate.decompress(chunk)
+            try:
+                out += inflate.decompress(chunk)
+            except zlib.error:  # damage: what came before it tells enough
+                break
         whole = not inflate.unused_data and not handle.read(1)
     return bytes(out), fed - len(inflate.unused_data), whole
 

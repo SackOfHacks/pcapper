@@ -29,9 +29,9 @@ from .utils import (
     is_public_ip,
     memoize_analysis,
     plural,
-    safe_float,
     some,
     tcp_ack_of,
+    time_of,
     transport_of,
 )
 
@@ -121,7 +121,9 @@ class _Head(InOrder):
         return []
 
     def flush(self) -> list:
-        return [(bytes(self.data), self.parts)]
+        done = [(bytes(self.data), self.parts)]
+        self.data, self.parts, self.cut = bytearray(), [], False
+        return done
 
 
 class _Talk:
@@ -389,7 +391,7 @@ def analyze_socks(
                     continue
             found = transport_of(pkt)
             if found is not None and found[0]:
-                read.feed(found, tcp_ack_of(pkt) or 0, frame_number(pkt, position), safe_float(getattr(pkt, "time", None)))
+                read.feed(found, tcp_ack_of(pkt) or 0, frame_number(pkt, position), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 - what was read so far is still reported
         summary.errors.append(f"The capture could not be read to its end: {type(exc).__name__}: {exc}")
     read.finish()

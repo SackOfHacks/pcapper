@@ -23,7 +23,7 @@ from .niagara import hello_host
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .quic import analyze_quic
 from .tls_wire import analyze_tls_sessions
-from .utils import env_int, is_private_ip, memoize_analysis, ntlm_names, plural, safe_float, transport_of
+from .utils import env_int, is_private_ip, memoize_analysis, ntlm_names, plural, time_of, transport_of
 
 MAX_HOSTNAMES = env_int("PCAPPER_MAX_HOSTNAMES", 200_000, minimum=1)
 _MOST_CERTIFICATE_NAMES = 100
@@ -741,7 +741,7 @@ def analyze_hostname(
             try:
                 found = transport_of(pkt)
                 raw = getattr(pkt, "original", None) or b""
-                ts, number = safe_float(getattr(pkt, "time", None)), frame_number(pkt, summary.total_packets)
+                ts, number = time_of(pkt), frame_number(pkt, summary.total_packets)
                 if found is not None:
                     reader.segment(found, raw, ts, number)
                 elif raw[12:14] in (b"\x88\xcc", b"\x88\x92", b"\x81\x00") or raw[:4] == b"\x01\x00\x0c\xcc":

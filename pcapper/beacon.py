@@ -27,16 +27,16 @@ from .services import port_name
 from .vendor_hosts import is_vendor_address, is_vendor_domain, registered_domain
 from .tls_wire import first_hello
 from .utils import (
-    limit_note,
     env_int,
     format_duration,
     is_outside,
     is_unicast_host_ip,
     is_valid_ip,
+    limit_note,
     memoize_analysis,
     plural,
-    safe_float,
     some,
+    time_of,
     transport_of,
 )
 
@@ -816,7 +816,7 @@ def analyze_beacons(
     total = 0
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
         total += 1
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
             traffic.take(pkt, ts, frame_number(pkt, total))
     errors = []
@@ -826,7 +826,9 @@ def analyze_beacons(
     if traffic.requests > MAX_REQUESTS:
         errors.append(f"Only the first {MAX_REQUESTS:,} of {traffic.requests:,} requests were looked at.")
     beacons = _of_connections(traffic)
-    tunnels = analyze_dns_traffic(path, show_status=False, packets=packets, meta=meta).tunnels if traffic.lookups else frozenset()
+    # Without looking whether there were any lookups: a read is planned on an
+    # empty capture, and what is asked only then takes a read of its own.
+    tunnels = analyze_dns_traffic(path, show_status=False, packets=packets, meta=meta).tunnels
     return _summary(path, total, _lower_pages(_raise_rounds(beacons + _of_lookups(traffic, beacons, tunnels))), errors)
 
 

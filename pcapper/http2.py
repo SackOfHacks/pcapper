@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -16,7 +16,7 @@ from .http2_wire import PREFACE, HeaderDecoder
 from .pcap_cache import PcapMeta
 from .payloads import Direction, Payloads
 from .tls import analyze_tls
-from .utils import env_int, fan_out, form_fields, is_public_ip, memoize_analysis, plural
+from .utils import env_int, fan_out, form_fields, is_public_ip, memoize_analysis, plural, whole_number
 from .web_attacks import attacks_in, scanner_of
 
 MAX_REQUESTS = env_int("PCAPPER_MAX_HTTP2_REQUESTS", 50_000, minimum=1)
@@ -27,8 +27,8 @@ _END_STREAM, _END_HEADERS, _PADDED, _WITH_PRIORITY = 0x1, 0x4, 0x8, 0x20
 _ERRORS = ("no error", "protocol error", "internal error", "flow control error", "settings timeout", "stream closed", "frame size error",
            "refused stream",
            "cancelled", "compression error", "connect error", "enhance your calm", "inadequate security", "HTTP/1.1 required")
-_SWITCHED_RE = re.compile(rb"HTTP/1\.1 101 [^\r\n]*\r\n(?:[^\r\n]+\r\n)*?upgrade:[ \t]*h2c[ \t]*\r\n(?:[^\r\n]+\r\n)*\r\n", re.IGNORECASE)
-_CHANGES_OVER = b"HTTP/1.1 101 "  # without it, there is no need to look for the rest
+_CHANGES_OVER = b"HTTP/1.1 101 "
+_TO_HTTP2_RE = re.compile(rb"\r\nupgrade:[ \t]{0,20}h2c[ \t]{0,20}\r\n", re.IGNORECASE)
 _ASKED_RE = re.compile(rb"([A-Z]{3,10}) (\S+) HTTP/1\.1\r\n((?:[^\r\n]+\r\n)*)\r\n")
 _KEPT_BODY = 65536
 # Streams that a client opens and takes back at once: a few are a browser's, a
@@ -131,14 +131,15 @@ class _Frames(Direction):
         since = max(0, self._seen - len(PREFACE))
         at = self._buffer.find(PREFACE, since)
         if at >= 0:
-            asked = None
-            for asked in _ASKED_RE.finditer(self._buffer, 0, at):  # the last request asked for the upgrade
-                pass
+            # The last request before it asked for the upgrade.
+            ends = self._buffer.rfind(b"\r\n\r\n", 0, at)
+            begins = self._buffer.rfind(b"\r\n\r\n", 0, max(0, ends)) + 4 if ends > 0 else 0
+            asked = _ASKED_RE.search(self._buffer, begins if begins > 3 else 0, at)
             out.append((self.key, "preface", (asked[1].decode(), asked[2].decode("latin-1"), asked[3].decode("latin-1")) if asked else None, origin))
             del self._buffer[: at + len(PREFACE)]
         else:
             self._changes = self._changes or self._buffer.find(_CHANGES_OVER, since) >= 0
-            switched = _SWITCHED_RE.search(self._buffer) if self._changes else None
+            switched = self._changed_over() if self._changes else 0
             settings = len(self._buffer) >= 9 and self._buffer[3:9] == b"\x04\0\0\0\0\0" and int.from_bytes(self._buffer[:3],
                 "big") % 6 == 0 and not self._tried
             if not switched and not settings:
@@ -148,10 +149,22 @@ class _Frames(Direction):
                     self._forget()
                 return False
             if switched:
-                del self._buffer[: switched.end()]
+                del self._buffer[:switched]
         self._speaks = True
         self._place = origin
         return True
+
+    def _changed_over(self) -> int:
+        """Where the server's answer that it changes over ends; 0 without one."""
+        at = self._buffer.find(_CHANGES_OVER)
+        while at >= 0:
+            end = self._buffer.find(b"\r\n\r\n", at)
+            if end < 0:
+                return 0
+            if _TO_HTTP2_RE.search(self._buffer, at, end + 2):
+                return end + 4
+            at = self._buffer.find(_CHANGES_OVER, end)
+        return 0
 
     def _forget(self) -> None:
         self._buffer.clear()
@@ -290,8 +303,8 @@ class _Reader:
             request.host, request.user_agent = said.get(":authority") or said.get("host", ""), said.get("user-agent", "")[:200]
             self.fields[key] = fields
             request.headers = {name: value for name, value in fields if not name.startswith(":")}
-        if said.get(":status", "").isdigit():
-            request.status = int(said[":status"])
+        if (status := whole_number(said.get(":status", ""), 3)) is not None:
+            request.status = status
             request.content_type = said.get("content-type", "")[:100]
         request.grpc_status = said.get("grpc-status", request.grpc_status)[:10]
 
@@ -333,9 +346,9 @@ class _Reader:
         return sorted(out, key=lambda row: (row["severity"] != "high", row["ts"] or 0.0))
 
 
-@fan_out
 @memoize_analysis
-def analyze_http2(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> Http2Summary:
+def read_http2(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> Http2Summary:
+    """What is said in clear text: all but ``tls_clients``."""
     errors: list[str] = []
     read = _Reader()
     payloads = Payloads(path, _Frames, packets=packets, meta=meta, show_status=show_status)
@@ -351,15 +364,22 @@ def analyze_http2(path: Path, show_status: bool = True, packets: list[object] | 
     if read.full:
         errors.append(f"More than {MAX_CONNECTIONS:,} connections or {MAX_REQUESTS:,} requests: only the first are listed "
                       "(PCAPPER_MAX_HTTP2_CONNECTIONS, PCAPPER_MAX_HTTP2_REQUESTS).")
-    inside: Counter[str] = Counter()
-    for row in analyze_tls(path, show_status=False, packets=packets, meta=meta).conversations:
-        if row.alpn["h2"]:
-            inside[row.client_ip] += row.alpn["h2"]
     connections = list(read.connections.values())
     return Http2Summary(
         path=path, total_packets=payloads.packets, connections=connections,
         requests=sorted(read.requests.values(), key=lambda row: (row.packet, row.stream)),
-        tls_clients=inside, detections=read.findings(), errors=errors + payloads.errors,
+        detections=read.findings(), errors=errors + payloads.errors,
         first_seen=min((row.first_seen for row in connections if row.first_seen is not None), default=None),
         last_seen=max((row.last_seen for row in connections if row.last_seen is not None), default=None),
     )
+
+
+@fan_out
+@memoize_analysis
+def analyze_http2(path: Path, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> Http2Summary:
+    summary = read_http2(path, show_status=show_status, packets=packets, meta=meta)
+    inside: Counter[str] = Counter()
+    for row in analyze_tls(path, show_status=False, packets=packets, meta=meta).conversations:
+        if row.alpn["h2"]:
+            inside[row.client_ip] += row.alpn["h2"]
+    return replace(summary, tls_clients=inside)

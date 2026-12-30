@@ -117,7 +117,7 @@ def render_email_summary(summary: EmailSummary, verbose: bool = False) -> str:
     ), detail=True)
     host = st.focus_host(findings)
     rep.chain(
-        (f'--files -extract "{next(iter(files))[0]}"', "writes the attachment to disk") if files else None,
+        (st.extracting(next(iter(files))[0]), "writes the attachment to disk") if files else None,
         ("--creds", "the passwords of the logons") if summary.logons else None,
         (f"--timeline -ip {host}", "what else this host did") if host else None,
         ("--tls", "the mail servers behind TLS") if tls else None,

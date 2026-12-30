@@ -15,7 +15,7 @@ from .goose import ethernet_payload
 from .industrial_helpers import IndustrialAnomaly, _ethertype_prefilter
 from .mms_wire import integer, read_tlv, tlvs
 from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
-from .utils import memoize_analysis, plural, safe_float, text_of
+from .utils import memoize_analysis, plural, text_of, time_of
 
 SV_ETHERTYPE = 0x88BA
 _SYNC = {0: "none", 1: "local clock", 2: "global clock"}
@@ -159,7 +159,7 @@ def analyze_sv(path: Path, show_status: bool = True, packets: Optional[list[obje
         if found is None:
             continue
         src, dst, payload = found
-        packet, ts = frame_number(pkt, stats.position(counted)), safe_float(getattr(pkt, "time", None))
+        packet, ts = frame_number(pkt, stats.position(counted)), time_of(pkt)
         out.sv_packets += 1
         if ts is not None:
             out.first_seen = ts if out.first_seen is None else min(out.first_seen, ts)

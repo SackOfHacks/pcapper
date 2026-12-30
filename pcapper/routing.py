@@ -16,7 +16,7 @@ from .lite import UNSUPPORTED, LitePacket, frame_bytes
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .routing_wire import Said, Share
 from .tcp_order import SEQ, Directions, Messages, Piece
-from .utils import env_int, format_duration, memoize_analysis, plural, safe_float, some, tcp_ack_of, transport_of
+from .utils import env_int, format_duration, memoize_analysis, plural, some, tcp_ack_of, time_of, transport_of
 
 MAX_ROWS = env_int("PCAPPER_MAX_ROUTING_ROWS", 20_000, minimum=100)
 _BGP = 179
@@ -520,7 +520,7 @@ def analyze_routing(path: Path, show_status: bool = True, packets: list[object] 
             if not _may_route(pkt):
                 continue
             data, linktype = frame_bytes(pkt)
-            number, ts = frame_number(pkt, total), safe_float(getattr(pkt, "time", None))
+            number, ts = frame_number(pkt, total), time_of(pkt)
             mac, body = wire.isis_of(data, linktype)
             if body:
                 said = wire.isis(body)

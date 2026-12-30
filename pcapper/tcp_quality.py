@@ -10,6 +10,7 @@ the place of another with other content, from another distance, is forged."""
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -22,7 +23,7 @@ _SEQ = 1 << 32
 _FAR = 1 << 28  # no gap is that wide: the numbers begin anew
 _OVERTAKEN = 0.003  # seconds: Wireshark's limit where the round trip isn't known
 _MOST_OPEN = 100_000  # connections followed at a time; older ones are summed up
-_MOST_HOLES = 64
+_MOST_HOLES = 10_000
 _RECENT = 20_000  # segments kept to compare a repeated one with
 _VAIN = 3  # repeats without a sign of life from the other side
 _SOON = 3.0  # seconds between a forged segment and the true one
@@ -110,16 +111,20 @@ def _ahead(a: int, b: int) -> int:
 class _Side:
     """One end of a connection, by what it sent."""
 
-    __slots__ = ("isn", "next", "ack", "window", "same_acks", "holes", "full_since", "over", "ended", "distances", "vain",
+    __slots__ = ("isn", "next", "at", "ack", "window", "same_acks", "holes", "doubtful", "lost", "full_since", "over", "ended", "distances", "vain",
                  "segments", "bytes", "again", "needless", "unseen", "reordered", "full", "stalled", "first", "last")
 
     def __init__(self) -> None:
         self.isn: Optional[int] = None
         self.next: Optional[int] = None  # the sequence number it goes on with
+        self.at = 0  # the same place, counted on where the numbers begin anew
         self.ack: Optional[int] = None  # what it has of the other side
         self.window = -1
         self.same_acks = 0
-        self.holes: list[list] = []  # [start, end, since, whether the receiver has the bytes]
+        # What did not go by, in its order: [start, end, since, whether the receiver has the bytes], places as in ``at``.
+        self.holes: list[list] = []
+        self.doubtful: list[list] = []  # those (and filled ones) that no acknowledgement has covered
+        self.lost = [0, 0]  # holes and bytes that the receiver has, too many to keep each
         self.full_since: Optional[float] = None
         self.over: Optional[tuple[int, bytes]] = None  # TTL and MAC address of its reset
         self.ended = False  # it sent its FIN: nothing more comes
@@ -129,6 +134,19 @@ class _Side:
         self.stalled = 0.0
         self.first: Optional[float] = None
         self.last: Optional[float] = None
+
+    def place(self, seq: int) -> int:
+        return self.at + _ahead(seq, self.next or 0)
+
+    def go_on(self, end: int) -> None:
+        """Its data reaches up to ``end``, if it doesn't reach further yet."""
+        ahead = _ahead(end, self.next or 0)
+        if ahead > 0:
+            self.next, self.at = end, self.at + ahead
+
+    def begin(self, end: int) -> None:
+        """Its data goes on somewhere else."""
+        self.next, self.holes, self.doubtful = end, [], []
 
 
 class _Connection:
@@ -282,13 +300,16 @@ class TcpReader:
         if other.next is None:
             other.next = ack
         else:
-            ahead = _ahead(ack, other.next)
-            if 0 < ahead < _FAR:  # the receiver has more than went by here
-                self._hole(other, other.next, ack, ts, True)
-                other.next = ack
-            elif other.holes:
-                for hole in other.holes:
-                    hole[3] = hole[3] or _ahead(ack, hole[1]) >= 0
+            upto = other.place(ack)
+            if other.doubtful:
+                still = [hole for hole in other.doubtful if hole[1] > upto]
+                if len(still) < len(other.doubtful):
+                    for hole in other.doubtful:
+                        hole[3] = hole[3] or hole[1] <= upto
+                    other.doubtful = still
+            if 0 < upto - other.at < _FAR:  # the receiver has more than went by here
+                self._hole(other, upto, ts, True)
+                other.go_on(ack)
         same = ack == me.ack
         if same and not size and window == me.window and window and seq == me.next and not flags & (SYN | FIN):
             me.same_acks += 1
@@ -296,10 +317,15 @@ class TcpReader:
             me.same_acks = 0
         me.ack = ack
 
-    def _hole(self, side: _Side, start: int, end: int, ts: float, has: bool) -> None:
+    def _hole(self, side: _Side, end: int, ts: float, has: bool) -> None:
         if len(side.holes) >= _MOST_HOLES:
-            side.holes.pop(0)
-        side.holes.append([start, end, ts, has])
+            start, stop, _since, had = side.holes.pop(0)
+            side.lost[0] += had
+            side.lost[1] += had * (stop - start)
+        hole = [side.at, end, ts, has]
+        side.holes.append(hole)
+        if not has:
+            side.doubtful.append(hole)
 
     # ---- data ----
 
@@ -320,18 +346,18 @@ class TcpReader:
             me.last = ts if me.last is None or ts > me.last else me.last
         place = (conn.serial, side, seq)
         if me.next is None or abs(ahead) >= _FAR:
-            me.next, me.holes = end, []
+            me.begin(end)
         elif ahead >= 0 or (ahead == -1 and size > 1):
             if ahead > 0:
-                self._hole(me, me.next, seq, ts, other.ack is not None and _ahead(other.ack, seq) >= 0)
-            me.next = end if _ahead(end, me.next) > 0 else me.next
+                self._hole(me, me.at + ahead, ts, other.ack is not None and _ahead(other.ack, seq) >= 0)
+            me.go_on(end)
         else:
             old = self.recent.get(place) if size else None
             if old is not None and self._forged(conn, side, old, number, ts, data[start:start + size], ttl):
-                me.next = end if _ahead(end, me.next) > 0 else me.next
+                me.go_on(end)
                 return None
             again = self._repeat(conn, me, other, seq, end, ts, size)
-            me.next = end if _ahead(end, me.next) > 0 else me.next
+            me.go_on(end)
             return again
         if size:
             self.recent[place] = (data, start, size, number, ts, ttl)
@@ -344,19 +370,20 @@ class TcpReader:
         if not size:
             self.closed_again += 1
             return True
-        filled = [hole for hole in me.holes if _ahead(hole[1], seq) > 0 and _ahead(end, hole[0]) > 0]
+        start, stop = me.place(seq), me.place(end)
+        to = begin = bisect_left(me.holes, [stop])
+        while begin and me.holes[begin - 1][1] > start:
+            begin -= 1
+        filled = me.holes[begin:to]
         if not filled:
             me.again += 1
             me.vain += 1
             me.needless += other.ack is not None and _ahead(other.ack, end) >= 0
             self.tell("again", ts)
             return True
-        for hole in filled:
-            me.holes.remove(hole)
-            if _ahead(seq, hole[0]) > 0:
-                me.holes.append([hole[0], seq, hole[2], hole[3]])
-            if _ahead(hole[1], end) > 0:
-                me.holes.append([end, hole[1], hole[2], hole[3]])
+        left = [[*part, *hole[2:]] for hole in filled for part in ((hole[0], start), (stop, hole[1])) if part[0] < part[1]]
+        me.holes[begin:to] = left
+        me.doubtful += [hole for hole in left if not hole[3]]
         waited, soon = ts - filled[0][2], conn.trip or _OVERTAKEN
         if filled[0][3]:
             if waited < soon:
@@ -427,7 +454,7 @@ class TcpReader:
             self.made_up += 1  # its numbers don't count bytes: made by a script, or altered
             return
         for number, side in enumerate(conn.sides):
-            missing = [hole for hole in side.holes if hole[3]]
+            missing = [hole[1] - hole[0] for hole in side.holes if hole[3]]
             deserted = side.vain >= _VAIN
             if deserted:  # nobody there to take them: that is no loss on the way
                 side.again -= side.vain
@@ -435,7 +462,7 @@ class TcpReader:
             back = conn.sides[1 - number]
             if back.full_since is not None and not side.ended and not any(one.over for one in conn.sides):
                 side.stalled += max(0.0, conn.last - back.full_since)
-            if not (side.segments or missing or side.full):
+            if not (side.segments or missing or side.lost[0] or side.full):
                 continue
             ends = (conn.server, conn.client) if number else (conn.client, conn.server)
             key = (*ends, conn.port, bool(number))
@@ -448,8 +475,8 @@ class TcpReader:
             way.needless_count += side.needless
             way.unseen_count += side.unseen
             way.reordered_count += side.reordered
-            way.missing_count += len(missing)
-            way.missing_bytes += sum(_ahead(hole[1], hole[0]) for hole in missing)
+            way.missing_count += len(missing) + side.lost[0]
+            way.missing_bytes += sum(missing) + side.lost[1]
             way.deserted_count += deserted
             way.full_count += side.full
             way.stalled += side.stalled

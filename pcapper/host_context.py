@@ -287,15 +287,13 @@ def tls_client_fingerprints(tls_summary: object, target_ip: str) -> list[dict[st
         if str(getattr(conv, "client_ip", "")) != target_ip:
             continue
         sni = str(getattr(conv, "sni", "") or "") or "(no SNI)"
-        row = rows.setdefault(sni, {"sni": sni, "count": 0, "servers": [], "ja3": [], "ja4": []})
+        row = rows.setdefault(sni, {"sni": sni, "count": 0, "servers": {}, "ja3": {}, "ja4": {}})
         row["count"] = int(row["count"]) + int(getattr(conv, "session_count", 0) or 0)
-        server = f"{conv.server_ip}:{conv.server_port}"
-        if server not in row["servers"]:
-            row["servers"].append(server)
+        row["servers"][f"{conv.server_ip}:{conv.server_port}"] = None  # type: ignore[index]
         for key in ("ja3", "ja4"):
-            for value in getattr(conv, key, ()) or ():
-                if value and value not in row[key]:
-                    row[key].append(str(value))
+            row[key].update((str(value), None) for value in getattr(conv, key, ()) or () if value)  # type: ignore[attr-defined]
+    for row in rows.values():
+        row.update((key, list(row[key])) for key in ("servers", "ja3", "ja4"))  # type: ignore[call-overload]
     return sorted(rows.values(), key=lambda r: -int(r["count"]))
 
 

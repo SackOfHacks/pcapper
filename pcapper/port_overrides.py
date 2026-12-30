@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .capture_parts import real_path
+
 # User-facing protocol tokens (pcapper flag names, tshark dissector names and
 # common spellings) -> the analyzer steps that should look at the port. TPKT
 # carries both S7 and IEC 61850 MMS/ICCP; each analyzer validates its own
@@ -147,10 +149,8 @@ _GENERATION = 0
 
 
 def scope_key(path: object) -> str:
-    from pathlib import Path
-
     try:
-        return str(Path(str(path)).expanduser().resolve())
+        return str(real_path(str(path)))
     except OSError:
         return str(path)
 

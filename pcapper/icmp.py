@@ -30,8 +30,8 @@ from .utils import (
     packet_length,
     plural,
     ranked_slice,
-    safe_float,
     shannon_entropy,
+    time_of,
 )
 
 try:
@@ -484,7 +484,7 @@ class _Reader:
         _window(row, ts)
         if m.type == (11 if m.version == 4 else 3) and m.code == 0:
             trace = self._row(self.hops, (quote.src, quote.dst), "routes", src=quote.src, dst=quote.dst, routers=[])
-            if m.src not in trace["routers"]:  # type: ignore[operator]
+            if m.src not in trace["routers"] and len(trace["routers"]) < 255:  # type: ignore[operator, arg-type]
                 trace["routers"].append(m.src)  # type: ignore[attr-defined]
             _window(trace, ts)
 
@@ -691,7 +691,7 @@ def analyze_icmp(
         m = icmp_message(pkt)
         if m is None:
             continue
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         size = packet_length(pkt)
         family = f"icmpv{m.version}"
         packets_seen[m.version] += 1

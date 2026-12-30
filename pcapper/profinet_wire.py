@@ -384,12 +384,12 @@ def identification(data: bytes) -> str:
     return ""
 
 
-def interface_facts(data: bytes) -> tuple[str, str]:
+def interface_facts(data: bytes, depth: int = 0) -> tuple[str, str]:
     """The station's name and MAC address, from a PDInterfaceDataReal block
     (which stands in a MultipleBlockHeader)."""
     for kind, body in blocks(data):
-        if kind == 0x0400 and len(body) > 10:  # behind API, slot and subslot
-            found = interface_facts(body[10:])
+        if kind == 0x0400 and len(body) > 10 and depth < 4:  # behind API, slot and subslot
+            found = interface_facts(body[10:], depth + 1)
             if any(found):
                 return found
         elif kind == 0x0240 and body:

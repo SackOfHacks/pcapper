@@ -14,17 +14,17 @@ from .pcap_cache import iter_packets
 from .scan import scans_over
 from .transport import Exchange, exchanges, searchers, size_buckets, size_stats
 from .utils import (
-    limit_note,
     env_int,
     extract_packet_endpoints,
     format_duration,
     ip_object,
     is_private_ip,
     is_public_ip,
+    limit_note,
     memoize_analysis,
     packet_length,
     plural,
-    safe_float,
+    time_of,
 )
 
 try:
@@ -305,7 +305,7 @@ def analyze_tcp(
             if tcp_layer is None:
                 continue
         try:
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             src_ip, dst_ip = extract_packet_endpoints(pkt)
             src, dst = src_ip or "-", dst_ip or "-"
             tcp_packets += 1

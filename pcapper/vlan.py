@@ -17,7 +17,7 @@ from .lldp_dcp import parse_cdp
 from .pcap_cache import PcapMeta, iter_packets
 from .services import ethertype_name, ip_protocol_name, port_name
 from .transport import sender_serves
-from .utils import is_public_ip, is_unicast_host_ip, memoize_analysis, packet_length, plural, safe_float, some
+from .utils import is_public_ip, is_unicast_host_ip, memoize_analysis, packet_length, plural, some, time_of
 
 _TAGS = {b"\x81\x00", b"\x88\xa8", b"\x91\x00", b"\x92\x00"}  # 802.1Q, 802.1ad and what came before it
 _VN_TAG = b"\x89\x26"  # Cisco's own tag between switch and virtual machine, six bytes long
@@ -113,7 +113,7 @@ class _Reader:
             at += 6
         if raw[at : at + 2] not in _TAGS:
             if raw[at + 2 : at + 8] == _CISCO:
-                self._cisco(raw, at + 8, safe_float(getattr(pkt, "time", None)))
+                self._cisco(raw, at + 8, time_of(pkt))
             return
         ids: list[int] = []
         while raw[at : at + 2] in _TAGS and len(raw) >= at + 6:
@@ -124,7 +124,7 @@ class _Reader:
         if not any(ids):
             self.priority += bool(ids)
             return
-        ts, size = safe_float(getattr(pkt, "time", None)), packet_length(pkt)
+        ts, size = time_of(pkt), packet_length(pkt)
         outer, inner = ids[0], ids[1] if len(ids) > 1 else 0
         row = self.vlans.get((outer, inner))
         if row is None:

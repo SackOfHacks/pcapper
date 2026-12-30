@@ -29,18 +29,18 @@ from .smb_wire import (
     utf16,
 )
 from .utils import (
-    limit_note,
     LATERAL_HOSTS,
-    plural,
     counter_inc,
     decode_payload,
     env_int,
     format_duration,
+    limit_note,
     memoize_analysis,
     ntlm_names,
-    safe_float,
+    plural,
     set_add_cap,
     some,
+    time_of,
     transport_of,
 )
 
@@ -985,9 +985,8 @@ def analyze_smb(
                 cli = _get_client(client)
                 if data[12:28].strip(b"\x00"):
                     cli.client_guid = _hex_guid(data[12:28])
-                for i in range(36, 36 + u16(data, 2) * 2, 2):
-                    if i + 2 <= len(data):
-                        set_add_cap(cli.dialects, _dialect_name(u16(data, i)), max_size=MAX_SMB_UNIQUE)
+                for i in range(36, min(36 + u16(data, 2) * 2, len(data) - 1), 2):
+                    set_add_cap(cli.dialects, _dialect_name(u16(data, i)), max_size=MAX_SMB_UNIQUE)
             elif is_response and len(data) >= 64:
                 # MS-SMB2 2.2.4: StructureSize(2) SecurityMode(2)
                 # DialectRevision(2) NegotiateContextCount(2) ServerGuid(16)
@@ -1338,7 +1337,7 @@ def analyze_smb(
             if not payload and not lost:
                 continue
             smb_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             where = _Where(frame_number(pkt, total_packets), ts)
             _handle(reader.feed(
                 flow, (seq + int(opening)) % (1 << 32), payload, lost,

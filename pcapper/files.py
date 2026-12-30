@@ -18,12 +18,18 @@ import zlib
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlsplit
 
 try:
     import pefile
+
+    # It collects the garbage of the whole process with every file that it
+    # closes: 50 ms for each program in a capture, and more the more is in memory.
+    pefile.gc = SimpleNamespace(collect=lambda: 0)
 except Exception:  # pragma: no cover
     pefile = None
 try:
@@ -51,15 +57,17 @@ from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, u32
 from .tcp_order import FlowTable
 from .tftp_transfers import TftpReader
 from .utils import (
+    UNSEEN,
     env_int,
     fan_out,
     is_public_ip,
     memoize_analysis,
     plural,
     restrict_dir_permissions,
-    safe_float,
     safe_write_bytes,
+    time_of,
     transport_of,
+    whole_number,
 )
 
 # A direction of a TCP connection as tcp_order.FlowTable names it: source,
@@ -71,6 +79,7 @@ try:
 except ValueError:
     MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024
 FILES_TOTAL_STREAM_BYTES = env_int("PCAPPER_FILES_TOTAL_STREAM_BYTES", 512 * 1024 * 1024, minimum=1)
+FILES_TOTAL_INFLATED_BYTES = env_int("PCAPPER_FILES_TOTAL_INFLATED_BYTES", 1024 * 1024 * 1024, minimum=1)
 MAX_FILENAME_LENGTH = 200
 
 
@@ -171,7 +180,7 @@ def is_partial_artifact(artifact: object) -> bool:
 # "jpg.exe", and what Windows reserves. ":" is the one that matters there:
 # "a.exe:b" writes the payload to a stream hidden behind an empty a.exe.
 _UNSAFE_NAME_RE = re.compile(
-    "[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff<>:\"|?*]"
+    f"[\x00-\x1f\x7f-\x9f{UNSEEN}\ud800-\udfff<>:\"|?*]"
 )
 _MAX_SUFFIX_LENGTH = 20
 
@@ -405,6 +414,10 @@ class _Wire:
         self._encrypted: Dict[tuple, int] = {}
         self._numbers, self._times = array("Q"), array("d")  # of the packets with a payload
 
+    @cached_property
+    def room(self) -> _Room:
+        return _Room(self._held)
+
     def time_of(self, packet: int) -> Optional[float]:
         at = bisect.bisect_right(self._numbers, packet) - 1
         return self._times[at] if at >= 0 else None
@@ -550,6 +563,25 @@ def _decoded_body(data: bytes, encoding: str, most: int = MAX_DECOMPRESSED_BYTES
     return b"".join(out), inflater.eof
 
 
+class _Room:
+    """What the bodies of a capture may inflate to, all of them together: a
+    capture of 2 MB, made of small gzip bombs, took 2 GB of memory."""
+
+    def __init__(self, held: int = 0) -> None:
+        self.left = min(FILES_TOTAL_INFLATED_BYTES, max(1 << 27, 30 * held))
+        self.cut = 0
+
+    def decoded(self, body: bytes, encoding: str) -> Tuple[bytes, bool]:
+        """:func:`_decoded_body`, but only how the body begins when there is no
+        room left."""
+        room = min(MAX_DECOMPRESSED_BYTES, max(self.left, 1 << 16))
+        content, whole = _decoded_body(body, encoding, room)
+        if content is not body:
+            self.left -= len(content)
+            self.cut += len(content) >= room < MAX_DECOMPRESSED_BYTES
+        return content, whole
+
+
 # RFC 9112 section 7.1: a chunk size is hex digits only. int() also takes a
 # sign, and a size of -6 moved the cursor back onto its own line: one response
 # of "-6\r\n" kept --files, and every report built on it, running for ever.
@@ -589,22 +621,27 @@ _LONGEST_HEADER = 1 << 17
 
 
 def _parse_http_stream(
-    stream: bytes, request_methods: Optional[List[str]] = None, laid_out: Optional[_LaidOutStream] = None
+    stream: bytes, request_methods: Optional[List[str]] = None, laid_out: Optional[_LaidOutStream] = None, room: Optional[_Room] = None,
 ) -> List[Dict[str, Any]]:
     """The HTTP/1.x messages in one direction of a TCP stream. ``request_methods``
     are the other direction's requests, in order: HTTP/1.1 answers them in
     order, and a response to HEAD carries no body (RFC 9110 9.3.2).
     ``laid_out`` says which bytes of the stream the capture does not have."""
-    laid_out = laid_out or _LaidOutStream(stream)
+    laid_out, room = laid_out or _LaidOutStream(stream), room or _Room()
     messages: List[Dict[str, Any]] = []
     at = 0
+    blank = -1  # where the next empty line is
     answered = 0  # final (not 1xx) responses so far
     # After one message the next begins; where the capture has a gap it is
     # searched for.
     while found := _HTTP_MESSAGE_RE.search(stream, at):
         start = found.start()
-        header_end = stream.find(b"\r\n\r\n", start, start + _LONGEST_HEADER)
+        if blank < start:
+            blank = stream.find(b"\r\n\r\n", start)
+        header_end = blank
         if header_end < 0:
+            break
+        if header_end > start + _LONGEST_HEADER - 4:
             at = found.end()
             continue
         start_line, *lines = stream[start:header_end].decode("latin-1").split("\r\n")
@@ -618,9 +655,8 @@ def _parse_http_stream(
 
         body_start = header_end + 4
         chunked = "chunked" in headers.get("transfer-encoding", "").lower()
-        declared: Optional[int] = None  # RFC 9112 6.3: Transfer-Encoding overrides Content-Length
-        if not chunked and headers.get("content-length", "").isdigit():
-            declared = int(headers["content-length"][:18])
+        # RFC 9112 6.3: Transfer-Encoding overrides Content-Length
+        declared = None if chunked else whole_number(headers.get("content-length", "")[:18])
         # What never has a body, whatever its headers say.
         tunnel = status == 101 or method == "CONNECT" and (is_request or status is not None and status < 300)
         if tunnel or status is not None and (status < 200 or status in (204, 304) or method == "HEAD"):
@@ -644,7 +680,7 @@ def _parse_http_stream(
             whole = whole and not laid_out.cut_short
         if chunked:
             captured -= laid_out.filled(body_start, end)
-        content, decoded = _decoded_body(body, headers.get("content-encoding", "").lower())
+        content, decoded = room.decoded(body, headers.get("content-encoding", "").lower())
         messages.append({
             "is_request": is_request,
             "method": method,
@@ -814,13 +850,15 @@ def _page_traffic(file_type: str, content: bytes, content_type: str) -> bool:
 
 
 def _http_files(wire: _Wire, flow: Flow) -> List[FileArtifact]:
-    """The files that a connection's HTTP requests and responses carried."""
-    if not _HTTP_REQUEST_RE.match(wire.head(flow)) and _HTTP_REQUEST_RE.search(wire.head(_back(flow))):
+    """The files that a connection's HTTP requests and responses carried; a
+    capture may lack one of its sides."""
+    head = wire.head(flow)
+    if head.startswith(b"HTTP/1.") or not _HTTP_REQUEST_RE.match(head) and _HTTP_REQUEST_RE.search(wire.head(_back(flow))):
         flow = _back(flow)
     asking, answering = wire.stream(flow), wire.stream(_back(flow))
-    sent = [m for m in _parse_http_stream(asking.data, laid_out=asking) if m["is_request"]]
+    sent = [m for m in _parse_http_stream(asking.data, laid_out=asking, room=wire.room) if m["is_request"]]
     requests = _http_requests(sent)
-    received = [m for m in _parse_http_stream(answering.data, [r["method"] for r in requests], answering) if not m["is_request"]]
+    received = [m for m in _parse_http_stream(answering.data, [r["method"] for r in requests], answering, wire.room) if not m["is_request"]]
     final = [m for m in received if m["status_code"] >= 200]
     files = []
     for number, (message, request) in enumerate(zip(sent, requests)):
@@ -917,7 +955,7 @@ def _parts(body: bytes, content_type: str) -> List[Tuple[Dict[str, str], bytes]]
     return parts
 
 
-_HTTP_RANGE_RE = re.compile(r"206 Partial Content \(bytes (\d+)-(\d+)/(\d+)\)$")
+_HTTP_RANGE_RE = re.compile(r"206 Partial Content \(bytes (\d{1,18})-(\d{1,18})/(\d{1,18})\)$")
 
 
 def _reassemble_http_ranges(artifacts: List[FileArtifact]) -> List[FileArtifact]:
@@ -985,7 +1023,7 @@ def _http2_files(wire: _Wire, flow: Flow, at: int = 0, answered_at: int = 0) -> 
                 "hostname": asked.get(":authority", "").rsplit(":", 1)[0] or None,
             }
             status = message.headers.get(":status", "")
-            content, decoded = _decoded_body(body, message.headers.get("content-encoding", "").lower())
+            content, decoded = wire.room.decoded(body, message.headers.get("content-encoding", "").lower())
             note = f"HTTP/2 {side}" if not status or status.startswith("2") else f"HTTP/2 {status} {side} (not the requested file)"
             if not message.whole or not message.ended or not decoded:
                 note += " (TRUNCATED)"
@@ -1441,6 +1479,9 @@ def _read_files(wire: _Wire, certificates: bool, keep: Callable[[FileArtifact], 
                         add([_certificate("X509", ends, laid_out.packet_at(0), suffix, content, len(seen), "X.509 certificate")])
     if wire.quic:
         out.encrypted["QUIC"] += len(wire.quic)
+    if wire.room.cut:
+        out.errors.append(f"HTTP bodies inflate to more than there is room for: {plural(wire.room.cut, 'body', 'bodies')} cut short "
+                          "(PCAPPER_FILES_TOTAL_INFLATED_BYTES).")
     return out
 
 
@@ -1816,7 +1857,7 @@ def _hash_row(item: FileArtifact) -> Dict[str, str]:
 
 
 def _compute_imphash(payload: bytes) -> Optional[str]:
-    if not payload or pefile is None:
+    if payload[:2] != b"MZ" or pefile is None:
         return None
     try:
         pe = pefile.PE(data=payload, fast_load=True)
@@ -1879,7 +1920,7 @@ def analyze_files(
         ):
             segment = transport_of(pkt)
             if segment is not None and (not filter_ip or filter_ip in segment[1:3]):
-                wire.add(segment, frame_number(pkt, position), safe_float(getattr(pkt, "time", None)))
+                wire.add(segment, frame_number(pkt, position), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 - what was read so far is still reported
         wire.errors.append(f"The capture could not be read to its end: {type(exc).__name__}: {exc}")
 
@@ -1912,7 +1953,7 @@ def analyze_files(
         ]
     if hash_name:
         rows = [_hash_row(item) for item in artifacts if named(item, hash_name)]
-        summary.hashes = [row for index, row in enumerate(rows) if row not in rows[:index]]
+        summary.hashes = list({tuple(row.values()): row for row in reversed(rows)}.values())[::-1]
     for option, name in (("-extract", extract_name), ("-view", view_name), ("-hash", hash_name)):
         if name and not any(named(item, name) for item in artifacts):
             errors.append(f"{_NO_MATCH} {option} {name}")

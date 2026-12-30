@@ -190,7 +190,7 @@ _READS = frozenset("find get list poll query read resolve sub subscribe unsub un
 _CHANGES = {"set": _WRITTEN, "put": _WRITTEN, "write": _WRITTEN, "add": _CREATED, "create": _CREATED, "invoke": _INVOKED,
             "delete": _DELETED, "remove": _DELETED}
 _VERB = re.compile(r"[a-z]+")
-_PATH = re.compile(r"[a-z]\w*:|/|\|")
+_PATH = re.compile(r"[a-z]\w{0,64}:|/|\|")
 
 
 def _verb(command: str) -> str:

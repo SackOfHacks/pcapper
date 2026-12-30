@@ -15,7 +15,7 @@ from typing import Iterable, NamedTuple, Optional
 from .ipmac import mac_manufacturer
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import frame_number, iter_packets
-from .utils import format_duration, memoize_analysis, plural, safe_float, shannon_entropy, transport_of
+from .utils import format_duration, memoize_analysis, plural, shannon_entropy, time_of, transport_of
 
 _V4_PORTS = frozenset((67, 68, 4011))  # 4011: a PXE boot server
 _V6_PORTS = frozenset((546, 547))
@@ -508,6 +508,7 @@ class _Reader:
         self.clients: dict[str, DhcpClient] = {}
         self.leases: dict[tuple[str, str, str], DhcpHostLease] = {}
         self.servers: dict[str, DhcpServer] = {}
+        self.served: set[tuple[str, str]] = set()  # (server, client) that are listed
         self.talks: dict[tuple[str, str, str, str], dict[str, object]] = {}
         # (client, transaction) -> (server, its MAC) -> what it answered
         self.answers: dict[tuple[str, int], dict[tuple[str, str], dict[str, str]]] = defaultdict(dict)
@@ -623,7 +624,8 @@ class _Reader:
             row.last_seen = m.ts if row.last_seen is None else max(row.last_seen, m.ts)
         if m.src_mac and m.src_mac not in row.macs and not m.relay and len(row.macs) < 20:
             row.macs.append(m.src_mac)
-        if m.client and m.client not in row.clients and len(row.clients) < 10_000:
+        if m.client and (m.server, m.client) not in self.served and len(row.clients) < 10_000:
+            self.served.add((m.server, m.client))
             row.clients.append(m.client)
         for key, value in m.settings.items():
             row.settings.setdefault(key, Counter())[value] += 1
@@ -882,7 +884,7 @@ def analyze_dhcp(
                     continue
                 _tcp, src, dst, sport, dport, _seq, _flags, data, lost = found
                 ports = {sport, dport}
-                about = (src, dst, _source_mac(pkt), safe_float(getattr(pkt, "time", None)), frame_number(pkt, number))
+                about = (src, dst, _source_mac(pkt), time_of(pkt), frame_number(pkt, number))
                 if ports & _V6_PORTS and ":" in src:
                     if data and data[0] in _DHCP6_MESSAGE_TYPES:
                         read.feed(_read_v6(data, *about), summary)

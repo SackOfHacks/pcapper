@@ -191,9 +191,9 @@ def test_disk_run_reads_the_capture_once(
 def test_single_step_with_nested_analyses_is_kept_in_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--domain alone starts DNS, TLS, HTTP and the file analysis too, and the
-    domain analysis reads scapy packets: the capture is loaded once and every
-    one reads it from memory, not from disk each."""
+    """--domain alone starts DNS, TLS, HTTP and the file analysis too: the
+    capture is loaded once and every one reads it from memory, not from disk
+    each."""
     path = _mixed(tmp_path)
     opened: list[int] = []
     real_init = LiteStream.__init__
@@ -203,17 +203,16 @@ def test_single_step_with_nested_analyses_is_kept_in_memory(
         real_init(self, *args, **kwargs)
 
     loads: list[int] = []
-    real_load = pcap_cache.load_packets
+    real_load = pcap_cache.load_records
 
     def _counting_load(*args, **kwargs):  # type: ignore[no-untyped-def]
         loads.append(1)
         return real_load(*args, **kwargs)
 
     monkeypatch.setattr(LiteStream, "__init__", _counting_init)
-    monkeypatch.setattr(pcap_cache, "load_packets", _counting_load)
+    monkeypatch.setattr(pcap_cache, "load_records", _counting_load)
     _run(path, ["--domain"], monkeypatch)
-    assert loads == [1]
-    assert opened == []
+    assert loads == [1] and opened == [1]  # by the load itself
 
 
 def test_lite_only_plan_streams_instead_of_loading(
@@ -221,8 +220,8 @@ def test_lite_only_plan_streams_instead_of_loading(
 ) -> None:
     """--http and --creds start only analyses that read lite records (HTTP,
     files, NFS, AIM, telnet). Streamed (PCAPPER_LITE_STREAM=1), one shared
-    read from disk dissects just the packets they ask for instead of loading
-    every packet with scapy; a small capture is loaded as before."""
+    read from disk serves them all; a small capture is loaded, and each reads
+    it from memory."""
     path = _mixed(tmp_path)
     opened: list[int] = []
     real_init = LiteStream.__init__
@@ -232,14 +231,14 @@ def test_lite_only_plan_streams_instead_of_loading(
         real_init(self, *args, **kwargs)
 
     loads: list[int] = []
-    real_load = pcap_cache.load_packets
+    real_load = pcap_cache.load_records
 
     def _counting_load(*args, **kwargs):  # type: ignore[no-untyped-def]
         loads.append(1)
         return real_load(*args, **kwargs)
 
     monkeypatch.setattr(LiteStream, "__init__", _counting_init)
-    monkeypatch.setattr(pcap_cache, "load_packets", _counting_load)
+    monkeypatch.setattr(pcap_cache, "load_records", _counting_load)
     for flags in (["--http"], ["--creds"]):
         opened.clear()
         loads.clear()
@@ -249,8 +248,7 @@ def test_lite_only_plan_streams_instead_of_loading(
         monkeypatch.delenv("PCAPPER_LITE_STREAM")
         opened.clear()
         _run(path, flags, monkeypatch)  # small: loaded, no look at its head
-        assert loads == [1], flags
-        assert opened == [], flags
+        assert loads == [1] and opened == [1], flags  # by the load itself
 
 
 def test_lite_only_plans_stream_scans_and_load_payloads(

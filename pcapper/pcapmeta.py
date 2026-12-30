@@ -13,8 +13,19 @@ from typing import Optional
 
 from .capture_parts import capture_parts
 from .pcap_cache import capture_hashes, iter_packets, load_capture_meta, reads_whole_capture
+from .lite import MOST_NESTED, TOO_DEEP, LitePacket
 from .rawcap import largest_record
-from .utils import format_bytes_as_mb, format_duration, is_gzip_file, packet_wirelen, plural, safe_float, why_not_a_capture
+from .utils import (
+    WRONG_CHECKSUM,
+    format_bytes_as_mb,
+    format_duration,
+    gzip_trouble,
+    is_gzip_file,
+    packet_wirelen,
+    plural,
+    time_of,
+    why_not_a_capture,
+)
 
 _CLASSIC = {b"\xa1\xb2\xc3\xd4": (">", "microseconds"), b"\xd4\xc3\xb2\xa1": ("<", "microseconds"),
             b"\xa1\xb2\x3c\x4d": (">", "nanoseconds"), b"\x4d\x3c\xb2\xa1": ("<", "nanoseconds")}
@@ -87,19 +98,28 @@ class Ending:
 
     def __init__(self) -> None:
         self.packets, self._place, self._last = 0, _HEADER, 0
+        self.nested = 0
 
-    def add(self, length: int) -> None:
+    def add(self, length: int, pkt: object) -> None:
         """The next packet, with so many bytes in the file."""
+        self.nested += type(pkt) is LitePacket and pkt.headers() is TOO_DEEP
         if self.packets:
             self._place += _RECORD + self._last
         self.packets += 1
         self._last = length
 
     def told(self, path: Path) -> str:
+        """What of the file can't be read."""
+        nested = f"{plural(self.nested, 'frame')} not read: headers inside headers, more than {MOST_NESTED} deep" if self.nested else ""
+        return "; ".join(filter(None, (self._broken_off(path), nested)))
+
+    def _broken_off(self, path: Path) -> str:
         """How the file breaks off; "" where its last packet is whole and
         nothing follows, or when not all of its packets were read."""
-        if not reads_whole_capture(path) or is_gzip_file(path) or len(capture_parts(path)) > 1:
+        if not reads_whole_capture(path) or len(capture_parts(path)) > 1:
             return ""
+        if is_gzip_file(path):
+            return self._told_of_gzip(path)
         try:
             size = path.stat().st_size
             with path.open("rb") as handle:
@@ -128,6 +148,16 @@ class Ending:
                 return (f"the file is damaged from packet {self.packets + 1:,} on: that one claims {claimed:,} bytes, "
                         f"so the last {size - behind:,} bytes can't be read")
         return f"the file ends with {plural(size - behind, 'byte')} that make no packet" if size > behind else ""
+
+
+    def _told_of_gzip(self, path: Path) -> str:
+        """What the read that these packets came from found."""
+        trouble = gzip_trouble(path)
+        if trouble == WRONG_CHECKSUM:
+            return f"{trouble}: some of its bytes are not those that were packed"
+        if trouble:
+            return f"{trouble}: it can be read up to packet {self.packets:,}" if self.packets else f"{trouble}: no packet of it can be read"
+        return load_capture_meta(path).trouble
 
 
 def _findings(one: PcapMetaSummary) -> list[dict[str, object]]:
@@ -185,7 +215,7 @@ def analyze_pcapmeta(path: Path, show_status: bool = True) -> PcapMetaSummary:
         for pkt in iter_packets(path, show_status=show_status, lite=True):
             packets += 1
             length, on_wire = len(getattr(pkt, "original", b"") or b""), packet_wirelen(pkt)
-            ending.add(length)
+            ending.add(length, pkt)
             wire += on_wire
             held += length
             truncated += length < on_wire
@@ -193,7 +223,7 @@ def analyze_pcapmeta(path: Path, show_status: bool = True) -> PcapMetaSummary:
             name = getattr(pkt, "sniffed_on", None)
             if name:
                 seen_on[str(name)] += 1
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if ts is None:
                 continue
             if previous is not None:

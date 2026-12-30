@@ -21,7 +21,7 @@ from . import nfs_wire as wire
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tcp_order import SEQ, Directions, Messages, Piece
-from .utils import env_int, format_bytes_as_mb, is_outside, memoize_analysis, plural, safe_float, some, tcp_ack_of, transport_of
+from .utils import env_int, format_bytes_as_mb, is_outside, memoize_analysis, plural, some, tcp_ack_of, time_of, transport_of
 
 MAX_ROWS = env_int("PCAPPER_MAX_NFS_ROWS", 50_000, minimum=100)
 _WAITING, _HANDLES = 65_536, 200_000
@@ -596,7 +596,7 @@ def analyze_nfs(path: Path, show_status: bool = True, packets: list[object] | No
                 if not wire.is_call(data, 4 if is_tcp else 0):
                     continue
                 known |= {(is_tcp, sport, dport), (is_tcp, dport, sport)}
-            origin = _Origin(frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+            origin = _Origin(frame_number(pkt, total), time_of(pkt))
             if not is_tcp:
                 read.message(data, src, dst, sport, dport, origin)
                 continue

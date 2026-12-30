@@ -19,7 +19,7 @@ from typing import NamedTuple, Optional
 
 _ID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b", re.IGNORECASE)
 _TAG_RE = re.compile(r"^\s*(T\d{4}(?:\.\d{3})?)\b(.*)$", re.IGNORECASE | re.DOTALL)
-_NOTE_RE = re.compile(r"\s*(\([^()]*\))\s*$")
+_NOTE_RE = re.compile(r"(\([^()]*\))\s*$")
 
 
 class Technique(NamedTuple):

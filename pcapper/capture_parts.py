@@ -15,9 +15,13 @@ disk and nothing beyond the normal packet cache is held in memory.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
+from typing import Union
 
 # <base>.part<NNN>.<ext>, where <base> is usually the original file name
 # (X.pcap) and NNN is zero-padded, three digits or more.
@@ -25,6 +29,8 @@ PART_NAME_RE = re.compile(
     r"^(?P<base>.+)\.part(?P<index>\d{3,})\.(?P<ext>pcapng|pcap|cap)$",
     re.IGNORECASE,
 )
+
+_MOST_MISSING = 10_000
 
 _PARTS: dict[str, tuple[Path, ...]] = {}
 # Each registered part file: (head, index, parts) of its group.
@@ -40,9 +46,30 @@ class PartGroup:
     missing: tuple[int, ...]
 
 
+@lru_cache(maxsize=4096)
+def _resolved(path: str, _device: int, _file: int) -> Path:
+    return Path(path).resolve()
+
+
+def real_path(path: Union[str, Path]) -> Path:
+    """Where a path really leads (``Path.resolve``), asked of the system once
+    for each file: Windows opens the file for it, and a run of all reports
+    wanted it 15,000 times. Another file behind the same name is looked up
+    anew."""
+    full = Path(path).expanduser()
+    if not full.is_absolute():
+        full = Path.cwd() / full
+    text = str(full)
+    try:
+        found = os.stat(text)
+    except (OSError, ValueError):
+        return full.resolve()
+    return _resolved(text, found.st_dev, found.st_ino)
+
+
 def _key(path: Path) -> str:
     try:
-        return str(path.expanduser().resolve())
+        return str(real_path(path))
     except OSError:
         return str(path)
 
@@ -77,8 +104,8 @@ def group_split_captures(paths: list[Path]) -> tuple[list[Path], list[PartGroup]
             continue
         members.sort(key=lambda item: item[0])
         indices = [index for index, _path in members]
-        expected = set(range(indices[0], indices[-1] + 1))
-        missing = tuple(sorted(expected - set(indices)))
+        # A name can claim any number: the gaps are counted up to a limit.
+        missing = tuple(islice((n for a, b in zip(indices, indices[1:]) for n in range(a + 1, b)), _MOST_MISSING))
         parts = tuple(path for _index, path in members)
         group = PartGroup(
             base=bucket_key[1], head=parts[0], parts=parts, missing=missing
@@ -127,7 +154,7 @@ def register_capture_parts(parts: tuple[Path, ...] | list[Path], display: str | 
 
 def capture_parts(path: Path) -> tuple[Path, ...]:
     """The files behind ``path``: its parts when it heads a group, else itself."""
-    return _PARTS.get(_key(path), (path,))
+    return _PARTS.get(_key(path), (path,)) if _PARTS else (path,)
 
 
 def part_group(path: Path) -> tuple[Path, int, tuple[Path, ...]] | None:

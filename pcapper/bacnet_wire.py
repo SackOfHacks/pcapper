@@ -204,9 +204,16 @@ def find(among: Iterable[Node], tag: int) -> Optional[Node]:
     return next((node for node in among if node.context and node.tag == tag), None)
 
 
+_LONGEST_NUMBER = 8  # bytes; a sender can make them as long as the message
+
+
+def whole(value: bytes, signed: bool = False) -> int:
+    return int.from_bytes(value[:_LONGEST_NUMBER], "big", signed=signed)
+
+
 def number(among: Iterable[Node], tag: int) -> Optional[int]:
     node = find(among, tag)
-    return None if node is None or node.inside is not None or not node.value else int.from_bytes(node.value, "big")
+    return None if node is None or node.inside is not None or not 0 < len(node.value) <= _LONGEST_NUMBER else whole(node.value)
 
 
 def text(value: bytes) -> str:
@@ -277,9 +284,7 @@ def _figure(node: Node) -> Optional[float]:
         return None
     if node.tag in (4, 5) and len(node.value) == (4 if node.tag == 4 else 8):
         return float(struct.unpack(">f" if node.tag == 4 else ">d", node.value)[0])
-    if node.tag in (1, 2, 9):
-        return int.from_bytes(node.value, "big")
-    return int.from_bytes(node.value, "big", signed=True) if node.tag == 3 else None
+    return whole(node.value, node.tag == 3) if node.tag in (1, 2, 3, 9) and len(node.value) <= _LONGEST_NUMBER else None
 
 
 def value_text(node: Node, item: Optional[Item] = None) -> str:
@@ -316,7 +321,7 @@ def value_text(node: Node, item: Optional[Item] = None) -> str:
 
 def _reason(said: list[Node]) -> str:
     """A class of errors and the error in it."""
-    codes = [int.from_bytes(node.value, "big") for node in said if node.tag == 9 and not node.context]
+    codes = [whole(node.value) for node in said if node.tag == 9 and not node.context]
     return reason(ERRORS, codes[1], "error") if len(codes) > 1 else "no reason given"
 
 
@@ -416,5 +421,5 @@ def file_part(message: Message) -> Optional[FilePart]:
     first, *rest = where.inside or [where]  # a device says only where it began to write
     if not first.value:
         return None
-    start = int.from_bytes(first.value, "big", signed=first.context or first.tag == 3)
+    start = whole(first.value, first.context or first.tag == 3)
     return FilePart(file, where.tag == 1, start, [node.value for node in rest if node.tag == 6 and not node.context], ends)

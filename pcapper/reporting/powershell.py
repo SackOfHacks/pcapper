@@ -57,7 +57,7 @@ def render_powershell_summary(summary: PowershellSummary, verbose: bool = False)
     ))
     names = [row.name for row in summary.scripts]
     rep.chain(
-        (f'--files -extract "{names[0]}"', "writes the script to disk") if names else None,
+        (st.extracting(names[0]), "writes the script to disk") if names else None,
         ("--malware", "the other commands and the programs") if summary.scripts or summary.commands else None,
         ("--winrm", "the sessions in detail") if summary.sessions else None,
     )

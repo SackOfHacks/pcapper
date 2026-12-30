@@ -16,7 +16,7 @@ from .services import is_service_port, port_name
 from .tcp_order import SEQ
 from .tls_wire import spoken_by
 from .transport import sender_serves
-from .utils import env_int, is_unicast_host_ip, memoize_analysis, plural, safe_float, transport_of
+from .utils import env_int, is_unicast_host_ip, memoize_analysis, plural, time_of, transport_of
 
 MAX_CONNECTIONS = env_int("PCAPPER_MAX_DATA_FLOWS", 200_000, minimum=100)
 _MOST_BEGUN = 65_536  # connections remembered of which only the beginning was seen
@@ -234,7 +234,7 @@ def analyze_data_flows(
                     continue  # neither data (-1: of a kind that scapy reads further) nor the start of a connection
             segment = transport_of(pkt)
             if segment is not None:
-                reader.feed(segment, frame_number(pkt, summary.total_packets), safe_float(getattr(pkt, "time", None)))
+                reader.feed(segment, frame_number(pkt, summary.total_packets), time_of(pkt))
         except Exception as exc:  # noqa: BLE001 — one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

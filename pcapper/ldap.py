@@ -20,7 +20,7 @@ from .logon_tokens import analyze_logon_tokens
 from .logon_tries import Try, guessing_findings
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tcp_order import Directions, Messages, Piece
-from .utils import env_int, format_duration, is_outside, is_public_ip, memoize_analysis, plural, safe_float, some, text_of, transport_of
+from .utils import env_int, format_duration, is_outside, is_public_ip, memoize_analysis, plural, some, text_of, time_of, transport_of, whole_number
 
 PORTS, TLS_PORTS = frozenset({389, 3268}), frozenset({636, 3269})
 MAX_ROWS = env_int("PCAPPER_MAX_LDAP_ROWS", 20_000, minimum=100)
@@ -205,8 +205,7 @@ def _shown(edit: Edit) -> str:
     name = edit.attribute.partition(";")[0].lower()
     if name in _SECRET_ATTRIBUTES:
         return f"{edit.attribute}: (a password)" if edit.values else edit.attribute
-    if name == "useraccountcontrol" and len(edit.values) == 1 and edit.values[0].isdigit():
-        number = int(edit.values[0])
+    if name == "useraccountcontrol" and len(edit.values) == 1 and (number := whole_number(edit.values[0])) is not None:
         return f"{edit.attribute}: {number}" + (f" ({', '.join(told)})" if (told := [text for flag, text in _FLAGS.items() if number & flag]) else "")
     values = [_printable(value)[:120] for value in edit.values]
     return f"{edit.attribute}: {some(values, 3)}" if values else edit.attribute
@@ -257,8 +256,7 @@ def _judged(edit: Edit, dn: str, account: str) -> Optional[_Act]:
         return _Act("Member added to a group over LDAP", "high" if _IMPORTANT.match(leaf(dn)) else "warning", "T1098.007")
     if name in ("userpassword", "unicodepwd", "unixuserpassword", "sambantpassword"):
         return None if _itself(account, dn) else _PASSWORD_SET
-    if name == "useraccountcontrol" and values[0].isdigit():
-        flags = int(values[0])
+    if name == "useraccountcontrol" and (flags := whole_number(values[0])) is not None:
         if flags & 0x400000:
             return _Act("Pre-authentication switched off", "high", "T1098")
         if flags & 0x2000:
@@ -857,7 +855,7 @@ def analyze_ldap(
         if segment is None or not (read.wants(segment[3], segment[4]) or segment[0] and segment[7][:1] == b"\x30"):
             continue
         try:
-            read.feed(segment, _Origin(frame_number(pkt, total), safe_float(getattr(pkt, "time", None))))
+            read.feed(segment, _Origin(frame_number(pkt, total), time_of(pkt)))
         except Exception as exc:  # noqa: BLE001 -- one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

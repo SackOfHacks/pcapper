@@ -21,7 +21,7 @@ from .services import ethertype_name, ip_protocol_name
 from .tcp_order import SEQ, Directions, InOrder
 from .tls_wire import spoken_by
 from .transport import sender_serves
-from .utils import plural, safe_float, tcp_ack_of, transport_of
+from .utils import plural, tcp_ack_of, time_of, transport_of
 from .wlan import _frame_start
 
 try:
@@ -139,6 +139,7 @@ class TextLines(Direction):
     names and the addresses, too."""
 
     names = False
+    runs = _RUN_RE  # what counts between binary data: a picture has a short one every few bytes
 
     def __init__(self, sealed: Optional[set[frozenset]] = None) -> None:
         super().__init__(sealed)
@@ -190,7 +191,7 @@ class TextLines(Direction):
         self._more(data[:head].decode("ascii"), origin, out)
         self._ended(out)
         end = head
-        for run in _RUN_RE.finditer(data, head):
+        for run in self.runs.finditer(data, head):
             end = run.end()
             if end < len(data):
                 out.append(Line(_whole(run.group().decode("ascii"), data[max(0, run.start() - 4) : run.start()]), self.key, *origin))
@@ -369,10 +370,12 @@ class Payloads:
             self.errors.append(f"{plural(failed, 'packet')} not read (first: {reason}).")
 
     def _feed(self, pkt: object, number: int) -> list:
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
-            self.first_seen = ts if self.first_seen is None else min(self.first_seen, ts)
-            self.last_seen = ts if self.last_seen is None else max(self.last_seen, ts)
+            if self.first_seen is None or ts < self.first_seen:
+                self.first_seen = ts
+            if self.last_seen is None or ts > self.last_seen:
+                self.last_seen = ts
         found = transport_of(pkt)
         if found is None:
             sealed = not self._everything and _sealed_radio(pkt)

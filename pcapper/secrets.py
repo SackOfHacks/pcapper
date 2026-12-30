@@ -159,7 +159,7 @@ def _as_text(data: bytes) -> str:
         text = data.decode("utf-16-le" if wide else "utf-8").rstrip("\0")
     except UnicodeDecodeError:
         return ""
-    return text if all(char.isprintable() or char in "\t\r\n" for char in text) else ""
+    return text if text.replace("\t", "").replace("\r", "").replace("\n", "").isprintable() else ""
 
 
 def _layer(value: str) -> tuple[str, str]:
@@ -271,6 +271,13 @@ def place_of(line: str, at: int) -> str:
 # --- Reading a capture ------------------------------------------------------
 
 
+_SHORTEST = 16  # characters of a line that can hold any
+
+
+class _Lines(TextLines):
+    runs = re.compile(rb"[\t\x20-\x7e]{%d,}" % _SHORTEST)
+
+
 class _Reader:
     def __init__(self, from_server: Callable[[tuple], Optional[bool]]) -> None:
         self.from_server = from_server
@@ -328,7 +335,7 @@ class _Reader:
 
     def _read(self, line: Line) -> None:
         text = line.text
-        if len(text) < 16 or _LOGON_RE.match(text):
+        if len(text) < _SHORTEST or _LOGON_RE.match(text):
             return
         begins = _KEY_RE.search(text) if "PRIVATE KEY" in text else None
         if begins:
@@ -466,7 +473,7 @@ def _telling(rows: Iterable[DecodedValue]) -> list[DecodedValue]:
 @memoize_analysis
 def analyze_secrets(path: Path, *, show_status: bool = True, packets: list[object] | None = None, meta: PcapMeta | None = None) -> SecretsSummary:
     errors: list[str] = []
-    payloads = Payloads(path, TextLines, packets=packets, meta=meta, show_status=show_status)
+    payloads = Payloads(path, _Lines, packets=packets, meta=meta, show_status=show_status)
     read = _Reader(payloads.from_server)
     web = WebReader(read.answered)
     payloads.also = web.feed

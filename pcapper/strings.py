@@ -32,7 +32,7 @@ WRITTEN, MARKUP, CODED = range(3)  # how much a text tells: words, markup and he
 _HUMP_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 _VOWEL_RE = re.compile(r"[aeiouAEIOU]")
 _NO_CONSONANT_RE = re.compile(r"[aeiouyAEIOUY]")
-_REQUEST_RE = re.compile(r"[A-Z][A-Z-]{2,15} \S+ (?:HTTP|SIP|RTSP)/\d")
+_REQUEST_RE = re.compile(r"[A-Z][A-Z-]{2,15} \S+ (?:HTTP|SIP|RTSP)/\d", re.ASCII)
 _OTHER_LETTERS_RE = re.compile(r"[^\W\d_a-zA-Z]")
 _MARKUP_RE = re.compile(
     r"</|/>|<!|<[A-Za-z]{1,12}[ >]|&[a-z]{2,6};|^\s*(?:[<{}\[\]*]|//|/\*)|[;{,]\s*$|\)\s*\{|\{\w[\w-]*:|\);|=>|&&|\|\||[!=]=="

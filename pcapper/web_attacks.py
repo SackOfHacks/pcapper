@@ -20,7 +20,8 @@ from .utils import form_fields
 _MAX_BODY = 65536
 _SHOWN = 70
 
-_GAP = r"(?:\s|/\*.*?\*/|[()])+"
+# Every part of a gap can be read in one way only: a comment that may hold another one's end took for ever.
+_GAP = r"(?:\s|[()]|/\*(?:[^*]|\*(?!/)){0,200}\*/)+"
 # As a shell takes them, in small letters; words of a language need their argument
 # ("Greatest Hits | CD Remix" is a title).
 _COMMANDS = (
@@ -40,12 +41,13 @@ class WebAttack:
     text: str  # the piece of the request that shows it
 
 
+# A run of blanks has become a single one when a rule looks, except in a body.
 # (what, where it is looked for, pattern). "path" is the decoded path, "value" a
 # decoded parameter, form field or cookie, "head" a header, "body" the body.
 _RULES: tuple[tuple[str, tuple[str, ...], "re.Pattern[str]"], ...] = (
     ("SQL injection", ("path", "value"), re.compile(
         rf"\bunion\b{_GAP}(?:all\b{_GAP})?select\b"
-        r"|['\")]\s*(?:or|and|\|\|)\s*[('\"]*\s*([\w%]+)['\"]?\s*(?:=|like)\s*['\"(]*\s*\1(?![\w%])"
+        r"|['\")]\s?(?:or|and|\|\|)\s?[('\"]*\s?([\w%]{1,200})['\"]?\s?(?:=|like)\s?['\"(]*\s?\1(?![\w%])"
         r"|\b(?:or|and)\s+(\d+)\s*=\s*\2\b"
         r"|\binformation_schema\b|\bxp_cmdshell\b"
         r"|\b(?:pg_)?sleep\s*\(\s*\d+\s*\)|\bbenchmark\s*\(\s*\d+\s*,|\bwaitfor\s+delay\s*['\"]"
@@ -53,7 +55,8 @@ _RULES: tuple[tuple[str, tuple[str, ...], "re.Pattern[str]"], ...] = (
         r"|\border\s+by\s+\d+\s*(?:--|#)"
         r"|['\")]\s*;\s*(?:drop|insert|update|delete|exec|shutdown)\s", re.IGNORECASE | re.DOTALL)),
     ("Path traversal", ("path", "value"), re.compile(
-        rf"(?:\.\.[\\/]+).*?{_SYSTEM_FILE}|^(?:file://)?/etc/(?:passwd|shadow)\b|^/proc/self/", re.IGNORECASE | re.DOTALL)),
+        # From the first ".." on: where that leads nowhere, the next one doesn't either.
+        rf"^(?:(?!\.\.[\\/]).)*(?P<shown>\.\.(?=[\\/]).*?{_SYSTEM_FILE})|^(?:file://)?/etc/(?:passwd|shadow)\b|^/proc/self/", re.IGNORECASE | re.DOTALL)),
     # In the path itself a browser resolves "..", so whoever sends it built the request.
     ("Path traversal", ("path",), re.compile(r"(?:\.\.;?[\\/]+){2,}|/\.\.;/")),
     ("Shellshock (CVE-2014-6271)", ("head", "value"), re.compile(r"^\s*\(\)\s*\{")),
@@ -61,26 +64,28 @@ _RULES: tuple[tuple[str, tuple[str, ...], "re.Pattern[str]"], ...] = (
         r"\$\{jndi:(?:ldaps?|rmi|dns|iiop|nis|nds|corba|https?):", re.IGNORECASE)),
     ("Spring4Shell (CVE-2022-22965)", ("path", "value", "name"), re.compile(r"class\.module\.classLoader", re.IGNORECASE)),
     ("OGNL injection", ("path", "value", "head"), re.compile(
-        r"[%$]\{\s*\(?\s*#|#_memberAccess\b|@ognl\.OgnlContext|@java\.lang\.Runtime@")),
+        r"[%$]\{\s?\(?\s?#|#_memberAccess\b|@ognl\.OgnlContext|@java\.lang\.Runtime@")),
     ("Command injection", ("path", "value", "name"), re.compile(
         rf"(?:[;|`\n]|&&|\$\()\s*(?:(?:/usr)?/s?bin/)?{_COMMANDS}(?=\s|$|[;|`)]|\$\{{?IFS)|(?:cat|{_COMMANDS})?\$\{{?IFS\b")),
     ("Command injection", ("head",), re.compile(
         rf"(?:`|\$\(|&&)\s*(?:(?:/usr)?/s?bin/)?{_COMMANDS}(?=\s|$|[;|`)]|\$\{{?IFS)")),
     ("PHP code injection", ("path", "value", "query"), re.compile(
         r"php://(?:input|filter)|expect://|\b(?:auto_prepend_file|allow_url_include)\s*=|/eval-stdin\.php\b"
-        r"|invokefunction\b.*call_user_func|<\?php\b", re.IGNORECASE | re.DOTALL)),
+        r"|invokefunction\b.{0,2000}call_user_func|<\?php\b", re.IGNORECASE | re.DOTALL)),
     ("XML external entity", ("body",), re.compile(r"<!ENTITY\s+(?:%\s+)?\S+\s+(?:SYSTEM|PUBLIC)\s+[\"']", re.IGNORECASE)),
     ("Request forgery (SSRF)", ("value",), re.compile(
         r"^(?:https?://169\.254\.169\.254\b|https?://metadata\.google\.internal\b|gopher://|dict://)", re.IGNORECASE)),
     ("Cross-site scripting", ("path", "query value"), re.compile(
-        r"<script[\s>/]|<\w+[^>]*\son(?:error|load|mouseover|focus|click|toggle)\s*=", re.IGNORECASE)),
+        # From the first tag behind each ">" on: a tag inside it would only find the same.
+        r"<script[\s>/]|(?:^|>)(?=(?P<before>[^<>]*(?:<(?!\w)[^<>]*)*))(?P=before)"
+        r"(?P<shown><\w[^>]*\son(?:error|load|mouseover|focus|click|toggle)\s?=)", re.IGNORECASE)),
 )
 # A command that is a parameter's whole value: nobody but a web shell runs it.
 _SHELL_PARAMETERS = frozenset({"cmd", "command", "exec", "execute", "shell", "c", "run"})
 _SHELL_COMMAND_RE = re.compile(
     r"(?:whoami|id|uname(?:\s+-\w+)?|hostname|pwd|ls(?:\s.*)?|dir(?:\s.*)?|ipconfig(?:\s.*)?|ifconfig(?:\s.*)?|systeminfo"
     r"|tasklist(?:\s.*)?|netstat(?:\s.*)?|ps(?:\s-?\w+)?|net\s+(?:user|group|view|localgroup)\b.*|cat\s+/.*"
-    r"|(?:wget|curl)\s+.*http.*|cmd(?:\.exe)?\s+/c\s.*|powershell(?:\.exe)?\s+-.*)", re.IGNORECASE | re.DOTALL)
+    r"|(?:wget|curl)\s.*http.*|cmd(?:\.exe)?\s+/c\s.*|powershell(?:\.exe)?\s+-.*)", re.IGNORECASE | re.DOTALL)
 
 # Lookups nested to hide the word, as in ${${lower:j}ndi:...}.
 _LOWER_RE = re.compile(r"\$\{(?:lower|upper):([^${}]*)\}", re.IGNORECASE)
@@ -90,6 +95,15 @@ _HINT_RE = re.compile(
     r"['\"`|;<>${}()\\%+]|\.\.|/etc/|/proc/|/\*|://|\bunion\b|\b(?:or|and)\s+\d|\.classloader|eval-stdin|invokefunction|_schema",
     re.IGNORECASE,
 )
+
+
+_BLANKS_RE = re.compile(r"\s{2,}")
+
+
+def _one_blank(text: str) -> str:
+    """Runs of blanks as one: a rule neither misses an attack behind many of
+    them, nor tries every way to share them out."""
+    return _BLANKS_RE.sub(lambda run: "\n" if "\n" in run[0] else " ", text)
 
 
 def _decoded(text: str) -> str:
@@ -138,11 +152,14 @@ def attacks_in(
         if not raw or not _HINT_RE.search(raw):
             continue
         text = raw if where in ("head", "body") and "%" not in raw and "${" not in raw else _decoded(raw)
+        if where != "body":
+            text = _one_blank(text)
         for what, looked_for, pattern in _RULES:
             if where in looked_for and what not in found:
                 match = pattern.search(text)
                 if match is not None:
-                    found[what] = WebAttack(what, _shown(text, match.start(), match.end()))
+                    begin, end = match.span("shown") if "shown" in pattern.groupindex and match["shown"] else match.span()
+                    found[what] = WebAttack(what, _shown(text, begin, end))
     for name, value in query_values + fields:
         if name.lower() in _SHELL_PARAMETERS and _SHELL_COMMAND_RE.fullmatch(_decoded(value).strip()):
             found["Web shell command"] = WebAttack("Web shell command", f"{name}={_shown(value, 0, len(value))}")

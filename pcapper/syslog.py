@@ -16,7 +16,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .syslog_text import LEVELS, LogLine, Saying
 from .tcp_order import SEQ, Directions, Messages, Piece
-from .utils import env_int, is_outside, is_valid_ip, memoize_analysis, plural, safe_float, some, text_of, transport_of
+from .utils import env_int, is_outside, is_valid_ip, memoize_analysis, plural, some, text_of, time_of, transport_of
 
 MAX_MESSAGES = env_int("PCAPPER_MAX_SYSLOG_MESSAGES", 5_000, minimum=100)
 MAX_ROWS = env_int("PCAPPER_MAX_SYSLOG_ROWS", 20_000, minimum=100)
@@ -367,7 +367,7 @@ def analyze_syslog(path: Path, show_status: bool = True, packets: list[object] |
             opens = _OPENS.match(data) is not None
             if not opens and (dport not in _STREAMS and (sport, dport) not in begun if is_tcp else dport not in _COLLECTORS):
                 continue
-            origin = _Origin(src, dst, frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+            origin = _Origin(src, dst, frame_number(pkt, total), time_of(pkt))
             if not is_tcp:
                 if data:
                     read.message(data, origin, asked_for=dport in _COLLECTORS)

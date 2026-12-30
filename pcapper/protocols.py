@@ -51,7 +51,7 @@ from .pcap_cache import PcapMeta, iter_packets
 from .rollup import merge_undirected, merge_window, rollup_path
 from .services import ETHERTYPE_PROTOCOLS, ethertype_name, ip_protocol_name, port_name
 from .transport import sender_serves
-from .utils import arp_ends, env_int, memoize_analysis, packet_length, plural, safe_float, transport_payload
+from .utils import arp_ends, env_int, memoize_analysis, packet_length, plural, time_of, transport_payload
 from .wlan import frame_shape
 
 
@@ -358,7 +358,7 @@ def analyze_protocols(
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
         summary.total_packets += 1
         size = packet_length(pkt)
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
             summary.first_seen = ts if summary.first_seen is None or ts < summary.first_seen else summary.first_seen
             summary.last_seen = ts if summary.last_seen is None or ts > summary.last_seen else summary.last_seen

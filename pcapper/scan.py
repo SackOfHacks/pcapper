@@ -34,8 +34,8 @@ from .utils import (
     is_unicast_host_ip,
     memoize_analysis,
     plural,
-    safe_float,
     some,
+    time_of,
     transport_of,
 )
 
@@ -187,7 +187,7 @@ class _Reader:
         if found is None:
             return
         is_tcp, src, dst, sport, dport, _seq, flags, payload, lost = found
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if is_tcp:
             self._segment(src, dst, sport, dport, flags & 0x3F, bool(payload or lost), ts, pkt)
         else:

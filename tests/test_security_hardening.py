@@ -8,19 +8,26 @@ that ``--redact`` did not hide.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
+import os
+import subprocess
 import sys
 import zlib
 from collections import Counter
+from pathlib import Path
 
+import pytest
 from scapy.all import Ether, IP, TCP, Raw, wrpcap  # type: ignore
 
 from pcapper import cli
 from pcapper.coloring import ANSI_BLACK, PALETTE, orange
-from pcapper.files import _safe_decompress
+from pcapper.files import _normalize_filename, _safe_decompress
 from pcapper.goose import analyze_goose
-from pcapper.utils import redact_sensitive_text, terminal_safe, to_serializable
+from pcapper.utils import display_safe, redact_sensitive_text, terminal_safe, to_serializable
+
+DATA = Path(__file__).parent / "data"
 
 
 def test_gzip_bomb_is_capped_without_inflating_everything() -> None:
@@ -93,3 +100,65 @@ def test_rendered_report_neutralises_escape_injection(tmp_path, monkeypatch, cap
     assert cli.main() == 0
     out = capfd.readouterr().out
     assert "\x1b]" not in out and "\x07" not in out
+
+
+def test_what_nobody_sees_is_shown() -> None:
+    """Marks that turn the direction of a text make "invoice_exe.pdf" out of a
+    program; two names that differ in a character without a width look alike."""
+    assert terminal_safe("invoice_\u202efdp.exe") == display_safe("invoice_\u202efdp.exe") == "invoice_\\u202efdp.exe"
+    for unseen in "\u00ad\u061c\u200b\u200e\u200f\u2028\u2029\u202a\u202d\u2060\u2066\u2069\ufeff\U000e0041":
+        assert unseen not in terminal_safe(f"a{unseen}b") + display_safe(f"a{unseen}b") + _normalize_filename(f"a{unseen}b.exe"), ascii(unseen)
+    joined = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \U0001f469\u200d\U0001f4bb"  # Persian, and an emoji of two
+    assert terminal_safe(joined) == joined
+    assert display_safe("a\nb\x1b", preserve_newlines=False) == "a\\x0ab\\x1b" and display_safe("a\nb\tc") == "a\nb\tc"
+
+
+# --- a folder of evidence as the current one -----------------------------------------
+def _plant(folder: Path, name: str) -> Path:
+    planted = folder / (f"{name}.exe" if os.name == "nt" else name)
+    planted.write_bytes(b"MZ" if os.name == "nt" else b"#!/bin/sh\n")
+    planted.chmod(0o755)
+    return planted
+
+
+def test_a_program_in_the_current_folder_is_never_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows looks there first, and so do shutil.which and scapy. The files
+    of a case folder have names that an attacker chose."""
+    from pcapper import decryption, suricata, utils
+
+    evidence, installed = tmp_path / "evidence", tmp_path / "installed"
+    for folder in (evidence, installed):
+        folder.mkdir()
+    for name in ("tshark", "suricata", "windump", "tcpdump"):
+        _plant(evidence, name)
+    monkeypatch.chdir(evidence)
+    for variable in ("NoDefaultCurrentDirectoryInExePath", "PCAPPER_TSHARK_BIN", "PCAPPER_SURICATA_BIN"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(installed)]))
+    assert [utils.find_program(name) for name in ("tshark", "windump", "tcpdump")] == [None] * 3
+    assert decryption._tshark_path() is None and suricata._binary() is None
+    real = _plant(installed, "tshark")
+    assert Path(str(decryption._tshark_path())).resolve() == real.resolve() and Path(str(decryption._tshark_path())).is_absolute()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere scapy starts tcpdump by the PATH alone")
+def test_scapys_own_search_is_not_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scapy.config import conf  # type: ignore
+
+    from pcapper import pcap_cache
+
+    _plant(tmp_path, "windump")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(conf.prog, "tcpdump", "windump.exe")  # what scapy finds there
+    with contextlib.suppress(Exception):  # without the filter library nothing can be read
+        list(pcap_cache._bpf_filtered(DATA / "http.pcap", "tcp"))
+    assert conf.prog.tcpdump != "windump.exe"
+
+
+def test_modules_of_the_current_folder_are_never_imported(tmp_path: Path) -> None:
+    """"python -m pcapper" puts it first in the places that modules come from."""
+    for name in ("yaml", "geoip2", "tomllib", "scapy") + (("cryptography", "logging", "heapq") if sys.version_info >= (3, 10) else ()):
+        (tmp_path / f"{name}.py").write_text("open('was_here', 'w').close()\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent.parent))
+    run = subprocess.run([sys.executable, "-m", "pcapper", str(DATA / "http.pcap"), "--http", "--no-status"], cwd=tmp_path, env=env, capture_output=True, timeout=120)
+    assert run.returncode == 0 and b"HTTP" in run.stdout and not (tmp_path / "was_here").exists(), run.stderr[-500:]

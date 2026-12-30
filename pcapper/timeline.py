@@ -58,6 +58,7 @@ from .utils import (
     plural,
     safe_float,
     some,
+    time_of,
 )
 from .vendor_hosts import is_cdn_domain, is_vendor_domain
 from .voip import analyze_voip
@@ -549,7 +550,7 @@ def analyze_timeline(
         other = dst if src == host else src
         if other and other != host:
             peers[other] += 1
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
             first_seen = ts if first_seen is None else min(first_seen, ts)
             last_seen = ts if last_seen is None else max(last_seen, ts)

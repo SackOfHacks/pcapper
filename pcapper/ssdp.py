@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import env_int, is_public_ip, is_unicast_host_ip, memoize_analysis, plural, safe_float, transport_of
+from .utils import env_int, is_public_ip, is_unicast_host_ip, lines_of, memoize_analysis, plural, time_of, transport_of
 
 _STARTS = (b"M-SEARCH *", b"NOTIFY *", b"HTTP/1.")
 _MAX_HOSTS = env_int("PCAPPER_MAX_SSDP_HOSTS", 20000, minimum=100)
@@ -66,7 +66,7 @@ class SsdpSummary:
 
 def _headers(data: bytes) -> dict[str, str]:
     out: dict[str, str] = {}
-    for line in data.decode("latin-1").splitlines()[1:]:
+    for line in lines_of(data.decode("latin-1"))[1:]:
         name, colon, value = line.partition(":")
         if colon:
             out.setdefault(name.strip().lower(), value.strip())
@@ -218,7 +218,7 @@ def analyze_ssdp(path: Path, show_status: bool = True, packets: list[object] | N
             found = transport_of(pkt)
             if found is None or found[0] or not found[7].startswith(_STARTS):
                 continue
-            src, dst, data, ts = found[1], found[2], found[7], safe_float(getattr(pkt, "time", None))
+            src, dst, data, ts = found[1], found[2], found[7], time_of(pkt)
             told = _headers(data)
             kind = data[:1]
             if kind == b"H" and (data[8:12] != b" 200" or not ("st" in told or "usn" in told)):

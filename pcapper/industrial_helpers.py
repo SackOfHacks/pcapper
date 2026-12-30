@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - scapy optional at runtime
 
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
-from .utils import extract_packet_endpoints, safe_float, tcp_ack_of
+from .utils import extract_packet_endpoints, tcp_ack_of, time_of
 
 if TYPE_CHECKING:
     from .ot_acts import OtAction, OtOperation, OtReader, Talk
@@ -586,14 +586,14 @@ def _port_prefilter(
     (anything the headers cannot settle is kept for the full check)."""
 
     def keep(record: object) -> bool:
-        lite = record.lite_ports()  # type: ignore[attr-defined]
+        lite = record.headers()[2]  # type: ignore[attr-defined]
         if lite is UNSUPPORTED:
             return True
         if lite is None:
             return False
         sport, dport = lite[1], lite[2]
         server_ports = tcp_ports if lite[0] else udp_ports
-        if on_server_port(sport, dport, server_ports):
+        if (dport in server_ports or sport in server_ports) and on_server_port(sport, dport, server_ports):
             return True
         if signature_matcher is None or not server_ports and (tcp_ports or udp_ports):
             return False
@@ -742,7 +742,7 @@ def _industrial_steps(
         if ready:
             pkt, match = ready.popleft()
             pkt_len = packet_length(pkt)
-            ts = safe_float(getattr(pkt, "time", 0))
+            ts = time_of(pkt)
         elif stats is not None:
             break
         else:
@@ -755,7 +755,7 @@ def _industrial_steps(
             analysis.total_packets += 1
             pkt_len = packet_length(pkt)
             analysis.total_bytes += pkt_len
-            ts = safe_float(getattr(pkt, "time", 0))
+            ts = time_of(pkt)
             if start_time is None or last_time is None:
                 start_time = last_time = ts
             elif ts < start_time:
@@ -849,8 +849,8 @@ def _industrial_steps(
         analysis.total_packets = stats.packets
         analysis.total_bytes = stats.bytes
         if stats.earliest is not None:
-            start_time = safe_float(getattr(stats.earliest, "time", 0))
-            last_time = safe_float(getattr(stats.latest, "time", 0))
+            start_time = time_of(stats.earliest)
+            last_time = time_of(stats.latest)
     if skipped:
         analysis.errors.append(
             f"{plural(skipped, 'packet')} skipped by the {protocol_name} parser "

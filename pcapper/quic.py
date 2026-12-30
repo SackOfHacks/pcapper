@@ -16,7 +16,7 @@ from . import quic_wire as wire
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tls_wire import client_hello
-from .utils import env_int, is_public_ip, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import env_int, is_public_ip, memoize_analysis, plural, some, time_of, transport_of
 from .utils import format_bytes_as_mb as size_of
 
 MAX_QUIC_CONNECTIONS = env_int("PCAPPER_MAX_QUIC_FLOWS", 50_000, minimum=1)
@@ -221,7 +221,7 @@ def analyze_quic(
                     continue
             found = transport_of(pkt)
             if found is not None and not found[0] and found[7]:
-                reader.feed(*found[1:5], found[7], frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+                reader.feed(*found[1:5], found[7], frame_number(pkt, total), time_of(pkt))
         except Exception as exc:  # noqa: BLE001 — one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

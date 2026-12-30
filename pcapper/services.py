@@ -29,9 +29,9 @@ from .utils import (
     memoize_analysis,
     packet_length,
     plural,
-    safe_float,
     some,
     text_of,
+    time_of,
     transport_of,
 )
 
@@ -670,7 +670,7 @@ def analyze_services(
                     continue
             found = transport_of(pkt)
             if found is not None:
-                read.packet(found, packet_length(pkt), safe_float(getattr(pkt, "time", None)))
+                read.packet(found, packet_length(pkt), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
         summary.errors.append(f"{type(exc).__name__}: {exc}")
     summary.assets = read.finish()

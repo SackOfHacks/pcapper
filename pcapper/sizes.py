@@ -18,7 +18,7 @@ from .pcap_cache import PcapMeta, iter_packets
 from .protocols import _dissected
 from .services import ethertype_name, ip_protocol_name, port_name
 from .transport import sender_serves
-from .utils import is_public_ip, is_unicast_host_ip, is_valid_ip, memoize_analysis, packet_wirelen, safe_float
+from .utils import is_public_ip, is_unicast_host_ip, is_valid_ip, memoize_analysis, packet_wirelen, time_of
 from .wlan import _KINDS as _WIFI_KINDS
 
 # The ranges of Wireshark's "Packet Lengths", so that both can be compared. The
@@ -184,7 +184,7 @@ def analyze_sizes(path: Path, show_status: bool = True, packets: list[object] | 
     try:
         for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
             size = packet_wirelen(pkt)
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if ts is not None:
                 first_seen = ts if first_seen is None or ts < first_seen else first_seen
                 last_seen = ts if last_seen is None or ts > last_seen else last_seen

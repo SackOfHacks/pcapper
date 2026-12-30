@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -20,24 +20,24 @@ from .pcap_cache import PcapMeta, iter_packets
 from .services import answers_a_client, is_service_port
 from .tls_wire import TlsSession, analyze_tls_sessions
 from .utils import (
-    limit_note,
     LATERAL_HOSTS,
     LATERAL_PORTS,
-    arp_ends,
-    lateral_reach,
-    plural,
-    counter_inc,
     allow_plaintext_egress,
+    arp_ends,
+    counter_inc,
     env_int,
     ip_object,
     is_public_ip,
+    lateral_reach,
+    limit_note,
     memoize_analysis,
     network_egress_allowed,
     packet_length,
-    safe_float,
+    plural,
     safe_read_text,
     set_add_cap,
     tcp_flags_int,
+    time_of,
 )
 from .utils import vt_api_key
 
@@ -139,6 +139,14 @@ class IpSummary:
     # IP -> {country, city, asn, org, hosting, proxy, source}.
     ip_enrichment: dict[str, dict[str, str]] = field(default_factory=dict)
 
+    @cached_property
+    def scanning(self) -> frozenset[str]:
+        return frozenset(self.scanners)
+
+    @cached_property
+    def asking(self) -> frozenset[str]:
+        return frozenset(self.askers)
+
 
 def _enrich_ips_online(
     ips: list[str], timeout: float = 6.0
@@ -238,11 +246,11 @@ def host_role(summary: IpSummary, ip: str) -> str:
     announced = browser_role(summary.ip_roles.get(ip, []))
     if announced:
         return announced
-    if ip in summary.scanners:
+    if ip in summary.scanning:
         return "scanner"
     if summary.confirmed_tcp_service_ports.get(ip) or summary.confirmed_udp_service_ports.get(ip):
         return "server"
-    if ip in summary.askers:
+    if ip in summary.asking:
         return "client"
     return "silent" if summary.src_counts.get(ip, 0) == 0 else "-"
 
@@ -969,7 +977,7 @@ def analyze_ips(
         total_packets += 1
         total_bytes += size
         counter_inc(protocol_counts, "ARP")
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
             first_seen = ts if first_seen is None else min(first_seen, ts)
             last_seen = ts if last_seen is None else max(last_seen, ts)
@@ -1028,7 +1036,7 @@ def analyze_ips(
                 for category in _classify_ip(ip_text):
                     counter_inc(ip_category_counts, category)
 
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if ts is not None:
                 if first_seen is None or ts < first_seen:
                     first_seen = ts

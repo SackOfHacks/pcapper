@@ -48,7 +48,7 @@ def render_aim_summary(summary: AimSummary, verbose: bool = False) -> str:
     sent = [row for row in summary.files if row.outcome.startswith("sent")]
     host = st.focus_host(findings) or next((row.client for row in summary.sessions), "")
     rep.chain(
-        (f'--files -extract "{sent[0].name}"', "writes the file to disk") if sent else None,
+        (st.extracting(sent[0].name), "writes the file to disk") if sent else None,
         (f"--timeline -ip {host}", "what else this host did") if host else None,
     )
     return rep.render()

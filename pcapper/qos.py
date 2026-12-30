@@ -17,7 +17,7 @@ from .rollup import merge_window, rollup_path
 from .services import ethertype_name, ip_protocol_name
 from .sizes import TO_CLIENT, service_of
 from .tcp_quality import spans
-from .utils import env_int, memoize_analysis, packet_wirelen, plural, safe_float
+from .utils import env_int, memoize_analysis, packet_wirelen, plural, time_of
 
 # RFC 4594's service classes (EF: RFC 3246, voice admit: RFC 5865, lower effort:
 # RFC 8622), and the bits of the older type of service (RFC 1349).
@@ -237,7 +237,7 @@ def analyze_qos(
     try:
         for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
             summary.total_packets += 1
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if ts is not None:
                 spans(summary, ts)
             try:

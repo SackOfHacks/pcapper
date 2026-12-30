@@ -17,7 +17,6 @@ import re
 import zipfile
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from email import message_from_bytes
 from email.message import Message as MimeMessage
 from email.utils import getaddresses, parseaddr
 from pathlib import Path
@@ -26,10 +25,10 @@ from typing import Any, Iterable, Iterator, Optional
 from .file_types import EXECUTABLE_FILE_TYPES, SCRIPT_FILE_TYPES, detect_file_type_bytes, extension
 from .files import FileArtifact, _file_problems
 from .lite import UNSUPPORTED, LitePacket
-from .mail_files import Message, attachments, decoded_words
+from .mail_files import Message, attachments, decoded_words, parsed
 from .mail_logins import MailSession, MailSessions
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .utils import env_int, is_private_ip, is_public_ip, memoize_analysis, plural, safe_float, some, tcp_ack_of, text_of, transport_of
+from .utils import env_int, is_private_ip, is_public_ip, memoize_analysis, plural, some, tcp_ack_of, text_of, time_of, transport_of, whole_number
 from .vendor_hosts import registered_domain
 
 _MOST_MESSAGES = env_int("PCAPPER_MAX_MAILS", 50_000, minimum=1)
@@ -41,7 +40,7 @@ NOT_SENT = "not sent"  # the client asked whether the server takes it, and left 
 _MOST_LINKS = 50  # of one message
 _NAMESPACES = ("schemas.microsoft.com", "www.w3.org", "schemas.openxmlformats.org", "ns.adobe.com", "purl.org")  # addresses that lead nowhere
 _LINK_RE = re.compile(r"https?://[^\s\"'<>\\^`{|}\x00-\x20]{1,2000}", re.IGNORECASE)
-_HREF_RE = re.compile(r"\bhref\s*=\s*[\"']?\s*(https?://[^\s\"'<>]{1,2000})", re.IGNORECASE)
+_HREF_RE = re.compile(r"\bhref\s*=\s*(?:[\"']\s*)?(https?://[^\s\"'<>]{1,2000})", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^<>]{0,5000}>")
 _ADDRESS_RE = re.compile(r"[\w.+%-]{1,64}@(?:[\w-]{1,63}\.)+[A-Za-z]{2,24}")
 _HOP_FROM_RE = re.compile(r"\bfrom\s+(\S{1,255})", re.IGNORECASE)
@@ -49,7 +48,7 @@ _HOP_BY_RE = re.compile(r"\bby\s+(\S{1,255})", re.IGNORECASE)
 _HOP_IP_RE = re.compile(r"\[(?:IPv6:)?([0-9A-Fa-f:.]{3,45})\]")
 _CHECK_RE = re.compile(r"\b(spf|dkim|dmarc)\s*=\s*([a-z]+)", re.IGNORECASE)
 _FETCHED_RE = re.compile(r"(?i)\* (\d+) FETCH .*?\b(BODY\[(?:HEADER[^\]]*)?\](?:<(\d+)>)?|RFC822(?:\.HEADER)?) \{\d+\+?\}$")
-_ENVELOPE_RE = re.compile(r"<\s*([^<>\s]*)\s*>|(\S+)")
+_ENVELOPE_RE = re.compile(r"<\s*(|[^<>\s]+\s*)>|(\S+)")
 _UNKNOWN_RE = re.compile(r"(?i)unknown|no such|not (?:exist|found)|n't exist|no mailbox|invalid (?:recipient|mailbox|user)|\b5\.1\.1\b")
 
 _SCRIPT_NAMES = frozenset(".js .jse .vbs .vbe .wsf .wsh .hta .scr .pif .lnk .ps1 .bat .cmd .jar .cpl".split())
@@ -59,6 +58,7 @@ _VBA = "_VBA_PROJECT".encode("utf-16-le")  # the storage of an Office document's
 # (MS-ONESTORE 2.3.1 and 2.6.13: the object's number, a size, 12 bytes, the file).
 _ONENOTE = bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3")
 _ONENOTE_FILE = bytes.fromhex("e716e3bd65261145a4c48d4d0b7a9eac")
+_MOST_NOTED = 1_000  # files in one note that are looked at
 
 
 @dataclass
@@ -151,7 +151,7 @@ class EmailSummary:
 def _envelope(rest: str) -> str:
     """The address of MAIL FROM:<...> or RCPT TO:<...>."""
     found = _ENVELOPE_RE.search(rest.partition(":")[2])
-    return (found[1] if found and found[1] is not None else found[2] if found else "")[:320]
+    return (found[1].rstrip() if found and found[1] is not None else found[2] if found else "")[:320]
 
 
 class _Budget:
@@ -283,7 +283,7 @@ class _Dialog(MailSession):
         self.messages.append(mail)
 
     def _fetch(self, found: re.Match[str], packet: int, ts: Optional[float]) -> None:
-        number, part, offset = found[1], found[2].upper(), int(found[3] or 0)
+        number, part, offset = found[1], found[2].upper(), whole_number(found[3] or "") or 0
         if offset and number == self._fetching and offset == len(self._text):
             return  # the next part of the same message
         self._begin(MailMessage("IMAP", self.client, self.server, self.server_port, fetched=True,
@@ -374,9 +374,11 @@ def _inside(name: str, content: bytes, kind: str) -> str:
         return "a macro" if _VBA in content else ""
     if kind == "OneNote":
         at = content.find(_ONENOTE_FILE)
-        while at >= 0:
+        for _ in range(_MOST_NOTED):
+            if at < 0:
+                break
             size = int.from_bytes(content[at + 16 : at + 24], "little")
-            inner = detect_file_type_bytes(content[at + 36 : at + 36 + min(size, 1 << 20)])
+            inner = detect_file_type_bytes(content[at + 36 : at + 36 + min(size, 1 << 16)])
             if inner in EXECUTABLE_FILE_TYPES | SCRIPT_FILE_TYPES | {"LNK"}:
                 return f"a {inner}"
             at = content.find(_ONENOTE_FILE, at + 16)
@@ -399,7 +401,7 @@ def _inside(name: str, content: bytes, kind: str) -> str:
 def _read_into(mail: MailMessage, content: bytes, damaged: bool) -> None:
     mail.size_bytes = len(content)
     try:
-        mime = message_from_bytes(content)
+        mime = parsed(content)
         mail.sender, mail.to = _person(_header(mime, "from")), _person(_header(mime, "to") or _header(mime, "cc"))
         mail.subject, mail.date = _header(mime, "subject"), _header(mime, "date")
         mail.message_id, mail.reply_to = _header(mime, "message-id"), _header(mime, "reply-to")
@@ -616,7 +618,7 @@ def analyze_email(
             if found is None or not found[0]:
                 continue
             _tcp, src, dst, sport, dport, seq, flags, payload, lost = found
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             row: Optional[MailConnection] = None
             if dport in TLS_PORTS or sport in TLS_PORTS:
                 key = (src, sport, dst, dport) if dport in TLS_PORTS else (dst, dport, src, sport)

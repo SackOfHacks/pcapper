@@ -13,7 +13,7 @@ from pathlib import Path
 from .lite import UNSUPPORTED, LitePacket
 from .ot_ports import OT_PORT_PROTOCOLS, on_server_port
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import env_int, format_duration, is_public_ip, is_unicast_host_ip, memoize_analysis, plural, safe_float, transport_of
+from .utils import env_int, format_duration, is_public_ip, is_unicast_host_ip, memoize_analysis, plural, time_of, transport_of
 
 REMOTE_ACCESS_PORTS = {
     22: "SSH", 23: "Telnet", 513: "rlogin", 514: "rsh", 3389: "RDP", 5900: "VNC", 5901: "VNC", 5985: "WinRM", 5986: "WinRM",
@@ -95,7 +95,7 @@ def analyze_remote_access(
         if found is None:
             continue
         is_tcp, src, dst, sport, dport, _seq, flags, payload, _lost = found
-        ts = safe_float(getattr(pkt, "time", None)) or 0.0
+        ts = time_of(pkt) or 0.0
 
         if is_tcp and dport in REMOTE_ACCESS_PORTS and flags & 0x12 == 0x02:  # SYN
             if len(opened) < most:

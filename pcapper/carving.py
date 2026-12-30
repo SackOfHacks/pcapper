@@ -10,6 +10,7 @@ import hashlib
 import re
 import zlib
 from bisect import bisect_right
+from copy import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
@@ -26,6 +27,9 @@ DEFAULT_CARVE_MAX = env_int("PCAPPER_CARVE_MAX_BYTES", 2 * 1024 * 1024, minimum=
 DEFAULT_CARVE_LIMIT = env_int("PCAPPER_CARVE_LIMIT", 100, minimum=1)
 MAX_HELD = env_int("PCAPPER_CARVE_TOTAL_MAX_BYTES", 512 * 1024 * 1024, minimum=1)  # of all streams at once
 _MOST_UNPACKED = 64 * 1024 * 1024
+_MOST_ZEROS = 256 * 1024 * 1024
+# What the search of a stream may cost, in nanoseconds or so: for each of its bytes, and at least.
+_WORK_BYTE, _WORK = 150, 20_000_000
 
 SIGNATURES: tuple[tuple[str, bytes], ...] = (
     ("PDF", b"%PDF-"), ("ZIP", b"PK\x03\x04"), ("ELF", b"\x7fELF"), ("PNG", b"\x89PNG\r\n\x1a\n"), ("JPG", b"\xff\xd8\xff"), ("GIF", b"GIF87a"),
@@ -33,7 +37,9 @@ SIGNATURES: tuple[tuple[str, bytes], ...] = (
     ("7Z", b"7z\xbc\xaf\x27\x1c"), ("CAB", b"MSCF\0\0\0\0"), ("RTF", b"{\\rtf1"), ("LNK", b"L\x00\x00\x00\x01\x14\x02\x00"),
 )
 _LABELS = {magic: label for label, magic in SIGNATURES}
-_SIGNATURE_RE = re.compile(b"|".join(re.escape(magic) for magic in sorted(_LABELS, key=len, reverse=True)))
+# "MZ" begins a program only where the offset of its header, 60 bytes on, is a small number.
+_SIGNATURE_RE = re.compile(b"|".join(re.escape(magic) + (rb"(?=.{60}\0\0)" if magic == b"MZ" else b"")
+                                     for magic in sorted(_LABELS, key=len, reverse=True)), re.DOTALL)
 _PROGRAMS = ("EXE/DLL", "ELF")
 _CHUNKED_RE = re.compile(rb"(?i)\r\ntransfer-encoding:[ \t]*chunked")
 _PACKED_RE = re.compile(rb"(?i)\r\ncontent-encoding:[ \t]*(?:x-)?gzip")  # HTTP's own compression, no file
@@ -78,7 +84,30 @@ class CarveSummary:
 # --- Where a file ends ------------------------------------------------------
 
 
+class _Tangled(Exception):
+    pass
+
+
+class _Searched(bytes):
+    """A stream, and what its search may still cost. It can be made of nothing
+    but beginnings of files, each of which leads through all of the rest."""
+
+    left = 0
+
+    def spend(self, cost: int) -> None:
+        self.left -= cost
+        if self.left < 0:
+            raise _Tangled
+
+
+def _spend(data: bytes, cost: int) -> None:
+    if type(data) is _Searched:
+        data.spend(cost)
+
+
 def _number(data: bytes, at: int, size: int, order: str = "little") -> int:
+    if type(data) is _Searched:
+        data.spend(400)
     if at < 0 or at + size > len(data):
         raise IndexError("cut short")
     return int.from_bytes(data[at : at + size], order)  # type: ignore[arg-type]
@@ -116,6 +145,7 @@ def _elf_end(data: bytes, at: int) -> Optional[int]:
 
 
 def _pdf_end(data: bytes, at: int) -> Optional[int]:
+    _spend(data, 5_000)
     length = _LINEARIZED_RE.search(data, at, at + 1024)
     if length:  # made to be read while it loads: it says its length, and has an end mark in its first part, too
         return at + int(length[1])
@@ -147,6 +177,7 @@ def _jpg_end(data: bytes, at: int) -> Optional[int]:
             here += 1
         elif kind == 0xDA:
             end = data.find(b"\xff\xd9", here)
+            _spend(data, (end if end > 0 else len(data)) - here)
             if end < 0:
                 raise IndexError("cut short")
             return end + 2
@@ -194,8 +225,11 @@ def _gzip_end(data: bytes, at: int) -> Optional[int]:
         for start in range(at, len(data), 65536):
             piece = data[start : start + 65536]
             while piece and room > 0:
-                room -= len(unpack.decompress(piece, 1 << 20))
+                held = len(piece)
+                out = len(unpack.decompress(piece, 1 << 20))
+                room -= out
                 piece = unpack.unconsumed_tail
+                _spend(data, 3 * out + 10 * (held - len(piece)))
             if unpack.eof:
                 return min(start + 65536, len(data)) - len(unpack.unused_data)
             if room <= 0:
@@ -216,6 +250,7 @@ def _cab_end(data: bytes, at: int) -> Optional[int]:
 def _rtf_end(data: bytes, at: int) -> Optional[int]:
     depth = 0
     for mark in re.compile(rb"\\.|[{}]", re.DOTALL).finditer(data, at):
+        _spend(data, 300)
         depth += {b"{": 1, b"}": -1}.get(mark.group(), 0)
         if not depth and mark.group() == b"}":
             return mark.end()
@@ -260,14 +295,18 @@ class _Stream(Direction):
 
     most = DEFAULT_STREAM_MAX
     held = 0  # by all of them
+    zeros = 0  # that filled holes so far, in all of them: a packet of 60 bytes can ask for 8 MB
 
     def __init__(self, sealed: Optional[set[frozenset]] = None) -> None:
         super().__init__(sealed)
+        self._clear()
+
+    def _clear(self) -> None:
         self.data = bytearray()
         self.places: list[int] = []  # where each segment begins
         self.origins: list[tuple] = []
         self.holes: list[tuple[int, int]] = []
-        self.cut = False
+        self.cut = self.tangled = False
 
     def read(self, data: bytes, origin: Any) -> list:
         room = min(self.most - len(self.data), MAX_HELD - type(self).held)
@@ -282,16 +321,19 @@ class _Stream(Direction):
         return []
 
     def skip(self, missing: int, origin: Any) -> list:
-        missing = min(missing, self.most - len(self.data), MAX_HELD - type(self).held)
+        missing = min(missing, self.most - len(self.data), MAX_HELD - type(self).held, _MOST_ZEROS - type(self).zeros)
         if missing > 0 and self.data:
             self.holes.append((len(self.data), len(self.data) + missing))
             self.data += bytes(missing)
             type(self).held += missing
+            type(self).zeros += missing
         return []
 
     def flush(self) -> list:
         type(self).held -= len(self.data)
-        return [self] if self.data else []
+        done = [copy(self)] if self.data else []
+        self._clear()  # another connection may go on under the same ports
+        return done
 
     def missing(self, start: int, end: int) -> int:
         return sum(max(0, min(end, upto) - max(start, since)) for since, upto in self.holes)
@@ -303,7 +345,15 @@ class _Stream(Direction):
 def carved(stream: _Stream, most: int) -> Iterator[tuple[int, bytes, str, str, int]]:
     """(offset, bytes, type, what is wrong with it, missing bytes) of the files
     in a stream. What stands inside a whole one belongs to it, but for programs."""
-    data = bytes(stream.data)
+    data = _Searched(stream.data)
+    data.left = _WORK + _WORK_BYTE * len(data)
+    try:
+        yield from _found_in(stream, data, most)
+    except _Tangled:
+        stream.tangled = True
+
+
+def _found_in(stream: _Stream, data: _Searched, most: int) -> Iterator[tuple[int, bytes, str, str, int]]:
     inside = archive = 0
     for at, label in signatures_in(data):
         if at < inside and label not in _PROGRAMS or at < archive and label == "ZIP":  # which begins each member anew
@@ -323,6 +373,7 @@ def carved(stream: _Stream, most: int) -> Iterator[tuple[int, bytes, str, str, i
         if chunk and end and 0 < end - at - int(chunk[1], 16) <= 2:
             end = at + int(chunk[1], 16)  # the line break behind it is the chunk's
         stop = min(end or len(data), at + most)
+        data.spend(20_000 + 5 * (stop - at))
         blob = data[at:stop]
         missing = stream.missing(at, stop)
         if missing:
@@ -352,13 +403,14 @@ def _saved(folder: Path, hit: CarveHit, blob: bytes, errors: list[str]) -> str:
     return str(folder / f"{name}.bin")
 
 
-def _findings(programs: list[CarveHit], known: Callable[[], set[str]]) -> list[dict[str, object]]:
+def _findings(programs: list[CarveHit], known: Callable[[], set[tuple[str, str, str]]]) -> list[dict[str, object]]:
     """Programs that came over no protocol for files: a tool loads its parts
-    that way. ``known`` gives the hashes of the files that ``--files`` has."""
+    that way. ``known`` gives the files that ``--files`` has: hash, sender and
+    receiver."""
     told = known() if programs else set()
     groups: dict[tuple, list[CarveHit]] = {}
     for hit in programs:
-        if hit.sha256 not in told:
+        if (hit.sha256, hit.src, hit.dst) not in told:
             groups.setdefault((hit.src, hit.dst, hit.src_port if hit.from_server else hit.dst_port), []).append(hit)
     out: list[dict[str, object]] = []
     for (src, dst, port), hits in groups.items():
@@ -386,13 +438,13 @@ def analyze_carving(
     meta: PcapMeta | None = None,
 ) -> CarveSummary:
     class Limited(_Stream):
-        most, held = stream_max_bytes, 0
+        most, held, zeros = stream_max_bytes, 0, 0
 
     payloads = Payloads(path, Limited, packets=packets, meta=meta, show_status=show_status)
     hits: list[CarveHit] = []
     programs: list[CarveHit] = []  # in streams of no protocol that is known for files
     errors: list[str] = []
-    streams = cut = passed = 0
+    streams = cut = tangled = passed = 0
     try:
         for stream in payloads:
             if stream.key[4] != "TCP":
@@ -415,17 +467,21 @@ def analyze_carving(
                     passed += 1
                     continue
                 hits.append(replace(hit, saved_as=_saved(output_dir, hit, blob, errors)) if output_dir else hit)
+            tangled += stream.tangled
     except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
         errors.append(f"{type(exc).__name__}: {exc}")
     if passed:
         errors.append(f"More than {plural(carve_limit, 'file')}: {passed:,} later ones were not cut out (--carve-limit).")
+    if tangled:
+        errors.append(f"{plural(tangled, 'stream')} searched only in part: too many beginnings of files that lead through all of the rest.")
     if cut:
         errors.append(f"{plural(cut, 'stream')} searched only in part: up to {plural(stream_max_bytes, 'byte')} of each (--carve-stream-bytes), "
                       f"{MAX_HELD:,} of all at once (PCAPPER_CARVE_TOTAL_MAX_BYTES).")
     return CarveSummary(
         path=path, stream_count=streams, hits=sorted(hits, key=lambda hit: (hit.packet, hit.offset)), errors=errors + payloads.errors,
         detections=_findings(programs,
-                             lambda: {str(item.sha256) for item in analyze_files(path, show_status=False, packets=packets, meta=meta).artifacts}),
+                             lambda: {(str(item.sha256), item.src_ip, item.dst_ip)
+                                      for item in analyze_files(path, show_status=False, packets=packets, meta=meta).artifacts}),
         first_seen=payloads.first_seen, last_seen=payloads.last_seen,
     )
 

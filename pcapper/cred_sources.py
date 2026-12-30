@@ -94,14 +94,14 @@ def powershell_securestring(text: str, lowered: str) -> list[Cred]:
 _PROVISIONING_PASS_RE = re.compile(
     r"""(?im)(?:\breg\.\d+\.auth\.password\s*=\s*"([^"\r\n]{1,128})"|"""
     r"""\baccount\.\d+\.password\s*=\s*([^\s"<]{1,128})|"""
-    r"""<Password_\d+_[^>]*>([^<\r\n]{1,128})</Password_\d+_>|"""
-    r"""\buser_pass\d*\s*[$!&]?\s*[:=]\s*"?([^\s"<]{1,128}))"""
+    r"""<Password_\d+_[^<>]*>([^<\r\n]{1,128})</Password_\d+_>|"""
+    r"""\buser_pass\d*\s*(?:[$!&]\s*)?[:=]\s*"?([^\s"<]{1,128}))"""
 )
 _PROVISIONING_USER_RE = re.compile(
     r"""(?im)(?:\breg\.\d+\.auth\.userId\s*=\s*"([^"\r\n]{1,128})"|"""
     r"""\baccount\.\d+\.(?:auth_name|user_name)\s*=\s*([^\s"<]{1,128})|"""
-    r"""<(?:Auth_ID|User_ID)_\d+_[^>]*>([^<\r\n]{1,128})</(?:Auth_ID|User_ID)_\d+_>|"""
-    r"""\buser_name\d*\s*[$!&]?\s*[:=]\s*"?([^\s"<]{1,128}))"""
+    r"""<(?:Auth_ID|User_ID)_\d+_[^<>]*>([^<\r\n]{1,128})</(?:Auth_ID|User_ID)_\d+_>|"""
+    r"""\buser_name\d*\s*(?:[$!&]\s*)?[:=]\s*"?([^\s"<]{1,128}))"""
 )
 _PROVISIONING_MARKERS = ("auth.password", ".password", "password_", "user_pass")
 

@@ -595,8 +595,8 @@ def table(
 # What an analyst copies out of a table -- an address, a flow, a time, a hash
 # -- is worth nothing cut in half.
 _WHOLE_CELL_RE = re.compile(
-    r"^(?:-|[0-9a-f]{32,}(?: \+[\d,]+)?|[tqd][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}|\d{4}-\d\d-\d\dT[\d:.]+Z(?: → [\dT:.-]+Z)?"
-    r"|(?:[A-Z0-9]{2,6} )?[\[\]0-9a-fA-F:.]*[:.][\[\]0-9a-fA-F:.]*(?:/\d+)?(?: -> [\[\]0-9a-fA-F:.]+(?:, …)?)?(?: \+[\d,]+)?)$"
+    r"^(?:-|[0-9a-f]{32,128}(?: \+[\d,]+)?|[tqd][0-9a-z]{9}_[0-9a-f]{12}_[0-9a-f]{12}|\d{4}-\d\d-\d\dT[\d:.]+Z(?: → [\dT:.-]+Z)?"
+    r"|(?:[A-Z0-9]{2,6} )?[\[\]0-9a-fA-F:.]{0,60}[:.][\[\]0-9a-fA-F:.]{0,60}(?:/\d+)?(?: -> [\[\]0-9a-fA-F:.]{1,60}(?:, …)?)?(?: \+[\d,]+)?)$"
 )
 _MIN_CUT_WIDTH = 12
 
@@ -729,6 +729,26 @@ def naming(count: int, total: int, host: str) -> str:
     if count < 2:
         return ""
     return f"{'both' if total == 2 else 'all' if count == total else f'{count:,} of them'} name {host}"
+
+
+# What bash, PowerShell and cmd read nothing into between double quotes. Not
+# "$", "`", "!", "%" and quotation marks, nor the curly ones, which PowerShell
+# takes for straight ones.
+_HARMLESS = r"\w .,:=+@#~(){}\[\]&;'-"
+_COMMAND_RE = re.compile(rf'(?:[\w .,:/=\\-]|<[\w ]+>|"[{_HARMLESS}/\\]*(?<!\\)")*')
+
+
+def quoted(name: str) -> str:
+    """A file's name in a command, in quotation marks where it needs them."""
+    return name if re.fullmatch(r"[\w.:/\\-]+", name) else f'"{name}"'
+
+
+def extracting(name: str) -> str:
+    """The flags that write a file to disk. Its name comes from the capture and
+    the command is there to be copied: of "$(reboot).exe" it holds only a part
+    that no shell acts on, which -extract takes as well."""
+    part = max(re.findall(rf"[{_HARMLESS}]{{3,}}", name), key=len, default="")[:60].strip(" -")
+    return f'--files -extract "{part}"' if part else ""
 
 
 def focus_host(findings: Iterable[Finding], *, exclude: Iterable[str] = ()) -> str:
@@ -1060,12 +1080,13 @@ class Report:
         "pcapper" are a command for another file): a report answers its own
         question, and the analyst chains to the function that holds the rest
         rather than every report repeating it. Steps without flags and repeats
-        are dropped; the default view keeps the first NEXT_STEPS, -v all."""
+        are dropped, and any that a shell could take for more than it says; the
+        default view keeps the first NEXT_STEPS, -v all."""
         self._chained = True
         for step in steps:
             flags, why = (step if isinstance(step, (tuple, list)) else (step, ""))[:2]
             flags = " ".join(str(flags or "").split())
-            if flags and all(flags != have for have, _ in self._next):
+            if flags and _COMMAND_RE.fullmatch(flags) and all(flags != have for have, _ in self._next):
                 self._next.append((flags, str(why or "")))
         return self
 

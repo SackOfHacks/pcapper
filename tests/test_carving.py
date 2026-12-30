@@ -191,7 +191,8 @@ def test_limits_are_told(tmp_path: Path, monkeypatch) -> None:
 def test_a_program_over_no_protocol_for_files_is_a_finding(tmp_path: Path) -> None:
     image = _program()
     module = tcp(2555, [("d", b"$\x04\xff\0" + image), ("d", b"$\x04\xff\0" + _program(b"\x90" * 300))], device="93.184.216.34")
-    page = tcp(80, [("d", b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(image) + image)], sport=40_001, device="93.184.216.34")
+    # That a web server has the same program makes it no less strange there.
+    page = tcp(80, [("d", b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(image) + image)], sport=40_001, device="93.184.216.35")
     inside = tcp(2555, [("c", b"take this" + _program(b"\x91" * 200))], sport=40_002)
     summary = _carve(save(tmp_path, module, page, inside))
     assert [(row["severity"], row["summary"], row["src"], row["dst"], row["attack"]) for row in summary.detections] == [

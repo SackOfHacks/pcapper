@@ -76,16 +76,25 @@ def export_json(bundle: ExportBundle, output_path: Path) -> None:
 def _csv_safe(value: Any) -> Any:
     """Neutralise spreadsheet formula injection in a recovered string.
 
-    A cell starting with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return
-    is evaluated as a formula by Excel and LibreOffice (OWASP CSV injection).
+    A cell starting with ``=``, ``+``, ``-``, ``@``, one of them in full width
+    or a control character is evaluated as a formula by Excel and LibreOffice
+    (OWASP CSV injection).
     Values here come off the wire — a hostname or URL an adversary chose — so
     a leading apostrophe forces them to be read as text.
     """
     if isinstance(value, str):
         stripped = value.lstrip(" ")
-        if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
+        if stripped and stripped[0] in "=+-@\t\r\n\uff1d\uff0b\uff0d\uff20":
             return "'" + value
     return value
+
+
+def _plain(value: Any) -> Any:
+    """What every format can hold: a name from the wire need not be valid
+    Unicode, nor a number fit into the 64 bits of SQLite's."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    return str(value) if isinstance(value, int) and not -(1 << 63) <= value < 1 << 63 else value
 
 
 def _time(value: object) -> str:
@@ -189,7 +198,8 @@ def _rows(bundle: ExportBundle, table: _Table) -> Iterator[tuple[dict[str, Any],
     for module, summary in bundle.summaries.items():
         for part in summary if isinstance(summary, list) else [summary]:
             for record in table.records(part):
-                yield {"capture": str(bundle.path), "module": module, **to_serializable(table.row(record), redact=redact)}, record
+                row = {"capture": str(bundle.path), "module": module, **to_serializable(table.row(record), redact=redact)}
+                yield {name: _plain(value) for name, value in row.items()}, record
 
 
 def export_csv(bundle: ExportBundle, output_path: Path) -> None:

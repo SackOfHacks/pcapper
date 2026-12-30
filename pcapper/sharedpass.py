@@ -23,11 +23,12 @@ thread, all fed by one reader:
 
 Every consumer sees exactly the packet sequence it would have read from disk
 (scapy packets, dissected once and shared, or lite records for analyzers that
-asked for them), so the output is identical to the sequential run. Builds of
-one shared packet by the scapy layers that change while they build take turns,
-and each TLS record is rebuilt once for all consumers (see _guard_scapy_builds
-and _cached_tls_bytes). A consumer that blocks on another analysis while
-subscribed is detached when
+asked for them), so the output is identical to the sequential run. Consumers go
+through each batch one after the other: the first that needs scapy's view of a
+packet has it made, the others find it. Builds of one shared packet by the
+scapy layers that change while they build take turns, and each TLS record is
+rebuilt once for all consumers (see _guard_scapy_builds and _cached_tls_bytes).
+A consumer that blocks on another analysis while subscribed is detached when
 its buffer fills and finishes from its own read of the file (skipping what it
 already consumed), so no wait can stall the reader. Disable with
 ``PCAPPER_SHARED_PASS=0``.
@@ -51,7 +52,8 @@ from . import progress
 from .progress import build_statusbar
 from .rawcap import LiteStream
 
-_BATCH = 512  # records per hand-off
+_BATCH = 512  # records per hand-off ...
+_BATCH_BYTES = 2 << 20  # ... or fewer: of a loopback interface's 64 KB packets, 1 GB would be pending
 _BUFFER_BATCHES = 32  # per subscriber: at most _BATCH * _BUFFER_BATCHES pending
 
 # Consumer states.
@@ -271,8 +273,12 @@ class _Subscription:
         self.pushed = 0
 
 
+# Without its global lock the interpreter does run them side by side.
+_TAKE_TURNS = bool(getattr(sys, "_is_gil_enabled", lambda: True)())
+
+
 class _Consumer:
-    __slots__ = ("session", "call", "thread", "state", "pending", "error", "name")
+    __slots__ = ("session", "call", "thread", "state", "pending", "error", "name", "has_turn", "reads")
 
     def __init__(self, session: "SharedPass", call: Callable[[], Any], name: str) -> None:
         self.session = session
@@ -282,6 +288,8 @@ class _Consumer:
         self.pending: Optional[_Subscription] = None
         self.error: Optional[BaseException] = None
         self.name = name
+        self.has_turn = False
+        self.reads: Optional[_Subscription] = None  # what it is in the middle of
 
 
 class SharedPass:
@@ -292,6 +300,7 @@ class SharedPass:
         self.key = pcap_cache._path_key(path)
         self.show_status = show_status
         self.cond = threading.Condition()
+        self.turn = threading.Lock()
         self.aborted = False
         self.rounds = 0
         self.records = 0
@@ -310,6 +319,9 @@ class SharedPass:
             consumer.error = exc
         finally:
             _local.consumer = None
+            self._end_turn(consumer)
+            if consumer.reads is not None:  # it failed, and still holds on to its packets: nobody waits for it
+                self._close(consumer.reads)
             with self.cond:
                 consumer.state = _DONE
                 self.cond.notify_all()
@@ -318,16 +330,37 @@ class SharedPass:
         self, consumer: _Consumer, lite: bool, prefilter: Optional[Callable], stats: Optional[object]
     ) -> Iterator[object]:
         sub = _Subscription(consumer, lite, prefilter, stats)
+        self._end_turn(consumer)
         with self.cond:
             consumer.pending = sub
             consumer.state = _WAITING
             self.cond.notify_all()
         return self._consume(consumer, sub)
 
+    # The analyses go through a batch one after the other. The interpreter runs
+    # one of them at a time anyway; all at once, they met at each packet that
+    # scapy has to dissect and queued up for it: 4 ms for each, with 90 of them.
+    def _take_turn(self, consumer: _Consumer) -> None:
+        if _TAKE_TURNS and not consumer.has_turn:
+            self.turn.acquire()
+            consumer.has_turn = True
+
+    def _end_turn(self, consumer: _Consumer) -> None:
+        if consumer.has_turn:
+            consumer.has_turn = False
+            self.turn.release()
+
+    @staticmethod
+    def _close(sub: _Subscription) -> None:
+        with sub.cond:
+            sub.closed = True
+            sub.cond.notify_all()
+
     def _consume(self, consumer: _Consumer, sub: _Subscription) -> Iterator[object]:
-        add = sub.stats.add if sub.stats is not None else None  # type: ignore[attr-defined]
-        if sub.stats is not None:
-            sub.stats.active = True  # type: ignore[attr-defined]
+        consumer.reads = sub
+        stats: Any = sub.stats
+        if stats is not None:
+            stats.active = True
         prefilter = sub.prefilter
         lite = sub.lite
         consumed = 0
@@ -348,41 +381,60 @@ class SharedPass:
                 if batch is None:
                     break
                 consumed += len(batch)
+                self._take_turn(consumer)
+                if stats is not None:
+                    stats.add_batch(batch)
                 for record in batch:
-                    if add is not None:
-                        add(record)
+                    if stats is not None:
+                        stats.packets += 1
                     if prefilter is not None and not prefilter(record):
                         continue
                     yield record if lite else record.materialize()
+                self._end_turn(consumer)
             # Detached mid-round: finish from a private read of the capture.
             stream = LiteStream(self.path, pcap_cache.get_capture_window(self.path))
             try:
                 for index, record in enumerate(stream):
                     if index < consumed:
                         continue
-                    if add is not None:
-                        add(record)
+                    if stats is not None:
+                        stats.add(record)
                     if prefilter is not None and not prefilter(record):
                         continue
                     yield record if lite else record.materialize()
             finally:
                 stream.close()
         finally:
-            with sub.cond:
-                sub.closed = True
-                sub.cond.notify_all()
+            self._end_turn(consumer)
+            self._close(sub)
             with self.cond:
                 if consumer.state in (_ATTACHED, _WAITING, _BLOCKED_ATTACHED):
                     consumer.state = _RUNNING
                 self.cond.notify_all()
 
     def blocked(self, consumer: _Consumer, waiting: bool) -> None:
+        self._end_turn(consumer)  # it may wait for one that needs it
         with self.cond:
             if waiting:
                 consumer.state = _BLOCKED_ATTACHED if consumer.state == _ATTACHED else _BLOCKED
             else:
                 consumer.state = _ATTACHED if consumer.state == _BLOCKED_ATTACHED else _RUNNING
             self.cond.notify_all()
+
+    def beside(self, asker: _Consumer, calls: list[tuple[str, Callable[[], Any]]]) -> None:
+        """Run more analyses in this pass while ``asker`` waits for them."""
+        more = [_Consumer(self, call, name) for name, call in calls]
+        with self.cond:
+            self.consumers += more
+        self.blocked(asker, True)
+        try:
+            for consumer in more:
+                consumer.thread = threading.Thread(target=self._run_consumer, args=(consumer,), name=f"pcapper-shared-{consumer.name}", daemon=True)
+                consumer.thread.start()
+            for consumer in more:
+                consumer.thread.join()  # type: ignore[union-attr]
+        finally:
+            self.blocked(asker, False)
 
     # -- reader side -----------------------------------------------------------
     def run(self) -> None:
@@ -397,8 +449,7 @@ class SharedPass:
                 _guarded_passes -= 1
 
     def _run(self) -> None:
-        # Snapshots: a running consumer may add siblings (spawn) to the list,
-        # each started by spawn itself.
+        # Snapshots: a running consumer may add others to the list (beside).
         initial = list(self.consumers)
         for index, consumer in enumerate(initial):
             thread = threading.Thread(
@@ -467,8 +518,8 @@ class SharedPass:
             stream = None
         status = build_statusbar(self.path, enabled=self.show_status)
         size_bytes = stream.size_bytes if stream is not None else 0
-        batch: list[object] = []
-        count = 0
+        batch = pcap_cache.Batch()
+        count = size = 0
         try:
             if stream is not None:
                 try:
@@ -476,13 +527,14 @@ class SharedPass:
                         if materialize:
                             record.materialize()
                         batch.append(record)
-                        if len(batch) >= _BATCH:
+                        size += len(record.original)
+                        if len(batch) >= _BATCH or size >= _BATCH_BYTES:
                             count += len(batch)
                             if status.enabled and size_bytes:
                                 status.update(int(min(100, stream.tell() * 100 / size_bytes)))
                             if not self._push(subs, batch):
                                 break
-                            batch = []
+                            batch, size = pcap_cache.Batch(), 0
                 except pcap_cache.IncompleteCopy:
                     # A --jobs worker's copy of the capture stopped short:
                     # nothing computed from it may stand -- abort before the
@@ -1615,6 +1667,20 @@ def consuming(path: Path) -> bool:
         and not consumer.session.aborted
         and consumer.session.key == pcap_cache._path_key(Path(path))
     )
+
+
+def side_by_side(path: Path, calls: list[tuple[str, Callable[[], Any]]]) -> None:
+    """Run ``calls``, each of which asks other analyses for something and keeps
+    what it gets. In a shared pass one read serves them all; one after the
+    other, each took a read of its own."""
+    if consuming(path):
+        consumer = _local.consumer
+        consumer.session.beside(consumer, calls)
+        if consumer.session.aborted:
+            raise _Aborted()
+        return
+    for _name, call in calls:
+        call()
 
 
 def _fan_out_hook(func: Callable, path: Path, args: tuple, kwargs: dict) -> bool:

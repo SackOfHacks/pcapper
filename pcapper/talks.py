@@ -17,7 +17,7 @@ from .tcp_order import SEQ, Directions, InOrder
 from .tls_wire import spoken_by
 from .transport import sender_serves
 from .utils import format_bytes_as_mb as size_of
-from .utils import is_public_ip, plural, safe_float, tcp_ack_of, transport_of
+from .utils import is_public_ip, plural, tcp_ack_of, time_of, transport_of
 
 End = Tuple[str, int]  # address, port
 Origin = Tuple[int, Optional[float]]  # a packet's number and time
@@ -225,7 +225,7 @@ def read_talks(
             if segment is None:
                 continue
             is_tcp, src, dst, sport, dport, seq, flags, data, lost = segment
-            origin = (frame_number(pkt, reading.total_packets), safe_float(getattr(pkt, "time", None)))
+            origin = (frame_number(pkt, reading.total_packets), time_of(pkt))
             if not is_tcp:
                 if other is not None:
                     other(segment, origin)

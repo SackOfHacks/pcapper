@@ -14,7 +14,7 @@ from .industrial_helpers import IndustrialAnomaly
 from .lite import UNSUPPORTED, LitePacket
 from .ot_acts import Acts, OtAction, Tally
 from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
-from .utils import format_duration, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import format_duration, memoize_analysis, plural, some, time_of, transport_of
 
 PTP_ETHERTYPE = 0x88F7
 PTP_PORTS = frozenset({319, 320})
@@ -273,6 +273,6 @@ def analyze_ptp(path: Path, show_status: bool = True, packets: Optional[list[obj
                 continue
             found = segment[1], segment[2], segment[7]
         src, dst, payload = found
-        reader.read(payload, src, dst, frame_number(pkt, stats.position(counted)), safe_float(getattr(pkt, "time", None)))
+        reader.read(payload, src, dst, frame_number(pkt, stats.position(counted)), time_of(pkt))
     reader.out.total_packets = stats.packets if stats.active else counted
     return reader.finish()

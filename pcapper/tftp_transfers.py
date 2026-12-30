@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from .utils import whole_number
+
 _READ, _WRITE, _DATA, _ACK, _ERROR, _OPTIONS = range(1, 7)
 _MODES = (b"octet", b"netascii", b"mail")
 _MOST_ZEROS = 1_000_000  # that stand for missing blocks; past them the blocks are only joined
@@ -99,8 +101,7 @@ def _options(fields: List[bytes]) -> Dict[str, str]:
 
 
 def _number(options: Dict[str, str], name: str) -> Optional[int]:
-    value = options.get(name, "")
-    return int(value) if value.isdigit() else None
+    return whole_number(options.get(name, ""))
 
 
 class TftpReader:

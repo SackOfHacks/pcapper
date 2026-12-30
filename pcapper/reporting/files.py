@@ -173,7 +173,7 @@ def _render(summary: FileTransferSummary, show_hashes: bool, hash_filter: str) -
     flags.update((name, name) for name in ("http", "http2", "ftp", "nfs", "aim", "dnp3", "mms", "s7", "cip", "bacnet"))
     sessions = next((f"--{flags[name]}" for name, _count in protocols.most_common() if name in flags), "")
     rep.chain(
-        (f'--files -extract "{lead.filename}"', "write it to disk (-view shows it, -hash hashes it)") if lead else None,
+        (st.extracting(lead.filename), "write it to disk (-view shows it, -hash hashes it)") if lead else None,
         ("--malware", "what the programs did next") if programs else None,
         (sessions, "the sessions that carried them") if sessions else None,
     )

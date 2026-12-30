@@ -23,7 +23,7 @@ from . import dns_wire
 from .openvpn import client_reset, server_reset
 from .pcap_cache import PcapMeta, iter_packets
 from .tls_wire import TlsSession, analyze_tls_sessions
-from .utils import env_int, format_bytes_as_mb as size_of, is_private_ip, is_public_ip, limit_note, memoize_analysis, plural, safe_float
+from .utils import env_int, format_bytes_as_mb as size_of, is_private_ip, is_public_ip, limit_note, memoize_analysis, plural, time_of
 
 try:
     from scapy.layers.inet import IP  # type: ignore
@@ -32,6 +32,7 @@ except Exception:  # pragma: no cover
     IP = IPv6 = None  # type: ignore
 
 MAX_TUNNELS = env_int("PCAPPER_MAX_VPN_TUNNELS", 20_000, minimum=1)
+_MOST_NOTES = 64  # that a tunnel keeps, and algorithms that its server chose
 _DEEPEST = 4  # tunnels within tunnels
 
 _ENCRYPTED = frozenset({"WireGuard", "OpenVPN", "IPsec", "Tailscale", "SSTP", "SSL VPN"})
@@ -93,7 +94,7 @@ class Tunnel:
         return "handshake only" if self.server_packets else "no answer"
 
     def note(self, text: str) -> None:
-        if text and text not in self.notes:
+        if text and text not in self.notes and len(self.notes) < _MOST_NOTES:
             self.notes.append(text)
 
 
@@ -422,7 +423,7 @@ class _Tunnels:
                 break
             if kind == (1 if old else 33):
                 for choice in _choices_v1(content) if old else _choices_v2(content):
-                    if choice not in row.choices:
+                    if choice not in row.choices and len(row.choices) < _MOST_NOTES:
                         row.choices.append(choice)
             elif kind == 8 and old and exchange == 4:
                 row.note("Aggressive Mode")
@@ -708,7 +709,7 @@ def analyze_vpn(
         try:
             data = _outermost(pkt)
             if data:
-                tunnels.feed(data, safe_float(getattr(pkt, "time", None)))
+                tunnels.feed(data, time_of(pkt))
         except Exception as exc:  # noqa: BLE001 — one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

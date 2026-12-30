@@ -35,9 +35,9 @@ from .utils import (
     memoize_analysis,
     packet_length,
     plural,
-    safe_float,
     some,
     tcp_ack_of,
+    time_of,
     transport_of,
 )
 
@@ -801,7 +801,7 @@ def analyze_cip(
                 continue
             is_tcp, src, dst, sport, dport, seq, flags, payload, lost = flow
             ends, back = (src, sport, dst, dport), (dst, dport, src, sport)
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if is_tcp and flags & 0x02:
                 told(reader.opened(ends, seq), ts)
                 for key in (ends, back):  # another connection, which may be another program's

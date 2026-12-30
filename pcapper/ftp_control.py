@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, List, Optional, Tuple
 
 from .tcp_order import SEQ, Directions, Lines
-from .utils import text_of
+from .utils import text_of, whole_number
 
 CONTROL_PORTS = frozenset({21, 2100, 2121, 8021})
 DATA_PORT = 20
@@ -47,7 +47,7 @@ _ANSWERS = {
 }
 _VERB = re.compile(r"[A-Z][A-Z0-9]{2,}$")
 _REPLY = re.compile(r"(\d{3})(?:([ -])(.*))?$", re.S)
-_ANNOUNCED = re.compile(r"\((\d+) bytes\)")
+_ANNOUNCED = re.compile(r"\((\d{1,18}) bytes\)")
 _LINES_WITHOUT_PROOF = 64
 
 Flow = Tuple[str, str, int, int]  # source, destination, source port, destination port
@@ -55,10 +55,9 @@ Flow = Tuple[str, str, int, int]  # source, destination, source port, destinatio
 
 def port_argument(argument: str) -> Optional[tuple[str, int]]:
     """``192,0,2,1,7,138`` of a PORT command or a 227 reply."""
-    parts = argument.split(",")
-    if len(parts) != 6 or not all(p.strip().isdecimal() and int(p) <= 255 for p in parts):
+    values = [number for part in argument.split(",") if (number := whole_number(part.strip(), 3)) is not None and number <= 255]
+    if len(values) != 6 or argument.count(",") != 5:
         return None
-    values = [int(p) for p in parts]
     port = values[4] * 256 + values[5]
     return (".".join(map(str, values[:4])), port) if port else None
 
@@ -69,13 +68,13 @@ def eprt_argument(argument: str) -> Optional[tuple[str, int]]:
     if not mark or not "!" <= mark <= "~" or mark.isdigit() or mark in "+-":
         return None
     parts = argument.split(mark)
-    if len(parts) != 5 or parts[0] or parts[4] or parts[1] not in ("1", "2") or not parts[3].isdecimal():
+    port = whole_number(parts[3], 5) if len(parts) == 5 else None
+    if port is None or parts[0] or parts[4] or parts[1] not in ("1", "2"):
         return None
     try:
         address = ipaddress.ip_address(parts[2])
     except ValueError:
         return None
-    port = int(parts[3])
     if address.version != (4 if parts[1] == "1" else 6) or not 1 <= port <= 65535:
         return None
     return str(address), port
@@ -201,7 +200,7 @@ class FtpSession:
         elif verb in ("PORT", "EPRT"):
             self._listens(port_argument(argument) if verb == "PORT" else eprt_argument(argument), False, packet)
         elif verb == "REST":
-            self._start = int(argument) if argument.isdecimal() else 0
+            self._start = whole_number(argument) or 0
         elif verb in TRANSFERS:
             move = FtpDataCommand(command, size=self._sizes.get(argument), start=self._start)
             self._start = 0
@@ -276,8 +275,8 @@ class FtpSession:
             self.system = text
         elif code == "211" and verb == "FEAT":
             self.features = [t.strip() for t in texts[1:-1] if t.strip()]
-        elif code == "213" and verb == "SIZE" and text.isdecimal():
-            self._sizes[command.argument] = int(text)  # type: ignore[union-attr]
+        elif code == "213" and verb == "SIZE" and (size := whole_number(text)) is not None:
+            self._sizes[command.argument] = size  # type: ignore[union-attr]
         elif code == "234":
             self.encrypted = True
         elif verb in ("PORT", "EPRT") and command.refused:  # type: ignore[union-attr]

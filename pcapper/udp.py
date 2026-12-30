@@ -15,16 +15,16 @@ from .scan import scans_over
 from .services import port_name
 from .transport import Exchange, exchanges, searchers, size_buckets, size_stats
 from .utils import (
-    limit_note,
     env_int,
     extract_packet_endpoints,
     format_bytes_as_mb,
     format_duration,
     is_public_ip,
+    limit_note,
     memoize_analysis,
     packet_length,
     plural,
-    safe_float,
+    time_of,
 )
 
 try:
@@ -189,7 +189,7 @@ def analyze_udp(
             if udp_layer is None:
                 continue
         try:
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             src_ip, dst_ip = extract_packet_endpoints(pkt)
             udp_packets += 1
             udp_bytes += pkt_len

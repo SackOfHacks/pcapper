@@ -130,6 +130,8 @@ def _tlv(data: bytes, pos: int, end: int) -> tuple[int, int, int]:
 
 
 def _int(data: bytes) -> int:
+    if len(data) > 8:  # no program takes it either
+        raise ValueError("number too long")
     return int.from_bytes(data, "big", signed=True) if data else 0
 
 

@@ -107,7 +107,7 @@ from .teamviewer import analyze_teamviewer
 from .telnet import analyze_telnet
 from .tls import analyze_tls
 from .udp import analyze_udp
-from .utils import call_with_packet_view, fan_out, memoize_analysis, safe_float
+from .utils import call_with_packet_view, fan_out, memoize_analysis, safe_float, time_of
 from .vlan import analyze_vlans
 from .vnc import analyze_vnc
 from .voip import analyze_voip
@@ -362,8 +362,8 @@ def analyze_threats(
     ending = Ending()
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=False, lite=True):
         total += 1
-        ending.add(len(getattr(pkt, "original", b"") or b""))
-        ts = safe_float(getattr(pkt, "time", None))
+        ending.add(len(getattr(pkt, "original", b"") or b""), pkt)
+        ts = time_of(pkt)
         if ts is not None:
             first_seen = ts if first_seen is None or ts < first_seen else first_seen
             last_seen = ts if last_seen is None or ts > last_seen else last_seen

@@ -11,6 +11,7 @@ PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 _DATA, _HEADERS, _PUSH_PROMISE, _CONTINUATION = 0, 1, 5, 9
 _END_STREAM, _END_HEADERS, _PADDED, _PRIORITY = 0x1, 0x4, 0x8, 0x20
 _MOST_HEADERS = 1 << 20  # bytes of header blocks that are decoded per direction
+_LARGEST_TABLE = 1 << 16  # bytes of the fields to refer to; browsers use as many at most
 
 
 @dataclass
@@ -144,7 +145,8 @@ class HeaderDecoder:
                 index, at = _integer(block, at, 7)
                 out.append(self._known(index))
             elif first & 0xE0 == 0x20:
-                self._limit, at = _integer(block, at, 5)
+                limit, at = _integer(block, at, 5)
+                self._limit = min(limit, _LARGEST_TABLE)
                 self._shrink()
             else:
                 index, at = _integer(block, at, 6 if first & 0x40 else 4)

@@ -13,7 +13,7 @@ from .bacnet_wire import Item, Message, find, nodes, number
 from .industrial_helpers import IndustrialAnalysis, IndustrialAnomaly, analyze_port_protocol
 from .ot_acts import SENT, Act, Exchanges, Identities, Password, Talk, Tally
 from .tcp_order import Piece
-from .utils import format_duration, is_public_ip, memoize_analysis, plural, some
+from .utils import format_duration, is_public_ip, memoize_analysis, plural, some, whole_number
 
 BACNET_PORT = wire.PORT
 PROTOCOL_NAME = "BACnet"
@@ -308,8 +308,8 @@ class _Reader(Exchanges):
             self.known.says(about[0], _FACTS[name], item.value, *about[1:])
         elif name == "object-identifier" and item.values and len(item.values[0].value) == 4:
             self._numbered(wire.object_id(item.values[0].value)[1], *about)
-        elif name == "vendor-identifier" and item.value.isdigit():
-            self.known.learn(about[0], "maker", vendor_name(int(item.value)), *about[1:])
+        elif name == "vendor-identifier" and (maker := whole_number(item.value)) is not None:
+            self.known.learn(about[0], "maker", vendor_name(maker), *about[1:])
 
     def _numbered(self, instance: int, address: str, to: str, origin: Any, part: str) -> None:
         self.known.learn(address, "device", f"device {instance}" if instance != _ANY_DEVICE else "device number not set", to, origin, part)
@@ -321,7 +321,7 @@ class _Reader(Exchanges):
         if name == "I-Am" and said and len(said[0].value) == 4:
             self._numbered(wire.object_id(said[0].value)[1], address, talk.client, origin, message.sender)
             if len(said) > 3:
-                self.known.learn(address, "maker", vendor_name(int.from_bytes(said[3].value, "big")), talk.client, origin, message.sender)
+                self.known.learn(address, "maker", vendor_name(wire.whole(said[3].value)), talk.client, origin, message.sender)
         elif name.endswith("EventNotification"):
             which, state = find(said, 2), number(said, 11)
             if which is not None and state:

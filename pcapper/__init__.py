@@ -2,13 +2,30 @@
 
 from __future__ import annotations
 
-import heapq
-import logging
-import numbers
 import os
 import sys
-from collections import Counter
-from typing import Any
+
+
+# "python -m pcapper" puts the current folder first in the places that modules
+# come from. That is often a folder of evidence, whose files an attacker named:
+# nothing in it is imported, unless pcapper itself stands there. (The command
+# "pcapper" never looks there. Python 3.9 doesn't say what -m was given, so
+# there __main__ does this, a little later.)
+def _leave_the_current_folder() -> None:
+    home = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if sys.path and os.path.abspath(sys.path[0]) == os.getcwd() != home:
+        del sys.path[0]
+
+
+_started = getattr(sys, "orig_argv", [])
+if "-mpcapper" in _started or "-m" in _started and _started[_started.index("-m") + 1 :][:1] == ["pcapper"]:
+    _leave_the_current_folder()
+
+import heapq  # noqa: E402
+import logging  # noqa: E402
+import numbers  # noqa: E402
+from collections import Counter  # noqa: E402
+from typing import Any  # noqa: E402
 
 __all__ = ["__version__"]
 

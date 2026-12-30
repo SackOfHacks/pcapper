@@ -216,6 +216,8 @@ def test_made_up_networks(tmp_path, clock) -> None:
     summary = _analyze(tmp_path, [_beacon(n, POINT, extra=_rsn(2)) for n in range(9)] + _networks(12, clock))
     assert _titles(summary) == [("high", "Beacon flood with made-up networks")]
     assert sum(net.made_up for net in summary.networks) == 12 and not summary.networks[0].made_up
+    named = summary.detections[0]["evidence"]  # as many beacons each: not in the order of a set, another one in each process
+    assert len(named) > 3 and named == sorted(named)
     text = render_wlan_summary(summary)
     assert "1 network ·" in text and "net3" not in text.split("Networks")[1].split("Frames")[0]
 

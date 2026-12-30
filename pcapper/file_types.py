@@ -119,8 +119,8 @@ _PS_VARIABLE_RE = re.compile(r"(?:^|[;{(\s])\$(?:(?:global|script|env):)?(?:\w+|
 _PS_START_RE = re.compile(  # not prose about PowerShell, which begins with words
     r"\s*(?:<#|#|\$|\(|\[|(?:iex|iwr|irm)\b|(?:function|using)\s|(?:param|if|while|foreach)\s*\(|try\s*\{|&\s*[({'\"$]|[a-z]+-[a-z]+\b)",
     re.IGNORECASE)
-_VBS_RE = re.compile(
-    r"(?:^|[:\n])\s*Set\s+\w+\s*=\s*(?:\w+\.)?CreateObject\s*\(|^\s*On\s+Error\s+Resume\s+Next\b", re.IGNORECASE | re.MULTILINE)
+_VBS_RE = re.compile(  # from the start of the line itself, not from every empty line above it
+    r"(?:^|:)[^\S\n]*Set\s+\w+\s*=\s*(?:\w+\.)?CreateObject\s*\(|^[^\S\n]*On\s+Error\s+Resume\s+Next\b", re.IGNORECASE | re.MULTILINE)
 _JAVASCRIPT_RE = re.compile(r"\bfunction\b[^\r\n]{0,80}\{|\bvar\s+\w+\s*[=;,]|\bdocument\.")
 _SCRIPT_HOST_RE = re.compile(
     r"\bWScript\.(?:Shell|CreateObject|Sleep|Quit|ScriptFullName|Arguments|Echo)\b"
@@ -128,7 +128,7 @@ _SCRIPT_HOST_RE = re.compile(
 _COMPONENT_RE = re.compile(
     r"\s*(?:<\?xml[^>]{0,200}\?>\s*)?<(?:component|scriptlet|package|job)\b.*?<script\b", re.IGNORECASE | re.DOTALL)
 _BATCH_RE = re.compile(r"\s*(?:@echo\s+(?:off|on)\b|@?setlocal\b|@?(?:cmd|powershell|start)(?:\.exe)?\s+[/-]\w)", re.IGNORECASE)
-_INTERPRETER_RE = re.compile(r"#!\s*/\S*?(?:/env\s+(?:-S\s+)?)?(\w+)(?:[\s.\d]|$)")
+_INTERPRETER_RE = re.compile(r"#!\s{0,20}/\S{0,200}?(?:/env\s{1,20}(?:-S\s{1,20})?)?(\w{1,40})(?:[\s.\d]|$)")
 
 
 def script_type(data: bytes) -> str:
@@ -150,9 +150,10 @@ def script_type(data: bytes) -> str:
         # Behind a "#" is a comment, or the title of a text about PowerShell.
         if start in ("iex ", "iex(") or names and syntax or names + syntax >= 2 and not start.startswith("#"):
             return "PowerShell script"
-    if _VBS_RE.search(text) and not _JAVASCRIPT_RE.search(text):
+    plain = text.lower()  # the patterns take longer than a look for a word that they need
+    if ("createobject" in plain or "resume" in plain) and _VBS_RE.search(text) and not _JAVASCRIPT_RE.search(text):
         return "VBScript"
-    return "JScript" if _SCRIPT_HOST_RE.search(text) else ""
+    return "JScript" if ("wscript" in plain or "activexobject" in plain) and _SCRIPT_HOST_RE.search(text) else ""
 
 
 def _is_windows_program(data: bytes) -> bool:
@@ -216,15 +217,17 @@ def is_text(data: bytes) -> bool:
     except UnicodeDecodeError as exc:
         if exc.start >= len(data) - 3:
             return _printable(data[: exc.start].decode("utf-8"))  # a character cut at the end
-        high = sum(byte >= 0x80 for byte in data)
-        return high * 10 <= len(data) * 3 and all(
-            32 <= byte < 127 or byte >= 0xA0 or byte in b"\t\r\n\f" or 0x82 <= byte <= 0x9C for byte in data
-        )
+        high = len(data.translate(None, _ASCII))
+        return high * 10 <= len(data) * 3 and not data.translate(None, _IN_CODE_PAGES)
     return _printable(text.lstrip("\ufeff"))
 
 
+_ASCII = bytes(range(0x80))
+_IN_CODE_PAGES = bytes([*b"\t\r\n\f", *range(32, 127), *range(0x82, 0x9D), *range(0xA0, 0x100)])
+
+
 def _printable(text: str) -> bool:
-    return bool(text) and all(ch.isprintable() or ch in "\t\r\n\f" for ch in text)
+    return bool(text) and text.replace("\n", "").replace("\r", "").replace("\t", "").replace("\f", "").isprintable()
 
 
 # The extensions each type goes by.

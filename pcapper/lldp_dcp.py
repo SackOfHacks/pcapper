@@ -14,7 +14,7 @@ from typing import NamedTuple, Optional
 from . import profinet_wire
 from .lite import LitePacket, frame_bytes
 from .pcap_cache import PassStats, PcapMeta, iter_packets
-from .utils import memoize_analysis, plural, safe_float, text_of
+from .utils import memoize_analysis, plural, text_of, time_of
 
 LLDP, CDP, DCP = "LLDP", "CDP", "DCP"
 # CDP: 802.3 to this multicast address, then LLC (AA AA 03) and SNAP (Cisco,
@@ -296,7 +296,7 @@ def analyze_lldp_dcp(
         said = announcement(frame) if linktype == 1 else None
         if said is None:
             continue
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         counts[said.protocol] += 1
         key = (said.protocol, said.name, said.port, _mac(frame[6:12]))
         row = rows.get(key)

@@ -15,7 +15,7 @@ from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .snmp_names import (
     SECRET, STANDARD_TRAPS, TRAPS_V1, area_of, named_trap, object_name, object_of, trap_name, value_text, vendor_by_number, vendor_of,
 )
-from .utils import env_int, format_duration, is_outside, is_valid_ip, memoize_analysis, plural, safe_float, some, text_of, transport_of
+from .utils import env_int, format_duration, is_outside, is_valid_ip, memoize_analysis, plural, some, text_of, time_of, transport_of
 
 MAX_ROWS = env_int("PCAPPER_MAX_SNMP_ROWS", 20_000, minimum=100)
 _WAITING = 50_000  # requests whose answers have not come
@@ -536,7 +536,7 @@ def analyze_snmp(path: Path, show_status: bool = True, packets: list[object] | N
             is_tcp, src, dst, sport, dport, _seq, _flags, data, _lost = found
             if data[:1] != b"\x30" or is_tcp and not own & {sport, dport}:
                 continue
-            origin = _Origin(frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+            origin = _Origin(frame_number(pkt, total), time_of(pkt))
             read.message(data, src, dst, sport, dport, origin)
             while is_tcp and 0 < (size := wire.whole_size(data)) < len(data):
                 data = data[size:]

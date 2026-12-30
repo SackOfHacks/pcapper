@@ -9,11 +9,11 @@ bytes a ticket is known again wherever it is shown."""
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import fmean
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Deque, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from . import kerberos_wire as wire
 from .kerberos_wire import AP_REQ, AS_REP, AS_REQ, KRB_ERROR, TGS_REP, TGS_REQ, Message, etype_name
@@ -22,7 +22,7 @@ from .logon_tokens import Logon, analyze_logon_tokens
 from .logon_tries import ACCOUNTS, Try, guessing_findings
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tcp_order import Directions, Messages, Piece
-from .utils import env_int, format_duration, is_outside, is_unicast_host_ip, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import env_int, format_duration, is_outside, is_unicast_host_ip, memoize_analysis, plural, some, time_of, transport_of
 
 KDC_PORT, PASSWORD_PORT = 88, 464
 _PORTS = frozenset({KDC_PORT, PASSWORD_PORT})
@@ -262,6 +262,7 @@ class _Reader:
     def __init__(self) -> None:
         self.streams = {KDC_PORT: Directions(lambda: _Stream(wire.record_size)), PASSWORD_PORT: Directions(lambda: _Stream(wire.change_size))}
         self.pending: Dict[tuple, List[_Asked]] = defaultdict(list)
+        self.changing: Dict[tuple, Deque[tuple]] = defaultdict(deque)  # by connection: the keys in ``pending`` of new passwords
         self.message_counts: Counter[str] = Counter()
         self.kdcs: Counter[str] = Counter()
         self.realms: Counter[str] = Counter()
@@ -508,15 +509,17 @@ class _Reader:
             holder = self.issued.get(first.ticket.mark) if first.ticket else None
             asked = _Asked(src, dst, first, origin)
             self._seen("password change", origin)
-            self.pending[(*key, PASSWORD, holder.account if holder else "")].append(asked)
+            where = (*key, PASSWORD, holder.account if holder else "")
+            self.pending[where].append(asked)
+            self.changing[key].append(where)
             return
-        waiting = next(((where, asked) for where, asked in self.pending.items() if where[:5] == (dst, dport, src, sport, PASSWORD) and asked), None)
-        if waiting is None:
+        if not self.changing.get((dst, dport, src, sport)):
             return
         self._seen("password change", origin)
-        asked = waiting[1].pop(0)
+        where = self.changing[(dst, dport, src, sport)].popleft()
+        asked = self.pending[where].pop(0)
         error = next((message for message in (first, second) if message is not None and message.kind == KRB_ERROR), None)
-        self._note(asked, PASSWORD, waiting[0][5], "", "", "", f"refused: {error.reason}" if error else "answered (sealed)")
+        self._note(asked, PASSWORD, where[5], "", "", "", f"refused: {error.reason}" if error else "answered (sealed)")
 
     # --- tickets in other protocols ------------------------------------------------------
     def use(self, logon: Logon) -> None:
@@ -810,7 +813,7 @@ def analyze_kerberos(
         if segment is None or _PORTS.isdisjoint((segment[3], segment[4])):
             continue
         try:
-            read.feed(segment, _Origin(frame_number(pkt, total), safe_float(getattr(pkt, "time", None))))
+            read.feed(segment, _Origin(frame_number(pkt, total), time_of(pkt)))
         except Exception as exc:  # noqa: BLE001 -- one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

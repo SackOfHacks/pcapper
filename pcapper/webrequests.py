@@ -19,14 +19,15 @@ from .reassembly import SEQ_MODULO, relative_seq
 from .rollup import rollup_path
 from .vendor_hosts import is_vendor_domain
 from .utils import (
-    plural,
     env_int,
     form_fields,
     is_public_ip,
+    lines_of,
     memoize_analysis,
     network_egress_allowed,
-    safe_float,
+    plural,
     tcp_ack_of,
+    time_of,
     transport_of,
 )
 from .utils import vt_api_key
@@ -48,7 +49,7 @@ HTTP_METHODS = (
 _MESSAGE_RE = re.compile(
     rf"({'|'.join(HTTP_METHODS)})\s+([^\s]+)\s+HTTP/(\d(?:\.\d+)?)"
     r"|HTTP/\d(?:\.\d+)?\s+(\d{3})(?:[ \t]+([^\r\n]*))?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,  # to Latin-1, byte 0xA0 is white space: "/voil\xc3\xa0" would end there
 )
 # A program or script by its name, and what a script's client is told by.
 _PROGRAM_RE = re.compile(r"(?i)\.(?:exe|dll|scr|msi|pif|cpl|sys|jar|apk|elf|hta|ps1|vbs|vbe|jse|wsf|bat|cmd)$")
@@ -172,7 +173,7 @@ def _parse_headers(lines: list[str]) -> tuple[dict[str, str], int]:
 def _extract_request_from_block(
     method: str, uri: str, http_version: str, block: str, body: str
 ) -> dict[str, object]:
-    lines = block.splitlines()
+    lines = lines_of(block)
     headers, body_start = _parse_headers(lines[1:])
     host = headers.get("host", "").strip()
     parsed = None
@@ -220,8 +221,8 @@ _MAX_JUMP = 1 << 26
 _BODY_START = 2048
 
 # The first line of a message as nearly every client and server writes it.
-_MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n")
-_ASKING_RE = re.compile(rf"(?:{'|'.join(HTTP_METHODS)}) \S")
+_MESSAGE_START_RE = re.compile(r"HTTP/1\.[01] \d{3}[ \r]|[A-Z]{3,16} \S{1,8192} HTTP/1\.[01]\r?\n", re.ASCII)
+_ASKING_RE = re.compile(rf"(?:{'|'.join(HTTP_METHODS)}) \S", re.ASCII)
 _HEADER_END_RE = re.compile(r"\r?\n\r?\n")
 # The line before each chunk of a body, with the end of the chunk before it.
 _CHUNK_RE = re.compile(r"(?:\r?\n)?([0-9A-Fa-f]{1,15})[ \t]*(?:;[^\r\n]{0,1024})?\r?\n")
@@ -679,7 +680,7 @@ class _Connection:
                 self.sides[1 - who] = _Side(ack)
             return
         code = int(match.group(4))
-        headers, _body_start = _parse_headers(block.splitlines()[1:])
+        headers, _body_start = _parse_headers(lines_of(block)[1:])
         asked = self._asked(position)
         method = str(asked.message["method"]) if asked is not None else ""
         if self.heard is not None:
@@ -892,7 +893,7 @@ class WebReader:
                 connection = _Connection(ends, self.asked, self.heard)
             try:
                 if text:
-                    ts = safe_float(getattr(pkt, "time", None))
+                    ts = time_of(pkt)
                     connection.sent[who] += len(text)
                     connection.first = ts if connection.first is None else connection.first
                     connection.last = ts if ts is not None else connection.last

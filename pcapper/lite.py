@@ -108,6 +108,7 @@ _MATERIALIZE_LOCK = threading.Lock()
 # its layer lookups. A packet built here is shared by every analysis of a
 # shared pass and never modified, as one held in memory is.
 LAYER_MEMO_KEY: Optional[str] = None
+NUMBER_KEY = "_pcapper_number"  # under which a scapy packet keeps its number in the capture
 
 
 def lite_available() -> bool:
@@ -121,7 +122,7 @@ def is_lite(pkt: object) -> bool:
 WLAN_LINKTYPES = frozenset({105, 119, 127, 163, 192})  # 802.11 bare, and behind a Prism, radiotap, AVS or PPI header
 _LINKTYPES = {
     "Ether": 1, "CookedLinux": 113, "CookedLinuxV2": 276, "RadioTap": 127, "Dot11": 105, "Dot11FCS": 105, "PrismHeader": 119,
-    "AVSWLANHeader": 163, "PPI": 192, "PPP": 9, "HDLC": 50, "IP": 101, "IPv6": 101,
+    "AVSWLANHeader": 163, "PPI": 192, "PPP": 9, "HDLC": 50, "IP": 101, "IPv6": 101, "Loopback": 0, "LoopbackOpenBSD": 108,
 }
 
 
@@ -169,6 +170,9 @@ class LitePacket:
         "_cache",
         "_pcapng",
         "_ep",
+        "number",
+        "transport",
+        "_seconds",
     )
 
     def __init__(
@@ -198,6 +202,9 @@ class LitePacket:
         self._cache = None
         self._pcapng = pcapng
         self._ep = None
+        self.number: Optional[int] = None  # in the capture, where a filter left others out
+        self.transport: object = UNSUPPORTED  # what utils.transport_of() found; two dozen analyses ask
+        self._seconds: Optional[float] = None
 
     # -- timestamp ---------------------------------------------------------
     @property
@@ -213,6 +220,14 @@ class LitePacket:
             else:
                 value = EDecimal(spec[1] + _POW[kind] * spec[2])
             self._time = value
+        return value
+
+    @property
+    def seconds(self) -> Optional[float]:
+        """:attr:`time` as a float."""
+        value = self._seconds
+        if value is None and (exact := self.time) is not None:
+            value = self._seconds = float(exact)
         return value
 
     @property
@@ -275,6 +290,7 @@ class LitePacket:
         self._ep = None
         self._cache = None
         self._pkt = None
+        self.transport = UNSUPPORTED
 
     # -- fast answers --------------------------------------------------------
     def headers(self) -> tuple:
@@ -441,6 +457,8 @@ def _build_scapy(lite: LitePacket) -> object:
         pkt = conf.raw_layer(data)
     pkt.time = lite.time
     pkt.wirelen = lite.wirelen
+    if lite.number is not None:
+        pkt.__dict__[NUMBER_KEY] = lite.number
     if lite._pcapng:
         pkt.comments = lite.comments
         pkt.direction = lite.direction
@@ -678,7 +696,64 @@ def _ntop6(raw: bytes) -> str:
     return socket.inet_ntop(socket.AF_INET6, raw)
 
 
+# Headers of tags, labels and tunnels in front of the packet that counts. Real
+# frames have up to four or so; one that is made of nothing else had scapy copy
+# the rest of it for each of them, 60,000 labels in one frame.
+MOST_NESTED = 8
+TOO_DEEP: tuple = ((0, -1), None, None)  # what the headers of such a frame are taken for
+_CARRIES = {4: 0x0800, 41: 0x86DD, 47: 0x880B, 137: 0x8847}  # IP's protocols for a packet inside: the last two are GRE and MPLS
+_BY_VERSION = {4: 0x0800, 6: 0x86DD}
+
+
+def _too_deep(data: bytes, kind: int, at: int) -> bool:
+    """Whether more than MOST_NESTED headers follow each other; ``kind`` is the
+    EtherType of the one at ``at``."""
+    n, levels = len(data), 0
+    while levels <= MOST_NESTED:
+        if at + 4 > n:
+            return False
+        if kind in _VLAN_TYPES or kind == 0x88A8:
+            kind, at = data[at + 2] << 8 | data[at + 3], at + 4
+        elif kind in (0x8847, 0x8848):
+            at += 4
+            if data[at - 2] & 1:  # the last label: a version tells what follows
+                kind = _BY_VERSION.get(data[at] >> 4, 0) if at < n else 0
+        elif kind == 0x8864:  # PPPoE
+            kind, at = {0x0021: 0x0800, 0x0057: 0x86DD}.get(int.from_bytes(data[at + 6 : at + 8], "big"), 0), at + 8
+        elif kind == 0x6558:  # a frame in GRE
+            kind, at = int.from_bytes(data[at + 12 : at + 14], "big"), at + 14
+        elif kind == 0x880B:  # GRE itself
+            flags = data[at]
+            kind, at = data[at + 2] << 8 | data[at + 3], at + 4 + 4 * (bool(flags & 0xC0) + bool(flags & 0x20) + bool(flags & 0x10))
+        elif kind == 0x0800 and at + 20 <= n:
+            kind, at = _CARRIES.get(data[at + 9], 0), at + max(20, (data[at] & 15) * 4)
+        elif kind == 0x86DD and at + 40 <= n:
+            carried, at = data[at + 6], at + 40
+            while carried in (0, 43, 60) and at + 8 <= n and levels <= MOST_NESTED:
+                carried, at, levels = data[at], at + 8 + 8 * data[at + 1], levels + 1
+            kind = _CARRIES.get(carried, 0)
+        else:
+            return False
+        levels += 1
+    return True
+
+
 def _parse(data: bytes, linktype: int) -> tuple:
+    headers = _read_headers(data, linktype)
+    if headers[1] is UNSUPPORTED or headers[2] is UNSUPPORTED:
+        if linktype == 1 and len(data) > 14:
+            deep = _too_deep(data, data[12] << 8 | data[13], 14)
+        else:
+            deep = linktype in _RAW_IP and len(data) > 20 and _too_deep(data, _BY_VERSION.get(data[0] >> 4, 0), 0)
+        if deep:
+            return TOO_DEEP
+    return headers
+
+
+_RAW_IP = frozenset({12, 101, 228, 229})
+
+
+def _read_headers(data: bytes, linktype: int) -> tuple:
     """``(ether, l3, l4)`` for one record.
 
     * ether: None (no Ethernet layer) / UNSUPPORTED / ``(type, payload_off)``,

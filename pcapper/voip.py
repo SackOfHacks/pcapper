@@ -26,15 +26,17 @@ from .utils import (
     env_int,
     is_outside,
     is_public_ip,
+    lines_of,
     memoize_analysis,
     plural,
     restrict_dir_permissions,
     restrict_permissions,
-    safe_float,
     some,
     tcp_ack_of,
     text_of,
+    time_of,
     transport_of,
+    whole_number,
 )
 from .voip_media import (
     CODECS,
@@ -293,7 +295,7 @@ def parse_sdp(body: str, call_id: str, owner_ip: str) -> list[SdpMedia]:
     """One :class:`SdpMedia` for each ``m=`` line of a session description."""
     common, names, found = "", {}, []
     current: Optional[SdpMedia] = None
-    for line in body.splitlines():
+    for line in lines_of(body):
         kind, equals, value = line.strip().partition("=")
         if not equals or len(kind) != 1:
             continue
@@ -304,14 +306,14 @@ def parse_sdp(body: str, call_id: str, owner_ip: str) -> list[SdpMedia]:
             else:
                 current.address = words[2]
         elif kind == "m" and len(words) >= 3:
-            current = SdpMedia(call_id, owner_ip, words[0], words[2], common, int(words[1]) if words[1].isdigit() else 0, (), "sendrecv", (), (), "",
-                               tuple(int(word) for word in words[3:] if word.isdigit()))
+            current = SdpMedia(call_id, owner_ip, words[0], words[2], common, whole_number(words[1].partition("/")[0]) or 0, (), "sendrecv", (), (), "",
+                               tuple(number for word in words[3:] if (number := whole_number(word)) is not None))
             found.append(current)
         elif kind == "a":
             name, _, rest = value.partition(":")
             name, words = name.lower(), rest.split()
-            if name == "rtpmap" and len(words) >= 2 and words[0].isdigit():
-                names[(id(current), int(words[0]))] = words[1]
+            if name == "rtpmap" and len(words) >= 2 and (number := whole_number(words[0])) is not None:
+                names[(id(current), number)] = words[1]
             elif current is None:
                 continue
             elif name in ("sendrecv", "sendonly", "recvonly", "inactive"):
@@ -462,7 +464,7 @@ class _Reader:
         caller, called = _named(message.get("from", "f")), _named(message.get("to", "t"))
         self.seen("SIP", ts)
         if message.first_line.startswith("SIP/2.0"):
-            code = int(first[1]) if len(first) > 1 and first[1].isdigit() else 0
+            code = whole_number(first[1], 3) or 0 if len(first) > 1 else 0
             self.host(src, "SIP", message.get("server") or message.get("user-agent"))
             self._answer(message, src, dst, call_id, turn, about, code, ts)
         else:
@@ -753,7 +755,7 @@ class _Reader:
             self.told[key] = (names, there or here)
             rate = (names.get(packet["payload_type"]) or CODECS.get(packet["payload_type"], "")).split("/")
             state = self.rtp[key] = RtpState(*key, payload_type=packet["payload_type"],  # type: ignore[misc]
-                                             clock_rate=int(rate[1]) if len(rate) > 1 and rate[1].isdigit() and int(rate[1]) else 8000)
+                                             clock_rate=whole_number(rate[1]) or 8000 if len(rate) > 1 else 8000)
         held = len(state.audio)
         update_rtp_state(state, packet, ts, keep_audio=self.keep_audio, max_audio_bytes=held + max(0, MAX_AUDIO_BYTES - self.audio_bytes))
         self.audio_bytes += len(state.audio) - held
@@ -968,7 +970,7 @@ def analyze_voip(
             found = transport_of(pkt)
             if found is None or target_ip and target_ip not in found[1:3]:
                 continue
-            ts, packet = safe_float(getattr(pkt, "time", None)), frame_number(pkt, position)
+            ts, packet = time_of(pkt), frame_number(pkt, position)
             if not found[0]:
                 if found[7]:
                     read.datagram(found, packet, ts)

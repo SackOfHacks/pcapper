@@ -13,10 +13,11 @@ from typing import Any, Optional
 from . import netbios_wire as wire
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .utils import env_int, is_outside, is_unicast_host_ip, memoize_analysis, plural, safe_float, some, transport_of
+from .utils import env_int, is_outside, is_unicast_host_ip, memoize_analysis, plural, some, time_of, transport_of
 
 MAX_HOSTS = env_int("PCAPPER_MAX_NETBIOS_HOSTS", 20_000, minimum=100)
 MAX_NAMES = env_int("PCAPPER_MAX_NETBIOS_NAMES", 50_000, minimum=100)
+_LONGEST_TABLE = 255  # names of a host, which counts them in one byte
 _OPEN = 10_000  # questions and requests whose answers are waited for
 _NAMES, _DATAGRAMS, _SESSIONS = 137, 138, 139
 _MACHINE = frozenset({0x00, 0x20})  # the suffixes under which a host's own name is asked for
@@ -272,6 +273,7 @@ class _Reader:
         self.first: Optional[float] = None
         self.last: Optional[float] = None
         self.full: set[str] = set()
+        self.known: set[tuple[str, str, int, bool]] = set()  # (host, name, suffix, group) that are listed
 
     def _count(self, port: int, ts: Optional[float]) -> None:
         self.counts[port] += 1
@@ -301,8 +303,10 @@ class _Reader:
         return row
 
     def _has(self, host: NetbiosHost, name: NetbiosName) -> None:
-        if not name.name or name.name == "*" or any((had.name, had.suffix, had.group) == (name.name, name.suffix, name.group) for had in host.names):
+        known = (host.address, name.name, name.suffix, name.group)
+        if not name.name or name.name == "*" or known in self.known:
             return
+        self.known.add(known)
         host.names.append(name)
         if name.name.upper() == "INET~SERVICES":  # which IIS registers as if it were a domain
             host.roles.append("web server (IIS)")
@@ -365,7 +369,7 @@ class _Reader:
         for entry in message.status:
             self._has(owner, NetbiosName(entry.name, entry.suffix, entry.group, "listed"))
             shown = f"{entry.name}<{entry.suffix:02X}>"
-            if shown not in row.names:
+            if shown not in row.names and len(row.names) < _LONGEST_TABLE:
                 row.names.append(shown)
 
     def _answered(self, message: wire.NameMessage, said: _Said) -> None:
@@ -606,7 +610,7 @@ def analyze_netbios(path: Path, show_status: bool = True, packets: list[object] 
             is_tcp, src, dst, sport, dport, _seq, _flags, data, _lost = found
             if not data or is_tcp != (_SESSIONS in (sport, dport)):
                 continue
-            said = _Said(src, dst, frame_number(pkt, total), safe_float(getattr(pkt, "time", None)), "" if is_tcp else _mac_of(pkt, dst))
+            said = _Said(src, dst, frame_number(pkt, total), time_of(pkt), "" if is_tcp else _mac_of(pkt, dst))
             if is_tcp:
                 read.session(data, sport, dport, said)
             elif _NAMES in (sport, dport):

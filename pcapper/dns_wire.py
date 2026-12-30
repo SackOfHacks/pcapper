@@ -7,7 +7,7 @@ from __future__ import annotations
 import socket
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
-from .utils import text_of
+from .utils import text_of, whole_number
 
 A, NS, CNAME, SOA, NULL, PTR, MX, TXT, SIG, AAAA, SRV, DNAME, OPT, HTTPS, SPF = 1, 2, 5, 6, 10, 12, 15, 16, 24, 28, 33, 39, 41, 65, 99
 TKEY, TSIG, IXFR, AXFR, ANY = 249, 250, 251, 252, 255
@@ -210,9 +210,9 @@ def named_addresses(message: Message) -> List[Named]:
 def host_of_pointer(name: str) -> str:
     """The address whose name a reverse lookup asks for, "" for any other name."""
     if name.endswith(".in-addr.arpa"):
-        parts = name[:-13].split(".")
-        if len(parts) == 4 and all(part.isdigit() and int(part) < 256 for part in parts):
-            return ".".join(str(int(part)) for part in reversed(parts))
+        numbers = [number for part in name[:-13].split(".")[::-1] if (number := whole_number(part, 3)) is not None and number < 256]
+        if len(numbers) == 4 == name.count(".") - 1:
+            return ".".join(map(str, numbers))
     elif name.endswith(".ip6.arpa"):
         digits = name[:-9].split(".")
         if len(digits) == 32 and all(len(digit) == 1 and digit in "0123456789abcdef" for digit in digits):

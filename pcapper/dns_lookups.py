@@ -16,7 +16,7 @@ from . import dns_wire as wire
 from .lite import UNSUPPORTED, LitePacket
 from .services import is_service_port
 from .tcp_order import Directions, Messages, Piece
-from .utils import plural, safe_float, transport_of
+from .utils import plural, time_of, transport_of
 
 PORTS = {53: "DNS", 5353: "mDNS", 5355: "LLMNR"}
 GROUPS = frozenset({"224.0.0.251", "ff02::fb", "224.0.0.252", "ff02::1:3"})
@@ -147,7 +147,7 @@ class Lookups:
         tcp, src, dst, sport, dport, seq, flags, data, lost = segment
         if sport not in PORTS and dport not in PORTS:
             return
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if not tcp:
             if data:
                 self._message(data, src, dst, sport, dport, False, packet, ts)

@@ -392,7 +392,8 @@ a run. What makes a run faster:
 
 - **Fewer packets.** `-ip`, `--bpf` and a window of time limit the work. `editcap -A/-B` and `tcpdump -r IN -w OUT 'tcp port 502'` make
   smaller files for good.
-- **More memory.** `--cache-mb 1024` lets a larger capture be held; a packet in memory takes about 6 KB, whatever its size on disk.
+- **More memory.** `--cache-mb 1024` lets a larger capture be held; a packet in memory takes about 1 KB besides its own bytes, and 6 KB
+  more where only a full dissection will do (tunnels, NTP).
 - **More processes.** The analyses of a long run are spread over several processes by themselves; `--jobs N` says how many, `--jobs 1` none.
   The report stays the same.
 - **Windows of time.** `--split N` cuts the capture into N windows of equally many packets and reports on each by itself. What crosses a
@@ -717,6 +718,7 @@ $env:PCAPPER_MAX_TCP_FLOWS = 500000; pcapper big.pcap --tcp                 # Po
 | `PCAPPER_FILES_TOTAL_STREAM_BYTES` | 512 MiB | bytes of TCP streams put together at one time for `--files` |
 | `PCAPPER_STREAM_TOTAL_MAX_BYTES` | 512 MiB | bytes of TCP streams put together at one time for `--streams` |
 | `PCAPPER_MAX_DECOMPRESSED_BYTES` | 10,485,760 | bytes that one compressed body may unpack to |
+| `PCAPPER_FILES_TOTAL_INFLATED_BYTES` | 1,024 MiB | bytes that all compressed bodies of a capture may unpack to for `--files`; 30 times the streams where that is less, but 128 MiB in any case |
 | `PCAPPER_PRIME_MAX_BYTES` | 64 MiB | bytes of the first packets kept between the look at the ports and the read |
 | `PCAPPER_TEE_BUFFER_BYTES` | 64 MiB | bytes that a slower reader of the same capture may be behind |
 

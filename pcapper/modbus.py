@@ -24,7 +24,7 @@ from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
 from .port_overrides import extra_ports
 from .process_values import ProcessValue, Values, ValueWrite
 from .transport import size_stats
-from .utils import env_int, memoize_analysis, packet_length, plural, safe_float, some, tcp_ack_of, transport_of
+from .utils import env_int, memoize_analysis, packet_length, plural, some, tcp_ack_of, time_of, transport_of
 
 MODBUS_TCP_PORT = 502
 # Named as the timeline and older callers know them.
@@ -523,7 +523,7 @@ def analyze_modbus(
                 told(reader.acknowledged(client, asks, tcp_ack_of(pkt) or 0))
             if not payload:
                 continue
-            origin = (frame_number(pkt, stats.position(position)), safe_float(getattr(pkt, "time", None)))
+            origin = (frame_number(pkt, stats.position(position)), time_of(pkt))
             _count(connection, size, origin[1])
             told(reader.feed(client, asks, seq, payload, lost, origin))
         told(reader.rest())

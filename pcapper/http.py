@@ -57,7 +57,7 @@ _WINDOWS = {
 }
 _TOKEN_RE = re.compile(r"(?i)(session|sessid|jsessionid|phpsessid|token|auth|sid)=([A-Za-z0-9._-]{6,})")
 _SESSION_COOKIE_RE = re.compile(r"(?i)sess|sid$|token|auth|ticket|remember|jwt")
-_UNIQUE_RE = re.compile(r"(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{16,}")  # a value nobody else gets, not "s_cc=true; s_sq=;"
+_UNIQUE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{16,}")  # a value nobody else gets, not "s_cc=true; s_sq=;"
 _FILENAME_DISPOSITION_RE = re.compile(r"filename=\"?([^\";]+)", re.IGNORECASE)
 _EXTENSIONLESS_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{16,}")
 _IP_ALONE_RE = re.compile(r"\s*\"?(\d{1,3}(?:\.\d{1,3}){3})\"?\s*")

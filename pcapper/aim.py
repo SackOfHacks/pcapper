@@ -21,7 +21,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .progress import run_with_busy_status
 from .tcp_order import SEQ, Directions, Messages, Piece
-from .utils import call_with_packet_view, fan_out, is_public_ip, memoize_analysis, plural, safe_float, some, tcp_ack_of, transport_of
+from .utils import call_with_packet_view, fan_out, is_public_ip, memoize_analysis, plural, some, tcp_ack_of, time_of, transport_of
 
 OSCAR_PORT = 5190
 _LOGON, _DATA = 1, 2  # channels of FLAP; 3 to 5 are errors, the end and keep-alives
@@ -201,7 +201,7 @@ class _Reader:
             told = _values(data)
             self._introduced(session, told)
             if subtype == 3:
-                code = int.from_bytes(told.get(8, b""), "big")
+                code = int.from_bytes(told.get(8, b"")[:2], "big")
                 session.logon = f"refused ({_ERRORS.get(code, f'error {code}')})" if code else "accepted" if 6 in told else session.logon
         elif family == 1 and subtype == 0x0F and not by_client and data and len(data) > data[0]:  # what the server says of the account
             session.account, session.logon = session.account or _named(data[1 : 1 + data[0]]), session.logon or "accepted"
@@ -288,7 +288,7 @@ def analyze_aim(
                     continue
             found = transport_of(pkt)
             if found is not None and found[0]:
-                read.feed(found, tcp_ack_of(pkt) or 0, frame_number(pkt, position), safe_float(getattr(pkt, "time", None)))
+                read.feed(found, tcp_ack_of(pkt) or 0, frame_number(pkt, position), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 - what was read so far is still reported
         summary.errors.append(f"The capture could not be read to its end: {type(exc).__name__}: {exc}")
     read.finish()

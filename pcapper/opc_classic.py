@@ -20,7 +20,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .ot_acts import SENT, Act, Exchanges, Identities, Tally, Talk
 from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
 from .rpc_wire import ANSWERED, NOT_ASKED, SMB_PORTS, RpcBind, RpcCall, RpcReader
-from .utils import env_int, memoize_analysis, packet_length, plural, safe_float, tcp_ack_of, transport_of
+from .utils import env_int, memoize_analysis, packet_length, plural, tcp_ack_of, time_of, transport_of
 
 _LONGEST = 1 << 20  # bytes of a call: a client adds thousands of items at once
 _MOST_ITEMS = env_int("PCAPPER_MAX_OPC_ITEMS", 20_000, minimum=1)
@@ -488,7 +488,7 @@ def analyze_opc_classic(path: Path, show_status: bool = True, packets: Optional[
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True, prefilter=_keep, stats=stats):
         seen.total_packets += 1
         seen.total_bytes += packet_length(pkt)
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
             first, last = ts if first is None else min(first, ts), ts if last is None else max(last, ts)
         if type(pkt) is LitePacket:
@@ -513,7 +513,7 @@ def analyze_opc_classic(path: Path, show_status: bool = True, packets: Optional[
     if stats.active:
         seen.total_packets, seen.total_bytes = stats.packets, stats.bytes
         if stats.earliest is not None:
-            first, last = (safe_float(getattr(record, "time", None)) for record in (stats.earliest, stats.latest))
+            first, last = (time_of(record) for record in (stats.earliest, stats.latest))
     if first is not None and last is not None:
         seen.first_seen, seen.last_seen, seen.duration = first, last, last - first
     _packets(seen, reader.links, sent)

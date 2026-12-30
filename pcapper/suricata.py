@@ -25,7 +25,7 @@ from .capture_parts import capture_parts
 from .coloring import severity_rank
 from .fifo_feed import FeedRegistry, FifoFeed, can_feed, start_part_feeds
 from .pcap_cache import capture_hashes, forget_part_hooks
-from .utils import env_int, executable_path_warnings, is_gzip_file, limit_note, open_capture_file, plural, safe_float
+from .utils import env_int, executable_path_warnings, find_program, is_gzip_file, limit_note, open_capture_file, plural, safe_float
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -110,7 +110,7 @@ class EveReader:
                     continue
                 try:
                     event = json.loads(raw)
-                except ValueError:
+                except (ValueError, RecursionError):
                     event = None
                 if isinstance(event, dict):
                     self._event(event)
@@ -212,7 +212,7 @@ _FEEDS = FeedRegistry()
 def _binary() -> Optional[str]:
     configured = os.environ.get("PCAPPER_SURICATA_BIN", "").strip()
     if not configured:
-        return shutil.which("suricata")
+        return find_program("suricata")
     program = Path(configured).expanduser()
     return str(program) if program.is_file() else None
 

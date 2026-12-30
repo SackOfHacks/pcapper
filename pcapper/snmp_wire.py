@@ -81,10 +81,19 @@ def _field(data: bytes, at: int, end: int, tag: int) -> tuple[bytes, int]:
     return data[start:stop], stop
 
 
+def _whole(data: bytes, signed: bool = False) -> int:
+    if len(data) > 9:  # no agent takes it either
+        raise ValueError("number too long")
+    return int.from_bytes(data, "big", signed=signed)
+
+
 def oid_text(data: bytes) -> str:
-    """"1.3.6.1.2.1.1.1.0" of the encoded numbers; "" when they are cut short."""
+    """"1.3.6.1.2.1.1.1.0" of the encoded numbers; "" when they are cut short
+    or one has more than 128 bits."""
     numbers, value = [], 0
     for byte in data:
+        if value >> 121:
+            return ""
         value = value << 7 | byte & 0x7F
         if not byte & 0x80:
             if not numbers:
@@ -124,13 +133,13 @@ def _pdu(message: SnmpMessage, data: bytes, at: int, end: int) -> Optional[SnmpM
         specific, at = _field(data, at, end, INTEGER)
         ticks, at = _field(data, at, end, TICKS)
         return message._replace(
-            pdu=kind, enterprise=oid_text(enterprise), agent=".".join(map(str, agent)), generic=int.from_bytes(generic, "big"),
-            specific=int.from_bytes(specific, "big"), ticks=int.from_bytes(ticks, "big"), varbinds=_varbinds(data, at, min(stop, end)))
+            pdu=kind, enterprise=oid_text(enterprise), agent=".".join(map(str, agent)), generic=_whole(generic),
+            specific=_whole(specific), ticks=_whole(ticks), varbinds=_varbinds(data, at, min(stop, end)))
     number, at = _field(data, at, end, INTEGER)
     error, at = _field(data, at, end, INTEGER)
     _index, at = _field(data, at, end, INTEGER)
     return message._replace(
-        pdu=kind, number=int.from_bytes(number, "big", signed=True), error=0 if kind == GET_BULK else int.from_bytes(error, "big"),
+        pdu=kind, number=_whole(number, True), error=0 if kind == GET_BULK else _whole(error),
         varbinds=_varbinds(data, at, min(stop, end)))
 
 
@@ -159,7 +168,7 @@ def read(data: bytes) -> Optional[SnmpMessage]:
         _boots, inside = _field(keys, inside, len(keys), INTEGER)
         _time, inside = _field(keys, inside, len(keys), INTEGER)
         user, inside = _field(keys, inside, len(keys), TEXT)
-        message = SnmpMessage(3, number=int.from_bytes(number, "big"), level=flags[0] & 3 if flags else 0, engine=engine,
+        message = SnmpMessage(3, number=_whole(number), level=flags[0] & 3 if flags else 0, engine=engine,
                               user=user.decode("utf-8", "replace"))
         kind, begin, stop = _tlv(data, at, end)
         if kind != 0x30:  # sealed

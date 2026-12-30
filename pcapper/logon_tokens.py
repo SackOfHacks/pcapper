@@ -20,7 +20,7 @@ from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .services import port_name
 from .smb_wire import SMB1_MAGIC, SMB2_MAGIC, smb1_blocks, smb1_logon, u16, u32, u64
-from .utils import env_int, memoize_analysis, plural, safe_float, transport_of
+from .utils import env_int, memoize_analysis, plural, time_of, transport_of
 
 MAX_LOGONS = env_int("PCAPPER_MAX_LOGONS", 100_000, minimum=1)
 
@@ -467,7 +467,7 @@ def analyze_logon_tokens(
                     continue
             segment = transport_of(pkt)
             if segment is not None:
-                reader.feed(segment, frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+                reader.feed(segment, frame_number(pkt, total), time_of(pkt))
         except Exception as exc:  # noqa: BLE001 -- one malformed packet must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

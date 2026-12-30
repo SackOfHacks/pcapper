@@ -12,7 +12,6 @@ import binascii
 import ipaddress
 import os
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -22,10 +21,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator, Optional, Sequence
 
-from .capture_parts import capture_parts
+from .capture_parts import capture_parts, real_path
 from .fifo_feed import FeedRegistry, FifoFeed, can_feed, start_part_feeds
 from .pcap_cache import forget_part_hooks
-from .utils import env_int, executable_path_warnings, format_ts, open_private, plural, restrict_dir_permissions
+from .utils import env_int, executable_path_warnings, find_program, format_ts, open_private, plural, restrict_dir_permissions
 
 TSHARK_TIMEOUT = float(env_int("PCAPPER_TSHARK_TIMEOUT", 120, minimum=1))
 PLAIN_CAPTURE = "decrypted.pcap"
@@ -77,7 +76,7 @@ def _tshark_path() -> Optional[str]:
     if configured:
         path = Path(configured).expanduser()
         return str(path) if path.is_file() else None
-    return shutil.which("tshark")
+    return find_program("tshark")
 
 
 _FIELDS = (
@@ -104,7 +103,7 @@ def _listing_command(source: str, keylogs: dict[str, Path], fields: Sequence[str
 
 def _capture_key(path: Path) -> str:
     try:
-        return str(Path(path).resolve())
+        return str(real_path(path))
     except OSError:
         return str(path)
 

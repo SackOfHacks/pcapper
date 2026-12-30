@@ -32,9 +32,9 @@ from .utils import (
     is_outside,
     memoize_analysis,
     plural,
-    safe_float,
     some,
     tcp_ack_of,
+    time_of,
     transport_of,
 )
 
@@ -85,7 +85,7 @@ _CLASSES = {  # COM classes whose methods run a program
     uuid.UUID("c08afd90-f2a1-11d1-8455-00a0c91f3880").bytes_le: "ShellBrowserWindow",
 }
 _PROGRAM = re.compile(r"(?i)\.(?:exe|com|bat|cmd|ps1|vbs|js|hta|dll|scr)\b|\b(?:cmd|powershell|mshta|rundll32)\b")
-_TASK = re.compile(r"(?s)<(Command|Arguments)>(.*?)</\1>")
+_TASK = re.compile(r"(?s)<(Command|Arguments)>((?:(?!<\1>).)*?)</\1>")  # an element that never ends goes to the next one at most
 _FLOOR = re.compile(rb"\x13\0\x0d(.{16})..\x02\0..", re.DOTALL)  # the interface that an endpoint is for (C706 appendix L)
 _ENCODINGS = frozenset({"8a885d04-1ceb-11c9-9fe8-08002b104860", "71710533-beba-4937-8319-b5dbef9ccc36"})  # named the same way: NDR
 _WHOLE_LIST = 10  # interfaces told: a client that looks for its own asks for one
@@ -1016,7 +1016,7 @@ def analyze_rpc(path: Path, show_status: bool = True, packets: list[object] | No
             if found is None:
                 continue
             is_tcp, src, dst, sport, dport, seq, flags, data, lost = found
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if sport == 88:
                 if data and _answers_kerberos(is_tcp, data):
                     read.kerberos.add(src)

@@ -29,7 +29,7 @@ from . import sharedpass
 from . import workers
 from .aim import analyze_aim
 from .analyzer import analyze_pcap, merge_pcap_summaries
-from .packet_at import analyze_packet_at
+from .packet_at import analyze_packet_at, whole
 from .arp import analyze_arp, merge_arp_summaries
 from .bacnet import analyze_bacnet
 from .baseline import (
@@ -885,21 +885,14 @@ def _memory_file_override(path: Path, multi_analyzer: bool) -> int | None:
     return None
 
 
-# A plan whose analyses all read lightweight records streams a capture that
-# fits in memory only when most of its packets are payload-less (a scan):
-# then they need no dissection at all, where loading would dissect every one
-# (maccdc2010, 250k packets: 17.5 s streamed, 62.7 s in memory). When most
-# carry data they are dissected either way -- once per --jobs worker when
-# streamed -- and in one process the shared pass hands every record to a
-# hundred analyses: loading is faster (a 3,400-packet Dridex capture's
-# --overview: 27.3 s streamed, 8.6 s in memory). Below
-# _LITE_STREAM_MIN_BYTES the capture is loaded without looking; above it the
-# first 256 KiB of records are read to decide (a small fraction of it).
-# Without fork (Windows) that has turned around since the analyses
-# look at records without dissecting them: from 2 MB on streaming is never
-# slower, and 40 captures of 2 to 30 MB took 513 s instead of 766 s, with the
-# same --overview; and what is streamed can be spread over workers. Where
-# workers are forked it was not measured again.
+# A plan whose analyses all read light records can stream a capture that would
+# fit in memory. The records are light in memory, too, and in one process both
+# ways take the same time (within 15% for --overview of 2 to 55 MB). They differ
+# in what workers get: forked ones share what is in memory, those that are
+# processes of their own (Windows) can only be handed a file. So without fork
+# captures are streamed from 2 MB on. With it, from _LITE_STREAM_MIN_BYTES on
+# and only where most packets carry nothing (a scan), for which the first
+# 256 KiB of records are read.
 # PCAPPER_LITE_STREAM=1 always streams such a plan, =0 never does.
 _LITE_STREAM_ALONE_BYTES = 2 * 1024 * 1024
 _LITE_STREAM_MIN_BYTES = 8 * 1024 * 1024
@@ -3108,7 +3101,7 @@ def _analyze_paths(
 
         pkt = None
         if packets is not None:
-            pkt = next((item for position, item in enumerate(packets, 1) if frame_number(item, position) == index), None)
+            pkt = whole(next((item for position, item in enumerate(packets, 1) if frame_number(item, position) == index), None))
             if pkt is None:
                 filtered = _has_packet_filters(bpf, time_start, time_end)
                 _print_error(f"Packet {index} is not {'among those the filter lets through' if filtered else 'in the capture'}.")
@@ -3461,11 +3454,7 @@ def _analyze_paths(
                     file=sys.stderr,
                 )
         elif multi and not (lite_only and _streams_lite_plan(path, multi)):
-            # Analyses that all read lite records dissect only the packets
-            # they need from disk: on a scan-heavy capture holding every
-            # packet dissected in memory costs more than the rest of the run
-            # (about 70% of a 250,000-packet --creds run was that load), see
-            # _streams_lite_plan.
+            # See _streams_lite_plan.
             packets, meta = load_packets_if_allowed(
                 path,
                 show_status=show_status,

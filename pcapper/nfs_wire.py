@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple, Optional, Union
 
+from .utils import whole_number
+
 PORTMAP, NFS, MOUNT = 100000, 100003, 100005
 PROGRAMS = {
     PORTMAP: "port mapper", 100001: "rstatd", 100002: "rusersd", NFS: "NFS", 100004: "NIS", MOUNT: "mount", 100007: "ypbind", 100008: "walld",
@@ -190,11 +192,14 @@ def asked_service(call: RpcCall) -> tuple[int, int, str]:
     return program, version, call.body.string().upper()
 
 
+def _port_behind(address: str) -> int:
+    """The port of an address like 10.0.0.1.8.1, 2049 here."""
+    high, low = (whole_number(part, 3) for part in address.split(".")[-2:]) if address.count(".") > 1 else (None, None)
+    return high * 256 + low if high is not None and low is not None else 0
+
+
 def told_port(version: int, x: Xdr) -> int:
-    if version < SECOND:
-        return x.u32()
-    parts = x.string().split(".")  # an address with the port behind it: 10.0.0.1.8.1
-    return int(parts[-2]) * 256 + int(parts[-1]) if len(parts) > 2 and parts[-1].isdigit() and parts[-2].isdigit() else 0
+    return x.u32() if version < SECOND else _port_behind(x.string())
 
 
 def told_services(version: int, x: Xdr) -> list[tuple[int, int, str, int]]:
@@ -205,10 +210,9 @@ def told_services(version: int, x: Xdr) -> list[tuple[int, int, str, int]]:
         if version < SECOND:
             out.append((program, number, {6: "TCP", 17: "UDP"}.get(entry.u32(), ""), entry.u32()))
         else:
-            protocol, address = entry.string().upper(), entry.string().split(".")
+            protocol, address = entry.string().upper(), entry.string()
             entry.string()
-            port = int(address[-2]) * 256 + int(address[-1]) if len(address) > 2 and address[-1].isdigit() and address[-2].isdigit() else 0
-            out.append((program, number, protocol, port))
+            out.append((program, number, protocol, _port_behind(address)))
     return out
 
 

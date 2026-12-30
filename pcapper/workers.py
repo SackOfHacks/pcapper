@@ -32,9 +32,8 @@ _MEMORY_SHARE = 0.5  # of the free memory that they may take together
 # What an analysis asks for only where the capture gives it a reason to. The plan, made without looking at it, doesn't know; a
 # worker that isn't handed the result computes it once more.
 _PERHAPS = {
-    "analyze_beacons": ("analyze_dns_traffic",),
     "analyze_creds": ("analyze_logon_tokens", "analyze_ldap", "analyze_kerberos", "analyze_routing", "analyze_voip", "analyze_wlan", "analyze_snmp",
-                      "analyze_http2", "analyze_socks", "analyze_vnc", "analyze_ntlm"),
+                      "read_http2", "analyze_socks", "analyze_vnc", "analyze_ntlm"),
     "analyze_wmi": ("analyze_smb", "analyze_tcp"),
 }
 _START = "import sys; sys.path[:] = {path!r}; from pcapper.workers import serve; serve()"

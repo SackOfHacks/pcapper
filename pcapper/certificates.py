@@ -261,7 +261,10 @@ def _iso(ts: float) -> str:
 
 
 def _day(ts: float) -> str:
-    return _iso(ts)[:10]
+    try:
+        return _iso(ts)[:10]
+    except OverflowError:  # a file can claim any time for a packet
+        return f"in the year {1970 + ts / 31_556_952:,.0f}"
 
 
 # ---- findings ------------------------------------------------------------

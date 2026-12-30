@@ -12,7 +12,7 @@ from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
 from .tcp_order import SEQ, Directions, InOrder
 from .transport import sender_serves
-from .utils import env_int, memoize_analysis, packet_wirelen, plural, safe_float, tcp_ack_of, tcp_flags_text, transport_of
+from .utils import env_int, memoize_analysis, packet_wirelen, plural, tcp_ack_of, tcp_flags_text, time_of, transport_of
 
 MAX_CONTENT = env_int("PCAPPER_STREAM_TOTAL_MAX_BYTES", 512 * 1024 * 1024, minimum=1)  # kept of all streams that are shown
 _SHOWN_CONTENT = 64 * 1024  # of each stream with -view
@@ -263,7 +263,7 @@ def analyze_streams(
     try:
         for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
             total += 1
-            read.feed(pkt, frame_number(pkt, total), safe_float(getattr(pkt, "time", None)))
+            read.feed(pkt, frame_number(pkt, total), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
         errors.append(f"The capture could not be read to its end: {type(exc).__name__}: {exc}")
     read._take(read.sides.finish())

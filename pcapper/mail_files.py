@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from email import message_from_bytes
 from email.header import decode_header, make_header
+from email.message import Message as MimeMessage
+from email.parser import BytesHeaderParser
 from typing import Iterator, List, Optional, Tuple
 
 from .file_types import extension_for
@@ -15,6 +17,8 @@ _DATA = re.compile(rb"(?im)^(?:DATA[ \t]*\r?\n|BDAT[ \t]+(\d{1,12})([ \t]+LAST)?
 _HEADER = rb"[!-9;-~]{1,64}:"  # how every message begins
 _RETRIEVED = re.compile(rb"(?m)^\+OK[^\r\n]*\r?\n(?=" + _HEADER + rb")")
 _LITERAL = re.compile(rb"(?:<(\d{1,12})> )?\{(\d{1,12})\+?\}\r\n")
+_DEEPEST = 100  # parts inside parts; mail programs don't go that far
+_LONGEST_HEADER = 32_768  # that is decoded, in characters
 _ENCODED = ("base64", "quoted-printable", "x-uuencode", "uuencode", "x-uue", "uue")
 
 
@@ -111,10 +115,26 @@ def _unstuffed(message: bytes) -> bytes:
     return re.sub(rb"(?m)^\.", b"", message)
 
 
+def parsed(content: bytes) -> MimeMessage:
+    """A mail with its parts. One whose parts are nested without end, which
+    ends the parser too, keeps its headers, and all the rest as one text."""
+    try:
+        mail = message_from_bytes(content)
+        level, depth = [mail], 0
+        while level and depth <= _DEEPEST:
+            level = [part for one in level if one.is_multipart() for part in one.get_payload()]  # type: ignore[misc, union-attr]
+            depth += 1
+        if not level:
+            return mail
+    except RecursionError:
+        pass
+    return BytesHeaderParser().parsebytes(content)
+
+
 def attachments(mail: Message, damaged: bool = False) -> List[Attachment]:
     """The files in a mail, those in attached mails too. ``damaged``: some of
     its bytes are not in the capture, with zeros in their place."""
-    parts = [part for part in message_from_bytes(mail.content).walk() if not part.is_multipart()]
+    parts = [part for part in parsed(mail.content).walk() if not part.is_multipart()]
     found = []
     for part in parts:
         name = decoded_words(part.get_filename() or "")
@@ -136,6 +156,8 @@ def decoded_words(name: str) -> str:
     """A name or a header written in encoded words (RFC 2047)."""
     if "=?" not in name:
         return name
+    if len(name) > _LONGEST_HEADER:  # the time it takes grows with the square of the length
+        return decoded_words(name[:_LONGEST_HEADER]) + name[_LONGEST_HEADER:]
     try:
         return str(make_header(decode_header(name)))
     except (LookupError, ValueError, UnicodeError):

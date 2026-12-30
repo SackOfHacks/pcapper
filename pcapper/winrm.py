@@ -28,10 +28,10 @@ from .utils import (
     memoize_analysis,
     ntlm_names,
     plural,
-    safe_float,
     some,
     tcp_ack_of,
     text_of,
+    time_of,
     transport_of,
 )
 
@@ -477,7 +477,7 @@ def analyze_winrm(
                     continue
             found = transport_of(pkt)
             if found is not None and found[0]:
-                reader.feed(found, tcp_ack_of(pkt) or 0, frame_number(pkt, position), safe_float(getattr(pkt, "time", None)))
+                reader.feed(found, tcp_ack_of(pkt) or 0, frame_number(pkt, position), time_of(pkt))
     except Exception as exc:  # noqa: BLE001 - what was read so far is still reported
         summary.errors.append(f"The capture could not be read to its end: {type(exc).__name__}: {exc}")
     reader.finish()

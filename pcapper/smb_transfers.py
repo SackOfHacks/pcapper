@@ -92,16 +92,19 @@ class _Stream:
         one."""
         data = self.data
         pos, end = 0, len(data)
+        ahead = {SMB1_MAGIC: -1, SMB2_MAGIC: -1}  # where the next of each is
         while pos + 8 <= end:
             if data[pos] == 0 and data[pos + 4 : pos + 8] in (SMB1_MAGIC, SMB2_MAGIC):
                 size = int.from_bytes(data[pos + 1 : pos + 4], "big")
                 yield pos + 4, data[pos + 4 : pos + 4 + size]
                 pos += 4 + max(size, 4)
                 continue
-            found = [at for at in (data.find(SMB1_MAGIC, pos + 1), data.find(SMB2_MAGIC, pos + 1)) if at != -1]
-            if not found:
+            for magic, at in ahead.items():
+                if at <= pos:
+                    ahead[magic] = data.find(magic, pos + 1) % (end + 1)  # the end, where there is none
+            start = min(ahead.values())
+            if start >= end:
                 return
-            start = min(found)
             pos = start - 4 if start - 4 > pos and data[start - 4] == 0 else start
 
     def held(self, start: int, size: int) -> list[tuple[int, bytes]]:

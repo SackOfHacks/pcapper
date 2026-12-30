@@ -88,7 +88,7 @@ def render_streams_summary(summary: StreamSummary, verbose: bool = False) -> str
         rep.section("Content", blocks or [st.dim("  no data in these streams")])
     largest = max(rows, key=lambda row: (row.data_sent + row.data_received, -row.number), default=None)
     rep.chain(
-        (f"{f'pcapper {largest.capture} ' if largest.capture else ''}--streams -id {largest.number}",
+        (f"{f'pcapper {st.quoted(largest.capture)} ' if largest.capture else ''}--streams -id {largest.number}",
          "the one with the most data: its packets and what was said") if largest else None,
         ("--files", "the files that the streams carried"),
         ("--tcp", "who connects to whom, and what is wrong with it"),

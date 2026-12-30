@@ -19,6 +19,8 @@ import re
 import socket
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
+from itertools import islice
 from pathlib import Path
 from typing import Iterable, NamedTuple, Optional
 
@@ -26,7 +28,7 @@ from .ipmac import mac_manufacturer
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import frame_number, iter_packets
 from .textscan import SuffixedRun
-from .utils import arp_ends, format_duration, gateway_macs, memoize_analysis, plural, safe_float
+from .utils import arp_ends, format_duration, gateway_macs, memoize_analysis, plural, time_of
 
 try:
     from scapy.layers.inet import IP  # type: ignore
@@ -71,6 +73,7 @@ _VMWARE = ("00:0c:29", "00:50:56")  # numbers a machine's cards in steps of ten
 _MAX_ROWS = 100_000
 _MAX_TIMES = 5_000
 _MAX_CARRIED = 200_000
+_MOST_RIVALS = 8  # devices that are named besides a liar, for each address
 
 
 @dataclass
@@ -413,40 +416,58 @@ class _Reader:
 
     # -- the judgement ----------------------------------------------------------
 
+    @cached_property
+    def _asks_as(self) -> dict[str, tuple[int, str]]:
+        own: dict[str, tuple[int, str]] = {}
+        for claim in self.claims.values():
+            if claim.requests:
+                own[claim.mac] = max(own.get(claim.mac, (0, "")), (claim.requests, claim.ip))
+        return own
+
     def own_address(self, mac: str) -> str:
         """The address a MAC asks as: a request has to name who gets the answer."""
-        asks = [(claim.requests, claim.ip) for claim in self.claims.values() if claim.mac == mac and claim.requests]
-        return max(asks)[1] if asks else ""
+        return self._asks_as.get(mac, (0, ""))[1]
+
+    @cached_property
+    def _handed(self) -> dict[bytes, Counter[bytes]]:
+        """Packets by the MAC that got them and the address they are for."""
+        handed: dict[bytes, Counter[bytes]] = defaultdict(Counter)
+        for key, n in self.carried.items():
+            handed[key[:6]][key[16:20]] += n
+        return handed
 
     def carried_to(self, mac: str, addresses: Iterable[str]) -> int:
         """IPv4 packets for these addresses that were handed to this MAC."""
         if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
             return 0
-        receiver, wanted = bytes.fromhex(mac.replace(":", "")), {socket.inet_aton(ip) for ip in addresses}
-        return sum(n for key, n in self.carried.items() if key[:6] == receiver and key[16:20] in wanted)
+        got = self._handed.get(bytes.fromhex(mac.replace(":", "")), Counter())
+        return sum(got[wanted] for wanted in {socket.inet_aton(ip) for ip in addresses})
 
     def poisoners(self) -> dict[str, dict[str, object]]:
         """MACs that contradict themselves, each with the addresses it only
         pretends to have."""
         by_mac: dict[str, list[_Claim]] = defaultdict(list)
-        by_ip: dict[str, list[_Claim]] = defaultdict(list)
+        by_ip: dict[str, list[str]] = defaultdict(list)
         for claim in self.claims.values():
             by_mac[claim.mac].append(claim)
-            by_ip[claim.ip].append(claim)
+            if not _is_virtual(claim.mac):
+                by_ip[claim.ip].append(claim.mac)
+        sought_by: dict[str, set[str]] = defaultdict(set)
+        for (ip, asker), targets in self.asks.items():
+            if ip != _NOBODY:
+                sought_by[asker].update(target for target in targets if target != ip)
         found: dict[str, dict[str, object]] = {}
         for mac, claims in by_mac.items():
             if _is_virtual(mac) or not any(claim.insists for claim in claims):
                 continue
             own = self.own_address(mac)
             told = {(claim.ip, host) for claim in claims if claim.insists for host in claim.told}
-            sought = {target for (ip, asker), targets in self.asks.items() if asker == mac and ip != _NOBODY for target in targets
-                      if target != ip}
+            sought = sought_by.get(mac, set())
             both = {ip for ip, host in told if (host, ip) in told}
             itself = {claim.ip for claim in claims if claim.insists and claim.ip in sought and claim.ip != own}
             owners = {}
             for claim in claims:
-                rivals = [other.mac for other in by_ip[claim.ip] if other.mac != mac
-                          and not _is_virtual(other.mac) and not _one_device(other.mac, mac)]
+                rivals = list(islice((other for other in by_ip[claim.ip] if other != mac and not _one_device(other, mac)), _MOST_RIVALS))
                 if rivals:
                     owners[claim.ip] = rivals
             taken = {claim.ip for claim in claims if claim.ip in owners and claim.insists and claim.unasked >= _INSISTS
@@ -485,7 +506,8 @@ def _poisoning(read: _Reader, mac: str, facts: dict) -> dict[str, object]:
     if facts["both"]:
         ends = sorted(facts["both"], key=_order)
         one = ends[0]
-        other = next(ip for ip in ends if ip != one and any(claim.ip == ip and one in claim.told for claim in claims))
+        told_one = {claim.ip for claim in claims if one in claim.told}
+        other = next(ip for ip in ends if ip != one and ip in told_one)
         lie = f"tells {one} that it is {other}, and {other} that it is {one}"
         if len(ends) > 2:
             lie += f" (and {len(ends) - 2:,} more)"
@@ -697,7 +719,7 @@ def analyze_arp(
             return
         ends = arp_ends(layer)
         frame = _Frame(int(getattr(layer, "op", 0) or 0), ends[0] or _NOBODY, (ends[1] or _ZERO_MAC).lower(), ends[2] or _NOBODY,
-                       (ends[3] or _ZERO_MAC).lower(), safe_float(getattr(pkt, "time", None)), frame_number(pkt, number))
+                       (ends[3] or _ZERO_MAC).lower(), time_of(pkt), frame_number(pkt, number))
         sizes = (int(getattr(layer, "hwlen", 6) or 0), int(getattr(layer, "plen", 4) or 0))
         ethernet = int(getattr(layer, "hwtype", 0) or 0) == 1 and int(getattr(layer, "ptype", 0) or 0) == 0x0800
         if ethernet and sizes != (6, 4):
@@ -722,7 +744,7 @@ def analyze_arp(
                 if type(pkt) is LitePacket:
                     plain = _lite_arp(pkt)
                     if plain is not None:
-                        _take(_Frame(*plain[:5], safe_float(pkt.time), frame_number(pkt, number)), plain[5])
+                        _take(_Frame(*plain[:5], time_of(pkt), frame_number(pkt, number)), plain[5])
                         continue
                     if _lite_no_arp(pkt):
                         read.carry(_carrier(pkt))

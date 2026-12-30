@@ -22,7 +22,7 @@ from .files import FileArtifact, _safe_decompress, analyze_files
 from .lite import UNSUPPORTED, LitePacket, frame_bytes
 from .pcap_cache import PcapMeta
 from .payloads import Line, Payloads, TextLines
-from .utils import fan_out, memoize_analysis, safe_float, transport_of
+from .utils import fan_out, memoize_analysis, plural, time_of, transport_of
 
 # The words of the common ones, whatever comes before "CTF"; and any name in
 # capitals in front of what a flag is made of. Not a rule of a style sheet
@@ -30,9 +30,9 @@ from .utils import fan_out, memoize_analysis, safe_float, transport_of
 FLAG_PATTERNS = (
     re.compile(r"(?<![.#])((?:(?<![A-Za-z0-9])[A-Za-z0-9_]{1,15})?ctf\{[^}\r\n\x00]{4,512}\}|(?<![.#])(?:flag|htb|thm)\{[^}\r\n\x00]{4,512}\})",
                re.IGNORECASE),
-    re.compile(r"(?<![A-Za-z0-9.#$\\])([A-Z]{3,12}[0-9]{0,4}\{(?=[^}]*[A-Za-z0-9]_[A-Za-z0-9])[A-Za-z0-9_!?@$.-]{8,120}\})"),
+    re.compile(r"(?<![A-Za-z0-9.#$\\])([A-Z]{3,12}[0-9]{0,4}\{(?=[^}]{0,120}[A-Za-z0-9]_[A-Za-z0-9])[A-Za-z0-9_!?@$.-]{8,120}\})"),
 )
-_STYLE_RE = re.compile(r"\{\s*[\w-]{3,30}\s*:\s*[^}]*(?:;|\d(?:px|em|%)|#[0-9a-f]{3,6}|auto|none|bold|block|left|right|center)", re.IGNORECASE)
+_STYLE_RE = re.compile(r"\{\s*[\w-]{3,30}\s*:[^}]*(?:;|\d(?:px|em|%)|#[0-9a-f]{3,6}|auto|none|bold|block|left|right|center)", re.IGNORECASE)
 _CODE_SIGNS = frozenset(";:,(\"'<>[]#=")
 _JOINED_RE = re.compile(r"[^ _]_[A-Za-z0-9]")
 _WORD_RE = re.compile(r"[A-Za-z0-9%+/=_:.-]{10,}")
@@ -44,6 +44,7 @@ _DEEP = 3
 _MOST_TOKENS = 2_000_000
 _MOST_FLOWS, _MOST_FIELDS = 50_000, 1 << 20
 _MOST_INSIDE = 64 << 20  # bytes read out of one archive
+_MOST_READ = 256 << 20  # bytes searched of all files and what they pack
 
 
 @dataclass
@@ -218,11 +219,11 @@ class _Reader:
         data, linktype = frame_bytes(pkt)
         for text in getattr(pkt, "comments", None) or ():
             said = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
-            self.text(said, ("", 0, "", 0, ""), number, safe_float(getattr(pkt, "time", None)), "packet comment")
+            self.text(said, ("", 0, "", 0, ""), number, time_of(pkt), "packet comment")
         if b"{" in data and b"}" in data:
             for flag in flags_in(data.decode("latin-1")):
                 if flag not in self.outside:
-                    ts = safe_float(getattr(pkt, "time", None))
+                    ts = time_of(pkt)
                     found = transport_of(pkt)
                     ends = (found[1], found[3], found[2], found[4], "TCP" if found[0] else "UDP") if found else ("", 0, "", 0, "")
                     self.outside[flag] = FlagHit(flag, "in clear", "outside of the payload", 1, *ends, number, ts)
@@ -238,7 +239,7 @@ class _Reader:
             if len(self.fields) >= _MOST_FLOWS:
                 return
             fields = self.fields[key] = defaultdict(bytearray)
-            self.starts[key] = (number, safe_float(getattr(pkt, "time", None)))
+            self.starts[key] = (number, time_of(pkt))
         said = {"IP identifier": data[at - 8 : at - 6], "TTL": data[at - 4 : at - 3]}
         if l4:
             said["source port"], said["destination port"] = l4[1].to_bytes(2, "big"), l4[2].to_bytes(2, "big")
@@ -310,15 +311,18 @@ def _inside(name: str, content: bytes) -> Iterator[tuple[str, bytes]]:
         yield f"{name}, unpacked", _safe_decompress(content, "gzip", _MOST_INSIDE)
 
 
-def _in_files(read: _Reader, artifacts: Iterable[FileArtifact]) -> list[str]:
+def _in_files(read: _Reader, artifacts: Iterable[FileArtifact], errors: list[str]) -> list[str]:
     """Flags in what was carried, where the packets don't show them in clear;
     returns the files named like one of a challenge."""
     hints = []
+    room = _MOST_READ
     for item in artifacts:
         ends = (item.src_ip, item.src_port or 0, item.dst_ip, item.dst_port or 0, item.protocol)
         if item.filename and _HINT_RE.search(item.filename):
             hints.append(f"{item.filename} {item.src_ip} -> {item.dst_ip} {item.protocol}")
-        for name, content in _inside(item.filename or "file", item.payload or b""):
+        for name, content in _inside(item.filename or "file", item.payload or b"") if room > 0 else ():
+            content = content[: max(0, room)]
+            room -= len(content)
             found = _Reader()
             for text in (content.decode("latin-1"), content.decode("utf-16-le", "ignore") if content[1:2] == b"\0" or content[:2] == b"\xff\xfe"
                          else ""):
@@ -327,6 +331,8 @@ def _in_files(read: _Reader, artifacts: Iterable[FileArtifact]) -> list[str]:
             for key, hit in found.hits.items():
                 if key[0] not in known:
                     read.hits[key] = hit
+    if room <= 0:
+        errors.append(f"Files searched for flags up to {plural(_MOST_READ, 'byte')} of them all together, the rest only by name.")
     return list(dict.fromkeys(hints))
 
 
@@ -344,7 +350,7 @@ def analyze_ctf(path: Path, show_status: bool = True, packets: list[object] | No
     read.finish()
     try:
         # Asked for by name (any with an ending), files come with their content.
-        hints = _in_files(read, analyze_files(path, show_status=False, hash_name=".", packets=packets, meta=meta).artifacts)
+        hints = _in_files(read, analyze_files(path, show_status=False, hash_name=".", packets=packets, meta=meta).artifacts, errors)
     except Exception as exc:  # noqa: BLE001
         errors.append(f"The files that were carried could not be searched: {type(exc).__name__}: {exc}")
     for hit in read.hits.values():

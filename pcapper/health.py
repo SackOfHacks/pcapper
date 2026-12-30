@@ -29,8 +29,8 @@ from .utils import (
     memoize_analysis,
     packet_wirelen,
     plural,
-    safe_float,
     tcp_ack_of,
+    time_of,
     transport_of,
 )
 
@@ -473,7 +473,7 @@ def analyze_health(path: Path, show_status: bool = True, packets: list[object] |
             summary.total_packets += 1
             size = packet_wirelen(pkt)
             summary.total_bytes += size
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             if ts is None:
                 continue
             spans(summary, ts)

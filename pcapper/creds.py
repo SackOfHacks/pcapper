@@ -15,10 +15,11 @@ import quopri
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from functools import partial
 from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from . import ads, authproto, bsap, c1222, cred_sources, dlms, rocplus
 from .cip_names import TAG_WRITES
@@ -29,16 +30,18 @@ from .mail_logins import MailLogin, MailSessions
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .rollup import rollup_path
 from .services import COMMON_PORTS, ip_protocol_name
+from .sharedpass import side_by_side
 from .utils import (
     extract_packet_endpoints,
     form_fields,
     is_public_ip,
+    lines_of,
     memoize_analysis,
     plural,
     quotes_a_packet,
-    safe_float,
     tcp_ack_of,
     text_of,
+    time_of,
     transport_of,
 )
 from .webrequests import WebReader, _Request
@@ -129,7 +132,7 @@ _SNMP_PORTS = {161, 162}
 _CIP_PORT = 44818
 # Web pages, Telnet screens, SIP's ";user=phone" and RADIUS' audit-session-id.
 _READ_ELSEWHERE = {80, 8000, 8008, 8080, 8081, 8443, 8888, 23, 2323, 5060, 5061, 1645, 1646, 1812, 1813}
-_HTTP_START_RE = re.compile(r"HTTP/\d|[A-Z]{3,10} \S+ HTTP/\d")
+_HTTP_START_RE = re.compile(r"HTTP/\d|[A-Z]{3,10} \S+ HTTP/\d", re.ASCII)  # to Latin-1, byte 0xA0 is white space
 OT_USERNAME_NOISE = {
     "factorytalk",
     "service",
@@ -206,7 +209,7 @@ _BASE64_24_RE = re.compile(r"[A-Za-z0-9+/=]{24,}")
 _BASE64_20_RE = re.compile(r"[A-Za-z0-9+/=]{20,}")
 _HEX_ANY16_RE = re.compile(r"[0-9a-fA-F]{16,}")
 _VISITOR_ID_RE = re.compile(r"\d{10}|^(?=.*\d)[0-9a-f]{12,}$|^\d+\.\d+\.\d+\.\d+")  # a time, a number, an address
-_RANDOM_ID_RE = re.compile(r"(?=.{20})(?:(?=.*\d)(?=.*[A-Z])(?=.*[a-z])|(?:.*?[a-z][A-Z]){4})[\w@+/=-]+")
+_ID_RE, _CAMEL_RE = re.compile(r"[\w@+/=-]+"), re.compile(r"[a-z][A-Z]")
 RECOVERED = "Recovered Password List"  # the kind of hit in the output of a password recovery tool
 _USERNAME_SHAPE_RE = re.compile(r"[A-Za-z0-9._@\\-]{3,96}")
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -307,7 +310,7 @@ def _auth_outcome(payload: bytes, text: str, sport: Optional[int] = None) -> str
     status = _HTTP_STATUS_RE.match(head)
     if status:
         return f"HTTP {status.group(1)}"
-    for line in head.splitlines():
+    for line in lines_of(head):
         tagged = _TAGGED_RE.match(line.strip())
         if tagged and not line.startswith("*"):
             return "ok" if tagged.group(1).upper() == "OK" else "failed"
@@ -447,13 +450,25 @@ def _is_likely_username(value: str) -> bool:
         return False
     if _HEX16_RE.fullmatch(lower):
         return False
-    if _HEX_GUID_RE.search(lower) or _VISITOR_ID_RE.search(lower) or _RANDOM_ID_RE.fullmatch(token):
+    if _HEX_GUID_RE.search(lower) or _VISITOR_ID_RE.search(lower) or _is_random_id(token):
         return False
     if _BASE64_24_RE.fullmatch(token):
         return False
     if not _USERNAME_SHAPE_RE.fullmatch(token):
         return False
     return any(ch.isalpha() for ch in token)
+
+
+def _is_random_id(token: str) -> bool:
+    """20 characters and more with digits, large and small letters among each
+    other, or that change from small to large at least four times."""
+    if len(token) < 20:
+        return False
+    if any(char.isdecimal() for char in token) and re.search("[A-Z]", token) and re.search("[a-z]", token) and _ID_RE.fullmatch(token):
+        return True
+    behind = [match.end() for match in _CAMEL_RE.finditer(token)][3:]
+    last = max((end for end in behind if end < len(token)), default=0)
+    return bool(last) and _ID_RE.fullmatch(token, last) is not None
 
 
 def _is_likely_secret(value: str) -> bool:
@@ -494,7 +509,7 @@ _LOGIN_WORDS = ("login", "user")
 _STAND_IN_RE = re.compile(r"%[-#0-9.]*l*[sdux]|%\w+%|\$?\{\w*\}?|[*\u2022]+")
 _PATH_RE = re.compile(r"/|[A-Za-z]:[\\/]")
 # The lists that NirSoft's password recovery tools write, which many stealers carry.
-_RECOVERED_RE = re.compile(r"={20,}\r?\n(?:[A-Z][A-Za-z ]+: [^\r\n]*\r?\n){3,}")
+_RECOVERED_RE = re.compile(r"(?<!=)={20,}\r?\n(?:[A-Z][A-Za-z ]+: [^\r\n]*\r?\n){3,}")
 
 
 def _is_text(value: str) -> bool:
@@ -628,7 +643,7 @@ _COOKIE_SECRETS = frozenset({"token", "usertoken", "ftusertoken", "apikey", "acc
                              "sessiontoken", "secret", "secretkey", "clientsecret", "privatekey", "sshkey", "bearer", "password",
                              "passwd", "passcode", "pwd"})
 _JSON_FIELD_RE = re.compile(r'"([^"\\]{1,80})"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
-_FORM_PART_RE = re.compile(r'(?i)content-disposition:\s*form-data;\s*name="([^"\r\n]{1,80})"\r?\n(?:[^\r\n]+\r?\n)*\r?\n([^\r\n]{1,512})\r?\n--')
+_FORM_PART_RE = re.compile(r'(?i)content-disposition:\s*form-data;\s*name="([^"\r\n]{1,80})"\r?\n(?:[^\r\n]{1,1000}\r?\n){0,20}\r?\n([^\r\n]{1,512})\r?\n--')
 _LOGIN_BODY = 256 * 1024  # of a request's body read for logins; an upload is no login
 
 
@@ -781,9 +796,9 @@ def _http2_gate(_sport: Optional[int], _dport: Optional[int], payload: bytes) ->
 
 def _http2_logins(path: Path, packets: Optional[list], meta: object) -> Iterator[cred_sources.SourcedHit]:
     """The logons of HTTP/2 in clear text, gRPC among it, read as those of HTTP/1.1."""
-    from .http2 import analyze_http2
+    from .http2 import read_http2
 
-    for asked in analyze_http2(path, show_status=False, packets=packets, meta=meta).requests:  # type: ignore[arg-type]
+    for asked in read_http2(path, show_status=False, packets=packets, meta=meta).requests:  # type: ignore[arg-type]
         params = form_fields(asked.path.partition("?")[2])
         request = SimpleNamespace(message={"headers": asked.headers, "params": params}, body=[asked.body])
         for kind, user, secret, evidence in _request_logins(request):  # type: ignore[arg-type]
@@ -1267,7 +1282,7 @@ def analyze_creds(
         if not found:
             return
         src, dst = _frame_endpoints(raw, linktype)
-        when = safe_float(getattr(pkt, "time", None))
+        when = time_of(pkt)
         for kind, user, secret, evidence in dict.fromkeys(found):
             _record(
                 kind, user, secret, evidence, packet_number=packet_number, ts=when, src_ip=src, dst_ip=dst, src_port=None,
@@ -1306,7 +1321,7 @@ def analyze_creds(
         total_packets += 1
         number = frame_number(pkt, total_packets)
         try:
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             segment = transport_of(pkt)
             is_web = is_ftp = False
             mail_session = None
@@ -1340,7 +1355,7 @@ def analyze_creds(
             exchange: tuple = (payload[1],) if proto == "UDP" and {src_port, dst_port} & _RADIUS_PORTS and len(payload) > 1 else ()
 
             if mail_session is not None:
-                head = [line.strip() for line in text.splitlines()[:40] if line.strip()][:12]
+                head = [line.strip() for line in lines_of(text)[:40] if line.strip()][:12]
                 found.update(dict.fromkeys(_mail_content_creds(text, head), mail_session.protocol or service))
             elif not (is_web or is_ftp or src_port in _READ_ELSEWHERE or dst_port in _READ_ELSEWHERE or _HTTP_START_RE.match(text)):
                 found.update(dict.fromkeys(_text_logins(text if payload.isascii() else text_of(payload)), service))
@@ -1414,40 +1429,26 @@ def analyze_creds(
                     outcome=_RESULTS[entry.accepted],
                 )
 
-    # A password on Telnet comes one keystroke per packet, between options and
-    # echoes: analyze_telnet reads the dialog.
-    try:
-        from .telnet import analyze_telnet
-
-        for typed in analyze_telnet(path, show_status=False, packets=packets, meta=meta).logins:
-            if typed.account or typed.secret:
-                _record(
-                    "Telnet Login", typed.account or None, typed.secret or None,
-                    "typed at the password prompt" + (f" of {typed.about}" if typed.about else "") if typed.secret else "typed at the account prompt",
-                    packet_number=typed.packet, ts=typed.ts, src_ip=typed.client, dst_ip=typed.server, src_port=typed.client_port,
-                    dst_port=typed.server_port, protocol="Telnet", outcome=_RESULTS[typed.accepted],
-                )
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"Telnet credential mining error: {type(exc).__name__}: {exc}")
-
-    # Credentials the protocol analyzers recover from their own state: each
-    # runs only when its traffic was seen above (cred_sources.py).
+    telnet, sourced, failures = _read_elsewhere(path, fired_sources, packets, meta)
+    errors += failures
+    for typed in telnet:
+        if typed.account or typed.secret:
+            _record(
+                "Telnet Login", typed.account or None, typed.secret or None,
+                "typed at the password prompt" + (f" of {typed.about}" if typed.about else "") if typed.secret else "typed at the account prompt",
+                packet_number=typed.packet, ts=typed.ts, src_ip=typed.client, dst_ip=typed.server, src_port=typed.client_port,
+                dst_port=typed.server_port, protocol="Telnet", outcome=_RESULTS[typed.accepted],
+            )
     sourced_seen: set[tuple[object, ...]] = set()
-    for source in _SOURCES:
-        if source.name not in fired_sources:
+    for item in sourced:
+        key = (item.kind, item.user, item.secret, item.src_ip, item.dst_ip)
+        if key in sourced_seen:
             continue
-        try:
-            for item in source.collect(path, packets, meta):
-                key = (item.kind, item.user, item.secret, item.src_ip, item.dst_ip)
-                if key in sourced_seen:
-                    continue
-                sourced_seen.add(key)
-                _record(
-                    item.kind, item.user, item.secret, item.evidence, packet_number=item.packet_number, ts=item.ts, src_ip=item.src_ip,
-                    dst_ip=item.dst_ip, src_port=item.src_port, dst_port=item.dst_port, protocol=item.protocol, outcome=item.outcome,
-                )
-        except Exception as exc:  # noqa: BLE001 - one analyzer must not end --creds
-            errors.append(f"{source.name} credential mining error: {type(exc).__name__}: {exc}")
+        sourced_seen.add(key)
+        _record(
+            item.kind, item.user, item.secret, item.evidence, packet_number=item.packet_number, ts=item.ts, src_ip=item.src_ip,
+            dst_ip=item.dst_ip, src_port=item.src_port, dst_port=item.dst_port, protocol=item.protocol, outcome=item.outcome,
+        )
 
     # Requests and sessions count when they are over: back into the capture's order.
     hits.sort(key=lambda hit: hit.packet_number)
@@ -1455,6 +1456,37 @@ def analyze_creds(
         path=path, total_packets=total_packets, matches=matches, hits=hits, truncated=bool(dropped), kind_counts=kind_counts,
         user_counts=user_counts, detections=findings_of(logins_of(hits)), errors=errors,
     )
+
+
+def _read_elsewhere(path: Path, seen: set[str], packets: list[object] | None,
+                    meta: PcapMeta | None) -> tuple[list, list[cred_sources.SourcedHit], list[str]]:
+    """The logins that analyses of single protocols read out of their own
+    state (cred_sources.py), each only where its traffic was ``seen``, and
+    those at Telnet, where a password comes one key per packet between options
+    and echoes; also what went wrong."""
+    found: dict[str, list] = {}
+    failures: dict[str, str] = {}
+
+    def telnet() -> list:
+        from .telnet import analyze_telnet
+
+        return analyze_telnet(path, show_status=False, packets=packets, meta=meta).logins
+
+    def asking(name: str, ask: Callable[[], Iterable[Any]]) -> Callable[[], None]:
+        def call() -> None:
+            found[name] = []
+            try:
+                found[name] += ask()
+            except Exception as exc:  # noqa: BLE001 - one analysis must not end --creds
+                failures[name] = f"{name} credential mining error: {type(exc).__name__}: {exc}"
+
+        return call
+
+    asked: list[tuple[str, Callable[[], Iterable[Any]]]] = [("Telnet", telnet)]
+    asked += [(source.name, partial(source.collect, path, packets, meta)) for source in _SOURCES if source.name in seen]
+    side_by_side(path, [(name, asking(name, ask)) for name, ask in asked])
+    names = [name for name, _ask in asked]
+    return found.get("Telnet", []), [item for name in names[1:] for item in found.get(name, [])], [failures[name] for name in names if name in failures]
 
 
 def _settle(waiting: dict[tuple[object, ...], list], flow: tuple, outcome: str, hits: list[CredentialHit]) -> None:

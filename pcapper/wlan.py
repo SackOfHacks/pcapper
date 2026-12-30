@@ -17,7 +17,7 @@ from typing import Deque, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from .lite import WLAN_LINKTYPES, frame_bytes
 from .pcap_cache import PcapMeta, iter_packets
-from .utils import env_int, memoize_analysis, plural, safe_float, some
+from .utils import env_int, memoize_analysis, plural, some, time_of
 
 _EAPOL = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"
 _SNAP = _EAPOL[:6]
@@ -763,7 +763,8 @@ def _findings(air: _Air, fake: Set[bytes]) -> List[Dict[str, object]]:
         if flood:
             out.append(flood)
     if len(fake) >= _MADE_UP:
-        names = Counter(_name(air.nets[bssid]) or "(no name)" for bssid in fake)
+        ranked_fakes = sorted(fake, key=lambda b: (-air.nets[b].beacons, b))
+        names = Counter(_name(air.nets[bssid]) or "(no name)" for bssid in ranked_fakes)
         copied = {_name(net): bssid for bssid, net in real.items() if net.name and net.beacons and _name(net) in names}
         text = f"{len(fake):,} access points that don't exist announce {some(name for name, _n in names.most_common())}: their clocks don't run"
         if copied:
@@ -771,7 +772,7 @@ def _findings(air: _Air, fake: Set[bytes]) -> List[Dict[str, object]]:
             text = f"{len(fake):,} access points that don't exist hide the real {name} ({_mac(bssid)}): their clocks don't run"
         out.append(_finding("high", "Beacon flood with made-up networks", text, ts=min((air.nets[b].first for b in fake if air.nets[b].first is not None), default=None),
                             attack="T1557.004" if copied else "T1498",
-                            evidence=[f"{_mac(b)} {_name(air.nets[b]) or '(no name)'}, {plural(air.nets[b].beacons, 'beacon')}" for b in sorted(fake, key=lambda b: -air.nets[b].beacons)]))
+                            evidence=[f"{_mac(b)} {_name(air.nets[b]) or '(no name)'}, {plural(air.nets[b].beacons, 'beacon')}" for b in ranked_fakes]))
     by_name: Dict[bytes, List[bytes]] = {}
     for bssid, net in real.items():
         if net.name and net.beacons:
@@ -876,7 +877,7 @@ def analyze_wlan(path: Path, show_status: bool = True, packets: list[object] | N
             total_packets += 1
             raw, linktype = frame_bytes(pkt)
             if linktype in WLAN_LINKTYPES:
-                air.hear(raw, linktype, safe_float(getattr(pkt, "time", None)))
+                air.hear(raw, linktype, time_of(pkt))
     except Exception as exc:  # noqa: BLE001 -- what was read so far is still reported
         errors.append(f"{type(exc).__name__}: {exc}")
     return _summary(air, path, total_packets, errors)

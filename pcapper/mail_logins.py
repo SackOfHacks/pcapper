@@ -14,14 +14,14 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Union
 
 from .tcp_order import SEQ, Directions, Lines
-from .utils import text_of
+from .utils import text_of, whole_number
 
 PORTS = {25: "SMTP", 587: "SMTP", 2525: "SMTP", 110: "POP3", 143: "IMAP"}
 _REPLY = re.compile(r"\d{3}(?:[ -]|$)")
 _SMTP_OPENS = re.compile(r"(?i)(?:EHLO|HELO|LHLO) \S|MAIL FROM:")
 _POP3_OPENS = re.compile(r"(?i)(?:USER|APOP) \S|(?:CAPA|STLS|AUTH(?: \S+)?)$")
 _IMAP_OPENS = re.compile(r"(?i)[A-Z0-9.]{1,20} (?:LOGIN|AUTHENTICATE|SELECT|EXAMINE) \S|[A-Z0-9.]{1,20} (?:CAPABILITY|STARTTLS|NAMESPACE)$")
-_QUOTED = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|(\S+))')
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"|(\S+)')
 _LITERAL = re.compile(r"\{(\d{1,12})\+?\}$")
 _SMTP_COMMAND = re.compile(r"(?i)(?:MAIL FROM:|RCPT TO:|(?:HELO|EHLO|LHLO|BDAT|AUTH|VRFY|EXPN) \S|(?:DATA|RSET|QUIT|NOOP|STARTTLS|HELP)\b.{0,20}$)")
 _LONG_ANSWER = re.compile(r"RETR |TOP |LIST$|UIDL$|CAPA$|AUTH$")  # of POP3, up to a lone dot
@@ -142,8 +142,8 @@ class MailSession:
         verb, rest = words[0].upper(), words[1]
         if self.protocol == "POP3":
             self._asked.append(f"{verb} {rest}".strip())
-        elif verb == "BDAT" and rest.split()[:1] and rest.split()[0].isdigit():  # RFC 3030
-            self.left[True] = int(rest.split()[0][:12])
+        elif verb == "BDAT" and rest.strip() and (size := whole_number(rest.split()[0], 12)) is not None:  # RFC 3030
+            self.left[True] = size
         self.data_asked = verb == "DATA" and self.protocol == "SMTP"
         if verb in ("AUTH", "AUTHENTICATE") and rest.strip() and self.protocol:
             mechanism, _, first = rest.strip().partition(" ")

@@ -16,7 +16,7 @@ from typing import Iterable, Optional
 from .lite import UNSUPPORTED, LitePacket
 from .pcap_cache import PcapMeta, iter_packets
 from .transport import size_stats
-from .utils import env_int, format_duration, memoize_analysis, plural, safe_float, transport_of
+from .utils import env_int, format_duration, memoize_analysis, plural, time_of, transport_of
 
 NTP_PORT = 123
 _MODE_NAMES = {0: "reserved", 1: "symmetric active", 2: "symmetric passive", 3: "client", 4: "server", 5: "broadcast", 6: "control", 7: "private"}
@@ -307,7 +307,7 @@ def analyze_ntp(path: Path, show_status: bool = True, packets: list[object] | No
                 continue
             if len(data) < (48 if mode < 6 else 12 if mode == 6 else 8):
                 continue  # the capture cut it short
-            ts = safe_float(getattr(pkt, "time", None))
+            ts = time_of(pkt)
             ntp_packets += 1
             modes[_MODE_NAMES[mode]] += 1
             versions[version] += 1

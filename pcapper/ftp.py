@@ -21,7 +21,7 @@ from .ftp_control import (
 from .logon_tries import Try, guessing_findings
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tcp_order import SEQ, InOrder
-from .utils import env_int, ip_object, is_outside, is_public_ip, memoize_analysis, plural, safe_float, some, tcp_ack_of
+from .utils import env_int, ip_object, is_outside, is_public_ip, lines_of, memoize_analysis, plural, some, tcp_ack_of, time_of, whole_number
 from .utils import text_of, transport_of
 from .utils import format_bytes_as_mb as size_of
 
@@ -38,7 +38,7 @@ _LARGE_UPLOAD = 10_000_000
 # People"; malware-traffic-analysis.net, 2023-11-22). Qbot: a random name and the
 # seconds since 1970 (Talos, "The Resurgence of Qbot").
 _LOOT = (
-    ("Agent Tesla", re.compile(r"(PW|KL|SC|CO)_[^/\\]*?_?\d{4}_\d\d_\d\d_\d\d_\d\d_\d\d[^/\\]*\.(?:html?|jpe?g|zip|txt)$")),
+    ("Agent Tesla", re.compile(r"(PW|KL|SC|CO)_[^/\\]{0,200}?_?\d{4}_\d\d_\d\d_\d\d_\d\d_\d\d[^/\\]{0,200}\.(?:html?|jpe?g|zip|txt)$")),
     ("Qbot", re.compile(r"(article|seclog)_[a-z]{6}\d{6}_\d{10}\.(?:zip|kcb)$")),
 )
 _LOOT_KINDS = {"PW": "passwords", "KL": "keystrokes", "SC": "screenshots", "CO": "cookies"}
@@ -274,29 +274,33 @@ class _Directory:
 
 
 _UNIX_ENTRY = re.compile(r"([-dlbcps])[-rwxsStT]{9}\S*\s+\d+\s+\S+(?:\s+\S+)?\s+(\d+)\s+\w{3}\s+\d+\s+[\d:]+\s(.+)$")
-_DOS_ENTRY = re.compile(r"\d\d-\d\d-\d\d(?:\d\d)?\s+\d\d:\d\d(?:[AP]M)?\s+(?:(<DIR>)|([\d,]+))\s+(.+)$")
+_DOS_ENTRY = re.compile(r"\d\d-\d\d-\d\d(?:\d\d)?\s+\d\d:\d\d(?:[AP]M)?\s+(?:(<DIR>)|(\d[\d,]*))\s+(.+)$")
 _FACTS_ENTRY = re.compile(r"((?:[\w.\-]+=[^;]*;)+) (.+)$")
+
+
+def _with_size(name: str, size: str) -> str:
+    number = whole_number(size)
+    return name if number is None else f"{name} ({size_of(number)})"
 
 
 def listed_entries(text: str) -> List[str]:
     """The names in a listing, a directory's with a slash behind it, a file's
     with its size: the forms of ls, of IIS, of MLSD, or names alone."""
     out = []
-    for line in text.splitlines():
+    for line in lines_of(text):
         line = line.rstrip()
         if not line or re.match(r"total \d+$", line):
             continue
         unix, dos, facts = _UNIX_ENTRY.match(line), _DOS_ENTRY.match(line), _FACTS_ENTRY.match(line)
         if unix:
             kind, size, name = unix.groups()
-            out.append(f"{name}/" if kind == "d" else name.partition(" -> ")[0] if kind == "l" else f"{name} ({size_of(int(size))})")
+            out.append(f"{name}/" if kind == "d" else name.partition(" -> ")[0] if kind == "l" else _with_size(name, size))
         elif dos:
-            out.append(f"{dos[3]}/" if dos[1] else f"{dos[3]} ({size_of(int(dos[2].replace(',', '')))})")
+            out.append(f"{dos[3]}/" if dos[1] else _with_size(dos[3], dos[2].replace(",", "")))
         elif facts:
             told = dict(fact.lower().split("=", 1) for fact in facts[1].split(";") if "=" in fact)
             if told.get("type") not in ("cdir", "pdir"):
-                size = told.get("size", "")
-                out.append(f"{facts[2]}/" if told.get("type") == "dir" else f"{facts[2]} ({size_of(int(size))})" if size.isdecimal() else facts[2])
+                out.append(f"{facts[2]}/" if told.get("type") == "dir" else _with_size(facts[2], told.get("size", "")))
         else:
             out.append(line)
     return [name for name in out if name not in ("./", "../", ".", "..")]
@@ -605,7 +609,7 @@ def analyze_ftp(path: Path, show_status: bool = True, packets: list[object] | No
             if segment is None or not segment[0] or not (segment[7] or segment[8] or segment[6] & 0x02):
                 continue
             _is_tcp, src, dst, sport, dport, seq, flags, data, lost = segment
-            number, ts = frame_number(pkt, summary.total_packets), safe_float(getattr(pkt, "time", None))
+            number, ts = frame_number(pkt, summary.total_packets), time_of(pkt)
             if (sport in reader.data_ports or dport in reader.data_ports) and not reader.knows(src, dst, sport, dport):
                 flows.feed((src, dst, sport, dport), seq, flags, data, lost, (number, ts))
                 if not {sport, dport} & CONTROL_PORTS:

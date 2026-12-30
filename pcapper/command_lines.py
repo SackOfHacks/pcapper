@@ -14,7 +14,7 @@ from typing import Any, NamedTuple, Optional
 from urllib.parse import unquote_plus
 
 from .pcap_cache import PcapMeta, frame_number, iter_packets
-from .utils import memoize_analysis, plural, safe_float, transport_of
+from .utils import memoize_analysis, plural, time_of, transport_of
 
 
 class Command(NamedTuple):
@@ -25,7 +25,8 @@ class Command(NamedTuple):
 
 
 _CMD = r"(?:\bcmd(?:\.exe)?|%comspec%)[\"']?"
-_POWERSHELL = r"\b(?:powershell|pwsh)(?:\.exe)?[\"']?[ \t]+"
+# The blanks behind it in one piece: what follows cannot share them out in every way.
+_POWERSHELL = r"\b(?:powershell|pwsh)(?:\.exe)?[\"']?(?=(?P<gap>[ \t]+))(?P=gap)"
 _CMDLET = r"(?:add|clear|copy|get|import|invoke|new|out|remove|set|start|stop|test|write)-[a-z]{3,}"
 _PS_OPTION = (
     r"[-/](?:v|version|nop|noprofile|nol|nologo|noni|noninteractive|noexit|w|win|windowstyle|ep|ex|exec|executionpolicy"
@@ -70,13 +71,13 @@ _RULES: tuple[tuple[str, str, str, str, str], ...] = (
     ("warning", "Scheduled task command", "T1053.005", "schtasks",
      r"\bschtasks(?:\.exe)?[ \t][^\r\n]{0,60}/(?:create|change|run)\b"),
     ("warning", "PowerShell command", "T1059.001", "powershell|pwsh",
-     _POWERSHELL + rf"(?:{_PS_OPTION}|\$\w|&[ \t]*[{{('\"$]|[\"'{{(]*[ \t]*(?:iex\b|{_CMDLET}|\[)|\S{{1,200}}\.ps1\b)"),
+     _POWERSHELL + rf"(?:{_PS_OPTION}|\$\w|&[ \t]*[{{('\"$]|(?:[\"'{{(]+[ \t]*)?(?:iex\b|{_CMDLET}|\[)|\S{{1,200}}\.ps1\b)"),
     ("warning", "Invoke-Expression command", "T1059.001", "iex|invoke-expression",
      r"\b(?:iex|invoke-expression)[ \t]*[(\"'$&][^\r\n]{8}|\|[ \t]*(?:iex|invoke-expression)\b[^\r\n]{0,8}(?:;|$)"),
     ("warning", "Base64 decoding command", "T1140", "frombase64string|certutil|base64 -",
      r"\bfrombase64string[ \t]*\(|\bcertutil(?:\.exe)?[ \t][^\r\n]{0,80}-decode\b|\bbase64[ \t]+(?:-d|-D|--decode)\b"),
     ("warning", "Windows shell command", "T1059.003", "cmd|%comspec%",
-     _CMD + r"(?:[ \t]+/[a-z](?::\w+)?)*[ \t]+/[ck][ \t]*[\"']?[ \t]*[\w%\\(@]"),
+     _CMD + r"(?:[ \t]+/[a-z](?::\w+)?)*[ \t]+/[ck][ \t]*(?:[\"'][ \t]*)?[\w%\\(@]"),
     ("warning", "Unix shell command", "T1059.004", "/bin/", r"/bin/(?:ba|da|z|k)?sh[ \t]+-c[ \t]"),
     ("warning", "Rundll32 command", "T1218.011", "rundll32", r"\brundll32(?:\.exe)?[\"']?[ \t]+[^\r\n,]{1,160},[ \t]*[#\w]"),
     ("warning", "Rights listing command", "T1033", "whoami", r"\bwhoami(?:\.exe)?[ \t]+/(?:all|priv|groups|user)\b"),
@@ -242,7 +243,7 @@ def analyze_command_lines(
                     continue
                 command = known[line_key] = CommandLine(
                     *item, src=src, dst=dst, protocol="TCP" if is_tcp else "UDP", src_port=sport, dst_port=dport,
-                    packet=frame_number(pkt, position), ts=safe_float(getattr(pkt, "time", None)))
+                    packet=frame_number(pkt, position), ts=time_of(pkt))
                 if open_ended and is_tcp:
                     running[flow] = (command, (seq + len(payload)) & 0xFFFFFFFF)
     except Exception as exc:

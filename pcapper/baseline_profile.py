@@ -14,7 +14,7 @@ from .ot_ports import COAP_PORTS, OT_PORT_PROTOCOLS, PTP_PORTS
 from .pcap_cache import PcapMeta, iter_packets
 from .services import ETHERTYPE_PROTOCOLS, ip_protocol_name, port_name
 from .transport import sender_serves
-from .utils import env_int, ip_object, is_unicast_host_ip, memoize_analysis, packet_wirelen, plural, safe_float
+from .utils import env_int, ip_object, is_unicast_host_ip, memoize_analysis, packet_wirelen, plural, time_of
 
 IOT_PORTS = {1883: "MQTT", 8883: "MQTT over TLS", 5683: "CoAP", 5684: "CoAP over DTLS"}
 _OT_PORTS = {port: name for port, name in OT_PORT_PROTOCOLS.items() if port not in PTP_PORTS | COAP_PORTS}
@@ -223,7 +223,7 @@ def analyze_baseline_profile(
     profile = TrafficProfile(path=path)
     reader = _Reader(profile)
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True):
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         profile.total_packets += 1
         if ts is not None:
             profile.first_seen = ts if profile.first_seen is None or ts < profile.first_seen else profile.first_seen

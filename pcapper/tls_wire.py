@@ -19,7 +19,7 @@ from .openvpn import ControlChannel, openvpn_tcp_session_start
 from .pcap_cache import PcapMeta, frame_number, iter_packets
 from .tcp_order import SEQ, Directions, InOrder
 from .tls_names import CERTIFICATE_ALERTS, alert_name, version_name
-from .utils import env_int, memoize_analysis, plural, safe_float, tcp_ack_of, transport_of
+from .utils import env_int, memoize_analysis, plural, tcp_ack_of, time_of, transport_of
 
 MAX_SESSIONS = env_int("PCAPPER_TLS_MAX_SESSIONS", 100_000, minimum=1)
 
@@ -886,10 +886,10 @@ def analyze_tls_sessions(
                 opens = payload[:1] in (b"\x16", b"\x00") or payload[:1] >= b"\x80"
                 ack = tcp_ack_of(pkt) if opens and flags & 0x10 else None
                 sessions.feed(src, dst, sport, dport, seq, payload, lost=lost, flags=flags, ack=ack,
-                              packet=frame_number(pkt, total), ts=safe_float(getattr(pkt, "time", None)))
+                              packet=frame_number(pkt, total), ts=time_of(pkt))
             elif payload:
                 sessions.feed_datagram(src, dst, sport, dport, payload, packet=frame_number(pkt, total),
-                                       ts=safe_float(getattr(pkt, "time", None)))
+                                       ts=time_of(pkt))
         except Exception as exc:  # noqa: BLE001 — one malformed segment must not end the pass
             skipped += 1
             first_error = first_error or f"{type(exc).__name__}: {exc}"

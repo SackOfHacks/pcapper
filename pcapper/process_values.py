@@ -121,5 +121,5 @@ class Values:
 
 def in_order(row: ProcessValue) -> tuple:
     """Those written first, then those that moved most; "coil 9" before "coil 10"."""
-    words = [int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", row.place)]
+    words = [(len(part.lstrip("0")), part.lstrip("0")) if at % 2 else part for at, part in enumerate(re.split(r"([0-9]+)", row.place))]
     return not row.write_count, -row.change_count, -row.write_count, row.device, words

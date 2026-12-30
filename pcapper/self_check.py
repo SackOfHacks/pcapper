@@ -6,13 +6,13 @@ from __future__ import annotations
 import importlib
 import platform
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 from importlib import metadata, resources
 from typing import Optional
 
 from . import decryption, suricata
+from .utils import find_program
 
 _DATA_FILES = ("attack_techniques.json", "bacnet_vendors.json", "enip_mappings.json", "siemens_mappings.json")
 
@@ -58,7 +58,7 @@ def _capture_library() -> Part:
             return Part("libpcap", serves, "Npcap" if platform.system() == "Windows" else "")
     except Exception as exc:  # noqa: BLE001
         return Part("libpcap", serves, fault=f"{type(exc).__name__}: {exc}")
-    return Part("libpcap", serves, "" if shutil.which("tcpdump") else "", "" if shutil.which("tcpdump") else "not found")
+    return Part("libpcap", serves, "", "" if find_program("tcpdump") else "not found")
 
 
 def _data() -> Part:

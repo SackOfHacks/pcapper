@@ -6,6 +6,8 @@ from __future__ import annotations
 import functools
 from typing import Optional
 
+from .utils import whole_number
+
 # A table (or group) of the tree and the names of its columns 1, 2, 3 ...; a number is given where some are left out.
 _TABLES = """\
 1.3.6.1.2.1.1 sysDescr sysObjectID sysUpTime sysContact sysName sysLocation sysServices sysORLastChange sysORTable
@@ -239,8 +241,8 @@ def vendor_of(oid: str) -> str:
     """Whose object it is: the vendor of 1.3.6.1.4.1.9.1.516 is Cisco."""
     if not oid.startswith(_VENDOR):
         return ""
-    number = oid[len(_VENDOR):].split(".", 1)[0]
-    return vendor_by_number(int(number)) if number.isdigit() else ""
+    number = whole_number(oid[len(_VENDOR):].split(".", 1)[0])
+    return vendor_by_number(number) if number is not None else ""
 
 
 def vendor_by_number(number: int) -> str:

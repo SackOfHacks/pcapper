@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import collections
-import gzip
 import hashlib
 import io
 import ipaddress
@@ -14,7 +13,7 @@ import zlib
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, Optional
 
 try:
     from scapy.utils import PcapNgReader, PcapReader  # type: ignore
@@ -32,17 +31,20 @@ except Exception:  # pragma: no cover
     IP = None  # type: ignore
     IPv6 = None  # type: ignore
 
-from .capture_parts import capture_parts, capture_size, part_group
+from .capture_parts import capture_parts, capture_size, part_group, real_path
 from .progress import build_busy_statusbar, build_statusbar
-from .lite import LitePacket
-from .rawcap import LiteStream, largest_record, raw_reading_available
+from .lite import NUMBER_KEY, LitePacket
+from .rawcap import LiteStream, Scapy_Exception, Sections, largest_record, raw_reading_available
 from .utils import (
     plural,
+    Inflated,
     PCAP_MAGIC,
     PCAP_MODIFIED_MAGIC_BYTES,
     capture_head,
     capture_prefix,
     detect_file_type,
+    file_version,
+    find_program,
     is_gzip_file,
     open_capture_file,
 )
@@ -60,11 +62,10 @@ __all__ = ["PCAP_MAGIC"]  # re-exported for callers that imported it from here
 
 
 def _path_key(path: Path) -> Path:
-    path_obj = Path(path).expanduser()
     try:
-        return path_obj.resolve()
+        return real_path(path)
     except Exception:
-        return path_obj.absolute()
+        return Path(path).expanduser().absolute()
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,8 @@ class PcapMeta:
 
 def _cached_packets(path: Path) -> tuple[list[object], PcapMeta] | None:
     global _CACHE_BYTES
+    if not _PACKET_CACHE:
+        return None
     key = _path_key(path)
     cached = _PACKET_CACHE.get(key)
     if cached is None:
@@ -493,8 +496,12 @@ def _iface_has_name(value: object) -> bool:
 
 
 class PacketListReader:
-    def __init__(self, packets: list[object], meta: Optional[PcapMeta] = None) -> None:
+    """Packets in memory; ``lite`` for who reads light records, which stand in
+    the list where a filter chose them."""
+
+    def __init__(self, packets: list[object], meta: Optional[PcapMeta] = None, lite: bool = False) -> None:
         self._packets = packets
+        self._lite = lite
         self.linktype = meta.linktype if meta else None
         self.snaplen = meta.snaplen if meta else None
         self.interfaces = meta.interfaces if meta else None
@@ -507,7 +514,7 @@ class PacketListReader:
         self._pos = 0
         for pkt in self._packets:
             self._pos += 1
-            yield pkt
+            yield pkt if self._lite or type(pkt) is not LitePacket else pkt.materialize()
 
     def __len__(self) -> int:
         return len(self._packets)
@@ -599,9 +606,10 @@ def get_cache_config() -> tuple[bool, int, int]:
     return _cache_config()
 
 
-# Memory a dissected scapy packet takes (measured: ~5.9 KB per packet on mixed
-# OT/IT traffic, scapy 2.8). File size is a poor proxy: a 256 MB capture of
-# 60-byte frames is ~3.5M packets, ~20 GB once dissected.
+# Memory a packet takes once scapy has dissected it (measured: ~5.9 KB per packet
+# on mixed OT/IT traffic, scapy 2.8). A light one takes 1 to 1.5 KB with its
+# bytes, but any may have to be dissected: the limits count on that. File size
+# is a poor proxy: a 256 MB capture of 60-byte frames is ~3.5M packets.
 PACKET_MEMORY_BYTES = 6000
 _ESTIMATES: dict[tuple, int | None] = {}
 
@@ -854,7 +862,7 @@ if PcapReader is not None:
                 Path(str(filename)), self.endian, int(self.snaplen or 0)
             )
 
-    class WholePcapNgReader(PcapNgReader):  # type: ignore[misc, valid-type]
+    class WholePcapNgReader(Sections, PcapNgReader):  # type: ignore[misc, valid-type]
         """scapy's reader of a pcapng, but with every packet whole, and without a
         time where the file has none (scapy takes the present)."""
 
@@ -866,7 +874,10 @@ if PcapReader is not None:
 
         def read_packet(self, size=1 << 30, **kwargs):  # type: ignore[no-untyped-def, override]
             self._timeless = False
-            pkt = super().read_packet(size, **kwargs)
+            try:
+                pkt = super().read_packet(size, **kwargs)
+            except (Scapy_Exception, struct.error, OSError, OverflowError, zlib.error) as exc:  # damage: what was read counts
+                raise EOFError from exc
             if self._timeless:
                 pkt.time = None
             return pkt
@@ -1060,6 +1071,27 @@ def load_packets(path: Path, show_status: bool = True) -> tuple[list[object], Pc
     return packets, meta
 
 
+def load_records(path: Path, show_status: bool = True) -> tuple[list[object], PcapMeta]:
+    """The packets of a capture as light records, to be held in memory: scapy's
+    own take 6 KB each, and most are never asked for."""
+    if not _raw_reader_enabled():
+        return load_packets(path, show_status=show_status)
+    file_type, size_bytes = detect_file_type(path), capture_size(path)
+    stream = open_lite_stream(path)
+    status = build_statusbar(path, enabled=show_status)
+    packets: list[object] = []
+    try:
+        for record in stream:
+            packets.append(record)
+            if status.enabled and size_bytes and not len(packets) & 0x1FFF:
+                status.update(int(min(100, stream.tell() * 100 / size_bytes)))
+    finally:
+        status.finish()
+        stream.close()
+    return packets, _finalize_meta(path=path, file_type=file_type, size_bytes=size_bytes, linktype=stream.linktype, snaplen=stream.snaplen,
+                                   interfaces=None)
+
+
 def get_cached_packets(
     path: Path, show_status: bool = True
 ) -> tuple[list[object], PcapMeta]:
@@ -1068,7 +1100,7 @@ def get_cached_packets(
     cached = _cached_packets(path)
     if cached is not None:
         return cached
-    packets, meta = load_packets(path, show_status=show_status)
+    packets, meta = load_records(path, show_status=show_status)
     size_bytes = max(0, int(getattr(meta, "size_bytes", 0) or 0))
     enabled, max_cache, _max_file = _cache_config()
     if not enabled or max_cache == 0:
@@ -1139,6 +1171,8 @@ def _bpf_filtered(path: Path, bpf: str) -> Iterator[object]:
     from scapy.consts import DARWIN, OPENBSD  # type: ignore
     from scapy.sendrecv import _offline_pcap_reader  # type: ignore
 
+    if os.name == "nt":  # scapy takes one of the current folder, here and in its own reader
+        conf.prog.tcpdump = find_program("windump") or ""
     prog = conf.prog.tcpdump
     if not prog or DARWIN:
         # No tcpdump (Windows): the library that filters for Wireshark there.
@@ -1208,11 +1242,12 @@ def _bpf_filtered(path: Path, bpf: str) -> Iterator[object]:
     feeder = threading.Thread(target=_feed, name="pcapper-bpf-feed", daemon=True)
     feeder.start()
     try:
-        reader = ClassicPcapReader(proc.stdout)
-        try:
-            yield from reader
-        finally:
-            reader.close()
+        from .rawcap import _ClassicReader
+
+        magic = proc.stdout.read(4)  # type: ignore[union-attr]
+        if len(magic) < 4:
+            raise EOFError("tcpdump gave nothing back")
+        yield from _ClassicReader(str(path), proc.stdout, magic).records(None)
     finally:
         try:
             proc.stdout.close()  # type: ignore[union-attr]
@@ -1233,7 +1268,7 @@ def _bpf_filtered_in_process(path: Path, bpf: str) -> Iterator[object]:
     file, collecting a pcapng's details and inflating a compressed capture on
     the way, as any read does -- are tested against the filter with libpcap's
     ``pcap_offline_filter``, compiled once per link type exactly as tcpdump
-    compiles it, and only the ones that pass are dissected."""
+    compiles it."""
     import ctypes
 
     from scapy.arch.common import compile_filter  # type: ignore
@@ -1261,7 +1296,7 @@ def _bpf_filtered_in_process(path: Path, bpf: str) -> Iterator[object]:
             header.caplen = len(data)
             header.len = int(record.wirelen or len(data))
             if offline_filter(ctypes.byref(program), ctypes.byref(header), data):
-                yield record.materialize()
+                yield record
     finally:
         try:
             reader.f.close()
@@ -1283,7 +1318,6 @@ def _in_process_bpf_available() -> bool:
         return False
 
 
-_NUMBER_KEY = "_pcapper_number"
 _FIRST_PACKET = 0  # packets before this process's --split window
 
 
@@ -1292,11 +1326,15 @@ def frame_number(pkt: object, position: int) -> int:
     it again. That is its ``position`` among the packets read, save in a list
     that a filter made (-ip, --bpf, a time window), where each packet brings
     its own, and in a --split window, which starts further on."""
-    if type(pkt) is not LitePacket:
-        number = getattr(pkt, "__dict__", {}).get(_NUMBER_KEY)
-        if number is not None:
-            return number
-    return position + _FIRST_PACKET
+    number = pkt.number if type(pkt) is LitePacket else getattr(pkt, "__dict__", {}).get(NUMBER_KEY)
+    return number if number is not None else position + _FIRST_PACKET
+
+
+def _keep_number(pkt: object, number: int) -> None:
+    if type(pkt) is LitePacket:
+        pkt.number = number
+    else:
+        pkt.__dict__[NUMBER_KEY] = number
 
 
 def _number_filtered(path: Path, packets: list[object]) -> None:
@@ -1311,7 +1349,7 @@ def _number_filtered(path: Path, packets: list[object]) -> None:
                 break
             # tcpdump writes whole microseconds.
             if record.original == getattr(pkt, "original", None) and abs(float(record.time) - float(pkt.time)) < 2e-6:  # type: ignore[attr-defined]
-                pkt.__dict__[_NUMBER_KEY] = number
+                _keep_number(pkt, number)
                 pkt = next(waiting, None)
     finally:
         stream.close()
@@ -1362,9 +1400,8 @@ def load_filtered_packets(
     if not done:
         for position, pkt in enumerate(iter_packets(path, show_status=show_status, lite=True), 1):
             if passes(pkt):
-                kept = pkt.materialize() if type(pkt) is LitePacket else pkt
-                kept.__dict__[_NUMBER_KEY] = position
-                packets.append(kept)
+                _keep_number(pkt, position)
+                packets.append(pkt)  # a light one stays so: scapy's of a busy host filled the memory, 6 KB each
     try:
         size_bytes = capture_size(path)
     except Exception:  # noqa: BLE001
@@ -1915,7 +1952,7 @@ class _InflatingRaw(io.RawIOBase):
         self._ended = False
         self._owner = os.getpid()
         self.name = filename
-        self._gz = gzip.GzipFile(fileobj=compressed, mode="rb")
+        self._gz = Inflated(compressed, file_version(Path(filename)))
         if sinks:
             self.add_sinks(sinks)
         _LIVE_INFLATING[key] = self
@@ -1934,7 +1971,7 @@ class _InflatingRaw(io.RawIOBase):
         inflated again from the file up to where the read is."""
         if self._front:
             try:
-                with gzip.open(self._filename, "rb") as again:
+                with open_capture_file(Path(self._filename)) as again:
                     left = self._front
                     while left > 0:
                         data = again.read(min(1 << 20, left))
@@ -1945,7 +1982,7 @@ class _InflatingRaw(io.RawIOBase):
                         left -= len(data)
                 if left:
                     raise OSError("the capture changed")
-            except (OSError, EOFError, gzip.BadGzipFile):
+            except OSError:
                 for sink in sinks:
                     sink.abandon()
         self._sinks.extend(sinks)
@@ -2590,7 +2627,7 @@ def _stream_reader(path: Path, handle):  # type: ignore[no-untyped-def]
 
     head = handle.peek(4)[:2]
     if head == b"\x1f\x8b":
-        fdesc = _Rewindable(gzip.GzipFile(fileobj=handle))  # type: ignore[arg-type]
+        fdesc = _Rewindable(io.BufferedReader(Inflated(handle, file_version(path)), buffer_size=1 << 17))  # type: ignore[arg-type]
     else:
         fdesc = _Rewindable(handle)
     magic = fdesc.read(4)
@@ -2721,6 +2758,23 @@ class PassStats:
             if key > self._max_key:  # type: ignore[operator]
                 self._max, self._max_key = record, key
 
+    def add_batch(self, batch: "Batch") -> None:
+        """All the records of a batch but for their number, which
+        :meth:`position` needs while they are handed out."""
+        totals = batch.totals
+        if totals is None:
+            totals = PassStats()
+            for record in batch:
+                totals.add(record)
+            batch.totals = totals
+        self.bytes += totals.bytes
+        if totals._min is None:
+            return
+        if self._min is None or totals._min_key < self._min_key:  # type: ignore[operator]
+            self._min, self._min_key = totals._min, totals._min_key
+        if self._max is None or totals._max_key > self._max_key:  # type: ignore[operator]
+            self._max, self._max_key = totals._max, totals._max_key
+
     def position(self, counted: int) -> int:
         """The place in the capture of the packet just handed out. Where a
         prefilter dropped others before it, that is not the number that the
@@ -2736,6 +2790,16 @@ class PassStats:
     @property
     def latest(self) -> object | None:
         return self._max
+
+
+class Batch(list):
+    """Records of a shared pass, with the totals that each analysis asks for."""
+
+    __slots__ = ("totals",)
+
+    def __init__(self, records: Iterable[object] = ()) -> None:
+        super().__init__(records)
+        self.totals: Optional[PassStats] = None
 
 
 def _record_time_key(record: object) -> object:
@@ -3083,9 +3147,7 @@ def iter_packets(
                 path, lite=lite, prefilter=prefilter, stats=stats, show_status=show_status
             )
             return
-    reader, status, stream, size_bytes, _file_type = get_reader(
-        path, packets=packets, meta=meta, show_status=show_status
-    )
+    reader, status, stream, size_bytes, _file_type = get_reader(path, packets=packets, meta=meta, show_status=show_status, lite=lite)
     track = status.enabled and stream is not None and bool(size_bytes)
     count = 0
     try:
@@ -3197,6 +3259,34 @@ def install_asn1_bytes() -> None:
     _ASN1_BYTES_INSTALLED = True
 
 
+_MOST_LAYERS = 32  # of a packet; tunnels in tunnels come to half of that
+
+
+def install_layer_limit() -> None:
+    """Have scapy leave what lies deeper as bytes: each layer keeps a copy of
+    all that follows it, and a frame can be nothing but tags."""
+    try:
+        from scapy.config import conf
+        from scapy.packet import Packet
+    except Exception:  # noqa: BLE001
+        return
+    dissect = Packet.do_dissect_payload
+    if getattr(dissect, "limited", False):
+        return
+
+    def do_dissect_payload(self, s):  # type: ignore[no-untyped-def]
+        above, depth = self.underlayer, 1
+        while above is not None:
+            above, depth = above.underlayer, depth + 1
+        if s and depth >= _MOST_LAYERS:
+            self.add_payload(conf.raw_layer(s, _internal=1, _underlayer=self))
+        else:
+            dissect(self, s)
+
+    do_dissect_payload.limited = True  # type: ignore[attr-defined]
+    Packet.do_dissect_payload = do_dissect_payload  # type: ignore[method-assign]
+
+
 def install_layer_memo() -> None:
     """Route scapy's Packet.getlayer / haslayer through the per-packet table
     for packets remember_layers() marked; every other call is unchanged."""
@@ -3256,20 +3346,26 @@ def clear_forced_packet_view(path: Path) -> None:
 
 
 def get_forced_packet_view(path: Path) -> list[object] | None:
-    forced = _FORCED_PACKET_VIEWS.get(_path_key(path))
+    forced = _FORCED_PACKET_VIEWS.get(_path_key(path)) if _FORCED_PACKET_VIEWS else None
     return forced[0] if forced is not None else None
+
+
+def forced_view(real: Path) -> tuple[list[object] | None, int | None]:
+    """The forced view of a capture and its serial, by its :func:`real_path`."""
+    view = _FORCED_PACKET_VIEWS.get(real)
+    return (view[0] if view is not None else None), _FORCED_VIEW_SERIALS.get(real)
 
 
 def reads_whole_capture(path: Path) -> bool:
     """Whether an analysis of ``path`` sees all of its packets just now, not
     those that a filter, a window of --split or a dry run left."""
-    view = _FORCED_PACKET_VIEWS.get(_path_key(path))
+    view = _FORCED_PACKET_VIEWS.get(_path_key(path)) if _FORCED_PACKET_VIEWS else None
     return get_capture_window(path) is None and (view is None or (view[1] is not None and not view[1].chosen))
 
 
 def get_forced_packet_view_serial(path: Path) -> int | None:
     """Registration serial of the forced view for ``path`` (None when unset)."""
-    return _FORCED_VIEW_SERIALS.get(_path_key(path))
+    return _FORCED_VIEW_SERIALS.get(_path_key(path)) if _FORCED_VIEW_SERIALS else None
 
 
 def capture_start_time(path: Path) -> Optional[float]:
@@ -3303,20 +3399,21 @@ def get_reader(
     packets: list[object] | None = None,
     meta: PcapMeta | None = None,
     show_status: bool = True,
+    lite: bool = False,
 ) -> tuple[object, object, Optional[object], int, str]:
     key = _path_key(path)
     forced = _FORCED_PACKET_VIEWS.get(key)
     if forced is not None:
         forced_packets, forced_meta = forced
         size_bytes = len(forced_packets)
-        reader = PacketListReader(forced_packets, forced_meta)
+        reader = PacketListReader(forced_packets, forced_meta, lite)
         status = build_statusbar(path, enabled=show_status)
         file_type = forced_meta.file_type if forced_meta else detect_file_type(path)
         return reader, status, reader, size_bytes, file_type
 
     if packets is not None:
         size_bytes = len(packets)
-        reader = PacketListReader(packets, meta)
+        reader = PacketListReader(packets, meta, lite)
         status = build_statusbar(path, enabled=show_status)
         return (
             reader,
@@ -3332,7 +3429,7 @@ def get_reader(
     cached = _cached_packets(path)
     if cached is not None:
         cached_packets, cached_meta = cached
-        reader = PacketListReader(cached_packets, cached_meta)
+        reader = PacketListReader(cached_packets, cached_meta, lite)
         status = build_statusbar(path, enabled=show_status)
         return reader, status, reader, len(cached_packets), cached_meta.file_type
 
@@ -3360,7 +3457,7 @@ def get_reader(
             cached_packets, cached_meta = get_cached_packets(
                 path, show_status=show_status
             )
-            reader = PacketListReader(cached_packets, cached_meta)
+            reader = PacketListReader(cached_packets, cached_meta, lite)
             status = build_statusbar(path, enabled=show_status)
             return reader, status, reader, len(cached_packets), cached_meta.file_type
 
@@ -3376,3 +3473,4 @@ def get_reader(
 
 
 install_asn1_bytes()
+install_layer_limit()

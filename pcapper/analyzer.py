@@ -15,7 +15,7 @@ from .models import InterfaceStat, PcapSummary
 from .pcap_cache import PcapMeta, capture_hashes, iter_packets, load_capture_meta
 from .pcapmeta import Ending
 from .protocols import analyze_protocols
-from .utils import call_with_packet_view, detect_file_type, memoize_analysis, packet_length, packet_wirelen, safe_float
+from .utils import call_with_packet_view, detect_file_type, memoize_analysis, packet_length, packet_wirelen, time_of
 
 _TAGS = frozenset({0x8100, 0x88A8, 0x9100})
 _LINUX_COOKED_V2 = 276
@@ -100,9 +100,9 @@ def analyze_pcap(
     ending = Ending()
     for pkt in iter_packets(path, packets=packets, meta=capture_meta, show_status=show_status, lite=True):
         packet_count += 1
-        ending.add(packet_length(pkt))
+        ending.add(packet_length(pkt), pkt)
         truncated_packets += packet_wirelen(pkt) > packet_length(pkt)
-        ts = safe_float(getattr(pkt, "time", None))
+        ts = time_of(pkt)
         if ts is not None:
             start_ts = ts if start_ts is None or ts < start_ts else start_ts
             end_ts = ts if end_ts is None or ts > end_ts else end_ts

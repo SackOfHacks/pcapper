@@ -111,6 +111,36 @@ Every report was read against the packets it speaks of: its counts compared with
 - **`--baseline-diff`** says for every finding what is now and what was before, and names host, peer, time and technique. It finds floods, an address taken over by another host, contact with the internet and points never written before. Baselines of 3.0 to 3.7.0 are still read.
 - **`--correlate`** says in which captures an address, host or service turned up, and tells a machine whose address changed.
 
+### Safe with captures made to do harm
+
+The rewritten code went through an audit of its own: every pattern was timed on the text that is worst for it, 285 kinds of hostile captures went through every report, and thousands of damaged files through both readers. All of what was found is fixed, most of it with a test:
+
+- **Programs planted beside a capture were run.** On Windows `tshark.exe`, `suricata.exe` and `windump.exe` were also taken from the current folder, which may well hold the evidence. They come from the `PATH` only, as do the modules of `python -m pcapper`.
+- **A suggested command could do more than it said.** "Next" shows commands to copy, with names of files from the capture in them: `$(reboot).exe` ran `reboot` in bash and PowerShell. Now only a harmless part of such a name stands there; `-extract` finds the file by it.
+- **Invisible characters are shown.** `invoice_exe.pdf` in a report could really be named `invoice_[U+202E]fdp.exe`: the character that turns the direction of the text around was passed on in about a dozen reports.
+- **A compressed capture that was cut off had no packets**, and nothing said so. Now everything before the damage is read, as Wireshark does it, and the summary names what is wrong: cut short, damaged, or a wrong checksum.
+- **One odd number, and a report broke off.** To Python `²` is a digit that is no number, and one of more than 4,300 digits is an error: a single TFTP option, SNMP message or time stamp was enough. After `Content-Length: ²` a connection's files were not found.
+- **A login could be planted.** Byte 0x85 or a form feed inside a header's value began another one, `Authorization` for example, which no server would have seen. The other way round, an unencoded `/voilà` in the address hid the login that the request carried.
+- **One name that is no valid Unicode, and there was no CSV and no database.** Both exports ended in a traceback. Formulas in full-width characters are made harmless as well.
+- **Captures joined into one pcapng** (`cat a.pcapng b.pcapng`) gave the packets of the second one the clock, link type and interface of the first: some were dated to the year 55,840. A second section that is cut short ends the capture there, no longer the analysis.
+- **Hangs.** About 30 patterns needed time that grew with the square of a text's length, two of them exponentially: one web request, or one user name, could keep a report busy for ever. So could `--carve` with a stream made of beginnings of files, `--files` with many small programs, and `--arp`, `--smb`, `--netbios`, `--ftp` and `--health` with a few thousand hosts, names or lost segments, or a file over DNP3 that claims two billion blocks. All of them now take a time that grows with the capture.
+- **Compression bombs share their room.** Each could unpack to 10 MB, but any number of them: a capture of 2 MB took 2 GB of memory. `PCAPPER_FILES_TOTAL_INFLATED_BYTES` limits them all together, and the report says when that is reached.
+- **Frames made of nothing but tags, labels or tunnels** made scapy copy the rest of the frame for each: eight frames took 1.4 GB. Beyond eight such headers a frame isn't dissected, and the report says how many there are.
+- **A mail with parts nested a thousand deep** lost its sender, subject and links, and `../etc/passwd` in a web request was missed for having a single step up.
+
+And what the same audit found wrong in ordinary captures:
+
+- `--files` and `--http` list what a server sent when **the capture lacks the client's side**, or when the request lies outside the window of time. They listed nothing.
+- `--carve` found **the files of a connection again** in the next one that used the same ports, and `--threats` counted a program twice. A program sent over an unknown protocol is now also reported when the same one came from a web server.
+- `--health` stopped counting **missing segments** at 64 for each stream.
+- **`-ip`, `--bpf` and windows of time take a third of the time and less than half of the memory.** Every packet of the host was dissected and kept: `--http -ip` on 55 MB took 16 seconds and 800 MB, now 5 and 335.
+- **Many reports at once no longer wait for each other** at every packet that scapy has to dissect (NTP, ICMP errors, spanning tree): `--hostdetails` with `--search` took 16 seconds for 3,000 such packets, now 2. An analysis that failed half-way could stop the whole run.
+- **`--creds` reads a capture twice**, not up to eight times, and takes a third less time. `--overview` and `--threats` take a quarter less in one process: what two dozen analyses ask of each packet is worked out once.
+- `--mac` and `--ip` take a twentieth of the time.
+- **A capture in memory takes a fifth of the room it took**, and is there at once: its packets are dissected only where a report needs that. Read from disk, packets of 64 KB (a loopback interface has them) no longer pile up to 1 GB while the reports catch up. Captures of a loopback interface (macOS, BSD) were read wrongly by `--sizes` when held in memory.
+- All reports of a small capture take 0.4 seconds instead of 2.8 on Windows: the path of the capture was looked up 15,000 times.
+- `--wlan` listed the made-up networks of a beacon flood in another order each time.
+
 ### Fixed in the tool itself
 
 - **A report that fails is named and costs no other one.** `--smb` beside `--quic` ended a run in a `TypeError`. With `-summarize` a crash was hidden behind a raw dump.

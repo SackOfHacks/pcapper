@@ -3,8 +3,8 @@ from __future__ import annotations
 import base64
 import copy
 import functools
-import gzip
 import inspect
+import io
 import ipaddress
 import math
 import os
@@ -17,7 +17,7 @@ from dataclasses import fields, is_dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Union
 from urllib.parse import parse_qsl
 
 try:
@@ -43,6 +43,7 @@ except Exception:  # pragma: no cover
     TCP = UDP = Raw = None  # type: ignore
 
 from . import progress as _progress
+from .capture_parts import real_path
 from .coloring import ANSI_BLACK, BACKGROUNDS, PALETTE
 from .file_types import detect_file_type_bytes
 from .lite import UNSUPPORTED as _LITE_UNSUPPORTED
@@ -100,6 +101,23 @@ _REDACT_OUTPUT = os.environ.get("PCAPPER_REDACT", "").strip().lower() in {
 }
 
 
+def find_program(name: str) -> str | None:
+    """The full path of a program in one of the PATH's folders. Never one of
+    the current folder, where Windows looks first (``shutil.which`` and scapy,
+    too): that is often a folder of evidence, whose files an attacker named."""
+    windows = os.name == "nt"
+    endings = [ending for ending in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if ending] if windows else [""]
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if not os.path.isabs(folder):
+            continue
+        for ending in endings:
+            found = os.path.join(folder, name + ending)
+            if os.path.isfile(found) and os.access(found, os.X_OK):
+                return found
+    return None
+
+
 def set_output_redaction(enabled: bool) -> None:
     """Toggle display/export redaction for the current process."""
     global _REDACT_OUTPUT
@@ -118,10 +136,8 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}\.[A-Za-z0-9._-]{8,}\b"),
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-        re.DOTALL,
-    ),
+    # A key without its end is one as well.
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
 )
 
 
@@ -152,11 +168,21 @@ def redact_sensitive_text(value: object) -> str:
 
 
 _SGR = re.compile(r"\x1b\[[0-9;]*m")
-_UNSAFE_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# Characters that nobody sees but that change what is seen: marks that turn the
+# direction of the text ("invoice_" + U+202E + "fdp.exe" looks like
+# "invoice_exe.pdf"), separators of lines, characters without a width. Joiners
+# (U+200C, U+200D) belong to Persian and to many an emoji.
+UNSEEN = "\u00ad\u061c\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f"
+_UNSAFE_CONTROL = re.compile(rf"[\x00-\x08\x0b-\x1f\x7f-\x9f{UNSEEN}]")
+
+
+def _escaped(match: re.Match[str]) -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}"
 
 
 def _escape_controls(text: str) -> str:
-    return _UNSAFE_CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+    return _UNSAFE_CONTROL.sub(_escaped, text)
 
 
 def _own_colour(text: str, match: re.Match[str]) -> bool:
@@ -201,21 +227,8 @@ def display_safe(value: object, *, preserve_newlines: bool = True) -> str:
     preserve original bytes, but terminal output must not honor ESC/OSC/control
     sequences supplied by a packet or filename.
     """
-    text = str(value or "")
-    if not text:
-        return text
-    out: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if ch == "\n" and preserve_newlines:
-            out.append(ch)
-        elif ch == "\t":
-            out.append(ch)
-        elif code < 32 or 0x7F <= code < 0xA0:
-            out.append(f"\\x{code:02x}")
-        else:
-            out.append(ch)
-    return "".join(out)
+    text = _escape_controls(str(value or ""))
+    return text if preserve_newlines else text.replace("\n", "\\x0a")
 
 
 def egress_mode() -> str:
@@ -254,6 +267,14 @@ def text_of(data: bytes) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data.decode("latin-1")
+
+
+def lines_of(text: str) -> list[str]:
+    """The lines of a message. splitlines() ends them at ten more characters,
+    byte 0x85 of a Latin-1 text among them: in the value of a header, what
+    follows became a header that nobody sent."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    return lines if lines[-1] else lines[:-1]
 
 
 def form_fields(text: str, *, blank: bool = False, most: int = 500) -> list[tuple[str, str]]:
@@ -549,28 +570,141 @@ def file_version(path: Path) -> Optional[tuple[str, int, int]]:
         st = os.stat(path)
     except (OSError, ValueError):
         return None
-    return (os.path.realpath(path), st.st_size, st.st_mtime_ns)
+    return (str(real_path(path)), st.st_size, st.st_mtime_ns)
 
 
-def _inflate_start(path: str, size: int) -> bytes:
+# What reads of gzip files found wrong with them, by :func:`file_version`.
+_GZIP_TROUBLE: dict[tuple[str, int, int], str] = {}
+CUT_SHORT, DAMAGED, WRONG_CHECKSUM = (
+    "the file is compressed and cut short", "the file is compressed and damaged", "the file is compressed and has a wrong checksum")
+
+
+def gzip_trouble(path: Path) -> str:
+    """What the reads of a gzip file so far found wrong with it."""
+    version = file_version(path)
+    return _GZIP_TROUBLE.get(version, "") if version is not None else ""
+
+
+class Inflated(io.RawIOBase):
+    """What a gzip file holds, as far as it can be read. Python's own reader
+    ends with an error at the first damage and drops what it had inflated since
+    the last full buffer: a small capture that was cut off half-way had no
+    packet at all, and nothing said why. This one hands out what comes before
+    the damage. ``about`` is the file's version, to remember the trouble under."""
+
+    def __init__(self, file: Any, about: Optional[tuple[str, int, int]] = None, piece: int = 1 << 16) -> None:
+        super().__init__()
+        self._file, self._about, self._piece = file, about, piece
+        self._begin()
+
+    def _begin(self) -> None:
+        self._unpack = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        self._held = b""  # was read, but is not inflated yet
+        self._saved: Optional[memoryview] = None  # what came before the damage
+        self._place, self._over = 0, False
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return bool(self._file.seekable())
+
+    def tell(self) -> int:
+        return self._place
+
+    def readinto(self, buffer: Any) -> int:
+        data = self._next(len(buffer))
+        buffer[: len(data)] = data
+        self._place += len(data)
+        return len(data)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_END:
+            raise io.UnsupportedOperation("nobody knows where compressed data ends")
+        target = self._place + offset if whence == io.SEEK_CUR else offset
+        if target < self._place:
+            self._file.seek(0)
+            self._begin()
+        while self._place < target and (data := self._next(min(1 << 20, target - self._place))):
+            self._place += len(data)
+        return self._place
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._file.close()
+            finally:
+                super().close()
+
+    def _next(self, most: int) -> Any:
+        while most and not self._over:
+            if self._saved is not None:
+                data, self._saved = self._saved[:most], self._saved[most:]
+                self._over = not data
+                return data
+            if self._unpack.eof and not self._goes_on():
+                break
+            held = self._held or self._file.read(self._piece)
+            before = self._unpack.copy()
+            try:
+                data = self._unpack.decompress(held, most)
+            except zlib.error as exc:
+                self._saved = memoryview(self._save(before, held))
+                self._note(WRONG_CHECKSUM if "check" in str(exc) and "header" not in str(exc) else DAMAGED)
+                continue
+            self._held = self._unpack.unconsumed_tail
+            if data:
+                return data
+            if not held and not self._unpack.eof:
+                self._end(CUT_SHORT)
+        return b""
+
+    def _goes_on(self) -> bool:
+        """Whether another member follows the one that ended; zeros may fill up
+        the rest of a block."""
+        self._held = self._unpack.unused_data.lstrip(b"\0")
+        while not self._held:
+            more = self._file.read(self._piece)
+            if not more:
+                self._end("")
+                return False
+            self._held = more.lstrip(b"\0")
+        if len(self._held) == 1:
+            self._held += self._file.read(self._piece)
+        if self._held[:2] != GZIP_MAGIC:
+            self._end("")  # something that somebody appended, which is no part of the capture
+            return False
+        self._unpack = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        return True
+
+    @staticmethod
+    def _save(unpack: Any, held: bytes) -> bytes:
+        """What comes out of ``held`` before the byte that is wrong."""
+        out, size = [], len(held)
+        while held and size:
+            trial = unpack.copy()
+            try:
+                out.append(trial.decompress(held[:size]))
+            except zlib.error:
+                size //= 2
+                continue
+            unpack, held = trial, held[size:]
+        return b"".join(out)
+
+    def _note(self, trouble: str) -> None:
+        if self._about is not None:
+            _GZIP_TROUBLE[self._about] = trouble
+
+    def _end(self, trouble: str) -> None:
+        self._over = True
+        self._note(trouble)
+
+
+def _inflate_start(version: tuple[str, int, int], size: int) -> bytes:
     """The first ``size`` inflated bytes of a gzip file, read 4 KiB at a time
     (the gzip module reads 128 KiB of compressed data for even a few bytes)."""
-    out = bytearray()
-    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    try:
-        with open(path, "rb", buffering=0) as handle:
-            while len(out) < size:
-                if inflate.eof:  # the next member of a concatenated file
-                    data = inflate.unused_data or handle.read(4096)
-                    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                else:
-                    data = handle.read(4096)
-                if not data:
-                    break
-                out += inflate.decompress(data)
-    except zlib.error as exc:
-        raise OSError(f"not a readable gzip file: {exc}") from exc
-    return bytes(out[:size])
+    with io.BufferedReader(Inflated(open(version[0], "rb", buffering=0), version, piece=4096), buffer_size=max(4096, size)) as handle:
+        return handle.read(size)
 
 
 @functools.lru_cache(maxsize=512)
@@ -583,7 +717,7 @@ def _capture_head(version: tuple[str, int, int]) -> tuple[bool, bytes]:
     with open(path, "rb", buffering=0) as handle:
         gz = handle.read(2) == GZIP_MAGIC
     if gz:
-        return True, _inflate_start(path, 64)
+        return True, _inflate_start(version, 64)
     with open(path, "rb", buffering=0) as handle:
         return False, handle.read(64)
 
@@ -594,7 +728,7 @@ def _capture_prefix(version: tuple[str, int, int], size: int) -> bytes:
     with open(path, "rb", buffering=0) as handle:
         gz = handle.read(2) == GZIP_MAGIC
     if gz:
-        return _inflate_start(path, size)
+        return _inflate_start(version, size)
     with open(path, "rb", buffering=0) as handle:
         return handle.read(size)
 
@@ -636,7 +770,7 @@ def open_capture_file(path: Path, buffering: int = -1):  # type: ignore[no-untyp
     the default reads 128 KiB ahead, all of a small capture."""
     path = Path(path)
     if is_gzip_file(path):
-        return gzip.open(path, "rb")
+        return io.BufferedReader(Inflated(open(path, "rb"), file_version(path)), buffer_size=1 << 17)
     return path.open("rb", buffering=buffering)
 
 
@@ -684,8 +818,10 @@ def why_not_a_capture(path: Path) -> str:
     """What a file is that is no pcap or pcapng, and what to do about it."""
     try:
         head = capture_head(path)
-    except Exception:  # noqa: BLE001 - whatever a damaged .pcap.gz raises
-        return "is a damaged gzip file" if is_gzip_file(path) else "can't be read"
+    except Exception:  # noqa: BLE001
+        return "can't be read"
+    if not head and gzip_trouble(path):
+        return "is a damaged gzip file"
     for magic, tool in _OTHER_CAPTURES:
         if head.startswith(magic):
             return (f"is a {tool} capture, which pcapper does not read; convert it first: "
@@ -930,6 +1066,7 @@ def is_outside(address: str, seen_from: str) -> bool:
     return int(here) >> shared != int(there) >> shared
 
 
+@lru_cache(maxsize=100000)
 def is_public_ip(value: str) -> bool:
     # "Public" means a routable internet UNICAST peer. Python reports
     # global-scope IPv6 multicast (e.g. ff0e::/16, and even link-local ff02::
@@ -1021,6 +1158,13 @@ def read_ber_length(data: bytes, offset: int) -> tuple[int, int]:
     return length, offset + num_bytes
 
 
+def whole_number(text: Union[str, bytes], most: int = 18) -> Optional[int]:
+    """The number that a text consists of, None for any other text. To
+    isdigit() "²" is a digit, to int() it's an error, as is a number of more
+    than 4,300 digits."""
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= most else None
+
+
 def extract_packet_endpoints(
     pkt: object,
     *,
@@ -1077,21 +1221,33 @@ def transport_of(pkt: object) -> Optional[tuple]:
     tunnel the addresses are the inner packet's. A scapy packet keeps the
     answer on itself, as with :func:`extract_packet_endpoints`."""
     if type(pkt) is _LitePacket:
-        l4 = pkt.lite_ports()  # type: ignore[attr-defined]
-        if l4 is None:
-            return None
-        if l4 is not _LITE_UNSUPPORTED:
-            ends = pkt.lite_endpoints()  # type: ignore[attr-defined]
-            if ends is not _LITE_UNSUPPORTED:
-                payload, lost = pkt.wire_payload()  # type: ignore[attr-defined]
-                return (l4[0], ends[0], ends[1], l4[1], l4[2], l4[3] or 0, l4[4] or 0, payload, lost)
-        pkt = pkt.materialize()  # type: ignore[attr-defined]
+        found = pkt.transport  # type: ignore[attr-defined]
+        if found is _LITE_UNSUPPORTED:
+            found = pkt.transport = _lite_transport_of(pkt)  # type: ignore[attr-defined]
+        return found
     store = getattr(pkt, "__dict__", None)
     if store is None:
         return _innermost_transport(pkt)
     if "_pcapper_l4" not in store:
         store["_pcapper_l4"] = _innermost_transport(pkt)
     return store["_pcapper_l4"]
+
+
+def _lite_transport_of(pkt: Any) -> Optional[tuple]:
+    l4 = pkt.lite_ports()
+    if l4 is None:
+        return None
+    if l4 is not _LITE_UNSUPPORTED:
+        ends = pkt.lite_endpoints()
+        if ends is not _LITE_UNSUPPORTED:
+            payload, lost = pkt.wire_payload()
+            return (l4[0], ends[0], ends[1], l4[1], l4[2], l4[3] or 0, l4[4] or 0, payload, lost)
+    return transport_of(pkt.materialize())
+
+
+def time_of(pkt: object) -> Optional[float]:
+    """When a packet was captured, in seconds; None where the file doesn't say."""
+    return pkt.seconds if type(pkt) is _LitePacket else safe_float(getattr(pkt, "time", None))  # type: ignore[attr-defined]
 
 
 def _innermost_transport(pkt: object) -> Optional[tuple]:
@@ -1385,11 +1541,10 @@ def _memo_key(func, path, args: tuple, kwargs: dict) -> Optional[tuple]:
         kwargs = {**dict(zip(names, args)), **kwargs}
         args = ()
     try:
-        path_obj = Path(path).expanduser()
         try:
-            key_path = path_obj.resolve()
+            key_path = real_path(path)
         except Exception:
-            key_path = path_obj.absolute()
+            key_path = Path(path).expanduser().absolute()
         st = key_path.stat()
         file_key = (str(key_path), st.st_size, st.st_mtime_ns)
     except Exception:
@@ -1399,19 +1554,18 @@ def _memo_key(func, path, args: tuple, kwargs: dict) -> Optional[tuple]:
     forced_same = False
     if packets is not None:
         try:
-            from .pcap_cache import get_forced_packet_view
+            from .pcap_cache import forced_view
 
-            forced_same = packets is get_forced_packet_view(Path(path))
+            forced_same = packets is forced_view(key_path)[0]
         except Exception:
             forced_same = False
     if packets is not None and not forced_same:
         view_key: tuple = ("packets", id(packets), len(packets))
     else:
         try:
-            from .pcap_cache import get_forced_packet_view, get_forced_packet_view_serial
+            from .pcap_cache import forced_view
 
-            forced = get_forced_packet_view(Path(path))
-            serial = get_forced_packet_view_serial(Path(path))
+            forced, serial = forced_view(key_path)
         except Exception:
             forced = None
             serial = None

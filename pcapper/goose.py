@@ -19,7 +19,7 @@ from .industrial_helpers import IndustrialAnomaly, IndustrialFlow, exposure_anom
 from .lite import UNSUPPORTED, LitePacket
 from .mms_wire import data_text, integer, read_tlv, tlvs
 from .pcap_cache import PassStats, PcapMeta, frame_number, iter_packets
-from .utils import env_int, format_duration, memoize_analysis, plural, safe_float, some, text_of, transport_of
+from .utils import env_int, format_duration, memoize_analysis, plural, some, text_of, time_of, transport_of
 
 GOOSE_ETHERTYPE = 0x88B8
 RGOOSE_PORT = 102  # over UDP
@@ -566,7 +566,7 @@ def analyze_goose(path: Path, show_status: bool = True, packets: Optional[list[o
     reader, stats, counted = _Reader(path), PassStats(), 0
     for pkt in iter_packets(path, packets=packets, meta=meta, show_status=show_status, lite=True, prefilter=_keep, stats=stats):
         counted += 1
-        number, ts = frame_number(pkt, stats.position(counted)), safe_float(getattr(pkt, "time", None))
+        number, ts = frame_number(pkt, stats.position(counted)), time_of(pkt)
         found = ethernet_payload(pkt, GOOSE_ETHERTYPE)
         if found is not None:
             reader.frame(*found[:2], parse_goose(found[2]), number, ts)

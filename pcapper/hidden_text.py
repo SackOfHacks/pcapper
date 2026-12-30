@@ -11,13 +11,14 @@ import hashlib
 import re
 import zlib
 from dataclasses import dataclass, replace
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from .command_lines import commands_in
 from .file_types import decode_program, detect_file_type_bytes, is_text, script_type, what_runs
 
 _MOST_FOUND, _LONGEST, _DEEPEST = 50, 1 << 26, 3  # things in one text, bytes of a text, encodings one inside the other
 _LEAST, _SMALLEST_FILE = 24, 200  # bytes that come out
+_MOST_UNPACKED = 1 << 27  # bytes that come out of everything packed in one text
 _FILES = {"ZIP/Office": "a ZIP archive or Office document", "OLE2/Office": "an Office document", "OneNote": "a OneNote file", "RAR": "a RAR archive",
           "7Z": "a 7-Zip archive", "CAB": "a CAB archive", "ISO": "a disk image"}
 _LOADS = re.compile(rb"<(iframe|script|object|embed|applet)\b", re.IGNORECASE)
@@ -38,7 +39,8 @@ def _from_numbers(base: int, form: bytes) -> Callable[[bytes], bytes]:
 
 # The name of the encoding, how its text looks, and what it stands for.
 _ENCODINGS: tuple[tuple[str, re.Pattern[bytes], Callable[[bytes], bytes]], ...] = (
-    ("Base64", re.compile(rb"(?:[A-Za-z0-9+/]{60,76}\r?\n)*[A-Za-z0-9+/]{32,}={0,2}"), _from_base64),
+    # Only from where such characters begin: what is too short from there on is so from the next one, too.
+    ("Base64", re.compile(rb"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{60,76}\r?\n)*[A-Za-z0-9+/]{32,}={0,2}"), _from_base64),
     ("hexadecimal", re.compile(rb"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){24,}(?![0-9A-Fa-f])"), binascii.unhexlify),
     ("hexadecimal", re.compile(rb"(?:\\x[0-9A-Fa-f]{2}){24,}"), _from_numbers(16, rb"x(..)")),
     ("percent codes", re.compile(rb"(?:%[0-9A-Fa-f]{2}){24,}"), _from_numbers(16, rb"%(..)")),
@@ -83,17 +85,33 @@ def _judge(data: bytes) -> Optional[tuple[str, str, bool]]:
     return "File", f"{whole} with {inside}" if inside else whole, bool(inside)
 
 
+_LONG_RUN = re.compile(rb"[A-Za-z0-9+/]{32}")
+# What a text must have how often before it is worth looking for each of them: counting is quick.
+_NEEDS = (None, None, (b"\\x", 24), (b"%", 24), (b"\\u00", 24), (b"&#", 24), (b",", 23))
+
+
+def _encodings_in(text: bytes) -> Iterator[tuple[str, re.Pattern[bytes], Callable[[bytes], bytes]]]:
+    run = _LONG_RUN.search(text) is not None
+    for encoding, needs in zip(_ENCODINGS, _NEEDS):
+        if run if needs is None else text.count(needs[0]) >= needs[1]:
+            yield encoding
+
+
 def _address_in(data: bytes) -> str:
     found = (match for match in _ADDRESS.finditer(data) if b"xmlns" not in data[max(0, match.start() - 20) : match.start()])
     return next((match.group().decode("latin-1") for match in found if not _NAMESPACE.search(match.group())), "")
 
 
-def _plain(data: bytes) -> tuple[bytes, str]:
+def _plain(data: bytes, room: Optional[list[int]] = None) -> tuple[bytes, str]:
     """What is packed with GZIP or written with two bytes for each character,
-    as PowerShell takes its commands."""
+    as PowerShell takes its commands. ``room`` holds how many bytes may still
+    come out of what the whole text packs."""
     if data[:3] == b"\x1f\x8b\x08":
+        room = room or [_MOST_UNPACKED]
         try:
-            return zlib.decompressobj(31).decompress(data, 1 << 24), "GZIP in "
+            plain = zlib.decompressobj(31).decompress(data, max(1 << 16, min(1 << 24, room[0])))
+            room[0] -= len(plain)
+            return plain, "GZIP in "
         except zlib.error:
             return data, ""
     if data[1:400:2].count(0) > len(data[:400]) // 3 and is_text(data[:400:2]):
@@ -101,21 +119,22 @@ def _plain(data: bytes) -> tuple[bytes, str]:
     return data, ""
 
 
-def hidden_in(text: bytes, depth: int = _DEEPEST) -> list[Hidden]:
+def hidden_in(text: bytes, depth: int = _DEEPEST, room: Optional[list[int]] = None) -> list[Hidden]:
     """What a text hides, each thing once."""
     if len(text) > _LONGEST:
         return []
+    room = room or [_MOST_UNPACKED]
     if text[:2] == b"\xff\xfe":
         text = _plain(text)[0]
     if not is_text(text[:4096]):
         return []
     found: dict[str, Hidden] = {}
-    for encoding, looks, decode in _ENCODINGS:
+    for encoding, looks, decode in _encodings_in(text):
         for token in looks.finditer(text):
             if len(found) >= _MOST_FOUND:
                 break
             try:
-                data, packed = _plain(decode(token.group()))
+                data, packed = _plain(decode(token.group()), room)
             except (ValueError, binascii.Error):
                 continue
             if len(data) < _LEAST:
@@ -125,6 +144,6 @@ def hidden_in(text: bytes, depth: int = _DEEPEST) -> list[Hidden]:
                 digest = hashlib.sha256(data).hexdigest()
                 found.setdefault(digest, Hidden(*judged, packed + encoding, len(data), digest, "" if judged[0] in ("File", "Executable") else _address_in(data)))
             elif depth > 1:
-                for more in hidden_in(data, depth - 1):
+                for more in hidden_in(data, depth - 1, room):
                     found.setdefault(more.sha256, replace(more, encoding=f"{more.encoding} in {packed}{encoding}"))
     return list(found.values())

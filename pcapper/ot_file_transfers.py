@@ -33,7 +33,7 @@ from .cip_names import FILE as _CIP_FILE_CLASS
 from .cip_wire import CipReader
 from .mms_wire import file_name, integer, tlvs
 from .s7 import block_label, block_name, error_text, is_firmware, load_size
-from .utils import plural
+from .utils import plural, whole_number
 
 # By (source, destination, source port, destination port), with behind them the
 # number of the connection on these ports where the caller counts them.
@@ -181,13 +181,15 @@ class _Buffer:
 
     def packets(self, start: int, end: int) -> List[int]:
         """The packets that brought bytes ``start:end``."""
-        out: List[int] = []
+        out: Dict[int, None] = {}
         begin = 0
         for mark_end, idx in self.marks:
-            if mark_end > start and begin < end and idx not in out:
-                out.append(idx)
+            if begin >= end:
+                break
+            if mark_end > start:
+                out[idx] = None
             begin = mark_end
-        return out
+        return list(out)
 
     def consume(self, count: int) -> None:
         if count <= 0:
@@ -448,9 +450,8 @@ def _dnp3_finish(item: _Dnp3File) -> OtFileTransfer:
         reasons.append("no file data captured")
     elif item.last_block is None:
         reasons.append("last block not captured")
-    elif any(block not in blocks for block in range(item.last_block + 1)):
-        missing = sum(1 for block in range(item.last_block + 1) if block not in blocks)
-        reasons.append(f"{missing} of {item.last_block + 1} blocks not captured")
+    elif missing := item.last_block + 1 - sum(block <= item.last_block for block in blocks):
+        reasons.append(f"{missing:,} of {item.last_block + 1:,} blocks not captured")
     elif item.conflict:
         reasons.append("a block number seen twice with different data")
     else:
@@ -729,12 +730,12 @@ class _CotpDirection:
     def __init__(self) -> None:
         self.buf = _Buffer()
         self.tsdu = bytearray()
-        self.tsdu_packets: List[int] = []
+        self.tsdu_packets: Dict[int, None] = {}
 
     def reset(self) -> None:
         self.buf.clear()
         self.tsdu = bytearray()
-        self.tsdu_packets = []
+        self.tsdu_packets = {}
 
     def feed(self, data: bytes, idx: int) -> Iterator[Tuple[bytes, List[int]]]:
         self.buf.add(data, idx)
@@ -756,18 +757,18 @@ class _CotpDirection:
             if li < 2 or li + 1 > len(tpdu) or (tpdu[1] & 0xF0) != 0xF0:
                 continue  # not a data TPDU (connection setup, expedited, ...)
             self.tsdu.extend(tpdu[li + 1 :])
-            self.tsdu_packets.extend(p for p in packets if p not in self.tsdu_packets)
+            self.tsdu_packets.update(dict.fromkeys(packets))
             if len(self.tsdu) > MAX_FILE_BYTES:
                 self.tsdu = bytearray()
-                self.tsdu_packets = []
+                self.tsdu_packets = {}
                 continue
             # The EOT/TPDU-NR octet: third in class 0 (RFC 1006), after the
             # destination reference in the other classes.
             eot = tpdu[2] if li == 2 else (tpdu[4] if len(tpdu) > 4 else 0)
             if eot & 0x80:
-                yield bytes(self.tsdu), self.tsdu_packets
+                yield bytes(self.tsdu), list(self.tsdu_packets)
                 self.tsdu = bytearray()
-                self.tsdu_packets = []
+                self.tsdu_packets = {}
 
 
 def _tsdus(tcp_streams: TcpStreams) -> Dict[tuple, List[_Pdu]]:
@@ -1143,7 +1144,7 @@ def _s7_flow_transfers(units: List[_Pdu]) -> List[OtFileTransfer]:
                 block.problems.append("a part cut short in the capture")
             block.whole = len(params) > 1 and not params[1] & 1
         elif function == _S7_START_UPLOAD:
-            block.declared = int(params[9:]) if params[9:].isdigit() else None
+            block.declared = whole_number(params[9:])
             uploads[params[4:8]] = block
         if function in (_S7_DOWNLOADED, _S7_UPLOADED) or (block.refused and not block.parts):
             for table in (downloads, uploads):

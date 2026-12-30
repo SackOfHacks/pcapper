@@ -51,7 +51,7 @@ _ASKS_ITSELF = frozenset({"T1189", "T1016"})  # the victim calls the server: a d
 FETCHES = ("T1059", "T1105", "T1197")  # techniques of a program that gets something, where a host inside does it to one outside
 _BY_NAME = ("T1071.004", "T1568")  # through lookups of names
 _CREDENTIAL_ACCESS = "TA0006"
-_SHA256_RE = re.compile(r"^(?P<name>.+?): .*?\b(?P<decoded>decoded )?sha256 (?P<hash>[0-9a-f]{64})\b")
+_SHA256_RE = re.compile(r"\b(decoded )?sha256 ([0-9a-f]{64})\b")  # behind a file's name and a colon
 
 
 @dataclass(frozen=True)
@@ -289,12 +289,12 @@ def _files(hosts: Iterable[CompromisedHost]) -> list[SuspectFile]:
     for host in hosts:
         for sign in host.accusing:
             for text in sign.evidence:
-                plain = _SHA256_RE.match(text)
-                if plain is None:
+                name, _colon, rest = text.partition(": ")
+                hashes = _SHA256_RE.findall(rest) if name else []
+                if not hashes:
                     continue
-                decoded = re.search(r"\bdecoded sha256 ([0-9a-f]{64})\b", text)
-                names, users = rows.setdefault(decoded.group(1) if decoded else plain.group("hash"), ({}, {}))
-                names[plain.group("name")] = users[host.ip] = None
+                names, users = rows.setdefault(next((digest for decoded, digest in hashes if decoded), hashes[0][1]), ({}, {}))
+                names[name] = users[host.ip] = None
     return [SuspectFile(next(iter(names)) + (f" +{len(names) - 1}" if len(names) > 1 else ""), digest, tuple(users))
             for digest, (names, users) in rows.items()]
 
